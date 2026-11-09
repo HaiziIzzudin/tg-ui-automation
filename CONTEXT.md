@@ -40,6 +40,10 @@ _Avoid_: Restart, reset
 The wait period after Recovery before the monitor loop checks again.
 _Avoid_: Delay, backoff
 
+**Click Delay**:
+The pause after each click of the Click Sequence before the next one, taken from settings; a longer one gives a slow machine time to react. Distinct from the Cooldown, which follows Recovery.
+_Avoid_: Click speed, click interval
+
 **Rotation**:
 The orientation of the primary screen in degrees (0, 90, 180, 270); the automator enforces the configured Rotation alongside resolution.
 _Avoid_: Orientation, tilt

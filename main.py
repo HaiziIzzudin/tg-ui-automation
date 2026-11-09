@@ -33,7 +33,8 @@ TELEGRAM_TITLE = "Telegram"
 
 MONITOR_INTERVAL = 3.0      # Seconds to wait between process checks
 LAUNCH_TIMEOUT = 7.0        # Seconds to wait for Telegram to launch
-ACTION_DELAY = 0.5          # Seconds to wait between window actions (resize/click)
+ACTION_DELAY = 0.5          # Seconds to wait between window actions (resize/activate).
+                            # The pause after each click comes from CLICK_DELAY_SECONDS.
 
 
 TELEGRAM_SIZE = (800, 600)
@@ -369,6 +370,10 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
     real; the rest (starting with the third click, the one that opens the
     Target Window) are skipped and the stop is logged.  Nothing else about
     the run changes.
+
+    The pause after each click before the next one comes from the
+    ``CLICK_DELAY_SECONDS`` setting (half a second by default); the pauses
+    around the window work keep the fixed ``ACTION_DELAY``.
     """
     windows = gw.getWindowsWithTitle(TELEGRAM_TITLE)
     target_win = next((w for w in windows if w.title == TELEGRAM_TITLE), None)
@@ -412,7 +417,7 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
             
             pyautogui.moveTo(real_x, real_y, duration=0.2)
             pyautogui.click()
-            time.sleep(ACTION_DELAY)
+            time.sleep(config.click_delay_seconds)
         
         return True
     except Exception as e:

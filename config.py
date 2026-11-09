@@ -324,6 +324,10 @@ class Config:
             os.getenv("CLICK_RETRY_INTERVAL", "3.0"),
             3.0,
         )
+        self.click_delay_seconds = parse_float(
+            os.getenv("CLICK_DELAY_SECONDS", "0.5"),
+            0.5,
+        )
         self.log_level = parse_log_level(
             os.getenv("LOG_LEVEL", "INFO"),
             "INFO",

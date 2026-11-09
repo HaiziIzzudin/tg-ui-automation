@@ -143,6 +143,7 @@ class TestConfig:
         monkeypatch.delenv("KILL_COOLDOWN_SECONDS", raising=False)
         monkeypatch.delenv("SECOND_WINDOW_RETRY_LIMIT", raising=False)
         monkeypatch.delenv("CLICK_RETRY_INTERVAL", raising=False)
+        monkeypatch.delenv("CLICK_DELAY_SECONDS", raising=False)
         monkeypatch.delenv("RECORD_MODE", raising=False)
         monkeypatch.delenv("RECORD_STREAM_URL", raising=False)
         monkeypatch.delenv("RECORDINGS_DIR", raising=False)
@@ -163,6 +164,7 @@ class TestConfig:
         assert config.kill_cooldown_seconds == 60
         assert config.second_window_retry_limit == 3
         assert config.click_retry_interval == 3.0
+        assert config.click_delay_seconds == 0.5
         assert config.recording_mode == "off"
         assert config.record_stream_url == ""
         assert config.recordings_dir == DEFAULT_RECORDINGS_DIR
@@ -182,6 +184,7 @@ class TestConfig:
         monkeypatch.setenv("KILL_COOLDOWN_SECONDS", "30")
         monkeypatch.setenv("SECOND_WINDOW_RETRY_LIMIT", "5")
         monkeypatch.setenv("CLICK_RETRY_INTERVAL", "1.5")
+        monkeypatch.setenv("CLICK_DELAY_SECONDS", "1.25")
         monkeypatch.setenv("RECORD_MODE", "follow-schedule")
         monkeypatch.setenv("RECORD_STREAM_URL", "rtmp://example.test/live")
         monkeypatch.setenv("RECORDINGS_DIR", "D:\\Clips")
@@ -202,6 +205,7 @@ class TestConfig:
         assert config.kill_cooldown_seconds == 30
         assert config.second_window_retry_limit == 5
         assert config.click_retry_interval == 1.5
+        assert config.click_delay_seconds == 1.25
         assert config.recording_mode == "follow-schedule"
         assert config.record_stream_url == "rtmp://example.test/live"
         assert config.recordings_dir == "D:\\Clips"
@@ -221,6 +225,7 @@ class TestConfig:
         monkeypatch.setenv("KILL_COOLDOWN_SECONDS", "abc")
         monkeypatch.setenv("SECOND_WINDOW_RETRY_LIMIT", "abc")
         monkeypatch.setenv("CLICK_RETRY_INTERVAL", "abc")
+        monkeypatch.setenv("CLICK_DELAY_SECONDS", "abc")
         monkeypatch.setenv("RECORD_MODE", "sometimes")
         monkeypatch.setenv("RECORDINGS_DIR", "   ")
         monkeypatch.setenv("RECORD_CLIP_SECONDS", "abc")
@@ -239,6 +244,7 @@ class TestConfig:
         assert config.kill_cooldown_seconds == 60  # default
         assert config.second_window_retry_limit == 3  # default
         assert config.click_retry_interval == 3.0  # default
+        assert config.click_delay_seconds == 0.5  # default
         assert config.recording_mode == "off"  # default
         assert config.recordings_dir == DEFAULT_RECORDINGS_DIR  # default
         assert config.record_clip_seconds == 7200  # default
@@ -255,6 +261,15 @@ class TestConfig:
         config = Config()
         assert config.record_clip_seconds == 7200
         assert config.record_reconnect_seconds == 5.0
+
+    def test_click_delay_takes_fractions(self, monkeypatch):
+        monkeypatch.setenv("CLICK_DELAY_SECONDS", "0.25")
+        assert Config().click_delay_seconds == 0.25
+
+    @pytest.mark.parametrize("bad", ["0", "-1", "  ", "fast"])
+    def test_click_delay_falls_back_on_bad_value(self, monkeypatch, bad):
+        monkeypatch.setenv("CLICK_DELAY_SECONDS", bad)
+        assert Config().click_delay_seconds == 0.5
 
 
 class TestRecordDiskThresholds:

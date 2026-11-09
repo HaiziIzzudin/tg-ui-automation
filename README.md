@@ -248,6 +248,7 @@ All settings are optional and fall back to sensible defaults (see `example.env`)
 | `KILL_COOLDOWN_SECONDS` | `60` | Seconds to wait after killing Telegram before retrying. |
 | `SECOND_WINDOW_RETRY_LIMIT` | `3` | Click retry attempts before recovery kicks in. |
 | `CLICK_RETRY_INTERVAL` | `3.0` | Seconds between click retry attempts. |
+| `CLICK_DELAY_SECONDS` | `0.5` | Seconds to wait after each click of the click sequence before the next one. Fractions allowed; raise it when a slow machine misses the next click. The other pauses around the window work keep their own fixed timing. |
 
 The ten recording settings are listed in "Recording" above, the nine List Recording settings in "List Recording" above, and the five broadcasting settings in "Broadcasting" above.
 
