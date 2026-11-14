@@ -468,8 +468,11 @@ class TestMonitorCyclePlacement:
         mocks, ctx = _patched(broadcaster=fake, installed=fake,
                               is_telegram_running=MagicMock(return_value=True))
         # Telegram running, Target Window missing at first, then found by the
-        # Click Retry: no Recovery, so the stream must be untouched.
-        mocks["gw"].getWindowsWithTitle.side_effect = [[], ["TargetWindow"]]
+        # Click Retry: no Recovery, so the stream must be untouched. The first
+        # answer is the Primary Window lookup, which runs before the check.
+        mocks["gw"].getWindowsWithTitle.side_effect = [
+            ["Telegram"], [], ["TargetWindow"]
+        ]
         with ctx:
             main.run_monitor_cycle(None, moment=at(12))
 

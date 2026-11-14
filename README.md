@@ -4,7 +4,9 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
 
 ## Features
 - **Auto-Launch**: Automatically starts Telegram if it's not running.
-- **Window Management**: Resizes Telegram and performs a click sequence at specific relative coordinates.
+- **Window Management**: Resizes Telegram to its fixed 800x600 working size and performs a click sequence at specific relative coordinates.
+- **Tray Recovery**: If Telegram is minimized to the tray (its window hidden), it is brought back on screen and sized again, so the clicks keep landing inside it.
+- **Fork-Friendly Title**: The first Telegram window is found by the title in `.env`, so a community fork whose window carries another name works the same way.
 - **Secondary Window Control**: Targets a second window (variable title) to move and resize it, or maximize it.
 - **Persistent Monitoring**: Continuously checks if Telegram is running and restarts the setup sequence if it crashes or closes.
 - **Click Retry Ladder**: If the secondary window disappears while Telegram is still running, the click sequence is retried up to a configurable limit before recovery.
@@ -239,6 +241,7 @@ All settings are optional and fall back to sensible defaults (see `example.env`)
 | Variable | Default | Description |
 |---|---|---|
 | `TELEGRAM_PATH` | the usual per-user Telegram install | The Telegram program file, not its folder. A missing line, or an empty value, uses `%APPDATA%\Telegram Desktop\Telegram.exe`. When the named file is missing, the automator keeps running but does no Telegram or window work until it is back. |
+| `PRIMARY_WINDOW_TITLE` | `Telegram` | The exact title of the first Telegram window (the Primary Window). Set it when a community fork names its window differently. A window whose title only mentions this text is never taken. |
 | `SECOND_WINDOW_TITLE` | `secondWindowTitle` | Exact title of the secondary window to control. |
 | `SCREEN_RESOLUTION` | `1920x1080` | Expected screen resolution, enforced every cycle. |
 | `SCREEN_ROTATION` | `0` | Expected screen rotation in degrees: `0`, `90`, `180`, or `270`. |
@@ -267,10 +270,11 @@ The script logs the scale factor and the real pixel positions it clicks, so you 
 1. **Schedule Gate** (optional): If `schedule.json` exists and the current time is outside all allowed ranges, stops Telegram (if running), skips all other work this cycle (no screen enforcement), and waits for the next range. Everything below is skipped while suspended.
 2. **Detection**: Checks the Windows process list for the program named by `TELEGRAM_PATH` — the usual `Telegram.exe` install unless you changed it. While that file is missing, all window work is refused and everything else carries on.
 3. **Screen Guard**: Every cycle, compares actual rotation and resolution against `SCREEN_ROTATION` / `SCREEN_RESOLUTION`. When either is off, it fixes both in one pass — turn the screen to Rotation 0 (horizontal), set the resolution there, then turn the screen to the configured rotation. Each move is verified by reading the screen back and retried up to two times. If the first turn fails, the resolution step is skipped that cycle (the resolution is never set on a sideways screen); if the resolution step fails, the screen still finishes at the configured rotation; whatever is still off is retried next cycle.
-4. **Setup**: Launches Telegram, resizes it to 800x600, and clicks the configured `CLICK_POINTS` inside.
+4. **Setup**: Launches Telegram, resizes it to its fixed 800x600 working size, and clicks the configured `CLICK_POINTS` inside. A window that comes up minimized to the tray is brought back on screen first.
 5. **Adjustment**: Moves and resizes the secondary window specified in your `.env` (or maximizes it).
 6. **Monitoring**: Stays active:
    - If the Telegram process disappears, re-runs the full setup.
+   - If Telegram is running but its window is minimized to the tray, brings it back on screen and sets it to 800x600 again.
    - If the secondary window is lost while Telegram is running, retries the click sequence up to `SECOND_WINDOW_RETRY_LIMIT` times (spaced by `CLICK_RETRY_INTERVAL`); if that fails, kills Telegram and waits `KILL_COOLDOWN_SECONDS` before restarting.
 
 ## Tested on
@@ -278,5 +282,5 @@ Microsoft Windows with a 1080p (100% scaling) monitor as primary monitor.
 
 ## Troubleshooting
 - **Coordinates**: Click coordinates are measured at 100% scaling; the script compensates for other scaling factors automatically. See "About pixel targeting" above.
-- **Window Titles**: Ensure the window title in `.env` is exactly as it appears in the taskbar.
+- **Window Titles**: The first Telegram window is found by the exact title in `PRIMARY_WINDOW_TITLE` (default `Telegram`). The secondary window title in `SECOND_WINDOW_TITLE` must be exactly as it appears in the taskbar.
 - **Resolution/Rotation keep changing**: Check `SCREEN_RESOLUTION` and `SCREEN_ROTATION` in `.env`; the script enforces these values every cycle and logs mismatches to `telegram_monitor.log`.

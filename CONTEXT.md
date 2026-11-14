@@ -5,8 +5,16 @@ A Windows automation context that keeps Telegram and a target window positioned,
 ## Language
 
 **Primary Window**:
-The Telegram window that the automator launches, resizes, and clicks inside.
+The Telegram window that the automator launches, resizes, and clicks inside. Found by its exact title, named by `PRIMARY_WINDOW_TITLE` (default `Telegram`), so a community fork works the same way.
 _Avoid_: Main window, Telegram app
+
+**Working Size**:
+The Primary Window's fixed 800x600 (100%-scale pixels) size after every launch and every Tray Restore. Not a setting: the Click Targets are measured against exactly this size.
+_Avoid_: Window size, default size
+
+**Tray Restore**:
+Bringing the Primary Window back on screen after Telegram hid it in the tray, where it is hidden rather than minimized, then putting it back at its Working Size.
+_Avoid_: Unhide, unminimize (both suggest a taskbar restore)
 
 **Target Window**:
 The secondary window, identified by its exact title, that the automator moves and resizes after the Click Sequence.

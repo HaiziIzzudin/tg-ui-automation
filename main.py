@@ -29,15 +29,22 @@ load_dotenv()
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
-TELEGRAM_TITLE = "Telegram"
+# The first Telegram window is found by the title named by PRIMARY_WINDOW_TITLE
+# (default "Telegram"); a community fork whose window carries another name sets
+# that line. See :func:`primary_window_title`.
 
 MONITOR_INTERVAL = 3.0      # Seconds to wait between process checks
 LAUNCH_TIMEOUT = 7.0        # Seconds to wait for Telegram to launch
 ACTION_DELAY = 0.5          # Seconds to wait between window actions (resize/activate).
                             # The pause after each click comes from CLICK_DELAY_SECONDS.
 
-
+# The fixed working size of the Primary Window, in 100%-scale pixels. It is not
+# a setting: the Click Targets are measured against exactly this size, so the
+# automator puts the window back to it after every launch or tray restore.
 TELEGRAM_SIZE = (800, 600)
+
+# ShowWindow flags, used to pull a window back out of the tray.
+SW_RESTORE = 9
 
 # In a dry run, only this many clicks of the Click Sequence are performed for
 # real; the rest (starting with the third click, the one that opens the Target
@@ -254,6 +261,192 @@ def set_dpi_awareness():
 # CORE FUNCTIONS
 # ==============================================================================
 
+def primary_window_title() -> str:
+    """Return the title that identifies the first Telegram window.
+
+    The title comes from ``PRIMARY_WINDOW_TITLE`` (default ``Telegram``), so a
+    community fork whose window carries another name is found like the usual
+    one.
+    """
+    return config.primary_window_title
+
+
+def _pick_window(windows, title):
+    """Pick the window whose title matches exactly, or None.
+
+    pygetwindow matches a title case-insensitively anywhere in the window's
+    text, so "Telegram" also finds unrelated windows that merely mention it;
+    the exact match is kept and everything else is dropped. When the settings
+    give no usable title at all (only a broken settings object does that), the
+    first window the search returned is kept, as before this helper existed.
+    """
+    if not isinstance(title, str) or not title.strip():
+        return windows[0] if windows else None
+    wanted = title.strip().casefold()
+    for window in windows:
+        window_title = getattr(window, "title", None)
+        if isinstance(window_title, str) and window_title.strip().casefold() == wanted:
+            return window
+    return None
+
+
+def find_primary_window():
+    """Return the Primary Window that is on screen, or None.
+
+    Only on-screen windows are seen here. A window minimized to the tray is
+    hidden, so pygetwindow does not list it; :func:`ensure_primary_window`
+    finds and shows that one.
+    """
+    title = primary_window_title()
+    try:
+        windows = gw.getWindowsWithTitle(title)
+    except Exception as error:
+        logger.debug(f"Could not list windows to find '{title}': {error}")
+        return None
+    return _pick_window(windows, title)
+
+
+# Window-list values used to tell the real application window apart from the
+# helper windows Telegram keeps around (tool windows and owned windows).
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_GW_OWNER = 4
+
+# SetWindowPos flags: show the window without moving or resizing it. Used only
+# when the app cancels the ordinary show request.
+_SWP_SHOW_WITHOUT_MOVING = 0x0001 | 0x0002 | 0x0040
+
+
+def find_hidden_primary_window():
+    """Return the window handle of a hidden Primary Window, or None.
+
+    Telegram and its forks can minimize to the tray, which hides the window
+    instead of minimizing it, and pygetwindow lists visible windows only. So
+    the Windows window list is read directly here, and the configured title is
+    matched exactly, as in the visible search. Tool windows and owned windows
+    are skipped: only a real application window can be the Primary Window.
+    """
+    title = primary_window_title()
+    if not isinstance(title, str) or not title.strip():
+        return None
+    wanted = title.strip().casefold()
+
+    user32 = ctypes.windll.user32
+    matches = []
+
+    def visit(hwnd, _parameter):
+        if user32.IsWindowVisible(hwnd):
+            return True
+        if user32.GetWindow(hwnd, _GW_OWNER) or (
+            user32.GetWindowLongW(hwnd, _GWL_EXSTYLE) & _WS_EX_TOOLWINDOW
+        ):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        if buffer.value.strip().casefold() == wanted:
+            matches.append(hwnd)
+        return True
+
+    try:
+        callback = ctypes.WINFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p
+        )(visit)
+        user32.EnumWindows(callback, None)
+    except Exception as error:
+        logger.debug(f"Could not look for a hidden '{title}' window: {error}")
+        return None
+
+    return matches[0] if matches else None
+
+
+def show_window_from_tray(hwnd) -> bool:
+    """Show and raise a window the tray hid; True when it is now on screen."""
+    user32 = ctypes.windll.user32
+    try:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        if not user32.IsWindowVisible(hwnd):
+            # Some apps cancel the ordinary show request; setting the style
+            # directly brings the window back without asking the app.
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_SHOW_WITHOUT_MOVING)
+    except Exception as error:
+        logger.debug(f"Could not bring the hidden window on screen: {error}")
+        return False
+    try:
+        if not user32.SetForegroundWindow(hwnd):
+            # Windows refuses the foreground request from a program the user
+            # is not looking at; this older call still raises the window.
+            user32.SwitchToThisWindow(hwnd, True)
+    except Exception as error:
+        logger.debug(f"The window is showing but could not be raised: {error}")
+    return bool(user32.IsWindowVisible(hwnd))
+
+
+def ensure_primary_window():
+    """Return ``(window, brought_back)`` for the Primary Window.
+
+    ``window`` is the live window object, or ``None`` when no window with the
+    configured title exists at all — not even in the tray. ``brought_back`` is
+    ``True`` when the window was minimized or hidden in the tray and had to be
+    brought back first, so the caller knows to restore its fixed size.
+
+    Never raises: a window that cannot be found or shown is reported as absent.
+    """
+    window = find_primary_window()
+    if window is not None:
+        if getattr(window, "isMinimized", False) is not True:
+            return window, False
+        try:
+            window.restore()
+        except Exception as error:
+            logger.debug(f"Could not restore the minimized window: {error}")
+            return window, False
+        logger.info("The Telegram window was minimized; restored it.")
+        time.sleep(ACTION_DELAY)
+        return window, True
+
+    hwnd = find_hidden_primary_window()
+    if hwnd is None or not show_window_from_tray(hwnd):
+        return None, False
+    logger.info(
+        "The Telegram window was hidden in the tray; brought it back on screen."
+    )
+    time.sleep(ACTION_DELAY)
+    # The window has just been shown; give it a moment to be listed.
+    for _ in range(3):
+        window = find_primary_window()
+        if window is not None:
+            return window, True
+        time.sleep(0.2)
+    return None, True
+
+
+def resize_primary_window(window) -> bool:
+    """Put the Primary Window at its fixed working size, then raise it.
+
+    The size comes from ``TELEGRAM_SIZE`` and is not a setting: the Click
+    Targets are measured against exactly this window, so every launch and every
+    return from the tray restores it. The caller passes a window that is
+    already on screen — :func:`ensure_primary_window` guarantees that. The
+    Scale Factor is read fresh here. May raise; the caller treats that as a
+    failed step.
+    """
+    config.refresh_scale_factor()
+    scale = config.scale_factor
+    real_w = int(TELEGRAM_SIZE[0] * scale)
+    real_h = int(TELEGRAM_SIZE[1] * scale)
+    logger.info(
+        f"Resizing Telegram: configured {TELEGRAM_SIZE[0]}x{TELEGRAM_SIZE[1]} "
+        f"@ scale {scale} -> real {real_w}x{real_h}..."
+    )
+    window.resizeTo(real_w, real_h)
+    window.activate()  # Bring to front
+    time.sleep(ACTION_DELAY)
+    return True
+
+
 def is_telegram_running() -> bool:
     """Check if the Telegram process is currently running.
 
@@ -300,18 +493,13 @@ def launch_telegram() -> bool:
         logger.error(f"Failed to launch Telegram: {e}")
         return False
 
-    # Wait for the process and window to register
+    # Wait for the process and window to register. The window may come up
+    # hidden in the tray on a fork that remembers its last state, so the search
+    # pulls it back on screen too.
     start_time = time.time()
     while time.time() - start_time < LAUNCH_TIMEOUT:
-        windows = gw.getWindowsWithTitle(TELEGRAM_TITLE)
-        # Filter for exact match or primary window if possible
-        target_win = None
-        for w in windows:
-            if w.title == TELEGRAM_TITLE:
-                target_win = w
-                break
-        
-        if target_win:
+        window, _came_back = ensure_primary_window()
+        if window is not None:
             logger.info("Telegram window found.")
             time.sleep(ACTION_DELAY) # Give UI a moment to fully render
             return True
@@ -321,34 +509,22 @@ def launch_telegram() -> bool:
     return False
 
 def perform_telegram_actions(dry_run: bool = False) -> bool:
-    """Resize the Telegram window and perform the click sequence.
+    """Bring the Primary Window up, give it its fixed size, then click.
+
+    A window minimized to the tray is brought back on screen first, then sized
+    to the fixed ``TELEGRAM_SIZE`` the Click Targets are measured against.
 
     In a dry run the click sequence is limited to its first clicks (see
     :func:`perform_click_sequence`); the resize itself still happens.
     """
-    windows = gw.getWindowsWithTitle(TELEGRAM_TITLE)
-    target_win = next((w for w in windows if w.title == TELEGRAM_TITLE), None)
-    
+    target_win, _came_back = ensure_primary_window()
     if not target_win:
         logger.error("Could not find Telegram window for actions.")
         return False
         
     try:
-        # 1. Resize Telegram (scale-compensated)
-        config.refresh_scale_factor()
-        sf = config.scale_factor
-        real_w = int(TELEGRAM_SIZE[0] * sf)
-        real_h = int(TELEGRAM_SIZE[1] * sf)
-        logger.info(
-            f"Resizing Telegram: configured {TELEGRAM_SIZE[0]}x{TELEGRAM_SIZE[1]} "
-            f"@ scale {sf} -> real {real_w}x{real_h}..."
-        )
-        if target_win.isMinimized:
-            target_win.restore()
-        
-        target_win.resizeTo(real_w, real_h)
-        target_win.activate() # Bring to front
-        time.sleep(ACTION_DELAY)
+        # 1. Resize Telegram (scale-compensated, fixed size)
+        resize_primary_window(target_win)
         
         # 2. Perform Clicks
         return perform_click_sequence(dry_run=dry_run)
@@ -374,9 +550,11 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
     The pause after each click before the next one comes from the
     ``CLICK_DELAY_SECONDS`` setting (half a second by default); the pauses
     around the window work keep the fixed ``ACTION_DELAY``.
+
+    The window may have been minimized to the tray, which hides it; it is
+    brought back on screen first so the clicks land inside it.
     """
-    windows = gw.getWindowsWithTitle(TELEGRAM_TITLE)
-    target_win = next((w for w in windows if w.title == TELEGRAM_TITLE), None)
+    target_win, _came_back = ensure_primary_window()
     
     if not target_win:
         logger.error("Could not find Telegram window for click sequence.")
@@ -392,8 +570,6 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
         scale = config.scale_factor
         logger.info(f"Click Sequence Scale Factor: {scale}")
         
-        if target_win.isMinimized:
-            target_win.restore()
         target_win.activate()
         time.sleep(ACTION_DELAY)
         
@@ -1637,7 +1813,24 @@ def run_monitor_cycle(schedule, moment=None, dry_run=False):
             kill_telegram()
             return
 
-        # Telegram IS running. Now we must verify the second window is also present.
+        # Telegram IS running. A window minimized to the tray is hidden, so
+        # targeting it fails; bring it back on screen first.
+        primary_window, restored = ensure_primary_window()
+        if primary_window is None:
+            # The window may be starting, or the app may be in a state where
+            # Windows lists no window for it: the Click Retry below decides.
+            logger.debug(
+                "Telegram is running but its window is not on screen."
+            )
+        elif restored:
+            # Back from the tray (or the taskbar): the Click Targets assume the
+            # fixed working size, so put it back before any click can run.
+            try:
+                resize_primary_window(primary_window)
+            except Exception as error:
+                logger.warning(f"Could not resize the Telegram window: {error}")
+
+        # Now we must verify the second window is also present.
         # If it's missing, re-run the Click Sequence up to the retry limit.
         windows = gw.getWindowsWithTitle(config.second_window_title)
         if not windows:

@@ -36,6 +36,11 @@ DEFAULT_TELEGRAM_PATH = os.path.expanduser(
     os.path.join("~", "AppData", "Roaming", "Telegram Desktop", "Telegram.exe")
 )
 
+# Default title of the first Telegram window (the Primary Window). A build
+# whose window carries another name, such as a community fork, sets
+# PRIMARY_WINDOW_TITLE in the settings file.
+DEFAULT_PRIMARY_WINDOW_TITLE = "Telegram"
+
 
 def clamp_rotation(value: int) -> int:
     """Return *value* if it is a valid rotation, otherwise 0."""
@@ -163,6 +168,19 @@ def parse_telegram_path(value: Optional[str], default: str) -> str:
     return parse_text(value, default, "TELEGRAM_PATH")
 
 
+def parse_primary_window_title(value: Optional[str], default: str) -> str:
+    """Return the title that identifies the first Telegram window.
+
+    An absent value (``None``) is a line nobody wrote: the usual title is used
+    silently. A line that is present but blank is an entry someone cleared, so
+    it warns once naming ``PRIMARY_WINDOW_TITLE`` and the default it falls back
+    to. A community fork whose window carries another name sets this line.
+    """
+    if value is None:
+        return default
+    return parse_text(value, default, "PRIMARY_WINDOW_TITLE")
+
+
 def parse_log_level(value: str, default: str = "INFO") -> str:
     """Parse a logging level name, case-insensitively.
 
@@ -288,6 +306,10 @@ class Config:
         self.telegram_path = parse_telegram_path(
             os.getenv("TELEGRAM_PATH"),
             DEFAULT_TELEGRAM_PATH,
+        )
+        self.primary_window_title = parse_primary_window_title(
+            os.getenv("PRIMARY_WINDOW_TITLE"),
+            DEFAULT_PRIMARY_WINDOW_TITLE,
         )
         self.second_window_title = os.getenv("SECOND_WINDOW_TITLE", "secondWindowTitle")
         self.screen_resolution = parse_resolution(
