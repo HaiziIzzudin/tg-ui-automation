@@ -841,7 +841,9 @@ class TestUpdateNotWanted:
         assert len(warnings) == 1
         assert fake.reads == 1
 
-    def test_the_switch_being_off_touches_nothing(self, caplog, monkeypatch):
+    def test_the_switch_being_off_stops_the_stream_and_closes_obs(
+        self, caplog, monkeypatch
+    ):
         fake = FakeOBS(state=broadcaster.STATE_LIVE).install(monkeypatch)
         instance = Broadcaster(make_settings(enabled=False))
         instance._live = True
@@ -849,14 +851,32 @@ class TestUpdateNotWanted:
         instance.update(at(0), True)
         instance.update(at(3), False)
 
-        assert fake.reads == 0
-        assert fake.stops == 0
+        # One visit: the stream is found live and stopped, then OBS is closed.
+        assert fake.reads == 1
+        assert fake.stops == 1
         assert fake.starts == 0
         assert fake.launches == 0
-        assert fake.quits == 0
-        assert lines(caplog, logging.INFO) == []
+        assert fake.quits == 1
+        assert instance.is_live() is False
         assert lines(caplog, logging.WARNING) == []
         assert lines(caplog, logging.ERROR) == []
+
+    def test_the_switch_off_closes_obs_once_at_most(self, caplog, monkeypatch):
+        # A stream the switch never asked for would keep sending the screen
+        # out, so it is stopped — and OBS is then closed, once, not every cycle.
+        fake = FakeOBS(state=broadcaster.STATE_LIVE).install(monkeypatch)
+        instance = Broadcaster(make_settings(enabled=False))
+
+        for _ in range(5):
+            instance.update(at(0), False)
+
+        assert fake.reads == 1
+        assert fake.stops == 1
+        assert fake.quits == 1
+        assert lines(caplog, logging.INFO) == [
+            "Broadcast: the stream is stopped (the broadcast switch is off).",
+            "Broadcast: OBS is closed (the broadcast switch is off).",
+        ]
 
     def test_a_stop_that_fails_is_a_warning_and_not_a_raise(
         self, caplog, monkeypatch
@@ -1235,24 +1255,56 @@ class TestStop:
         Broadcaster(make_settings()).stop()
         assert fake.stops == 0
 
-    def test_the_switch_being_off_never_touches_obs(self, caplog, monkeypatch):
+    def test_the_way_out_closes_obs(self, caplog, monkeypatch):
+        # OBS left running is a program nobody started and nobody watches, so
+        # the way out closes it as well as stopping the stream.
+        fake = FakeOBS(state=broadcaster.STATE_LIVE).install(monkeypatch)
+        instance = Broadcaster(make_settings())
+        instance.update(at(0), True)
+        caplog.clear()
+
+        instance.stop()
+
+        assert fake.stops == 1
+        assert fake.quits == 1
+        assert (
+            "Broadcast: OBS is closed (the automator is stopping)." in caplog.text
+        )
+
+    def test_a_closed_obs_is_not_closed_again(self, caplog, monkeypatch):
+        fake = FakeOBS(state=broadcaster.STATE_LIVE, running=False).install(
+            monkeypatch
+        )
+        instance = Broadcaster(make_settings())
+
+        instance.stop()
+
+        assert fake.reads == 1
+        assert fake.quits == 0
+        assert lines(caplog, logging.WARNING) == []
+        assert lines(caplog, logging.ERROR) == []
+
+    def test_the_switch_being_off_still_stops_the_stream_and_closes_obs(
+        self, caplog, monkeypatch
+    ):
         fake = FakeOBS(state=broadcaster.STATE_LIVE).install(monkeypatch)
         instance = Broadcaster(make_settings(enabled=False))
         instance._live = True
 
         instance.stop()
 
-        assert fake.reads == 0
-        assert fake.stops == 0
+        assert fake.reads == 1
+        assert fake.stops == 1
         assert fake.starts == 0
         assert fake.launches == 0
-        assert fake.quits == 0
+        assert fake.quits == 1
         assert instance.is_live() is False
-        assert lines(caplog, logging.INFO) == []
         assert lines(caplog, logging.WARNING) == []
         assert lines(caplog, logging.ERROR) == []
 
-    def test_five_stops_with_an_idle_obs_write_nothing(self, caplog, monkeypatch):
+    def test_five_stops_with_an_idle_obs_write_almost_nothing(
+        self, caplog, monkeypatch
+    ):
         fake = FakeOBS(state=broadcaster.STATE_IDLE).install(monkeypatch)
         instance = Broadcaster(make_settings())
 
@@ -1261,7 +1313,11 @@ class TestStop:
 
         assert fake.reads == 1
         assert fake.stops == 0
-        assert lines(caplog, logging.INFO) == []
+        assert fake.quits == 1
+        # One line: OBS was closed once. Nothing else is spoken.
+        assert lines(caplog, logging.INFO) == [
+            "Broadcast: OBS is closed (the automator is stopping)."
+        ]
         assert lines(caplog, logging.WARNING) == []
         assert lines(caplog, logging.ERROR) == []
 
@@ -1288,12 +1344,18 @@ class TestStop:
 
         instance.stop()
         assert fake.stops == 1
+        assert fake.quits == 1
 
+        # The way out closed OBS; a later check opens it again and finds the
+        # stream live, so the next way out stops that stream and closes it too.
         instance.update(at(0), True)
+        assert fake.launches == 1
+        instance.update(at(3), True)
         assert instance.is_live() is True
 
         instance.stop()
         assert fake.stops == 2
+        assert fake.quits == 2
 
     def test_a_missing_startup_program_is_never_looked_for(
         self, caplog, monkeypatch, no_program
@@ -1308,6 +1370,7 @@ class TestStop:
 
         assert fake.reads == 0
         assert fake.stops == 0
+        assert fake.quits == 0
         assert lines(caplog, logging.INFO) == []
         assert lines(caplog, logging.WARNING) == []
 
@@ -1349,11 +1412,17 @@ class TestStop:
         instance.stop()
         caplog.clear()
 
+        # The way out closed OBS; a new check opens it again, and its report of
+        # a live stream is one line from a state that was forgotten.
         fake.state = broadcaster.STATE_LIVE
         instance.update(at(10), True)
+        instance.update(at(13), True)
 
         assert instance.is_live() is True
-        assert lines(caplog, logging.INFO) == ["Broadcast is live."]
+        assert lines(caplog, logging.INFO) == [
+            "Broadcast: OBS was not running; opened it (1 of 3).",
+            "Broadcast is live.",
+        ]
 
 
 # ---------------------------------------------------------------------------

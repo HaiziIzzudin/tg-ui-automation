@@ -56,6 +56,10 @@ _Avoid_: Click speed, click interval
 The orientation of the primary screen in degrees (0, 90, 180, 270); the automator enforces the configured Rotation alongside resolution.
 _Avoid_: Orientation, tilt
 
+**Launch Arrangement**:
+The screen's Rotation and size as they were when the automator started. Read once, before the first screen fix can change anything, and put back on the way out, so the user's own screen settings return when the run ends.
+_Avoid_: Default screen, original settings
+
 ## Scheduling
 
 **Schedule**:
@@ -135,7 +139,7 @@ Sending the whole screen out to a stream site through OBS Studio, for viewers, d
 _Avoid_: Live stream, going live, stream (it collides with the streams being recorded)
 
 **Broadcast Switch**:
-The one setting that allows broadcasting. On, the stream follows the Schedule; off, the automator never touches OBS's stream output and never opens OBS.
+The one setting that allows broadcasting. On, the stream follows the Schedule; off, the automator stops any stream it finds and closes OBS, and never opens one itself. It also decides whether there is any outgoing stream to record: with it off nothing is recorded from the stream address, while List Recordings carry on.
 _Avoid_: Broadcast mode, streaming toggle
 
 **Broadcast Check**:

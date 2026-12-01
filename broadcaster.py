@@ -381,6 +381,10 @@ class Broadcaster:
         # Whether the stop work of this episode is already done. An episode is
         # one stretch of "no stream wanted"; a wanted check starts a new one.
         self._stop_done = False
+        # Whether OBS was already closed for this episode: with the Broadcast
+        # Switch off the automator closes it, but only once, so OBS the user
+        # opens by hand later is not closed again and again.
+        self._close_done = False
 
     # ------------------------------------------------------------------
     # Public surface
@@ -411,18 +415,24 @@ class Broadcaster:
             logger.error(f"Unexpected problem in the Broadcast Check: {error}")
 
     def stop(self) -> None:
-        """Stop a live stream once, then forget every state. Never raises.
+        """Stop a live stream and close OBS, then forget every state.
 
         Safe to call every cycle and safe to call when nothing was ever
-        prepared. With broadcasting off for this run it says one debug line and
-        does not talk to OBS at all: the switch being off means untouched. When
-        it is on, the leftover-stream check happens once and later calls stay
-        quiet until a wanted check starts a new episode.
+        prepared. This is the way out of a run: the stream is stopped and OBS
+        is closed, because OBS left running would be a program nobody started
+        and nobody is watching. Both are done once per episode, so a long
+        stretch outside an Allowed Period does not touch OBS over and over.
+        Never raises.
         """
         try:
-            self._end_stream("the period ended or the automator is stopping")
+            reason = (
+                "the automator is stopping"
+                if self._settings.enabled
+                else "the Broadcast Switch is off"
+            )
+            self._close_obs_once(reason)
         except Exception as error:
-            logger.error(f"Unexpected problem while stopping the stream: {error}")
+            logger.error(f"Unexpected problem while stopping broadcasting: {error}")
         self._forget()
 
     def is_live(self) -> bool:
@@ -522,9 +532,23 @@ class Broadcaster:
 
         The stop work is the same as :meth:`stop` uses, so a long stretch
         outside a period looks at OBS once and then writes nothing at all.
-        Nothing is opened and nothing is killed: a stream is only ever stopped.
+        Nothing is opened and nothing is started: a stream is only ever
+        stopped.
+
+        With the Broadcast Switch off OBS is closed once as well, because a
+        stream nobody asked for must not keep sending this screen out. That
+        closing stops the stream on its way, so it is one visit and one line.
         """
-        self._end_stream(self._not_wanted_reason(wanted))
+        if not self._settings.enabled:
+            try:
+                self._close_obs_once("the broadcast switch is off")
+            except Exception as error:
+                logger.error(
+                    f"Unexpected problem while stopping broadcasting: {error}"
+                )
+        else:
+            self._end_stream(self._not_wanted_reason(wanted))
+
         self._live = False
         self._silent_since = None
         self._trouble = None
@@ -548,8 +572,9 @@ class Broadcaster:
         self._restarts = 0
         self._exhausted = False
         # A new period ends the quiet of the last one: its end gets its own
-        # stop, and its own leftover check.
+        # stop, its own leftover check, and its own close if OBS is opened again.
         self._stop_done = False
+        self._close_done = False
         logger.debug("Broadcast: an allowed period starts; the Restart Budget is fresh.")
 
     def _open_obs(self) -> None:
@@ -700,18 +725,18 @@ class Broadcaster:
     def _end_stream(self, reason: str) -> None:
         """Stop a live stream once per episode, never once per check.
 
-        With broadcasting off for this run nothing is asked of OBS at all: the
-        switch being off means OBS is untouched, and a missing program means
-        there is nothing to ask. Otherwise the first call of an episode looks at
-        the stream — this is what still finds a stream left behind by an
-        earlier run — stops it when it is live, and marks the episode done, so
-        the next cycle writes nothing. A wanted check starts a new episode.
-        """
-        if not self._settings.enabled:
-            logger.debug("Broadcast: off, so no stream is looked for or stopped.")
-            self._stop_done = True
-            return
+        The first call of an episode looks at the stream — this is what still
+        finds a stream left behind by an earlier run — stops it when it is live,
+        and marks the episode done, so the next cycle writes nothing. A wanted
+        check starts a new episode.
 
+        This runs whatever the Broadcast Switch says. A stream the automator
+        never asked for would keep sending this screen out for hours, so the
+        switch being off makes "stop it" more important, not less.
+
+        Closing OBS is not done here: :meth:`stop` is the way out of a run and
+        closes it there, while a period ending mid-run leaves it open and idle.
+        """
         if self._disabled_for_run:
             logger.debug(
                 "Broadcast: the OBS program was missing at startup, so no "
@@ -726,6 +751,41 @@ class Broadcaster:
 
         self._stop_done = True
         self._stop_stream_if_live(reason)
+
+    def _close_obs_once(self, reason: str) -> None:
+        """Close OBS once per episode, unless it is not there at all.
+
+        The stream is stopped first, so OBS is closed on a dead stream rather
+        than on a live one. A missing program file, or an OBS that is not
+        running, is a quiet no-op: there is nothing to close, and the automator
+        never opens one to close it. The closing itself is logged by the process
+        helper; one line here says why.
+        """
+        if self._disabled_for_run:
+            logger.debug(
+                "Broadcast: the OBS program was missing at startup, so there is "
+                "nothing to close."
+            )
+            self._close_done = True
+            return
+
+        if self._close_done:
+            logger.debug("Broadcast: OBS was already closed for this episode.")
+            return
+
+        try:
+            self._stop_stream_if_live(reason)
+        except Exception as error:
+            logger.error(f"Unexpected problem while stopping the stream: {error}")
+
+        if not obs_running():
+            logger.debug("Broadcast: OBS is not running, so there is nothing to close.")
+            self._close_done = True
+            return
+
+        self._close_done = True
+        quit_obs(self._settings)
+        logger.info(f"Broadcast: OBS is closed ({reason}).")
 
     def _stop_stream_if_live(self, reason: str) -> None:
         """Stop the stream when OBS says one is running. Never raises.
@@ -764,9 +824,11 @@ class Broadcaster:
     def _forget(self) -> None:
         """Drop every remembered state, so a later check starts from scratch.
 
-        The stop-done flag is kept on purpose: forgetting it would make the very
-        next cycle ask OBS the same question again, every three seconds, which
-        is exactly what must not happen outside an allowed period.
+        The stop-done and close-done flags are kept on purpose: forgetting them
+        would make the very next cycle ask OBS the same question again, every
+        three seconds, which is exactly what must not happen outside an allowed
+        period. A new Allowed Period re-arms the close, because it may open OBS
+        again — and that opened OBS must be closable on the next way out.
         """
         self._live = False
         self._silent_since = None

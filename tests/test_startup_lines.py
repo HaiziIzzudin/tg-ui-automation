@@ -123,6 +123,8 @@ def _patched_launch(argv, config=None, **overrides):
         sys=MagicMock(argv=argv),
         validate_schedule_at_startup=MagicMock(return_value=None),
         set_dpi_awareness=MagicMock(),
+        remember_screen_state=MagicMock(),
+        restore_screen_state=MagicMock(),
         log_recording_startup=MagicMock(
             side_effect=lambda *a, **k: main.logger.info("Recording mode: off.")
         ),

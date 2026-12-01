@@ -66,7 +66,9 @@ python main.py --dry-run
 ## Schedule (`schedule.json`)
 The automator normally runs 24/7. Optionally, place a `schedule.json` file next to the app to restrict when Telegram runs. If the file is **absent**, the automator behaves exactly as always (24/7).
 
-The automator itself is the time keeper — it never exits on its own. Outside the allowed time ranges it stops Telegram (the secondary window closes with it), then quietly waits and starts Telegram again by itself when the next time range begins. Only you stop the automator (Ctrl+C). While suspended, it also stops enforcing resolution and rotation — the machine is fully yours.
+The automator itself is the time keeper - it never exits on its own. Outside the allowed time ranges it stops Telegram (the secondary window closes with it), then quietly waits and starts Telegram again by itself when the next time range begins. Only you stop the automator (Ctrl+C). While suspended, it also stops enforcing resolution and rotation - the machine is fully yours.
+
+**Your screen comes back when you stop it.** At start the automator reads your screen's rotation and size, before it changes anything. When the run ends (Ctrl+C, or a dry run finishing), it puts exactly that back - so the machine is left as you found it.
 
 Format: day keys mapped to a list of time ranges. Day keys are day names (`mon`…`sun`, case-insensitive), day spans (`mon-fri`, may wrap the week, e.g. `sat-mon`), or `all` (every day). Ranges are `HH:MM-HH:MM`, optionally with seconds (`HH:MM:SS-HH:MM:SS`); both ends of one range must use the same precision. Ranges may cross midnight — the part after midnight belongs to the day the range started on. The range start counts as inside, the end counts as outside. Overlapping ranges simply add up.
 
@@ -130,9 +132,9 @@ The automator can send **this whole screen** out to a stream site through OBS St
 
 **Broadcasting is not recording.** Recording pulls *someone else's* stream down from the network into files on this computer. Broadcasting pushes *this screen* out to a stream site. The two directions share nothing — no setting, no switch, no state — so turning one on never turns the other on, and a problem with one never touches the other.
 
-**The one switch.** `BROADCAST_ENABLED` is the only control. It is off by default, and off means exactly today's behaviour: OBS is not opened, and no stream is started or stopped.
+**The one switch.** `BROADCAST_ENABLED` is the only control. It is off by default, and off means: OBS is not opened by the automator, nothing is recorded from the stream address (see Recording above — there is no outgoing stream to record), and any stream already running is stopped and OBS closed, once, so nothing is left sending your screen out. List Recordings are never affected.
 
-**It follows the Schedule.** Inside an allowed period the stream goes live at the first check — *before* the windows are placed, by choice, so a viewer may watch the desktop, the setup clicks, or a recovery happen. The screen fix runs first, so a resolution or rotation change never shows up in the middle of a live picture. When the period ends, or when you press Ctrl+C, the stream is stopped and OBS is left open and idle. With no `schedule.json`, every moment is allowed, so it broadcasts around the clock.
+**It follows the Schedule.** Inside an allowed period the stream goes live at the first check — *before* the windows are placed, by choice, so a viewer may watch the desktop, the setup clicks, or a recovery happen. The screen fix runs first, so a resolution or rotation change never shows up in the middle of a live picture. When the period ends, the stream is stopped and OBS is left open and idle for the next period; when you press Ctrl+C, the stream is stopped and OBS is closed. With no `schedule.json`, every moment is allowed, so it broadcasts around the clock.
 
 **What must already be true inside OBS.** The automator presses two buttons OBS already has, and nothing more. Before you switch broadcasting on, OBS itself must have:
 - its WebSocket server turned on;
@@ -143,7 +145,7 @@ The automator never reads or writes OBS's own settings, never switches scene or 
 
 **Both programs at the same privilege level.** Start the automator and OBS with the same rights — either both normally, or both as administrator. Windows will not let a normal program open, close, or drive a program that was started as administrator, and the reverse is also true. If they differ, OBS is up and answers nothing; the check mode below is what reports that silence.
 
-**What the automator does with OBS.** It opens OBS itself, once, when it starts — folded to the tray, so it cannot steal a click, on whatever scene it had last. It does that even when the clock is outside an allowed period, so OBS is ready the moment a period starts. If you close OBS while it is needed, it is opened again at the next check. Nobody closes it: OBS is left open, idle, when the run ends.
+**What the automator does with OBS.** It opens OBS itself, once, when it starts — folded to the tray, so it cannot steal a click, on whatever scene it had last. It does that even when the clock is outside an allowed period, so OBS is ready the moment a period starts. If you close OBS while it is needed, it is opened again at the next check. It is left open and idle when a period ends, and closed when the run ends.
 
 The five settings (all optional, see `example.env`):
 
@@ -181,14 +183,14 @@ The first run on a new computer, in this order:
 3. Only then run for real, inside an allowed period.
 
 No step in that list can start a stream by itself.
-
 **The quiet facts.** Nothing here needs your attention while it is working:
 - OBS closed by you is opened again at the next check, and the stream follows. That is limited to three reopenings per allowed period (the Restart Budget), counted afresh at the start of each period.
 - OBS that stops answering — refusing, timing out, or rejecting the password — is killed and opened again after about two minutes of silence, also counted against those three. When the three are used up, the log says so once and OBS is left alone until the next period.
 - A stream that drops is started again at the next check: one warning, then one line when it is back.
 - A start the stream site refuses (a wrong key, a rejected account, an encoder problem) is retried at every check, forever, without spending a reopening: one warning when the trouble appears and one line when it clears. The automator cannot say which of those it is — OBS's own log holds the reason.
 - A rehearsal (`--dry-run`) never opens OBS and never goes live. With the switch on, a stream it finds running is stopped.
-- With the switch on, a stream left running by a crash is stopped at the first check outside an allowed period, on the next startup. With the switch off, the automator leaves OBS alone entirely.
+- With the switch on, a stream left running by a crash is stopped at the first check outside an allowed period, on the next startup. With the switch off, the automator stops such a stream and closes OBS too — once — so nothing keeps sending your screen out.
+- Recording and broadcasting never run together. With `BROADCAST_ENABLED` off there is no outgoing stream at `RECORD_STREAM_URL`, so nothing is recorded from it whatever `RECORD_MODE` says; an empty address or a missing recorder program is not reported as a fault then. The List Recorder keeps recording the people on its list either way.
 - While OBS is silent, each check waits up to three seconds for the answer before doing its window work, so the cycle is slower until OBS answers again.
 - Broadcast trouble never stops the window job. Telegram keeps being managed exactly as usual, and the automator never exits because of OBS.
 

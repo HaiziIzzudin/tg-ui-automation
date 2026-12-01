@@ -642,6 +642,8 @@ def _cycle_mocks(config=None, **overrides):
         update_recording=MagicMock(),
         keep_list_recorder_alive=MagicMock(),
         telegram_program_present=MagicMock(return_value=True),
+        remember_screen_state=MagicMock(),
+        restore_screen_state=MagicMock(),
         _last_scale_factor=1.0,
     )
     values.update(overrides)
@@ -676,8 +678,11 @@ class TestPlacement:
             stop_list_recorder=MagicMock(side_effect=lambda: order.append("helper")),
             stop_recording=MagicMock(side_effect=lambda: order.append("recording")),
             stop_broadcast=MagicMock(side_effect=lambda: order.append("broadcast")),
+            restore_screen_state=MagicMock(
+                side_effect=lambda: order.append("screen")
+            ),
         )
         with ctx:
             main.main()
 
-        assert order == ["helper", "recording", "broadcast"]
+        assert order == ["helper", "recording", "broadcast", "screen"]

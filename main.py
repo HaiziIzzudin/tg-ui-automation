@@ -829,6 +829,144 @@ def read_screen_size():
     user32 = ctypes.windll.user32
     return (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
 
+
+# ==============================================================================
+# THE SCREEN ON THE WAY OUT
+# ==============================================================================
+# The automator enforces one Rotation and one Resolution on this screen, and the
+# user's own screen settings are the ones they chose before starting it. So the
+# screen is read once, at launch, before the screen fix can change anything, and
+# put back on the way out (Ctrl+C, or a rehearsal finishing). Nothing here ever
+# raises: a screen that cannot be read or set is logged and left alone.
+
+# The screen as it was at launch: ``(rotation, width, height)``, with the width
+# and height exactly as the OS reported them at that Rotation. ``None`` until the
+# one reading at startup, and it stays ``None`` when that reading fails.
+_screen_at_launch = None
+
+
+def remember_screen_state(display=None) -> None:
+    """Read the screen's Rotation and size once, before anything changes them.
+
+    Called at startup, after the DPI line and before the first monitor cycle
+    (the screen fix runs inside that cycle), so what is read here is the user's
+    own arrangement. Only the first call does any work; a later call is a quiet
+    no-op, so a second launch never overwrites the original. Never raises.
+    """
+    global _screen_at_launch
+
+    if _screen_at_launch is not None:
+        return
+
+    try:
+        if display is None:
+            display = rotatescreen.get_primary_display()
+        rotation = display.current_orientation
+        width, height = read_screen_size()
+    except Exception as error:
+        logger.warning(
+            f"Could not read the screen at launch: {error}. "
+            f"It will not be put back on the way out."
+        )
+        return
+
+    _screen_at_launch = (rotation, width, height)
+    logger.info(
+        f"Screen at launch: rotation {rotation} deg, size {width}x{height}; "
+        f"it will be put back when this run ends."
+    )
+
+
+def restore_screen_state(display=None, set_size=None, read_size=None) -> None:
+    """Put the screen back the way it was at launch. Never raises.
+
+    Does nothing when the launch reading never happened, and nothing when the
+    screen already matches it (no flicker at all). Otherwise the size goes back
+    first and the Rotation last, for the reason recorded in ADR-0003: the size
+    tool refuses to apply a size on a sideways screen, so the screen is turned
+    to Rotation 0, the launch size is set there, and the launch Rotation is
+    turned back on afterwards.
+
+    The launch size is stored as the OS reported it, which is rotated at 90 and
+    270, so it is swapped for the size call exactly as the fix swaps the
+    configured pair. Every move keeps the fix's two-attempt, read-back rule.
+    """
+    if _screen_at_launch is None:
+        logger.debug("No screen state was read at launch, so nothing is restored.")
+        return
+
+    rotation, width, height = _screen_at_launch
+    set_size = set_size or set_screen_size
+    read_size = read_size or read_screen_size
+
+    try:
+        if display is None:
+            display = rotatescreen.get_primary_display()
+        current_rotation = display.current_orientation
+        current_size = read_size()
+    except Exception as error:
+        logger.warning(f"Could not read the screen to put it back: {error}.")
+        return
+
+    size_is_right = current_size == (width, height)
+    rotation_is_right = current_rotation == rotation
+
+    if size_is_right and rotation_is_right:
+        logger.debug(
+            f"The screen is already as it was at launch (rotation "
+            f"{current_rotation} deg, size {current_size[0]}x{current_size[1]})."
+        )
+        return
+
+    # The OS reports the size rotated with the screen at 90 and 270, so the
+    # stored pair is swapped back for the size call.
+    launch_size = (height, width) if rotation in (90, 270) else (width, height)
+
+    restored = True
+
+    if not size_is_right:
+        if not _attempt_screen_move(
+            lambda: display.rotate_to(0),
+            lambda: display.current_orientation == 0,
+            SCREEN_FIX_SETTLE_TURN_SECONDS,
+            "turning the screen to Rotation 0 to put the size back",
+        ):
+            logger.warning(
+                "Could not turn the screen to Rotation 0; leaving the size as "
+                "it is."
+            )
+            restored = False
+        elif not _attempt_screen_move(
+            lambda: set_size(launch_size[0], launch_size[1]),
+            lambda: read_size() == launch_size,
+            SCREEN_FIX_SETTLE_SIZE_SECONDS,
+            f"setting the Resolution back to {launch_size[0]}x{launch_size[1]}",
+        ):
+            logger.warning(
+                f"Could not set the Resolution back to "
+                f"{launch_size[0]}x{launch_size[1]}."
+            )
+            restored = False
+
+    # The turn back always runs, for the same reason the fix always issues its
+    # final turn: the size move happens at Rotation 0, so the screen must be
+    # turned again even when the Rotation was already right before. A failed
+    # size move only means the size stays as it was.
+    if not _attempt_screen_move(
+        lambda: display.rotate_to(rotation),
+        lambda: display.current_orientation == rotation,
+        SCREEN_FIX_SETTLE_TURN_SECONDS,
+        f"turning the screen back to Rotation {rotation}",
+    ):
+        logger.warning(f"Could not turn the screen back to Rotation {rotation}.")
+        restored = False
+
+    if restored:
+        logger.info(
+            f"Screen restored to its launch state (rotation {rotation} deg, "
+            f"size {width}x{height})."
+        )
+
 # ==============================================================================
 # RECORDING
 # ==============================================================================
@@ -913,11 +1051,20 @@ def _free_gb(free_bytes: int) -> str:
 def _should_record(moment, schedule) -> bool:
     """Return True when the Recording Mode and the Schedule want recording now.
 
-    ``off`` never records; ``long-living`` always does and ignores the Schedule
-    entirely (so it keeps recording while the automator is in Suspend); and
-    ``follow-schedule`` records when there is no Schedule file or when the
-    moment is inside an Allowed Period.
+    The Broadcast Switch decides first: no broadcast, no outgoing stream, so
+    there is nothing at ``RECORD_STREAM_URL`` to record and the automator
+    records nothing at all. With the switch on, the Recording Mode answers as
+    before — ``off`` never records; ``long-living`` always does and ignores the
+    Schedule entirely (so it keeps recording while the automator is in
+    Suspend); and ``follow-schedule`` records when there is no Schedule file or
+    when the moment is inside an Allowed Period.
+
+    The List Recorder is never affected: it records one Listed Person's stream,
+    not this screen's broadcast, and the automator keeps it alive whatever this
+    switch says.
     """
+    if not config.broadcast_enabled:
+        return False
     mode = config.recording_mode
     if mode == "long-living":
         return True
@@ -1011,10 +1158,21 @@ def log_recording_startup() -> None:
 
     A missing stream address or a missing recorder program logs an error. The
     automator never exits or refuses to start; the window job keeps running.
+
+    While the Broadcast Switch is off there is no outgoing stream, so the
+    address and the recorder program are not named as faults: one line says
+    recording is held back by the switch, and nothing else.
     """
     mode = config.recording_mode
     logger.info(f"Recording mode: {mode}.")
     if mode == "off":
+        return
+
+    if not config.broadcast_enabled:
+        logger.info(
+            f"Recording is held back while the Broadcast Switch is off: there is "
+            f"no outgoing stream at RECORD_STREAM_URL to record."
+        )
         return
 
     if not config.record_stream_url:
@@ -1127,12 +1285,14 @@ def update_broadcast(moment, schedule, dry_run=False) -> None:
 
 
 def stop_broadcast() -> None:
-    """Stop a live stream, so no stream outlives the automator's own run.
+    """Stop a live stream and close OBS, so nothing outlives the automator.
 
     Called where the cycle finds itself outside an Allowed Period (which also
     cleans up a stream left behind by a crashed run) and where the main loop
-    notices Ctrl+C. Safe to call when no broadcaster was ever created. A fault
-    inside the broadcaster is logged and the caller carries on.
+    notices Ctrl+C. Both the stream and OBS are stopped; OBS left running is a
+    program nobody started and nobody is watching. Safe to call when no
+    broadcaster was ever created. A fault inside the broadcaster is logged and
+    the caller carries on.
     """
     if _broadcaster is None:
         return
@@ -1909,6 +2069,10 @@ def main():
     log_startup_locations()
     log_recording_startup()
 
+    # The user's own screen settings are read here, before the first monitor
+    # cycle and its screen fix, so the way out can put them back exactly.
+    remember_screen_state()
+
     # Broadcasting announces the Broadcast Switch and opens OBS; the List
     # Recorder Switch line follows it, and both sit before the rehearsal branch
     # so a rehearsal reads the same switches as a real run.
@@ -1921,6 +2085,10 @@ def main():
             run_dry_run(schedule)
         except KeyboardInterrupt:
             logger.info("Dry run stopped by user.")
+        finally:
+            # A rehearsal runs the screen fix for real too, so the screen goes
+            # back the way it was found on the way out.
+            restore_screen_state()
         return
 
     while True:
@@ -1935,10 +2103,16 @@ def main():
         except KeyboardInterrupt:
             logger.info("Monitor Service stopped by user.")
             # The helper first: it may own several recorder children and may
-            # need up to ten seconds, then the automator's own recording.
-            stop_list_recorder()
-            stop_recording()
-            stop_broadcast()
+            # need up to ten seconds, then the automator's own recording, then
+            # the stream and OBS. The screen goes back in every case, even when
+            # a second Ctrl+C cuts the shutdown short: the user asked for their
+            # machine back.
+            try:
+                stop_list_recorder()
+                stop_recording()
+                stop_broadcast()
+            finally:
+                restore_screen_state()
             break
         except Exception as e:
             logger.error(f"Unexpected error in main loop: {e}")

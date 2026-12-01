@@ -347,6 +347,23 @@ class TestWantedRule:
 
         assert fake.updates == [(at(12), False), (at(3), False)]
 
+    def test_the_switch_off_stops_what_a_crashed_run_left_behind(self):
+        # The switch being off must not leave a stream sending this screen out:
+        # the cycle's own check finds it and the broadcaster stops it and
+        # closes OBS once.
+        fake = FakeBroadcaster(live=True)
+        mocks, ctx = _patched(
+            config=_make_config(broadcast_enabled=False),
+            broadcaster=fake,
+            installed=fake,
+            is_telegram_running=MagicMock(return_value=True),
+        )
+        with ctx:
+            main.run_monitor_cycle(None, moment=at(12))
+
+        assert fake.updates == [(at(12), False)]
+        assert fake.live is False
+
     def test_a_rehearsal_is_never_wanted(self):
         fake = FakeBroadcaster()
         mocks, ctx = _patched(broadcaster=fake)
