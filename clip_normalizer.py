@@ -1,0 +1,693 @@
+"""Builds every video command the pipeline uses, so one format is decided once.
+
+Two jobs live here. First, one target format: H.264 in an MP4, exactly
+1280x720 letterboxed, 30 fixed frames per second, square pixels, and AAC at
+192k, 48 kHz, stereo, loudness treated. Every command that re-encodes a picture
+is built from the constants below, so no later step can re-invent a flag and
+drift away from the format a merge depends on. Second, the choice of encoder:
+the ladder is tried in order by encoding a few frames for real, because being
+listed by the tool proves nothing. On the machine this was written on
+``h264_nvenc`` and ``h264_amf`` are both listed and both fail at run time,
+while ``h264_qsv`` and ``libx264`` succeed.
+
+The module deliberately owns no policy beyond that: it does not decide which
+Clips to touch, where scratch files live, whether an output is good enough, or
+when a day is finished. It reads no clock; a creation time is handed to every
+builder by the caller. It never deletes or renames anything it did not create.
+The one process boundary is :func:`run_command`, which tests replace with a
+fake, so the command shapes are checked without starting the video tool.
+
+Every command stamps ``creation_time`` explicitly. A plain re-encode drops it
+silently, and a short-clip remux drops it unless the metadata is asked for by
+hand, so the stamp is never left to a carry-over.
+"""
+
+import datetime
+import logging
+import os
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# The target format
+# ---------------------------------------------------------------------------
+# These numbers are the whole point of the module: a person's day is merged by
+# filter-level concatenation, which is only safe when every input matches. They
+# are deliberately not settings. A 4:3 or portrait source gets black bars, never
+# distortion, and a smaller source is scaled up, because uniformity beats
+# one-off sharpness.
+TARGET_WIDTH = 1280
+TARGET_HEIGHT = 720
+TARGET_FRAME_RATE = 30
+TARGET_VIDEO_CODEC = "h264"
+TARGET_VIDEO_PROFILE = "high"
+TARGET_CONTAINER = "mp4"
+TARGET_AUDIO_CODEC = "aac"
+TARGET_AUDIO_BITRATE = "192k"
+TARGET_AUDIO_SAMPLE_RATE = 48000
+TARGET_AUDIO_CHANNELS = 2
+
+# H.264 High profile is defined over 4:2:0 and 8 bits; the tool's own default
+# pixel format for some sources is 4:4:4, and the encoder then refuses the
+# profile with "high profile doesn't support 4:4:4". Naming the pixel format
+# keeps the two consistent and makes every output match every other one.
+TARGET_PIXEL_FORMAT = "yuv420p"
+
+# Square pixels. An anamorphic source keeps its odd pixel shape through a scale
+# unless it is squared afterwards, which is why this filter is not optional.
+SQUARE_PIXEL_FILTER = "setsar=1"
+
+# The picture chain: fit inside the box without cropping, centre on black,
+# square the pixels, then force the one frame rate.
+PICTURE_NORMALIZER = (
+    f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease,"
+    f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
+    f"{SQUARE_PIXEL_FILTER},"
+    f"fps={TARGET_FRAME_RATE}"
+)
+
+# The audio chain: the target sample rate first, then exactly two channels, then
+# the loudness treatment the re-encode notes already used. The order matters:
+# dynaudnorm measures a two-channel signal, not a mono one padded later.
+AUDIO_NORMALIZER = (
+    f"aresample={TARGET_AUDIO_SAMPLE_RATE},"
+    f"aformat=channel_layouts=stereo,"
+    f"dynaudnorm=f=10:g=3:m=35"
+)
+
+# The container flags every output carries. ``use_metadata_tags`` is the mode
+# that keeps arbitrary tag names; the plain mode drops everything it does not
+# know. ``faststart`` moves the index to the front of the file, which hardens a
+# finished file against a later tail truncation; it costs one extra write of the
+# output, so it is used only where a file is finished, never on a scratch group
+# that is about to be concatenated.
+METADATA_FLAGS = "use_metadata_tags"
+FINISHED_METADATA_FLAGS = "use_metadata_tags+faststart"
+
+# The tool named here is the one the rest of the project already records with.
+DEFAULT_VIDEO_TOOL = "ffmpeg"
+
+# The trial: three frames of a tiny black source into the null sink. Small
+# enough to cost a fraction of a second, real enough that a missing driver
+# fails it. The pixel format is part of the trial because the real command names
+# it and an encoder that only accepts something else should not be chosen.
+PROBE_FRAMES = 3
+PROBE_SOURCE = "color=c=black:s=256x144:r=30"
+PROBE_PIXEL_FORMAT = TARGET_PIXEL_FORMAT
+
+# The capability check writes a real, very short file, so it needs a signal
+# source that is silent rather than absent.
+CAPABILITY_AUDIO_SOURCE = f"anullsrc=r={TARGET_AUDIO_SAMPLE_RATE}:cl=stereo"
+CAPABILITY_SECONDS = "0.2"
+CAPABILITY_FILE_NAME = "capability-probe.mp4"
+CAPABILITY_CREATION_TIME = datetime.datetime(2000, 1, 1, 0, 0, 0)
+
+# How the creation time is written into the file. A value without a zone marker
+# is read as the machine's own local clock, so the wall clock in a Clip's name
+# shows up unchanged in Windows Explorer.
+CREATION_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+# ---------------------------------------------------------------------------
+# The encoder ladder
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Encoder:
+    """One rung of the ladder: its name, its rank, and its quality spelling.
+
+    The four spellings are the same visual target, roughly two to three megabits
+    a second at 720p30 for talking-head content. The tool has no shared quality
+    switch, which is exactly why each rung carries its own words in order.
+    """
+
+    name: str
+    rank: int
+    kind: str
+    quality_arguments: Tuple[str, ...]
+
+    def video_arguments(self) -> Tuple[str, ...]:
+        """Return the whole video block: the encoder, then its quality words."""
+        return ("-c:v", self.name) + self.quality_arguments
+
+
+ENCODER_LADDER: Tuple[Encoder, ...] = (
+    Encoder(
+        name="h264_nvenc",
+        rank=1,
+        kind="NVIDIA",
+        quality_arguments=(
+            "-preset", "p5",
+            "-tune", "hq",
+            "-rc", "vbr",
+            "-cq", "23",
+            "-b:v", "0",
+            "-profile:v", TARGET_VIDEO_PROFILE,
+            "-spatial-aq", "1",
+        ),
+    ),
+    Encoder(
+        name="h264_qsv",
+        rank=2,
+        kind="Intel",
+        quality_arguments=(
+            "-preset", "medium",
+            "-global_quality", "23",
+            "-profile:v", TARGET_VIDEO_PROFILE,
+        ),
+    ),
+    Encoder(
+        name="h264_amf",
+        rank=3,
+        kind="AMD",
+        quality_arguments=(
+            "-quality", "quality",
+            "-rc", "cqp",
+            "-qp_i", "23",
+            "-qp_p", "23",
+            "-profile:v", TARGET_VIDEO_PROFILE,
+        ),
+    ),
+    Encoder(
+        name="libx264",
+        rank=4,
+        kind="CPU",
+        quality_arguments=(
+            "-preset", "medium",
+            "-crf", "23",
+            "-profile:v", TARGET_VIDEO_PROFILE,
+        ),
+    ),
+)
+
+# The last rung, usable directly by a caller that wants to force the software
+# encoder (tests do, so the end-to-end check does not depend on a graphics card).
+CPU_ENCODER = ENCODER_LADDER[-1]
+
+
+class NoEncoderAvailable(Exception):
+    """Raised when even the software encoder failed its trial.
+
+    That means the tool itself is broken or missing a build piece, not that this
+    machine lacks a graphics card. The caller reports it and stops; there is no
+    lower rung to fall back to.
+    """
+
+
+# ---------------------------------------------------------------------------
+# The one process boundary
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CommandOutcome:
+    """What a finished command said: its exit status and its own words."""
+
+    return_code: int
+    output: str
+
+
+def run_command(command: Sequence[str]) -> CommandOutcome:
+    """Run *command* and return its exit status and combined output.
+
+    This is the only place a process is started. Tests replace this function so
+    every command shape can be checked without a video tool on the machine. The
+    window flag keeps a console from flashing when the cleanup runs unattended,
+    and the input stream is closed because nothing here ever waits for a key.
+    """
+    completed = subprocess.run(
+        list(command),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return CommandOutcome(
+        return_code=completed.returncode,
+        output=completed.stdout or "",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Choosing the encoder by trial
+# ---------------------------------------------------------------------------
+# One answer per run, keyed on the tool path: probing costs a process start and
+# the answer cannot change while the tool stays the same. The key is the path
+# rather than the encoder name because a second tool (a different build, or a
+# test double) must be asked its own question.
+_encoder_by_tool = {}
+
+
+def build_encoder_probe_command(tool_path: str, encoder: Encoder) -> List[str]:
+    """Return the trial command for *encoder*.
+
+    Three frames of a tiny black source, no audio, into the null sink: nothing
+    is written to disk, so the trial cannot leave a file behind or fail because
+    of a full folder. The exit status alone is the answer, because a missing
+    driver fails this even though the encoder is listed.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-f", "lavfi",
+        "-i", PROBE_SOURCE,
+        "-frames:v", str(PROBE_FRAMES),
+        "-an",
+        *encoder.video_arguments(),
+        "-pix_fmt", PROBE_PIXEL_FORMAT,
+        "-f", "null",
+        "-",
+    ]
+
+
+def probe_encoder(tool_path: str, encoder: Encoder, runner=None) -> bool:
+    """Return True when *encoder* really encoded the trial frames.
+
+    Only the exit status counts. A message from the tool is logged at debug so a
+    surprise can be read afterwards without turning a normal fall back into
+    noise.
+    """
+    run = runner or run_command
+    command = build_encoder_probe_command(tool_path, encoder)
+    try:
+        outcome = run(command)
+    except OSError as error:
+        logger.debug(f"Could not try the {encoder.kind} encoder: {error}")
+        return False
+
+    if outcome.return_code == 0:
+        return True
+
+    logger.debug(
+        f"The {encoder.kind} encoder ({encoder.name}) failed its trial with "
+        f"status {outcome.return_code}: {outcome.output.strip()}"
+    )
+    return False
+
+
+def choose_encoder(tool_path: str = DEFAULT_VIDEO_TOOL, runner=None) -> Encoder:
+    """Return the first encoder whose trial succeeded, and remember it.
+
+    The ladder is walked in rank order, so a working graphics encoder is always
+    preferred over the processor. The answer is cached for the run, keyed on the
+    tool path: a probe is never repeated per file. Raises
+    :class:`NoEncoderAvailable` when even the software encoder failed, because
+    then nothing in the pipeline can work.
+    """
+    cached = _encoder_by_tool.get(tool_path)
+    if cached is not None:
+        return cached
+
+    for encoder in ENCODER_LADDER:
+        if probe_encoder(tool_path, encoder, runner):
+            logger.info(
+                f"Video encoding uses the {encoder.kind} encoder "
+                f"({encoder.name})."
+            )
+            _encoder_by_tool[tool_path] = encoder
+            return encoder
+
+    raise NoEncoderAvailable(
+        "No video encoder worked on this machine: "
+        + ", ".join(encoder.name for encoder in ENCODER_LADDER)
+        + " were all tried with 3 frames each and all failed."
+    )
+
+
+def reset_encoder_cache() -> None:
+    """Forget the remembered encoder, so the next call probes again.
+
+    A run asks once; a test asks many times, and each one needs its own answer.
+    Also correct after the tool path's meaning changes, as it does when a
+    settings file is pointed at another build.
+    """
+    _encoder_by_tool.clear()
+
+
+# ---------------------------------------------------------------------------
+# The creation time
+# ---------------------------------------------------------------------------
+
+def format_creation_time(moment: datetime.datetime) -> str:
+    """Return *moment* as the plain wall clock the file is stamped with.
+
+    No zone marker on purpose: the tool reads a marker-less value as the local
+    clock, so the stamp reads back as the same clock time a human sees in the
+    Clip's name. A moment carrying a zone is written as that zone's own wall
+    clock, which is what a caller holding a zoned moment means.
+    """
+    return moment.strftime(CREATION_TIME_FORMAT)
+
+
+def clean_creation_time_tag(value: str) -> str:
+    """Return the first part of a creation-time tag read back from a file.
+
+    With ``use_metadata_tags`` the same instant is written twice: once into the
+    movie header and once as an ordinary tag, and the tool reads the pair back
+    joined by a semicolon. The value before the semicolon is the real one. Any
+    other value is returned untouched.
+    """
+    return value.split(";", 1)[0].strip()
+
+
+# ---------------------------------------------------------------------------
+# Command builders
+# ---------------------------------------------------------------------------
+
+def filter_chain_for_input(index: int) -> str:
+    """Return the normalizer chains for input *index*, already labelled.
+
+    The merge builds one graph out of many inputs, so each input's picture and
+    sound need their own labels. Keeping the shape here means a merge cannot
+    quietly use a different chain than a single Clip does.
+    """
+    return (
+        f"[{index}:v]{PICTURE_NORMALIZER}[v{index}];"
+        f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
+    )
+
+
+def build_normalize_command(
+    source_path: str,
+    output_path: str,
+    creation_time: datetime.datetime,
+    encoder: Optional[Encoder] = None,
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+    runner=None,
+) -> List[str]:
+    """Return the command that turns one Clip into the target format.
+
+    Any resolution and any frame rate come out as exactly 1280x720 at 30 frames
+    per second, letterboxed and with square pixels, and the sound comes out as
+    AAC 192k, 48 kHz, stereo, loudness treated. The picture is re-encoded, which
+    is the accepted price of one uniform file per person-day.
+
+    *encoder* is the rung chosen once per run; it is looked up when omitted. The
+    creation time is stamped explicitly and the metadata is asked for by hand,
+    because a re-encode drops it otherwise.
+    """
+    chosen = encoder or choose_encoder(tool_path, runner)
+    moment = format_creation_time(creation_time)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-i", source_path,
+        "-filter_complex",
+        f"[0:v]{PICTURE_NORMALIZER}[v];[0:a]{AUDIO_NORMALIZER}[a]",
+        "-map", "[v]",
+        "-map", "[a]",
+        *chosen.video_arguments(),
+        "-pix_fmt", TARGET_PIXEL_FORMAT,
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
+def build_single_clip_command(
+    source_path: str,
+    output_path: str,
+    creation_time: datetime.datetime,
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+) -> List[str]:
+    """Return the command that closes one Clip and treats only its sound.
+
+    A day with one Clip has nothing to reconcile with, so re-encoding its
+    picture would only lose quality. The remux itself is what closes the file:
+    the tool writes a fresh index at the end, which is exactly the part a hard
+    kill leaves missing. The picture is copied bit for bit and only the sound is
+    re-encoded and loudness treated.
+
+    Only the first picture and the first sound stream are taken, so an extra
+    stream inside a Clip can never change the result. ``faststart`` moves the
+    index to the front of this finished file; it is not used on scratch files
+    that are about to be concatenated, because it costs a second write.
+    """
+    moment = format_creation_time(creation_time)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-i", source_path,
+        "-map", "0:v:0",
+        "-map", "0:a:0",
+        "-c:v", "copy",
+        "-af", AUDIO_NORMALIZER,
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-map_metadata", "0",
+        "-movflags", FINISHED_METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
+def build_merge_command(
+    source_paths: Sequence[str],
+    output_path: str,
+    creation_time: datetime.datetime,
+    encoder: Optional[Encoder] = None,
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+    runner=None,
+) -> List[str]:
+    """Return the command that joins several Clips into one Merged Clip.
+
+    This is the filter-level join the spec pins, not the demuxer list-merge: the
+    demuxer was measured to drop frames silently when its inputs differ, with
+    exit status 0 and no decode error. Here every input goes through the same
+    normalizer, so the inputs match by construction, and the join re-encodes the
+    result once. A person's day therefore ends with exactly one file.
+
+    The creation time is the first Clip's own, stamped explicitly with the same
+    ``use_metadata_tags`` flag the rest of the pipeline uses. Global metadata is
+    not copied from the first input on purpose: it would carry the doubled
+    creation-time string forward, and the fresh stamp is the one that means
+    something here.
+    """
+    if not source_paths:
+        raise ValueError("a merge needs at least one Clip")
+
+    chosen = encoder or choose_encoder(tool_path, runner)
+    moment = format_creation_time(creation_time)
+
+    inputs: List[str] = []
+    chains: List[str] = []
+    for index, path in enumerate(source_paths):
+        inputs.extend(["-i", path])
+        chains.append(filter_chain_for_input(index))
+
+    pictures = "".join(f"[v{index}]" for index in range(len(source_paths)))
+    sounds = "".join(f"[a{index}]" for index in range(len(source_paths)))
+    chains.append(
+        f"{pictures}concat=n={len(source_paths)}:v=1:a=0[v]"
+    )
+    chains.append(
+        f"{sounds}concat=n={len(source_paths)}:v=0:a=1[a]"
+    )
+
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        *inputs,
+        "-filter_complex", ";".join(chains),
+        "-map", "[v]",
+        "-map", "[a]",
+        *chosen.video_arguments(),
+        "-pix_fmt", TARGET_PIXEL_FORMAT,
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
+# ---------------------------------------------------------------------------
+# The recording tool's capability
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ToolCapability:
+    """Whether the recording tool can do the pipeline's work, and why.
+
+    ``identity`` is whatever the tool says about itself, kept for the human
+    reading the report. It is never compared against anything: a build number
+    says nothing about which options exist, while a real short encode says
+    everything. ``encoder`` is the rung that was chosen, when one was.
+    """
+
+    ready: bool
+    identity: str
+    encoder: Optional[Encoder]
+    reason: str
+
+
+def build_capability_command(
+    tool_path: str, encoder: Encoder, output_path: str
+) -> List[str]:
+    """Return a very short real encode that uses every option the pipeline needs.
+
+    This is the probe a version number cannot replace: the tool has to accept
+    the synthetic source, the picture chain, the sound chain, the chosen
+    encoder with its quality words, the pixel format, the audio settings, the
+    container, and the metadata flags. A tool missing any of them fails here,
+    before a single Clip is touched.
+    """
+    moment = format_creation_time(CAPABILITY_CREATION_TIME)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-f", "lavfi",
+        "-i", PROBE_SOURCE,
+        "-f", "lavfi",
+        "-i", CAPABILITY_AUDIO_SOURCE,
+        "-t", CAPABILITY_SECONDS,
+        "-filter_complex",
+        f"[0:v]{PICTURE_NORMALIZER}[v];[1:a]{AUDIO_NORMALIZER}[a]",
+        "-map", "[v]",
+        "-map", "[a]",
+        *encoder.video_arguments(),
+        "-pix_fmt", TARGET_PIXEL_FORMAT,
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
+def _first_line(text: str) -> str:
+    """Return the first non-blank line of *text*, or an empty string."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _describe_tool_identity(identity: str) -> str:
+    """Return the tool's self-description without the copyright tail."""
+    return identity.split(" Copyright", 1)[0].strip()
+
+
+def probe_recording_tool(
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+    work_dir: Optional[str] = None,
+    runner=None,
+) -> ToolCapability:
+    """Ask the recording tool to identify itself and to do a real short encode.
+
+    Two questions only, neither about a version number. First, does it answer at
+    all, and what does it call itself? Second, can it produce a fraction of a
+    second of the target format from a synthetic source? The second answer is
+    the one that matters: it fails when a build lacks a filter, an encoder, or a
+    flag, which is precisely the failure a human would hit mid-day.
+
+    The probe file is written into *work_dir* (the system temporary folder by
+    default) and removed afterwards, so a check never leaves a file in a Day
+    Folder. Nothing here raises on a missing or broken tool; the answer says so
+    in plain words instead, which is what the preflight reports.
+    """
+    run = runner or run_command
+
+    try:
+        identity_outcome = run([tool_path, "-hide_banner", "-version"])
+    except OSError as error:
+        return ToolCapability(
+            ready=False,
+            identity="",
+            encoder=None,
+            reason=(
+                f"the recording tool '{tool_path}' could not be started "
+                f"({error})."
+            ),
+        )
+    identity = _describe_tool_identity(_first_line(identity_outcome.output))
+    if identity_outcome.return_code != 0 or not identity:
+        return ToolCapability(
+            ready=False,
+            identity=identity,
+            encoder=None,
+            reason=(
+                f"the recording tool '{tool_path}' did not identify itself "
+                f"(status {identity_outcome.return_code})."
+            ),
+        )
+
+    try:
+        chosen = choose_encoder(tool_path, runner)
+    except NoEncoderAvailable as error:
+        return ToolCapability(
+            ready=False,
+            identity=identity,
+            encoder=None,
+            reason=f"{error} The recording tool is '{tool_path}'.",
+        )
+
+    folder = work_dir or tempfile.mkdtemp(prefix="clip-normalizer-check-")
+    makes_its_own_folder = work_dir is None
+    probe_path = os.path.join(folder, CAPABILITY_FILE_NAME)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        outcome = run(build_capability_command(tool_path, chosen, probe_path))
+        wrote_a_file = os.path.isfile(probe_path) and os.path.getsize(probe_path) > 0
+        if outcome.return_code != 0 or not wrote_a_file:
+            return ToolCapability(
+                ready=False,
+                identity=identity,
+                encoder=chosen,
+                reason=(
+                    f"the recording tool '{tool_path}' could not write a short "
+                    f"test Clip with the {chosen.kind} encoder (status "
+                    f"{outcome.return_code}): {outcome.output.strip()}"
+                ),
+            )
+    except OSError as error:
+        return ToolCapability(
+            ready=False,
+            identity=identity,
+            encoder=chosen,
+            reason=(
+                f"the recording tool '{tool_path}' could not write its test "
+                f"Clip ({error})."
+            ),
+        )
+    finally:
+        try:
+            if os.path.isfile(probe_path):
+                os.remove(probe_path)
+        except OSError as error:
+            logger.debug(f"Could not remove the capability probe file: {error}")
+        if makes_its_own_folder:
+            try:
+                os.rmdir(folder)
+            except OSError as error:
+                logger.debug(f"Could not remove the capability probe folder: {error}")
+
+    return ToolCapability(
+        ready=True,
+        identity=identity,
+        encoder=chosen,
+        reason=f"the recording tool '{tool_path}' is ready.",
+    )
