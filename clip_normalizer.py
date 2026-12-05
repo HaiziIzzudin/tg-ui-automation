@@ -520,6 +520,45 @@ def build_merge_command(
     ]
 
 
+def build_group_join_command(
+    list_path: str,
+    output_path: str,
+    creation_time: datetime.datetime,
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+) -> List[str]:
+    """Return the command that joins already-normalized groups into one file.
+
+    This is the demuxer list-merge, and it is used only here, on pieces this
+    module produced. The demuxer was measured to drop frames silently when its
+    inputs differ, so it must never see a raw Clip; it is safe on normalized
+    groups because they share one format and one time base by construction.
+
+    The streams are copied, so neither the picture nor the sound is encoded a
+    second time. ``-xerror`` is deliberately absent: on inputs whose sound starts
+    a fraction of a second late, this tool reports a non-monotonic timestamp at
+    each seam, and with ``-xerror`` it stops there and writes a truncated file.
+    Without it the whole file is written and a full decode proves afterwards that
+    every frame is present, which is the check the caller relies on. The finished
+    file gets ``faststart`` so its index sits at the front, and the creation time
+    is stamped afresh because a copy of metadata never preserves it.
+    """
+    moment = format_creation_time(creation_time)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", list_path,
+        "-c", "copy",
+        "-movflags", FINISHED_METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
 # ---------------------------------------------------------------------------
 # The recording tool's capability
 # ---------------------------------------------------------------------------

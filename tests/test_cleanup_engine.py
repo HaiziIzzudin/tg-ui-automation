@@ -77,7 +77,9 @@ class FakeRecordingTool:
 
     ``media`` maps a path to the ``(frames, seconds)`` the decode check will
     report for it. Writing a Clip's fixed copy copies those facts, exactly as a
-    real remux carries the picture across.
+    real remux carries the picture across. A merge or a group join adds the
+    facts of the Clips that went into it, which is what a real uniform join
+    does.
     """
 
     def __init__(self):
@@ -100,18 +102,81 @@ class FakeRecordingTool:
                 f"progress=end\n",
             )
 
-        source = command[command.index("-i") + 1]
-        output = command[-1]
-        facts = self.media.get(source)
-        if facts is None:
+        # The encoder trial encodes a few frames to the null sink and writes no
+        # file. Only its exit status is an answer.
+        if command[-1] == "-":
+            return clip_normalizer.CommandOutcome(0, "")
+
+        sources = self._sources_of(command)
+        if sources is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
-        Path(output).write_bytes(b"fixed copy")
-        self.media[output] = facts
+
+        frames = 0
+        seconds = 0.0
+        for source in sources:
+            facts = self.media.get(source)
+            if facts is None:
+                return clip_normalizer.CommandOutcome(1, "cannot open the input")
+            frames += facts[0]
+            seconds += facts[1]
+
+        output = command[-1]
+        if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+            content = b"fixed copy"
+        elif "-filter_complex" in command:
+            content = b"merged picture"
+        else:
+            content = b"joined groups"
+        Path(output).write_bytes(content)
+        self.media[output] = (frames, seconds)
         return clip_normalizer.CommandOutcome(0, "")
+
+    def _sources_of(self, command):
+        """Return the inputs a command reads, following a concat list if any."""
+        inputs = [
+            command[position + 1]
+            for position, argument in enumerate(command)
+            if argument == "-i"
+        ]
+        if not inputs:
+            return None
+        if "concat" in command:
+            return self._listed(inputs[-1])
+        return inputs
+
+    def _listed(self, list_path):
+        """Return the files named by a concat list."""
+        sources = []
+        try:
+            text = Path(list_path).read_text(encoding="utf-8")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("file '"):
+                sources.append(stripped[len("file '"):-1].replace("/", os.sep))
+        return sources
 
     def single_clip_commands(self):
         """Return the commands that close a Clip (everything but the decodes)."""
         return [command for command in self.commands if "-progress" not in command]
+
+    def merge_commands(self):
+        """Return the commands that join a normalized group with the filter."""
+        return [
+            command
+            for command in self.commands
+            if "-filter_complex" in command and "concat" in " ".join(command)
+        ]
+
+    def group_join_commands(self):
+        """Return the commands that join whole groups with the demuxer list."""
+        return [
+            command
+            for command in self.commands
+            if "-f" in command
+            and command[command.index("-f") + 1] == "concat"
+        ]
 
 
 class FakeBin:
@@ -682,7 +747,7 @@ class TestSingleClipDay:
         assert source.is_file()
         assert not list(person.glob(TEMP_PREFIX + "*"))
 
-    def test_a_person_with_several_clips_is_left_untouched(
+    def test_a_person_with_several_clips_ends_with_one_merged_file(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -693,11 +758,16 @@ class TestSingleClipDay:
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_STOPPED
-        assert first.is_file() and second.is_file()
-        assert tool.single_clip_commands() == []
-        assert any("several" in line or "merge" in line for line in note_lines(day_folder))
-        assert not any(line.startswith("RECYCLED") for line in note_lines(day_folder))
+        assert result.exit_code == EXIT_COMPLETE
+        assert not first.exists() and not second.exists()
+        assert sorted(path.name for path in person.iterdir()) == [
+            "Alif_20260105_230000.mp4"
+        ]
+        assert result.summary.merged == 1
+        assert result.summary.recycled == 2
+        lines = note_lines(day_folder)
+        assert any(line.startswith("MERGED") for line in lines)
+        assert not any(line.startswith("RECYCLED  Alif/Alif_20260105") for line in lines)
 
     def test_a_clip_that_is_not_a_clip_name_is_left_alone(
         self, day_folder, tool, bin_folder, clock
@@ -881,12 +951,11 @@ class TestRepeatSafety:
         assert fresh.is_file()
 
 
-    def test_a_skipped_person_is_not_a_done_mark_for_their_clips(
+    def test_a_merged_person_marks_every_original_recycled_and_the_file_merged(
         self, day_folder, tool, bin_folder, clock
     ):
-        # A person with several Clips is recorded as skipped at the folder
-        # level only, so the merge ticket's later run still sees their Clips as
-        # waiting work.
+        # Every Original is a done mark, so a second run has nothing to pick up;
+        # the Merged Clip is also a done mark, so it is never an input again.
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_230000.mp4", tool)
@@ -895,8 +964,13 @@ class TestRepeatSafety:
         make_engine(day_folder, tool, bin_folder, clock).run()
 
         note = cleanup_engine.DayNote.load(str(day_folder))
-        assert note.count(cleanup_engine.NOTE_SKIPPED) == 1
-        assert note.handled_paths() == set()
+        handled = note.handled_paths()
+        assert "alif/alif_260105_230000.mp4" in handled
+        assert "alif/alif_260105_233000.mp4" in handled
+        assert "alif/alif_20260105_230000.mp4" in handled
+        assert note.count(cleanup_engine.NOTE_MERGED) == 1
+        assert note.count(cleanup_engine.NOTE_RECYCLED) == 2
+        assert note.count(cleanup_engine.NOTE_SKIPPED) == 0
 
 
     def test_a_refused_run_leaves_a_finished_note_finished(
