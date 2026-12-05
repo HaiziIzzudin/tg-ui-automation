@@ -23,6 +23,5 @@ storyboard_gen.ps1
 .mypy_cache/
 
 # tests
-tests/
 
 venv
