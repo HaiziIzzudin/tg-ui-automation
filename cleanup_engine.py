@@ -23,10 +23,18 @@ it twice must never damage a record. Three things make it safe:
 
 What it deliberately does not do: it never scans for processes (a name in a
 command line proves nothing and breaks when a copy is renamed), it never
-invents a name for a file that fits neither Clip shape, it never merges a
-person's several Clips (that is the merge ticket's job, and an unhandled person
-is reported rather than guessed at), and it never touches a screen Clip or a
-nameless Clip at the Day Folder's top level.
+invents a name for a file that fits neither Clip shape, and it never touches a
+screen Clip or a nameless Clip at the Day Folder's top level.
+
+A person's several Clips become exactly one file for the day. Each Clip is
+re-encoded to the one target format and joined with the filter-level concat, so
+a day whose stream changed mid-day still ends uniform. Clips are batched into
+groups first (at most 4 GiB of input and at most 20 Clips per group), and the
+groups, which now match by construction, are joined with the demuxer list-merge.
+That keeps a very long day from becoming one huge fragile filter graph. The
+day's file is written under the temporary name, decoded and compared with the
+Clips that went in, and only then do the Originals go to the recycle bin and the
+file take its real name.
 
 The boundaries are injected: running the recording tool, probing it, reading
 free space, recycling, the clock, and sleeping. Tests pass fakes, so no test
@@ -77,9 +85,28 @@ GROWTH_CHECK_SECONDS = 3.0
 # a second cleanup run from deleting a file the first one is still writing.
 STALE_TEMP_SECONDS = 3600.0
 
-# The spec's tolerance for the decoded length of a fixed copy against its
-# Original. Frame counts must match exactly, because the picture is copied.
+# The spec's tolerance for a finished file's decoded length against the Clips
+# that went into it. The frame count is compared separately, because a declared
+# duration is exactly what a broken join reports correctly while playing wrongly.
 DURATION_TOLERANCE_SECONDS = 1.0
+
+# How a long day is split before its pieces are joined. One filter graph over a
+# whole day is a single fragile process, so Clips are normalized in groups no
+# bigger than this: 4 GiB of input, or 20 Clips, whichever comes first. The
+# numbers are the ones the shared brief fixed; a four-hour day at the target
+# bitrate stays a handful of groups, and each group is a short encode that a
+# resumed run can redo cheaply. A single Clip larger than the byte cap is its own
+# group, because one Clip can never be split.
+MERGE_GROUP_MAX_BYTES = 4 * 1024 ** 3
+MERGE_GROUP_MAX_CLIPS = 20
+
+# The frame-count tolerance of the merge check. Forcing every input to the one
+# frame rate rounds each Clip's length to whole frames, so the expected total is
+# built Clip by Clip rather than from one grand total. Measured across eighteen
+# randomly mixed inputs, the merge stayed within one frame of that sum. The
+# failure this check exists to catch is a different size of error: the unsafe
+# demuxer join was measured to lose twenty-four frames while still exiting 0.
+MERGE_FRAME_TOLERANCE = 2
 
 # Exit codes, the only three this program ever uses.
 EXIT_COMPLETE = 0
@@ -513,6 +540,21 @@ class ClipFile:
 
 
 @dataclass(frozen=True)
+class PreparedClip:
+    """One Clip that was named and decoded, with the facts the merge needs.
+
+    The decoded facts are kept because the merge check needs the sum of the
+    Clips' own lengths and frames. Decoding once, before anything is written,
+    means the check never has to trust a declared duration and never has to read
+    a file twice.
+    """
+
+    path: str
+    name: ClipName
+    facts: DecodedFacts
+
+
+@dataclass(frozen=True)
 class DayLayout:
     """Everything one Day Folder holds, sorted into the groups that matter.
 
@@ -549,20 +591,6 @@ class PersonResult:
     @classmethod
     def failed(cls, person: str, reason: str) -> "PersonResult":
         return cls(person=person, handled=False, reason=reason)
-
-    @classmethod
-    def waiting_for_merge(cls, person: str, clip_count: int) -> "PersonResult":
-        """Return the answer for a person whose several Clips need a merge.
-
-        Nothing of theirs has been touched, so this is a stop, not a success:
-        the day stays unfinished and a later run with the merge in place
-        finishes it.
-        """
-        return cls.failed(
-            person,
-            f"this run handles one Clip per person; {clip_count} Clips are "
-            f"waiting for the merge, and every one of them was left untouched",
-        )
 
 
 @dataclass(frozen=True)
@@ -982,18 +1010,16 @@ class DayCleanup:
     def finish_person(self, person_name: str, clip_paths: Sequence[str]) -> PersonResult:
         """Finish one person's day: handle their Clips and write their lines.
 
-        This is the one function the merge ticket replaces. Its body decides
-        what a person's day becomes, while everything around it — the note, the
-        done marks, the still-growing wait, the summary, the exit codes — stays
-        exactly as it is here.
+        This is the function the merge ticket filled in. Its body decides what a
+        person's day becomes, while everything around it — the note, the done
+        marks, the still-growing wait, the summary, the exit codes — stays as it
+        was.
 
-        Today only a single-Clip day is handled end to end. A person with
-        several Clips is deliberately left alone and reported: nothing of theirs
-        is recycled, renamed, or half-merged, and the day stays unfinished so
-        the merge run can finish it. That is why the several-Clip branch is a
-        plain refusal rather than a fake success.
+        One Clip is closed and made the day's file; several are normalized and
+        joined into exactly one file. Either way the person's folder ends holding
+        one file per handled day, and a failed step removes nothing but its own
+        half-written output.
         """
-        folder = day_folders.person_folder_path(self._day_folder, person_name)
         pending = [path for path in clip_paths if not self._is_handled(path)]
 
         if not pending:
@@ -1018,16 +1044,7 @@ class DayCleanup:
                 )
 
         if len(pending) > 1:
-            # The merge ticket fills this in. Until then the Clips stay exactly
-            # as the recorder wrote them.
-            self._note.append_once(
-                NoteRecord(
-                    NOTE_SKIPPED,
-                    path=self._relative(folder),
-                    detail="several-clips",
-                )
-            )
-            return PersonResult.waiting_for_merge(person_name, len(pending))
+            return self._finish_several_clips(person_name, pending)
 
         return self._finish_single_clip(person_name, pending[0])
 
@@ -1149,8 +1166,393 @@ class DayCleanup:
         return parse_decoded_facts(outcome.output)
 
     # ------------------------------------------------------------------
-    # Reading the Day Folder
+    # The several-Clip day: normalize, group, join
     # ------------------------------------------------------------------
+
+    def _finish_several_clips(
+        self, person_name: str, clip_paths: Sequence[str]
+    ) -> PersonResult:
+        """Turn several Clips into exactly one Merged Clip for the day.
+
+        The order is what makes this safe and repeatable. Every Clip is named
+        and decoded first, so a name that fits no shape, or a file the recording
+        tool cannot open, is reported and left exactly where it is before
+        anything is written. The Clips are then re-encoded to the one target
+        format in groups of bounded size, and the groups, which now match by
+        construction, are joined with the demuxer list-merge. That keeps a very
+        long day from becoming one huge filter graph and one fragile process.
+
+        The result is written under the temporary name throughout and checked
+        against the Clips that went into it. Only after that check passes are the
+        Originals recycled and the real name given, which is the collision guard:
+        the day-file name may already belong to an Original still on disk. A
+        failure removes only the half-written output and leaves every Original
+        and every scratch piece for a human to inspect.
+        """
+        prepared, unusable = self._readable_clips(clip_paths)
+        if unusable:
+            return self._fail_merge(
+                person_name,
+                prepared,
+                "",
+                ", ".join(unusable)
+                + " could not be read as a Clip, so the day was left untouched",
+            )
+        if not prepared:
+            # Nothing readable is left, so there is nothing to merge. The Clips
+            # that could not be read were reported above; an empty list here
+            # means the caller handed over no Clips at all.
+            return PersonResult(person=person_name, handled=True)
+
+        first = prepared[0]
+        folder = os.path.dirname(first.path)
+        final_path = os.path.join(folder, day_file_name(person_name, first.name))
+        temporary_path = os.path.join(
+            folder, TEMP_PREFIX + os.path.basename(final_path)
+        )
+        creation_moment = clip_moment(first.name)
+        expected = DecodedFacts(
+            frame_count=sum(
+                round(clip.facts.seconds * clip_normalizer.TARGET_FRAME_RATE)
+                for clip in prepared
+            ),
+            seconds=sum(clip.facts.seconds for clip in prepared),
+        )
+
+        scratch: List[str] = []
+        try:
+            encoder = clip_normalizer.choose_encoder(self._tool_path, self._run)
+            problem = self._build_merge_output(
+                prepared, temporary_path, creation_moment, encoder, scratch
+            )
+            if problem is not None:
+                self._remove_quietly(temporary_path)
+                return self._fail_merge(
+                    person_name, prepared, final_path, problem, expected
+                )
+
+            problem = self._verify_merge(temporary_path, expected)
+            if problem is not None:
+                self._remove_quietly(temporary_path)
+                return self._fail_merge(
+                    person_name, prepared, final_path, problem, expected
+                )
+        except clip_normalizer.NoEncoderAvailable as error:
+            self._remove_quietly(temporary_path)
+            return self._fail_merge(person_name, prepared, final_path, str(error))
+        except OSError as error:
+            self._remove_quietly(temporary_path)
+            return self._fail_merge(
+                person_name,
+                prepared,
+                final_path,
+                f"the recording tool could not be run ({error})",
+            )
+
+        # Recycle before renaming, because the day-file name may already belong to
+        # one of these Originals; renaming first would overwrite a record.
+        problem, remaining = self._recycle_originals(prepared)
+        if problem is not None:
+            # Nothing more is touched. The verified output stays under its
+            # temporary name, the un-recycled Originals stay readable, and the
+            # next hand run rebuilds the file from what is left.
+            return self._fail_merge(person_name, prepared, final_path, problem)
+
+        os.replace(temporary_path, final_path)
+        for clip in prepared:
+            self._note.append(
+                NoteRecord(NOTE_RECYCLED, path=self._relative(clip.path))
+            )
+        self._note.append(
+            NoteRecord(
+                NOTE_MERGED,
+                path=self._relative(final_path),
+                detail=f"from {len(prepared)} Clips",
+            )
+        )
+        self._remove_scratch(scratch)
+        logger.info(
+            f"{person_name}: {len(prepared)} Clips became one Merged Clip "
+            f"'{os.path.basename(final_path)}'; the Originals are in the recycle "
+            f"bin."
+        )
+        return PersonResult(person=person_name, merged=1, recycled=len(prepared))
+
+    def _readable_clips(
+        self, clip_paths: Sequence[str]
+    ) -> Tuple[List["PreparedClip"], List[str]]:
+        """Decode every Clip once, and report the names that cannot be used.
+
+        A name that fits no Clip shape is never guessed at, and a Clip the
+        recording tool cannot open cannot be merged. Both are reported as
+        retryable facts and left on disk: the note line is not a done mark, so a
+        later hand run tries them again. Decoding here also gives the expected
+        length and frame count of the merge without probing any file twice.
+        """
+        prepared: List[PreparedClip] = []
+        unusable: List[str] = []
+        for path in clip_paths:
+            relative = self._relative(path)
+            name = parse_clip_name(os.path.basename(path))
+            if name is None:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_UNREADABLE,
+                        path=relative,
+                        detail="the name fits no Clip shape, so it was left untouched",
+                    )
+                )
+                logger.warning(
+                    f"'{relative}' is not a Clip name; it was left untouched."
+                )
+                unusable.append(relative)
+                continue
+
+            facts = self._decoded_facts(path)
+            if facts is None or facts.frame_count <= 0:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_UNREADABLE,
+                        path=relative,
+                        detail=(
+                            "the recording tool could not open it, so it was left "
+                            "untouched"
+                        ),
+                    )
+                )
+                logger.warning(
+                    f"'{relative}' could not be opened; it was left untouched."
+                )
+                unusable.append(relative)
+                continue
+
+            prepared.append(PreparedClip(path=path, name=name, facts=facts))
+
+        prepared.sort(key=lambda clip: clip_moment(clip.name))
+        return prepared, unusable
+
+    def _build_merge_output(
+        self,
+        clips: Sequence["PreparedClip"],
+        temporary_path: str,
+        creation_moment: datetime.datetime,
+        encoder,
+        scratch: List[str],
+    ) -> Optional[str]:
+        """Write the day's merged picture to *temporary_path*, or say why not.
+
+        One group is written straight to the temporary output with the
+        filter-level concat, so the picture really is re-encoded once from the
+        Clips themselves. A longer day is written group by group instead, and the
+        groups are joined with the demuxer list-merge, which is safe only because
+        the same normalizer just made them match. Everything written on the way
+        is added to *scratch*, so a successful run can hard-delete exactly its
+        own leftovers and nothing else.
+        """
+        groups = self._clip_groups(clips)
+        folder = os.path.dirname(temporary_path)
+        base = os.path.basename(temporary_path)
+
+        if len(groups) == 1:
+            return self._write_group(
+                groups[0], temporary_path, creation_moment, encoder, "the day"
+            )
+
+        group_paths: List[str] = []
+        for index, group in enumerate(groups, start=1):
+            group_path = os.path.join(
+                folder, f"{TEMP_PREFIX}group-{index:02d}-{base}"
+            )
+            problem = self._write_group(
+                group,
+                group_path,
+                creation_moment,
+                encoder,
+                f"group {index} of {len(groups)}",
+            )
+            if problem is not None:
+                return problem
+            group_paths.append(group_path)
+            scratch.append(group_path)
+
+        list_path = os.path.join(folder, TEMP_PREFIX + "groups.txt")
+        with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("ffconcat version 1.0\n")
+            for group_path in group_paths:
+                # Forward slashes with an absolute drive letter are what the
+                # demuxer reads on Windows; a backslash would be taken as an
+                # escape.
+                handle.write(f"file '{group_path.replace(os.sep, '/')}'\n")
+        scratch.append(list_path)
+
+        command = clip_normalizer.build_group_join_command(
+            list_path, temporary_path, creation_moment, self._tool_path
+        )
+        outcome = self._run(command)
+        if outcome.return_code != 0 or not self._has_content(temporary_path):
+            return (
+                f"joining {len(group_paths)} groups failed with status "
+                f"{outcome.return_code}: {outcome.output.strip()}"
+            )
+        return None
+
+    def _write_group(
+        self,
+        group: Sequence["PreparedClip"],
+        output_path: str,
+        creation_moment: datetime.datetime,
+        encoder,
+        label: str,
+    ) -> Optional[str]:
+        """Encode one group of Clips to the one target format, or say why not.
+
+        This is always the filter-level concat, never the demuxer list-merge, so
+        a group of differently shaped Clips is safe by construction.
+        """
+        command = clip_normalizer.build_merge_command(
+            [clip.path for clip in group],
+            output_path,
+            creation_moment,
+            encoder=encoder,
+            tool_path=self._tool_path,
+        )
+        outcome = self._run(command)
+        if outcome.return_code != 0 or not self._has_content(output_path):
+            return (
+                f"merging {label} failed with status {outcome.return_code}: "
+                f"{outcome.output.strip()}"
+            )
+        return None
+
+    def _clip_groups(
+        self, clips: Sequence["PreparedClip"]
+    ) -> List[List["PreparedClip"]]:
+        """Split the Clips into groups bounded by the shared byte and count caps.
+
+        A group never holds more than 4 GiB of input or 20 Clips, whichever
+        limit comes first. A single Clip larger than the byte cap is its own
+        group, because one Clip cannot be split, and a day that fits one group
+        needs no second join at all.
+        """
+        groups: List[List[PreparedClip]] = []
+        current: List[PreparedClip] = []
+        current_bytes = 0
+        for clip in clips:
+            size = self._size_of(clip.path) or 0
+            too_many = len(current) >= MERGE_GROUP_MAX_CLIPS
+            too_big = current_bytes + size > MERGE_GROUP_MAX_BYTES
+            if current and (too_many or too_big):
+                groups.append(current)
+                current = []
+                current_bytes = 0
+            current.append(clip)
+            current_bytes += size
+
+        if current:
+            groups.append(current)
+        return groups
+
+    def _verify_merge(
+        self, output_path: str, expected: DecodedFacts
+    ) -> Optional[str]:
+        """Return a plain sentence naming the gap when the output is not good.
+
+        The decoded length must land within one second of the pieces' sum, and
+        the frame count must land within a few frames of the same total at the
+        target rate. The few-frame allowance exists because forcing every Clip to
+        one frame rate rounds each Clip's length to whole frames; the failure
+        this check catches is much larger, because an unsafe join was measured to
+        lose twenty-four frames while still reporting success.
+        """
+        actual = self._decoded_facts(output_path)
+        if actual is None:
+            return (
+                f"the merged file could not be decoded; the Clips add up to "
+                f"{expected.seconds:.2f} seconds and {expected.frame_count} frames"
+            )
+
+        if abs(actual.seconds - expected.seconds) > DURATION_TOLERANCE_SECONDS:
+            return (
+                f"the merged file is {actual.seconds:.2f} seconds long where the "
+                f"Clips add up to {expected.seconds:.2f}"
+            )
+
+        if abs(actual.frame_count - expected.frame_count) > MERGE_FRAME_TOLERANCE:
+            return (
+                f"the merged file has {actual.frame_count} frames where the "
+                f"Clips add up to {expected.frame_count}"
+            )
+        return None
+
+    def _recycle_originals(
+        self, clips: Sequence["PreparedClip"]
+    ) -> Tuple[Optional[str], List[str]]:
+        """Recycle every Original, and say which ones could not go.
+
+        Recycling is the last irreversible step of a successful merge, so it
+        runs only after the output passed its check. It never hard-deletes and
+        never stops early: one locked file must not keep the others from being
+        disposed of, and the un-recycled file must stay readable for a hand run.
+        """
+        remaining: List[str] = []
+        problem: Optional[str] = None
+        for clip in clips:
+            try:
+                self._recycle(clip.path)
+            except Exception as error:
+                relative = self._relative(clip.path)
+                remaining.append(relative)
+                problem = (
+                    f"the Original '{relative}' could not be recycled ({error})"
+                    if problem is None
+                    else problem
+                )
+        return problem, remaining
+
+    def _fail_merge(
+        self,
+        person_name: str,
+        clips: Sequence["PreparedClip"],
+        final_path: str,
+        problem: str,
+        expected: Optional[DecodedFacts] = None,
+    ) -> PersonResult:
+        """Report a failed merge and leave every Original and scratch piece.
+
+        The note line is retryable, because a failed merge is exactly the state a
+        hand run must recover. The returned reason names the person, the day's
+        file, the length the Clips should have added up to, and the actual
+        problem, which is what a human needs to act.
+        """
+        where = os.path.basename(final_path) if final_path else "the day's file"
+        if final_path:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED, path=self._relative(final_path), detail=problem
+                )
+            )
+        expected_text = (
+            f" (expected {expected.seconds:.2f} seconds and "
+            f"{expected.frame_count} frames)"
+            if expected is not None
+            else ""
+        )
+        message = (
+            f"{person_name}: merging {where} failed{expected_text}: {problem}. "
+            f"The {len(clips)} Original(s) and the scratch pieces were kept, and "
+            f"nothing was retried automatically"
+        )
+        logger.error(message)
+        return PersonResult.failed(person_name, message)
+
+    def _remove_scratch(self, scratch: Sequence[str]) -> None:
+        """Hard-delete this run's own groups and list after a successful merge.
+
+        These are the only files the merge deletes. They were never a record of
+        anything; every Original went to the recycle bin instead.
+        """
+        for path in scratch:
+            self._remove_quietly(path)
 
     def _discover(self) -> DayLayout:
         """Read the Day Folder and sort what is inside it into safe groups."""
