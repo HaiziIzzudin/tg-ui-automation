@@ -47,6 +47,7 @@ from cleanup_engine import (
     EXIT_STOPPED,
     DayCleanup,
     DayResult,
+    disk_rule_from_settings,
     recording_day_from_folder_name,
 )
 
@@ -203,8 +204,19 @@ def print_result(result: DayResult) -> None:
 
 
 def run_hand_run(day_folder: str) -> int:
-    """Clean one Day Folder and return the exit code the run earns."""
-    engine = DayCleanup(day_folder, tool_path=tool_path_from_settings())
+    """Clean one Day Folder and return the exit code the run earns.
+
+    The disk levels are read once here from the same settings the List Recorder
+    obeys, so the cleanup keeps the same room clear for recording that the
+    recording guard itself demands.
+    """
+    rule = disk_rule_from_settings()
+    engine = DayCleanup(
+        day_folder,
+        tool_path=tool_path_from_settings(),
+        disk_warn_bytes=rule.warn_bytes,
+        disk_stop_bytes=rule.stop_bytes,
+    )
     result = engine.run()
     print_result(result)
     return result.exit_code

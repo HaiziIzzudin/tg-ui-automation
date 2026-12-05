@@ -848,6 +848,10 @@ def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_length(tmp_path):
         recycle_probe=lambda: None,
         growth_check_seconds=0.1,
         wait_poll_seconds=0.1,
+        # The real merge is checked for its picture, not the machine's free
+        # space, so the disk levels are pinned small enough to fit anywhere.
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
     ).run()
 
     assert result.exit_code == EXIT_COMPLETE, result.reason

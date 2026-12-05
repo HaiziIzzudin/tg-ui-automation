@@ -1,9 +1,10 @@
 """The engine that cleans one Day Folder, shared by every cleanup entry program.
 
 A Day Folder is self-describing: its name carries the Recording Day, and every
-Clip's name carries the moment it started. So this module needs no Schedule, no
-automator, and no settings beyond the recording tool's location. It reads one
-folder and leaves that folder tidy.
+Clip's name carries the moment it started. So this module needs no Schedule and
+no automator. It reads one folder and leaves that folder tidy. Two things come
+from the settings and nowhere else: the recording tool's location, and the two
+free-space levels that say how much room the drive must keep for recording.
 
 The job has to be safe to repeat, because a crash, a reboot, or a human running
 it twice must never damage a record. Three things make it safe:
@@ -36,6 +37,18 @@ day's file is written under the temporary name, decoded and compared with the
 Clips that went in, and only then do the Originals go to the recycle bin and the
 file take its real name.
 
+A run is also a disk consumer, never a space-maker. Cleaning a person's day
+writes a new file beside the Clips and sends the Originals to the recycle bin,
+which keeps occupying the drive until a human empties it. So the engine checks
+the room it needs before it touches anything: twice the day's real Clip sizes,
+measured from the files themselves, with the day checked as a whole first and
+each person re-checked as their turn comes. The cleanup never spends the band
+between the recording guard's warning level and its stop level, because that
+band is recording's life support: recording always wins. When there is not
+enough room the whole day is left alone; when the disk fills mid-run the run
+stops at once, removes only its own half-written output, and keeps everything
+else. Both levels are settings, injected like every other boundary.
+
 The boundaries are injected: running the recording tool, probing it, reading
 free space, recycling, the clock, and sleeping. Tests pass fakes, so no test
 starts a process or touches a recycle bin by accident.
@@ -47,11 +60,12 @@ import os
 import shutil
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import clip_names
 import clip_normalizer
 import day_folders
+import streams_config
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +279,121 @@ def free_bytes(folder: str) -> int:
     same way.
     """
     return shutil.disk_usage(nearest_existing_folder(folder)).free
+
+
+# How much room a cleanup needs on top of the Clips it is about to rewrite. Twice
+# the day's real Clip bytes is the figure the spec fixed: at peak the Originals,
+# the normalized groups and the final file all exist at once, and the recycle bin
+# still holds the day's bytes after the run. No extra margin sits on top, so the
+# two levels below are what keep a nearly full drive from starving recording.
+DISK_HEADROOM_FACTOR = 2
+
+# The recording guard's levels, in bytes, used when the caller supplies none.
+# They are the same 10 GB warning and 2 GB stop the List Recorder uses; the
+# cleanup never spends the band above the stop level up to the warning level,
+# because that band is recording's life support and recording always wins.
+DISK_WARN_BYTES = int(streams_config.DEFAULT_DISK_WARN_GB * 1024 ** 3)
+DISK_STOP_BYTES = int(streams_config.DEFAULT_DISK_STOP_GB * 1024 ** 3)
+
+# The one sentence the report adds whenever space was tight. It names the only
+# action that really frees the drive: a recycled Original still occupies its
+# bytes until the bin is emptied, so the cleanup itself can never make room.
+EMPTY_RECYCLE_BIN_REMINDER = (
+    "Empty the Windows recycle bin to free space: recycled Originals still take "
+    "their room on the drive until the bin is emptied, and the cleanup never "
+    "empties it."
+)
+
+
+@dataclass(frozen=True)
+class DiskRule:
+    """The two recording levels and the headroom rule, in bytes.
+
+    Both levels come from the settings, so the cleanup and the List Recorder
+    answer the same question with the same numbers. The warning level is the
+    cleanup's own floor (recording wins); the stop level is a hard floor no work
+    may cross; and the headroom is the multiple of the day's real Clip bytes the
+    run must be able to afford at peak.
+    """
+
+    warn_bytes: int
+    stop_bytes: int
+    headroom: int = DISK_HEADROOM_FACTOR
+
+    def room_needed(self, clip_bytes: int) -> int:
+        """Return the peak room a set of Clips needs: its bytes times headroom."""
+        return clip_bytes * self.headroom
+
+    def floor_bytes(self) -> int:
+        """Return the level free space must stay at or above: the higher level.
+
+        The cleanup stops at the warning level, not the stop level, because the
+        band between them belongs to recording. A broken pairing where the stop
+        level sits above the warning level cannot happen in the settings, but the
+        higher of the two is still the safe answer if it ever did.
+        """
+        return max(self.warn_bytes, self.stop_bytes)
+
+
+def disk_rule_from_settings(
+    environment: Optional[Mapping[str, str]] = None
+) -> DiskRule:
+    """Build the rule from the same settings the List Recorder reads.
+
+    ``STREAMS_DISK_WARN_GB`` and ``STREAMS_DISK_STOP_GB`` are the two levels
+    the recording guard already obeys, so the cleanup asks about free space in
+    the same units and with the same defaults. ``None`` means the process
+    environment; tests pass a plain mapping instead. A broken pairing falls back
+    to the defaults with one warning, exactly as the settings loader does.
+    """
+    settings = streams_config.load_streams_settings(environment)
+    return DiskRule(
+        warn_bytes=int(settings.disk_warn_gb * 1024 ** 3),
+        stop_bytes=int(settings.disk_stop_gb * 1024 ** 3),
+    )
+
+
+@dataclass(frozen=True)
+class DiskGate:
+    """The answer to "may this work start?" — and the numbers behind it.
+
+    ``clip_bytes`` is the real size of the Clips the work will rewrite,
+    ``needed`` is the peak room they require, ``free`` is what the drive had when
+    the question was asked, and ``floor`` is the level free space would have to
+    stay at or above. Every figure is reported whether the answer is yes or no,
+    because a tight drive is exactly when a human needs the numbers.
+    """
+
+    free: int
+    needed: int
+    floor: int
+    clip_bytes: int = 0
+
+    @property
+    def enough(self) -> bool:
+        """True when the work fits without dipping below the floor."""
+        return self.free >= self.needed + self.floor
+
+    def voice(self, subject: str) -> str:
+        """Return the one sentence naming the room needed and the room found.
+
+        The wording carries every number a human needs to act — the peak room,
+        the real Clip bytes behind it, the floor kept clear for recording, and
+        the free space actually found — and it says plainly that nothing was
+        touched. The empty-the-recycle-bin reminder is the summary's line, so it
+        is not repeated here.
+        """
+        return (
+            f"{subject} needs {_gigabytes(self.needed)} GB free at peak (twice "
+            f"its {_gigabytes(self.clip_bytes)} GB of Clips, keeping "
+            f"{_gigabytes(self.floor)} GB clear for recording), but only "
+            f"{_gigabytes(self.free)} GB is free. Nothing was touched."
+        )
+
+
+def _gigabytes(number: int) -> str:
+    """Return *number* bytes as a short GB figure for a human sentence."""
+    return f"{number / 1024 ** 3:.1f}"
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +729,11 @@ class DaySummary:
     The counts are read from the note, so they describe the whole day across
     however many runs it took. That is what makes a resumed run's summary
     truthful instead of a count of only the last run's work.
+
+    ``reminder`` is the one extra sentence the spec asks for when space was
+    tight. It is carried here, with the counts, so every surface that already
+    prints the summary prints the reminder too, rather than growing a second
+    reporting path of its own.
     """
 
     day: Optional[datetime.date]
@@ -610,16 +744,24 @@ class DaySummary:
     skipped: int
     screen_clips: int
     complete: bool
-    reason: str = ""
+    reminder: str = ""
 
     def payload(self) -> str:
-        """Return ``key=value`` pairs, the shape the note's SUMMARY line uses."""
+        """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
+
+        The reminder, when there is one, rides on the end as its own plain
+        sentence: the note keeps it forever beside the counts, which is where a
+        human reading the folder will look.
+        """
         day_text = self.day.isoformat() if self.day else "unknown"
-        return (
+        text = (
             f"day={day_text} people={self.people} fixed={self.fixed} "
             f"merged={self.merged} recycled={self.recycled} "
             f"skipped={self.skipped} screen-clips={self.screen_clips}"
         )
+        if self.reminder:
+            text += f" reminder=\"{self.reminder}\""
+        return text
 
     def note_line(self) -> str:
         return f"SUMMARY   {self.payload()}"
@@ -704,6 +846,8 @@ class DayCleanup:
         max_wait_seconds: float = MAX_WAIT_SECONDS,
         wait_poll_seconds: float = WAIT_POLL_SECONDS,
         growth_check_seconds: float = GROWTH_CHECK_SECONDS,
+        disk_warn_bytes: int = DISK_WARN_BYTES,
+        disk_stop_bytes: int = DISK_STOP_BYTES,
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
@@ -723,12 +867,18 @@ class DayCleanup:
         self._max_wait_seconds = max_wait_seconds
         self._wait_poll_seconds = wait_poll_seconds
         self._growth_check_seconds = growth_check_seconds
+        self._disk_rule = DiskRule(
+            warn_bytes=disk_warn_bytes, stop_bytes=disk_stop_bytes
+        )
 
         self._note: Optional[DayNote] = None
         # Files the front guard read twice at the same size in this run. They
         # have already proved they are settled, so the per-person step does not
         # make a finished day wait a second time.
         self._settled: set = set()
+        # True once a run has found the drive tight. The summary then carries the
+        # empty-the-recycle-bin reminder, whether the run finished or stopped.
+        self._space_was_tight = False
 
     # ------------------------------------------------------------------
     # Is this machine ready?
@@ -864,6 +1014,10 @@ class DayCleanup:
                 reason="no Day Folder was given",
             )
 
+        # A run starts with no opinion about the drive; only this run's own
+        # findings put the reminder in its report.
+        self._space_was_tight = False
+
         bad_input = self._bad_input_reason()
         if bad_input is not None:
             return DayResult(
@@ -928,6 +1082,21 @@ class DayCleanup:
                 reason="a file in the day is still growing",
             )
 
+        # The whole day is weighed before anything is written, so a day that
+        # does not fit is refused outright rather than cleaned person by person.
+        # This sits before the note's reopen and the leftover sweep because a
+        # refusal must leave the folder exactly as it was. It also sits after
+        # the still-growing guard, because a running recorder's real sizes are
+        # not final yet: the sizes here are the finished day's sizes.
+        day_room_problem = self._day_room_problem(layout)
+        if day_room_problem is not None:
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=self._summarise(layout, complete=False),
+                messages=(day_room_problem,),
+                reason="not enough room for the whole day",
+            )
+
         # Only now is anything written: a Clip that is not in the note reopens a
         # finished day, so the day can be finished again around it.
         if note.complete and pending_work:
@@ -950,23 +1119,57 @@ class DayCleanup:
 
         for person in layout.people:
             clip_paths = [clip.path for clip in layout.clips.get(person, ())]
-            if all(self._is_handled(path) for path in clip_paths):
+            pending_paths = [
+                path for path in clip_paths if not self._is_handled(path)
+            ]
+            if not pending_paths:
                 continue
-            gate_problem = self.person_disk_gate(person, clip_paths)
+            # The gate weighs only the Clips still to be worked on; a Clip a
+            # previous run already finished is a day file now, not a Clip.
+            gate_problem = self.person_disk_gate(person, pending_paths)
             if gate_problem is not None:
                 return DayResult(
                     exit_code=EXIT_STOPPED,
                     summary=self._summarise(layout, complete=False),
-                    messages=(f"{person}: {gate_problem}",),
+                    messages=(gate_problem,),
                     reason=f"not enough room for {person}'s day",
                 )
             result = self.finish_person(person, clip_paths)
             if not result.handled:
+                # A write that failed while the drive was filling is the one
+                # mid-run case the report must name. The person's step already
+                # removed only its own half-written output and kept every
+                # Original and every scratch piece.
+                disk_problem = self._disk_below_floor_problem(
+                    f"while finishing {person}'s day"
+                )
+                reason = f"{person} was not finished"
+                messages = [f"{person}: {result.reason}"]
+                if disk_problem is not None:
+                    messages.append(disk_problem)
+                    reason = f"{person} was not finished because the disk filled"
                 return DayResult(
                     exit_code=EXIT_STOPPED,
                     summary=self._summarise(layout, complete=False),
-                    messages=(f"{person}: {result.reason}",),
-                    reason=f"{person} was not finished",
+                    messages=tuple(messages),
+                    reason=reason,
+                )
+            # A step that finished can still have eaten more than the gate
+            # budgeted. The day's end state keeps the recycled Originals in the
+            # bin, so free space really can slide. If it slid below the floor and
+            # another person is still waiting, stop here: no further write may
+            # deepen the hole. When this was the last person, there is nothing
+            # left to protect — the day completes and the summary carries the
+            # reminder.
+            below_floor = self._disk_below_floor_problem(
+                f"after {person}'s day"
+            )
+            if below_floor is not None and self._has_pending_work(layout):
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=self._summarise(layout, complete=False),
+                    messages=(below_floor,),
+                    reason="the disk filled after a person's day was finished",
                 )
 
         summary = self._summarise(layout, complete=True)
@@ -988,24 +1191,121 @@ class DayCleanup:
     ) -> Optional[str]:
         """Return a plain sentence when there is not enough room for a person.
 
-        This is the seam the disk ticket replaces: every rule about the warning
-        level, the stop level, and twice the day's real sizes lives here and
-        nowhere else. The version that stands today is deliberately the
-        smallest honest one — it asks the drive and reports what it found — and
-        it changes nothing by itself.
+        This is the per-person half of the disk rule. The whole day was already
+        weighed before any person started, but earlier people have since eaten
+        space — their new file sits beside the Clips their run recycled — so each
+        person is weighed again as their turn comes. The room required is twice
+        the *real* size of that person's Clips, read from the files themselves:
+        a size read never depends on a bitrate guess or on a declared duration,
+        and it stays right across a mid-day resolution change.
 
-        ``None`` means "there is room"; anything else is the reason the run
-        stops before that person is touched.
+        ``None`` means "there is room"; anything else is the reason the run stops
+        before that person is touched.
         """
+        return self._gate_for(person_name, clip_paths, subject=None)
+
+    def _gate_for(
+        self,
+        person_name: str,
+        clip_paths: Sequence[str],
+        subject: Optional[str],
+    ) -> Optional[str]:
+        """Weigh *clip_paths* against the drive and return the refusal, or None.
+
+        *subject* is the phrase the sentence starts with: the person's name for
+        the per-person check, or "The day" for the whole-day check that runs
+        first. The two checks share this one body so they can never disagree
+        about how much room is needed or which floor applies.
+        """
+        weights = self._clip_bytes(clip_paths)
+        if weights is None:
+            return (
+                "the real size of the Clips could not be read, so nothing was "
+                "done"
+            )
         try:
             available = self._free_space_bytes(self._day_folder)
         except OSError as error:
             return f"free space could not be read ({error}), so nothing was done"
-        logger.debug(
-            f"{person_name}: {available} bytes free on the day's drive for "
-            f"{len(clip_paths)} Clip(s)."
+
+        gate = DiskGate(
+            free=available,
+            needed=self._disk_rule.room_needed(weights),
+            floor=self._disk_rule.floor_bytes(),
+            clip_bytes=weights,
         )
-        return None
+        if gate.enough:
+            logger.debug(
+                f"{person_name}: {available} bytes free; "
+                f"{gate.needed} needed at peak, {gate.floor} kept clear."
+            )
+            return None
+
+        # The drive is tight enough to matter, so the report must carry the one
+        # action that helps. This flag outlives the refusal, because a run that
+        # stops here still reports.
+        self._space_was_tight = True
+        sentence = gate.voice(subject or f"{person_name}'s day")
+        logger.warning(sentence)
+        return sentence
+
+    def _clip_bytes(self, clip_paths: Sequence[str]) -> Optional[int]:
+        """Return the real total size of *clip_paths*, or None when unreadable.
+
+        ``None`` is returned only when a Clip's size cannot be read at all, which
+        makes the day unweighable; a missing size would otherwise silently shrink
+        the figure and let a tight drive through.
+        """
+        total = 0
+        for path in clip_paths:
+            size = self._size_of(path)
+            if size is None:
+                return None
+            total += size
+        return total
+
+    def _day_room_problem(self, layout: DayLayout) -> Optional[str]:
+        """Weigh the whole day's pending Clips before any person is touched.
+
+        The day is weighed as a whole first, because that is the honest question
+        a human asks: can this day be cleaned at all? A day that does not fit is
+        refused outright — cleaning only the people who happen to fit would leave
+        an end state nobody can read. Each person is weighed again later, once
+        earlier people's finished files have taken their room.
+        """
+        pending: List[str] = []
+        for person in layout.people:
+            for clip in layout.clips.get(person, ()):
+                if not self._is_handled(clip.path):
+                    pending.append(clip.path)
+        if not pending:
+            return None
+        return self._gate_for("the day", pending, subject="The day")
+
+    def _disk_below_floor_problem(self, what: str) -> Optional[str]:
+        """Return one sentence when free space has fallen below the floor.
+
+        The cleanup must never push free space into recording's band, so this is
+        asked after a person's step as well as after a step fails: a run that
+        finished a person but left the drive under the warning level stops before
+        the next person, and the people already finished stay finished. ``what``
+        names the moment for the report; ``None`` means the drive is fine or its
+        free space cannot be read.
+        """
+        try:
+            available = self._free_space_bytes(self._day_folder)
+        except OSError:
+            return None
+        if available >= self._disk_rule.floor_bytes():
+            return None
+        self._space_was_tight = True
+        return (
+            f"the disk filled {what}: only {_gigabytes(available)} GB is free, "
+            f"below the {_gigabytes(self._disk_rule.floor_bytes())} GB kept clear "
+            f"for recording. The run stopped at once, removed only its own "
+            f"half-written output, and kept every Original and every scratch "
+            f"piece."
+        )
 
     def finish_person(self, person_name: str, clip_paths: Sequence[str]) -> PersonResult:
         """Finish one person's day: handle their Clips and write their lines.
@@ -1754,7 +2054,12 @@ class DayCleanup:
     # ------------------------------------------------------------------
 
     def _summarise(self, layout: DayLayout, complete: bool) -> DaySummary:
-        """Return the day's numbers, counted from the note across all runs."""
+        """Return the day's numbers, counted from the note across all runs.
+
+        The reminder is added here rather than at each refusal site, so every
+        summary the run produces — a finished day, a refused one, one stopped
+        mid-run — carries it whenever this run found the drive tight.
+        """
         return DaySummary(
             day=layout.day,
             people=len(layout.people),
@@ -1764,6 +2069,7 @@ class DayCleanup:
             skipped=self._note.count(NOTE_SKIPPED) if self._note else 0,
             screen_clips=len(layout.screen_clips),
             complete=complete,
+            reminder=EMPTY_RECYCLE_BIN_REMINDER if self._space_was_tight else "",
         )
 
     def _log_day_start(self, layout: DayLayout) -> None:
