@@ -1,5 +1,7 @@
 # Recording lives inside the automator; the old recorder script stays as a manual backup
 
+_Contradicted in part by ADR-0010 (the participant recorder reads the Schedule for the day): "long-living records day and night and ignores `schedule.json` entirely" holds for *when* recording runs, but the Schedule now also names which **Recording Day** a Clip is filed under, and Clips land in a Day Folder rather than directly in the Clips folder. This decision's ownership of the recorder child is untouched._
+
 Stream recording used to be a standalone PowerShell loop on a second computer: it restarted ffmpeg on disconnect and wrote timestamped clips into a `Recordings` folder. We decided to fold recording into the automator itself (`main.py`), on the same computer: the automator now owns starting, stopping, reconnecting, and watching the recorder (ffmpeg, run as a child process). A single setting selects the **Recording Mode** — `off`, `long-living`, or `follow-schedule` — and **follow-schedule** consults the very same `schedule.json` that gates the window work. The old `ffmpeg_cmd.ps1` is deliberately kept in the repository as an unsupported manual fallback for recording by hand; the Python recorder is the only supported path.
 
 ## Considered Options

@@ -1,5 +1,7 @@
 # List Recording is a separate program; the automator keeps recording one stream
 
+_Superseded in part by ADR-0010 (the participant recorder reads the Schedule for the day): the consequence "shares nothing else — no Schedule, no Recording Mode, no window work" no longer holds, because the Schedule file now answers which **Recording Day** a Clip belongs to, and every recording lands in a Day Folder. The separation this decision built still stands; only how far the Schedule reaches has changed._
+
 _Contradicts ADR-0004 (recording lives inside the automator) on one point: that record declared "one stream, no lists" and rejected a separate recording service. This decision revisits it for a second, different kind of recording._
 
 _Reversed on one point by ADR-0007 (the automator owns the List Recorder's lifetime): "Neither starts the other" no longer holds, because the automator now starts, watches, and stops this program while its List Recorder Switch is on. Everything else here stands._
