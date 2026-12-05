@@ -36,12 +36,12 @@ starts a process or touches a recycle bin by accident.
 import datetime
 import logging
 import os
-import re
 import shutil
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+import clip_names
 import clip_normalizer
 import day_folders
 
@@ -117,64 +117,18 @@ _DONE_KINDS = (NOTE_FIXED, NOTE_MERGED, NOTE_RECYCLED)
 # The width of the record kind column, so the note reads as a table.
 _KIND_WIDTH = 10
 
-# Two Clip name shapes, one pattern. The person part may be empty (a screen Clip
-# or a nameless Clip); the date is four digits for the new shape and two for the
-# old one, which is expanded to 20xx. The person group is greedy so a name that
-# itself contains an underscore keeps all of it.
-CLIP_NAME_PATTERN = re.compile(
-    r"^(?:(?P<person>.+)_)?(?P<date>\d{8}|\d{6})_(?P<time>\d{6})\.mp4$",
-    re.IGNORECASE,
-)
-
 
 # ---------------------------------------------------------------------------
 # Clip names
 # ---------------------------------------------------------------------------
+# The reading of a Clip's name lives in one place only, ``clip_names``, because
+# the one-off move reads the same names and the two must never disagree. This
+# module imports the record and the reader rather than spelling a second
+# pattern, and only adds what a cleanup needs on top: the day-file name it
+# writes, and the day a Day Folder's own name carries.
 
-@dataclass(frozen=True)
-class ClipName:
-    """The three pieces a Clip's name carries: who, which day, what clock time.
-
-    ``person`` is empty for a screen Clip or a nameless Clip. The date is always
-    a real four-digit year, because the old two-digit shape is expanded when the
-    name is read, never later.
-    """
-
-    person: str
-    date: datetime.date
-    time: datetime.time
-
-    def moment(self) -> datetime.datetime:
-        """Return the wall-clock moment the Clip started."""
-        return datetime.datetime.combine(self.date, self.time)
-
-
-def parse_clip_name(file_name: str) -> Optional[ClipName]:
-    """Return the pieces of *file_name*, or ``None`` when it is not a Clip.
-
-    A name fitting neither shape is not a Clip and is never guessed at. The
-    caller leaves it alone and says so; inventing a person or a date here would
-    put a file in the wrong place with no way to notice.
-    """
-    match = CLIP_NAME_PATTERN.match(file_name)
-    if match is None:
-        return None
-
-    date_text = match.group("date")
-    if len(date_text) == 6:
-        date_text = "20" + date_text
-    try:
-        day = datetime.datetime.strptime(date_text, "%Y%m%d").date()
-        clock = datetime.datetime.strptime(match.group("time"), "%H%M%S").time()
-    except ValueError:
-        return None
-
-    return ClipName(person=match.group("person") or "", date=day, time=clock)
-
-
-def is_clip_file_name(file_name: str) -> bool:
-    """Return True when *file_name* fits one of the two Clip shapes."""
-    return parse_clip_name(file_name) is not None
+ClipName = clip_names.ClipName
+parse_clip_name = clip_names.read_clip_name
 
 
 def day_file_name(person_name: str, clip: ClipName) -> str:
@@ -190,6 +144,21 @@ def day_file_name(person_name: str, clip: ClipName) -> str:
         f"{clip.date.strftime(day_folders.DAY_FOLDER_DATE_FORMAT)}_"
         f"{clip.time.strftime('%H%M%S')}.mp4"
     )
+
+
+def is_clip_file_name(file_name: str) -> bool:
+    """Return True when *file_name* fits one of the two Clip shapes."""
+    return clip_names.is_clip_name(file_name)
+
+
+def clip_moment(clip: ClipName) -> datetime.datetime:
+    """Return the wall-clock moment *clip* started, from its name.
+
+    The shared record keeps the day and the clock apart, because the one-off
+    move only files a Clip by its day; the cleanup also needs the moment itself,
+    both to stamp an output and to order a person's Clips.
+    """
+    return datetime.datetime.combine(clip.date, clip.time)
 
 
 def recording_day_from_folder_name(folder_name: str) -> Optional[datetime.date]:
@@ -1071,7 +1040,7 @@ class DayCleanup:
         relative_source = self._relative(clip_path)
 
         command = clip_normalizer.build_single_clip_command(
-            clip_path, temporary_path, clip.moment(), self._tool_path
+            clip_path, temporary_path, clip_moment(clip), self._tool_path
         )
         outcome = self._run(command)
         if outcome.return_code != 0 or not self._has_content(temporary_path):
@@ -1204,7 +1173,7 @@ class DayCleanup:
                         strays.append(entry.path)
                         continue
                     found.append(ClipFile(path=entry.path, name=name))
-            found.sort(key=lambda clip: clip.name.moment())
+            found.sort(key=lambda clip: clip_moment(clip.name))
             clips[person] = tuple(found)
 
         return DayLayout(

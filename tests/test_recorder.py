@@ -98,6 +98,28 @@ def day_folder(output_dir, moment: datetime.datetime) -> Path:
     return Path(output_dir) / moment.strftime("%Y%m%d")
 
 
+def folder_named(output_dir, recording_day: datetime.date) -> Path:
+    """The Day Folder of *recording_day*, named by its four-digit date."""
+    return Path(output_dir) / recording_day.strftime("%Y%m%d")
+
+
+class FakeDayRule:
+    """A Recording Day rule a test can edit between starts.
+
+    This stands in for the Schedule: the reader hands the recorder a single
+    answer, and editing that answer mid-run must not move a Clip that is
+    already open. ``day`` is changed by a test to stand for a Schedule edit.
+    """
+
+    def __init__(self, day: datetime.date):
+        self.day = day
+        self.asked = []
+
+    def __call__(self, moment: datetime.datetime) -> datetime.date:
+        self.asked.append(moment)
+        return self.day
+
+
 # ==============================================================================
 # Fake child process
 # ==============================================================================
@@ -936,6 +958,234 @@ class TestDayFolders:
 
         assert folder.is_dir()
         assert list(folder.iterdir()) == []
+
+
+# ==============================================================================
+# The day changes only at a new start
+# ==============================================================================
+
+_MONDAY_DAY = datetime.date(2024, 1, 1)
+_TUESDAY_DAY = datetime.date(2024, 1, 2)
+
+
+class TestTheDayLatch:
+    """The Recording Day is latched at a start; nothing else ever moves it."""
+
+    def test_a_clip_after_midnight_keeps_writing_into_yesterdays_folder(
+        self, tmp_path, monkeypatch
+    ):
+        # A crossing Time Range began on Monday, so the Clip that starts before
+        # midnight and the checks that come after midnight both belong to
+        # Monday. Midnight itself changes nothing: no new child, no new folder.
+        spawner = install_spawner(monkeypatch, FakeChild())
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+
+        rec.start(datetime.datetime(2024, 1, 1, 22, 0))
+        # 01:30 on Tuesday, still inside Monday's 22:00-06:00 range.
+        rec.supervise(datetime.datetime(2024, 1, 2, 1, 30))
+        rec.supervise(datetime.datetime(2024, 1, 2, 3, 0))
+
+        assert len(spawner.calls) == 1
+        assert rec.is_running() is True
+        started_folder = folder_named(tmp_path, _MONDAY_DAY)
+        assert os.path.dirname(spawner.calls[0]["command"][-1]) == str(started_folder)
+
+    def test_a_new_start_on_a_new_day_closes_one_clip_and_opens_another(
+        self, tmp_path, monkeypatch
+    ):
+        # The only moment the folder changes: an explicit start whose Recording
+        # Day differs from the day being written to.
+        monday_child = FakeChild()
+        tuesday_child = FakeChild()
+        spawner = install_spawner(monkeypatch, monday_child, tuesday_child)
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+
+        rule.day = _TUESDAY_DAY
+        assert rec.start(datetime.datetime(2024, 1, 2, 12, 0)) is True
+
+        # The Monday Clip was closed properly, and the Tuesday one runs.
+        assert monday_child.stdin.written == [b"q"]
+        assert monday_child.terminated is False
+        assert rec._child is tuesday_child
+        assert len(spawner.calls) == 2
+        assert os.path.dirname(spawner.calls[1]["command"][-1]) == str(
+            folder_named(tmp_path, _TUESDAY_DAY)
+        )
+        assert folder_named(tmp_path, _TUESDAY_DAY).is_dir()
+        # Yesterday's folder is kept, not emptied or moved.
+        assert folder_named(tmp_path, _MONDAY_DAY).is_dir()
+
+    def test_a_new_start_on_the_same_day_does_not_touch_the_open_clip(
+        self, tmp_path, monkeypatch
+    ):
+        # The caller asks for recording again inside the same Recording Day:
+        # nothing is closed and no second child appears.
+        child = FakeChild()
+        spawner = install_spawner(monkeypatch, child)
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at(0))
+
+        assert rec.start(at(3600)) is True
+
+        assert child.stdin.written == []
+        assert len(spawner.calls) == 1
+        assert rec.is_running() is True
+
+    def test_a_schedule_edit_mid_day_leaves_the_running_session_alone(
+        self, tmp_path, monkeypatch
+    ):
+        # The day rule stands in for the Schedule reader. The reader hands over
+        # its newest answer, but only a new start may act on it: the session
+        # already running keeps the day it began with.
+        spawner = install_spawner(monkeypatch, FakeChild())
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+        rec.start(datetime.datetime(2024, 1, 1, 12, 0))
+
+        # The Schedule is edited mid-day: the day answer moves to Tuesday.
+        rule.day = _TUESDAY_DAY
+        rec.supervise(datetime.datetime(2024, 1, 1, 13, 0))
+        rec.supervise(datetime.datetime(2024, 1, 1, 14, 0))
+
+        assert len(spawner.calls) == 1
+        assert rec.is_running() is True
+        assert rec._recording_day == _MONDAY_DAY
+
+    def test_the_next_start_uses_the_edited_schedule(self, tmp_path, monkeypatch):
+        # The edit is not ignored: it applies from the next recording start.
+        install_spawner(monkeypatch, FakeChild(), FakeChild())
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+        rec.start(datetime.datetime(2024, 1, 1, 12, 0))
+        rec.stop()
+
+        rule.day = _TUESDAY_DAY
+        rec.start(datetime.datetime(2024, 1, 2, 12, 0))
+
+        assert rec._recording_day == _TUESDAY_DAY
+        assert rec._clip_folder == str(folder_named(tmp_path, _TUESDAY_DAY))
+
+    def test_yesterdays_day_folder_can_still_receive_a_clip_after_todays_exists(
+        self, tmp_path, monkeypatch
+    ):
+        # Today's folder already exists. A start whose Recording Day is
+        # yesterday writes into yesterday's folder: that is required for the
+        # crossing-midnight case, not a mistake.
+        folder_named(tmp_path, _TUESDAY_DAY).mkdir(parents=True)
+        spawner = install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(
+            make_settings(
+                tmp_path, recording_day_rule=lambda moment: _MONDAY_DAY
+            )
+        )
+
+        rec.start(datetime.datetime(2024, 1, 2, 1, 30))
+
+        assert os.path.dirname(spawner.calls[0]["command"][-1]) == str(
+            folder_named(tmp_path, _MONDAY_DAY)
+        )
+
+    def test_a_listed_person_switches_to_the_new_days_person_folder(
+        self, tmp_path, monkeypatch
+    ):
+        install_spawner(monkeypatch, FakeChild(), FakeChild())
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(
+            make_settings(
+                tmp_path,
+                person_name="Alif_Naim",
+                clip_name_prefix="Alif_Naim_",
+                recording_day_rule=rule,
+            )
+        )
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+
+        rule.day = _TUESDAY_DAY
+        rec.start(datetime.datetime(2024, 1, 2, 12, 0))
+
+        new_folder = folder_named(tmp_path, _TUESDAY_DAY) / "Alif_Naim"
+        assert new_folder.is_dir()
+        assert str(new_folder) in rec._clip_folder
+
+    def test_a_clip_never_moves_folders_mid_clip(self, tmp_path, monkeypatch):
+        # A reconnection long after midnight stays in the folder the run began
+        # in, because the folder is the child's for its whole life.
+        first, second = FakeChild(), FakeChild()
+        spawner = install_spawner(monkeypatch, first, second)
+        rec = Recorder(
+            make_settings(
+                tmp_path,
+                reconnect_seconds=0.0,
+                recording_day_rule=FakeDayRule(_MONDAY_DAY),
+            )
+        )
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+        first.die()
+
+        # A day later the same run reconnects.
+        rec.supervise(datetime.datetime(2024, 1, 3, 12, 0))
+        rec.supervise(datetime.datetime(2024, 1, 3, 12, 0))
+
+        assert len(spawner.calls) == 2
+        assert os.path.dirname(spawner.calls[1]["command"][-1]) == str(
+            folder_named(tmp_path, _MONDAY_DAY)
+        )
+
+    def test_the_day_change_is_logged_with_the_new_folder(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        install_spawner(monkeypatch, FakeChild(), FakeChild())
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+
+        rule.day = _TUESDAY_DAY
+        with caplog.at_level(logging.INFO):
+            rec.start(datetime.datetime(2024, 1, 2, 12, 0))
+
+        text = "\n".join(record.getMessage() for record in caplog.records)
+        assert "Recording Day changed" in text
+        assert str(folder_named(tmp_path, _TUESDAY_DAY)) in text
+
+    def test_a_failed_spawn_on_a_new_day_leaves_it_stopped_but_latched(
+        self, tmp_path, monkeypatch
+    ):
+        # The old Clip is closed, the new one cannot start, and the recorder
+        # reports stopped so the caller can retry. The day is already the new
+        # one, so the retry lands in the new folder.
+        install_failing_spawner(monkeypatch, FakeChild())
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+
+        rule.day = _TUESDAY_DAY
+        assert rec.start(datetime.datetime(2024, 1, 2, 12, 0)) is False
+
+        assert rec.status() == "stopped"
+        assert rec._recording_day == _TUESDAY_DAY
+        assert rec._clip_folder == str(folder_named(tmp_path, _TUESDAY_DAY))
+
+    def test_an_explicit_start_after_a_stop_does_not_close_anything_twice(
+        self, tmp_path, monkeypatch
+    ):
+        # stop() already closed the Clip, so the following start is a plain
+        # start: no second quit key, no "day changed" line.
+        child = FakeChild()
+        install_spawner(monkeypatch, child, FakeChild())
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+        rec.start(datetime.datetime(2024, 1, 1, 12, 0))
+        rec.stop()
+
+        rule.day = _TUESDAY_DAY
+        assert rec.start(datetime.datetime(2024, 1, 2, 12, 0)) is True
+
+        assert child.stdin.written == [b"q"]
+        assert rec.is_running() is True
 
 
 # ==============================================================================

@@ -274,6 +274,13 @@ class TestClipNames:
         assert parse_clip_name("Alif_20260105.mp4") is None
         assert parse_clip_name("Alif_20261305_231500.mp4") is None
 
+    def test_the_reading_of_a_name_is_the_one_the_one_off_move_also_uses(self):
+        # One reader, not two: the cleanup and the move must never disagree
+        # about which files are Clips.
+        import clip_names
+
+        assert cleanup_engine.parse_clip_name is clip_names.read_clip_name
+
     def test_a_name_containing_an_underscore_keeps_all_of_it(self):
         assert parse_clip_name("a_b_c_20260105_231500.mp4").person == "a_b_c"
 
