@@ -100,7 +100,7 @@ One setting picks the mode. There are two modes plus off:
 | `long-living` | Records day and night — including outside the allowed hours and while the automator is suspended — and ignores the schedule. |
 | `follow-schedule` | Records only during the allowed hours in `schedule.json` (with no schedule file, everything is allowed, so it records 24/7). It closes the current file when a period ends and starts a fresh one when the next period begins. |
 
-The ten settings (all optional, see `example.env`):
+The eleven settings (all optional, see `example.env`):
 
 | Variable | Default | Description |
 |---|---|---|
@@ -113,6 +113,7 @@ The ten settings (all optional, see `example.env`):
 | `RECORD_FFMPEG_PATH` | `ffmpeg` | The recorder program. A bare name is looked up on the system path; a full path is used as given. |
 | `RECORD_DISK_WARN_GB` | `10` | Free space, in gigabytes, below which a warning is logged once per crossing. |
 | `RECORD_DISK_STOP_GB` | `2` | Free space, in gigabytes, below which recording stops. Must be below the warning level. |
+| `CLEANUP_TIME` | `04:00` | Clock time, written `HH:MM`, at which the Daily Cleanup is handed the day that just ended, under Long-living and with no schedule file. Fires once per day and only when that day's Day Folder exists. Anything that is not a real clock time warns and falls back to `04:00`. |
 | `LOG_LEVEL` | `INFO` | How much is written to the log: `DEBUG`, `INFO`, `WARNING`, or `ERROR` (case-insensitive). Anything else warns and falls back to `INFO`. Set `DEBUG` to see the recorder's own words. |
 
 **Where recordings land.** Each recorded file covers one stretch of the stream and is named by the moment it started, e.g. `20261019_140000.mp4`, inside `RECORDINGS_DIR`.
@@ -124,6 +125,10 @@ The log names the file currently being written, once each time a new one starts.
 **Recording never stops the window job.** A missing recorder program, a wrong or empty stream address, or a failed start is only logged loudly and retried; the automator keeps running. If the disk gets critically low the automator warns, stops recording so the disk never fills, and starts again once space is back — it never deletes a file.
 
 The dry run (`--dry-run`) never records: a rehearsal is window work only.
+
+**The day changes folder without a new start.** Under Long-living the recorder never stops, so the automator asks it every cycle whether a new Recording Day has begun. Only when it has does the recorder close the open Clip and open a fresh one in the new Day Folder; on the same day nothing is touched, so a pending reconnection is never bypassed. Under Follow-schedule the period end already stops the recorder and the next period starts a fresh Clip, and the same check is safe there too.
+
+**The Daily Cleanup.** When a Recording Day's recording is over, the automator hands that one Day Folder to `daily_cleanup.py` as a child process and never waits on it. Under Follow-schedule that moment is the clock leaving the day's last Time Range; under Long-living, and with no schedule file, it is the clock reaching `CLEANUP_TIME` (`04:00` by default). One automatic run covers exactly one day: nothing sweeps an older unfinished day, and a failed automatic run is never retried — one log line, and the hand run is the only recovery. A day with no Day Folder starts nothing. On Ctrl+C the cleanup is stopped the same way the List Recorder is.
 
 The old `ffmpeg_cmd.ps1` PowerShell script stays in the repository as a manual backup only. It is not supported and is not used by the automator.
 

@@ -162,6 +162,9 @@ def _patched(*, config=None, broadcaster=None, installed=None, events=None,
         get_recorder=MagicMock(),
         _free_space_bytes=MagicMock(return_value=40 * 1024 ** 3),
         log_recording_startup=MagicMock(),
+        # The Daily Cleanup hand-off starts a real child if it decides to; keep
+        # the cycle test about the cycle.
+        hand_off_finished_day=MagicMock(),
         # Windows and processes
         is_telegram_running=MagicMock(return_value=False),
         kill_telegram=MagicMock(),
