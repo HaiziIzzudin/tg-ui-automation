@@ -8,10 +8,13 @@ their clip length and their timestamped names.
 
 A Clip is written into the Day Folder of its Recording Day, and a Listed
 Person's Clip into that person's own folder inside it. The day is decided once,
-when a recording starts, by the rule the caller supplies; every later start of
-the same run (a reconnection) keeps the day it already has. ``day_folders``
-owns the folder names, so the recorder, the cleanup and the one-off move can
-never spell them differently.
+when a recording starts, by the rule the caller supplies. Every later start of
+the same run (a reconnection) keeps the day it already has, because a Clip never
+moves folders mid-Clip. The folder changes at one moment only: an explicit
+start whose Recording Day differs from the day being written to closes the open
+Clip and opens a fresh one in the new Day Folder. ``day_folders`` owns the
+folder names, so the recorder, the cleanup and the one-off move can never spell
+them differently.
 
 The module never imports ``main``, ``config``, or ``schedule``, and it never
 reads the clock. Exactly one child process is owned here; its own words are
@@ -702,10 +705,18 @@ class Recorder:
     moment every time. State is kept here so the caller can ask ``status`` and
     let ``supervise`` reconnect a dropped stream after the configured wait.
 
-    A Recording Day is decided once per explicit start, and the folder a Clip
-    is written into follows that day. A reconnection keeps the day and the
-    folder it already has, because a Clip never moves folders mid-Clip and a
-    day's Clips must stay mergeable as one day.
+    A Recording Day is decided once per recording start, and the folder a Clip
+    is written into follows that day. The day is latched here, not in the
+    Schedule reader: re-reading the Schedule mid-run therefore never moves the
+    session, and a Schedule edit applies from the next start. A reconnection
+    keeps the day and the folder it already has, because a Clip never moves
+    folders mid-Clip and a day's Clips must stay mergeable as one day.
+
+    The folder changes at exactly one moment. When an explicit start lands on a
+    different Recording Day than the one being written to, the open Clip is
+    closed and a fresh Clip begins in the new Day Folder. There is no switch at
+    midnight: a crossing Time Range keeps writing into yesterday's Day Folder,
+    so yesterday's folder can still receive a Clip after today's exists.
     """
 
     def __init__(self, settings: RecorderSettings):
@@ -738,18 +749,56 @@ class Recorder:
 
         An explicit start clears the disk-stop latch and the Retry Limit count,
         including a ``gave-up`` state: the caller is asking for recording, so
-        the guard and the give-up are done suppressing restarts. The Recording
-        Day is decided here, by the rule the caller supplied, and the Day Folder
-        follows it; the folder is created just before recording. A failed spawn
-        is logged loudly and leaves the recorder ``stopped``; it never raises.
+        the guard and the give-up are done suppressing restarts.
+
+        The Recording Day is decided here, by the rule the caller supplied, and
+        the Day Folder follows it. This is the only moment the day can change,
+        so a Schedule edited mid-day applies from the next start while a Clip
+        already open keeps the day it began with.
+
+        While a child is already running, a start that lands on the same
+        Recording Day changes nothing. One that lands on a different day closes
+        the open Clip and opens a fresh Clip in the new Day Folder; that is the
+        one moment the folder ever changes. A failed spawn is logged loudly and
+        leaves the recorder ``stopped``; it never raises.
         """
         self._disk_stop = False
         self._retry_at = None
         self._gave_up = False
         self._failed_attempts = 0
-        self._recording_day = recording_day_for(self._settings, moment)
-        self._clip_folder = clip_folder_for(self._settings, self._recording_day)
+
+        recording_day = recording_day_for(self._settings, moment)
+        folder = clip_folder_for(self._settings, recording_day)
+
+        if self.is_running():
+            if recording_day == self._recording_day:
+                logger.debug(
+                    "The Recording Day has not changed; the current Clip keeps "
+                    "recording into the folder it started in."
+                )
+                return True
+            self._close_clip_for_new_day(recording_day, folder)
+
+        self._recording_day = recording_day
+        self._clip_folder = folder
         return self._start_child(moment)
+
+    def _close_clip_for_new_day(
+        self, recording_day: datetime.date, folder: str
+    ) -> None:
+        """Close the open Clip so a fresh one can start in a new Day Folder.
+
+        This is the one place the folder ever changes. The Clip that was open
+        finishes in the folder it started in, so the old Day Folder keeps what
+        it holds and this run never writes there again. Called only while a
+        child is running, from :meth:`start`.
+        """
+        logger.info(
+            f"The Recording Day changed from {self._recording_day} to "
+            f"{recording_day}; closing the current Clip and starting a new one "
+            f"in '{folder}'."
+        )
+        self.stop()
 
     def _start_child(self, moment: datetime.datetime) -> bool:
         """Spawn the child in the folder this run already holds, and report it.
@@ -757,7 +806,8 @@ class Recorder:
         Reconnection uses this too, and must keep its failed-attempt count, so
         the caller owns the counting and the state around it. The folder is
         the one the explicit start latched: a reconnection never moves a run to
-        another day.
+        another day. The folder is created here, just before the child starts,
+        so a Day Folder appears only when recording really begins.
         """
         if not self._settings.stream_url:
             logger.error(
@@ -856,7 +906,11 @@ class Recorder:
         return self.stop()
 
     def restart(self, moment: datetime.datetime) -> bool:
-        """Stop the current child, then start a fresh Clip. Returns the start."""
+        """Stop the current child, then start a fresh Clip. Returns the start.
+
+        This is a new start in every respect: the Recording Day is decided
+        again, so a restart on a new day opens the Clip in the new Day Folder.
+        """
         self.stop()
         return self.start(moment)
 
