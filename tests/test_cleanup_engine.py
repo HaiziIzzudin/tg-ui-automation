@@ -899,6 +899,33 @@ class TestRepeatSafety:
         assert note.handled_paths() == set()
 
 
+    def test_a_refused_run_leaves_a_finished_note_finished(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A growing screen Clip at the top level makes the run refuse before any
+        # work, even though a person's Clip is waiting. A finished note must
+        # survive that refusal word for word.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_233000.mp4", tool)
+        growing = write_clip(day_folder, "20260105_234000.mp4", tool)
+        (day_folder / DAY_NOTE_NAME).write_text(
+            "FIXED     Alif/Alif_20260105_225900.mp4  single-clip\n"
+            "COMPLETE  2026-01-06T04:00:00\n",
+            encoding="utf-8",
+        )
+        before = note_lines(day_folder)
+        clock.on_sleep.append(
+            lambda: growing.write_bytes(growing.read_bytes() + b"x")
+        )
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert note_lines(day_folder) == before
+
+
 # ---------------------------------------------------------------------------
 # Screen Clips and the summary
 # ---------------------------------------------------------------------------

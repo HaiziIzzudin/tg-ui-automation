@@ -881,19 +881,16 @@ class DayCleanup:
             )
         self._layout = layout
 
-        if note.complete:
-            if not self._has_pending_work(layout):
-                summary = self._summarise(layout, complete=True)
-                return DayResult(
-                    exit_code=EXIT_COMPLETE,
-                    summary=summary,
-                    messages=("This day was already complete; nothing was changed.",),
-                )
-            logger.info(
-                "The day was complete, but a Clip is not in the note; the day "
-                "reopens."
+        # A finished day with nothing new in it is answered before any size read,
+        # so asking a finished folder for its summary costs no waiting.
+        pending_work = self._has_pending_work(layout)
+        if note.complete and not pending_work:
+            summary = self._summarise(layout, complete=True)
+            return DayResult(
+                exit_code=EXIT_COMPLETE,
+                summary=summary,
+                messages=("This day was already complete; nothing was changed.",),
             )
-            note.reopen()
 
         growth = self._scan_growth(layout)
         if growth.blocking:
@@ -908,6 +905,15 @@ class DayCleanup:
                 ),
                 reason="a file in the day is still growing",
             )
+
+        # Only now is anything written: a Clip that is not in the note reopens a
+        # finished day, so the day can be finished again around it.
+        if note.complete and pending_work:
+            logger.info(
+                "The day was complete, but a Clip is not in the note; the day "
+                "reopens."
+            )
+            note.reopen()
 
         if growth.waiting:
             logger.info(
