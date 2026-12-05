@@ -1,5 +1,6 @@
 import os
 import sys
+import datetime
 import pytest
 from pathlib import Path
 
@@ -22,7 +23,9 @@ from config import (
     parse_folder_prefix,
     parse_bool,
     parse_port,
+    parse_clock_time,
     Config,
+    DEFAULT_CLEANUP_TIME,
     DEFAULT_OBS_PATH,
     DEFAULT_RECORDINGS_DIR,
     DEFAULT_TELEGRAM_PATH,
@@ -155,6 +158,7 @@ class TestConfig:
         monkeypatch.delenv("RECORD_DISK_WARN_GB", raising=False)
         monkeypatch.delenv("RECORD_DISK_STOP_GB", raising=False)
         monkeypatch.delenv("LOG_LEVEL", raising=False)
+        monkeypatch.delenv("CLEANUP_TIME", raising=False)
 
         config = Config()
         assert config.second_window_title == "secondWindowTitle"
@@ -177,6 +181,7 @@ class TestConfig:
         assert config.record_ffmpeg_path == "ffmpeg"
         assert config.record_disk_warn_gb == 10
         assert config.record_disk_stop_gb == 2
+        assert config.cleanup_time == datetime.time(4, 0)
         assert config.log_level == "INFO"
         monkeypatch.setenv("SECOND_WINDOW_TITLE", "MyWindow")
         monkeypatch.setenv("SCREEN_RESOLUTION", "1080x1920")
@@ -382,6 +387,38 @@ class TestRecordDiskThresholds:
         assert config.record_disk_warn_gb == 10
         assert config.record_disk_stop_gb == 2
         assert any("RECORD_DISK_STOP_GB" in r.message for r in caplog.records)
+
+
+class TestCleanupTime:
+    """The cleanup clock time, where a bad value warns once and falls back."""
+
+    def test_the_default_is_four_in_the_morning(self, monkeypatch):
+        monkeypatch.delenv("CLEANUP_TIME", raising=False)
+        assert Config().cleanup_time == datetime.time(4, 0)
+        assert DEFAULT_CLEANUP_TIME == datetime.time(4, 0)
+
+    def test_a_value_is_parsed_as_a_clock_time(self, monkeypatch):
+        monkeypatch.setenv("CLEANUP_TIME", "02:30")
+        assert Config().cleanup_time == datetime.time(2, 30)
+
+    def test_surrounding_spaces_are_ignored(self, monkeypatch):
+        monkeypatch.setenv("CLEANUP_TIME", "  23:15  ")
+        assert Config().cleanup_time == datetime.time(23, 15)
+
+    @pytest.mark.parametrize(
+        "bad", ["", "  ", "2400", "25:00", "04:60", "four", "04-00", "04:00:00"]
+    )
+    def test_a_bad_value_warns_and_falls_back(self, monkeypatch, caplog, bad):
+        monkeypatch.setenv("CLEANUP_TIME", bad)
+        with caplog.at_level("WARNING"):
+            cfg = Config()
+        assert cfg.cleanup_time == datetime.time(4, 0)
+        assert any("CLEANUP_TIME" in r.message for r in caplog.records)
+
+    def test_parse_clock_time_names_the_default_it_falls_back_to(self, caplog):
+        with caplog.at_level("WARNING"):
+            assert parse_clock_time("nope", datetime.time(6, 45)) == datetime.time(6, 45)
+        assert any("06:45" in r.message for r in caplog.records)
 
 
 class TestRecordMode:

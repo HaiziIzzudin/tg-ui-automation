@@ -136,6 +136,7 @@ def _patched_launch(argv, config=None, **overrides):
         run_monitor_cycle=MagicMock(side_effect=KeyboardInterrupt),
         stop_list_recorder=MagicMock(),
         stop_recording=MagicMock(),
+        stop_cleanup=MagicMock(),
         stop_broadcast=MagicMock(),
         time=MagicMock(),
     )

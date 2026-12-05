@@ -712,11 +712,14 @@ class Recorder:
     keeps the day and the folder it already has, because a Clip never moves
     folders mid-Clip and a day's Clips must stay mergeable as one day.
 
-    The folder changes at exactly one moment. When an explicit start lands on a
-    different Recording Day than the one being written to, the open Clip is
-    closed and a fresh Clip begins in the new Day Folder. There is no switch at
-    midnight: a crossing Time Range keeps writing into yesterday's Day Folder,
-    so yesterday's folder can still receive a Clip after today's exists.
+    The folder changes at exactly one moment. When the Recording Day being
+    asked for differs from the one being written to, the open Clip is closed and
+    a fresh Clip begins in the new Day Folder. Two callers reach that moment: an
+    explicit start whose day differs, and :meth:`begin_new_day_if_needed`, which
+    a Long-living run asks every cycle so a child that never stops still moves
+    at the day boundary. There is no switch at midnight: a crossing Time Range
+    keeps writing into yesterday's Day Folder, so yesterday's folder can still
+    receive a Clip after today's exists.
     """
 
     def __init__(self, settings: RecorderSettings):
@@ -783,6 +786,37 @@ class Recorder:
         self._clip_folder = folder
         return self._start_child(moment)
 
+    def begin_new_day_if_needed(self, moment: datetime.datetime) -> bool:
+        """Move a running recorder into a new Recording Day's folder.
+
+        Under Long-living the child never stops, so no explicit start ever
+        follows the first one and the folder would stay the one it was given on
+        the first day forever. The caller asks this every cycle instead: while
+        the child runs, a new Recording Day closes the open Clip and opens a
+        fresh one in that day's folder. That is the same single moment the
+        folder may change, reached without the side effects of an explicit
+        start, so a pending reconnection and the Retry Limit count are left
+        exactly as they were.
+
+        A recorder that is not running is left alone on purpose: a
+        reconnection keeps the day and folder its own run latched, so this can
+        never move a waiting recorder to another day. Returns True when a fresh
+        Clip was opened; a start that fails leaves the new day latched so the
+        reconnection retry lands in the new folder.
+        """
+        if not self.is_running():
+            return False
+
+        recording_day = recording_day_for(self._settings, moment)
+        if recording_day == self._recording_day:
+            return False
+
+        folder = clip_folder_for(self._settings, recording_day)
+        self._close_clip_for_new_day(recording_day, folder)
+        self._recording_day = recording_day
+        self._clip_folder = folder
+        return self._start_child(moment)
+
     def _close_clip_for_new_day(
         self, recording_day: datetime.date, folder: str
     ) -> None:
@@ -791,7 +825,8 @@ class Recorder:
         This is the one place the folder ever changes. The Clip that was open
         finishes in the folder it started in, so the old Day Folder keeps what
         it holds and this run never writes there again. Called only while a
-        child is running, from :meth:`start`.
+        child is running, from :meth:`start` or
+        :meth:`begin_new_day_if_needed`.
         """
         logger.info(
             f"The Recording Day changed from {self._recording_day} to "
