@@ -122,6 +122,15 @@ class TestBadInput:
 class TestCheckSwitch:
     """``--check`` answers readiness and changes nothing."""
 
+    def test_the_check_switch_has_a_long_and_a_short_form(self):
+        assert daily_cleanup.CHECK_SWITCH == "--check-cleanup"
+        assert daily_cleanup.CHECK_SWITCH_SHORT == "--check"
+
+    def test_the_check_switch_answers_under_either_name(self, day_folder, monkeypatch):
+        ready_engine(monkeypatch)
+        assert daily_cleanup.main(["--check-cleanup", str(day_folder)]) == EXIT_COMPLETE
+        assert daily_cleanup.main(["--check", str(day_folder)]) == EXIT_COMPLETE
+
     def test_a_ready_machine_ends_with_code_zero(self, day_folder, monkeypatch):
         ready_engine(monkeypatch)
         before = sorted(day_folder.iterdir())

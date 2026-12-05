@@ -12,7 +12,9 @@ Point it at a Day Folder:
 
 Ask whether this machine is ready, changing nothing:
 
-    python daily_cleanup.py --check "D:\\Recordings\\Clips-20260105"
+    python daily_cleanup.py --check-cleanup "D:\\Recordings\\Clips-20260105"
+
+``--check`` is accepted as the same switch, for a shorter hand-typed command.
 
 The check switch follows the automator's own ``--check-obs`` precedent: one
 read-only report, one exit code, nothing opened, started, or stopped.
@@ -54,8 +56,11 @@ LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 5
 
-# The one switch this program has, named after the automator's check switches.
-CHECK_SWITCH = "--check"
+# The check switch, named after the automator's own ``--check-obs``: a switch
+# that asks one question and changes nothing. ``--check`` is kept as a short
+# form for a person typing it by hand.
+CHECK_SWITCH = "--check-cleanup"
+CHECK_SWITCH_SHORT = "--check"
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         CHECK_SWITCH,
+        CHECK_SWITCH_SHORT,
         dest="check",
         action="store_true",
         help=(
