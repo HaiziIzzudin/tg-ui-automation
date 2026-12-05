@@ -81,6 +81,7 @@ class TestStreamsSettingsShape:
             "disk_warn_gb",
             "disk_stop_gb",
             "log_level",
+            "folder_prefix",
         ]
 
     def test_settings_cannot_be_changed(self):
@@ -102,6 +103,7 @@ class TestStreamsSettingsShape:
         assert settings.disk_warn_gb == 10.0
         assert settings.disk_stop_gb == 2.0
         assert settings.log_level == "INFO"
+        assert settings.folder_prefix == ""
 
     def test_the_module_defaults_match_the_table(self):
         assert DEFAULT_LIST_URL == "http://127.0.0.1:8479/"
