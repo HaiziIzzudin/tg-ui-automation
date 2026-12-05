@@ -181,6 +181,19 @@ def parse_primary_window_title(value: Optional[str], default: str) -> str:
     return parse_text(value, default, "PRIMARY_WINDOW_TITLE")
 
 
+def parse_folder_prefix(value: Optional[str]) -> str:
+    """Return the Day Folder prefix, where empty is a real answer.
+
+    Every other setting warns when a line someone cleared is empty, because an
+    empty value there is a mistake. This one is different: a cleared line means
+    "no prefix", so the Day Folder is named by its date alone. Nothing warns.
+    An absent line (``None``) is the same answer as an empty one.
+    """
+    if value is None:
+        return ""
+    return value.strip()
+
+
 def parse_log_level(value: str, default: str = "INFO") -> str:
     """Parse a logging level name, case-insensitively.
 
@@ -368,6 +381,9 @@ class Config:
             os.getenv("RECORDINGS_DIR", DEFAULT_RECORDINGS_DIR),
             DEFAULT_RECORDINGS_DIR,
         )
+        # The Day Folder's lead. Empty is a real answer here — it means the
+        # folder is named by its date alone — so this one never warns.
+        self.folder_prefix = parse_folder_prefix(os.getenv("FOLDER_PREFIX"))
         self.record_clip_seconds = parse_int(
             os.getenv("RECORD_CLIP_SECONDS", "7200"),
             7200,

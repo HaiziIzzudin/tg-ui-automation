@@ -1012,14 +1012,23 @@ def resolve_recordings_dir() -> str:
     return config.recordings_dir
 
 
-def _build_recorder_settings(folder) -> RecorderSettings:
-    """Collect the recording values into the recorder's settings object."""
+def _build_recorder_settings(folder, schedule=None) -> RecorderSettings:
+    """Collect the recording values into the recorder's settings object.
+
+    *schedule* is the Schedule the automator currently holds, or ``None`` when
+    there is no schedule file. Its own answer to "which day does this moment
+    belong to?" is what files a screen Clip into its Day Folder; with no
+    Schedule the plain calendar date is the day.
+    """
+    day_rule = schedule.recording_day if schedule is not None else None
     return RecorderSettings(
         stream_url=config.record_stream_url,
         output_dir=folder,
         clip_seconds=config.record_clip_seconds,
         reconnect_seconds=config.record_reconnect_seconds,
         ffmpeg_path=config.record_ffmpeg_path,
+        folder_prefix=config.folder_prefix,
+        recording_day_rule=day_rule,
     )
 
 
@@ -1105,7 +1114,7 @@ def update_recording(moment, schedule, dry_run=False) -> None:
             return
 
         folder = resolve_recordings_dir()
-        settings = _build_recorder_settings(folder)
+        settings = _build_recorder_settings(folder, schedule)
         free_bytes = _free_space_bytes(folder)
         warn_bytes = int(config.record_disk_warn_gb * 1024 ** 3)
         stop_bytes = int(config.record_disk_stop_gb * 1024 ** 3)

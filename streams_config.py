@@ -1,9 +1,9 @@
 """Settings and Clean Names for the List Recorder.
 
 The List Recorder is a separate program (see ADR-0005). It reads the same
-``.env`` file as the automator, but only two values are shared with it: the
-Clips folder and the log level. Every other value here has its own setting and
-its own default.
+``.env`` file as the automator, but only three values are shared with it: the
+Clips folder, the Day Folder prefix, and the log level. Every other value here
+has its own setting and its own default.
 
 This module is pure: text in, values out. It never records, never opens a
 socket, and never reads the clock. ``.env`` is loaded by the program before the
@@ -71,6 +71,9 @@ class StreamsSettings:
     disk_warn_gb: float
     disk_stop_gb: float
     log_level: str
+    # The Day Folder's lead, shared with the automator. Empty is a real answer:
+    # the folder is then named by its date alone.
+    folder_prefix: str = ""
 
 
 def load_streams_settings(env: Optional[Mapping[str, str]] = None) -> StreamsSettings:
@@ -112,6 +115,7 @@ def load_streams_settings(env: Optional[Mapping[str, str]] = None) -> StreamsSet
         disk_warn_gb=disk_warn_gb,
         disk_stop_gb=disk_stop_gb,
         log_level=_read_log_level(env),
+        folder_prefix=_read_folder_prefix(env),
     )
 
 
@@ -217,6 +221,16 @@ def _read_recordings_dir(env: Mapping[str, str]) -> str:
     if raw is None:
         return config.DEFAULT_RECORDINGS_DIR
     return config.parse_recordings_dir(raw, config.DEFAULT_RECORDINGS_DIR)
+
+
+def _read_folder_prefix(env: Mapping[str, str]) -> str:
+    """Return the Day Folder prefix, shared with the automator.
+
+    This is the one setting where a cleared line is a real answer rather than a
+    mistake: empty means the Day Folder is named by its date alone, so nothing
+    warns. It is read once at startup, like every other setting.
+    """
+    return config.parse_folder_prefix(env.get("FOLDER_PREFIX"))
 
 
 def _read(env: Mapping[str, str], key: str) -> Optional[str]:
