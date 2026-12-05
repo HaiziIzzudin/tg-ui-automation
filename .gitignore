@@ -24,3 +24,5 @@ storyboard_gen.ps1
 
 # tests
 tests/
+
+venv

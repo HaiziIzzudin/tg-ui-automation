@@ -196,3 +196,29 @@ _Avoid_: Multi recorder, stream farm, bulk recorder
 The one setting that allows the automator to run the List Recorder. On, the automator starts it, adopts a copy already running, and restarts it when it dies; off, the automator never looks for, adopts, starts, or stops one.
 _Avoid_: List mode, list recording switch, streams toggle
 
+## Daily organization
+
+**Recording Day**:
+The day a Clip belongs to, set by the Schedule and not by the calendar: a Clip that lands after midnight inside a Time Range that started the previous day belongs to that previous day. With no Schedule, the day simply starts at midnight.
+_Avoid_: Calendar day, folder date
+
+**Day Folder**:
+The folder holding one Recording Day's recordings, named by the folder prefix plus that Recording Day's date. Person Folders sit inside it, and the screen recording's Clips sit at its top level.
+_Avoid_: Date folder, daily folder
+
+**Daily Cleanup**:
+The end-of-day run that closes every Clip of one Recording Day properly, merges each person's Clips into one Merged Clip, and tidies that person's folder. The automator runs it after the day's recording session ends, and it can also be run by hand.
+_Avoid_: Cleanup pass, post-processing
+
+**Merged Clip**:
+The file a person's day ends with: a run of that person's Clips for the Recording Day that match each other, in order, carrying the creation time of the first Clip. A day whose stream settings changed ends with more than one.
+_Avoid_: Combined file, daily video
+
+**Original Clip**:
+A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful merge it goes to the Windows recycle bin.
+_Avoid_: Raw file, source file
+
+**Fixed Copy**:
+The temporary, properly closed copy of a Clip that the Daily Cleanup merges and then discards, carrying its own creation time. Never the only copy of anything.
+_Avoid_: Working file, temp clip
+
