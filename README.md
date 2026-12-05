@@ -17,6 +17,7 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
 - **Secure Configuration**: Uses a `.env` file for sensitive window titles and all tunable settings.
 - **Time Ranges (Schedule)**: Optionally limit when Telegram runs to day/time ranges defined in a `schedule.json` file (see "Schedule" below).
 - **Stream Recording (optional)**: Records a live stream straight to disk while the automator runs — plus around the clock for the "long-living" mode or only during the schedule's hours (see "Recording" below).
+- **Daily Folders and Cleanup (optional)**: Every recording lands in a folder named for its day, and an end-of-day program closes that day's files, turns each person's Clips into one uniform file, and reports what it did (see "Daily Cleanup" below).
 - **Broadcasting (optional)**: Sends this whole screen live through OBS Studio, starting and stopping the stream itself and following the Schedule (see "Broadcasting" below).
 
 ## Prerequisites
@@ -43,7 +44,7 @@ python main.py
 ```
 The script will run in the console and log its activity to `telegram_monitor.log`.
 
-Two optional flags sit beside it: `python main.py --dry-run` for a rehearsal, and `python main.py --check-obs` to report whether this computer is ready to broadcast, without going live.
+Two optional flags sit beside it: `python main.py --dry-run` for a rehearsal, and `python main.py --check-obs` to report whether this computer is ready to broadcast, without going live. Two more programs sit beside it: `record_streams.py` (the List Recorder) and `daily_cleanup.py` (the Daily Cleanup), each described below.
 
 Run the tests with:
 ```bash
@@ -87,27 +88,29 @@ Notes:
 - Edit the file at any time — it is re-read on every monitor cycle (a few seconds), so the change applies without a restart.
 - A broken file (bad day name, bad time, start equal to end, empty list, empty or non-object content) stops the automator at startup with a clear error. While running, a broken edit keeps the last working schedule and logs the problem loudly.
 - Deliberately skipping the full setup near the end of a range: when Telegram isn't already running and the range ends within the launch window (about 7 seconds), the automator waits instead of launching Telegram just to close it seconds later.
+- The schedule also names the **Recording Day** a recorded file belongs to, which is not always the calendar date: a file that starts after midnight inside a range that began yesterday belongs to yesterday, and lands in yesterday's Day Folder.
 - Use `example.schedule.json` as a starting point.
 
 ## Recording (optional)
-The automator can record a live stream to disk while it looks after the windows. Recording runs on the same computer as the automator and is independent of Telegram and the target window: recovery, click retry, shutdown, and the screen fix never interrupt it. One stream address, one folder for the recorded files.
+The automator can record a live stream to disk while it looks after the windows. Recording runs on the same computer as the automator and is independent of Telegram and the target window: recovery, click retry, shutdown, and the screen fix never interrupt it. One stream address; the files land in a Day Folder inside one save folder (see "Daily Cleanup" below for the folder layout).
 
 One setting picks the mode. There are two modes plus off:
 
 | `RECORD_MODE` | What it does |
 |---|---|
 | `off` (default) | Never records. |
-| `long-living` | Records day and night — including outside the allowed hours and while the automator is suspended — and ignores the schedule. |
+| `long-living` | Records day and night — including outside the allowed hours and while the automator is suspended. The schedule never decides *when* it runs; it still names the day each file is filed under when a schedule file exists. |
 | `follow-schedule` | Records only during the allowed hours in `schedule.json` (with no schedule file, everything is allowed, so it records 24/7). It closes the current file when a period ends and starts a fresh one when the next period begins. |
 
-The eleven settings (all optional, see `example.env`):
+The twelve settings (all optional, see `example.env`):
 
 | Variable | Default | Description |
 |---|---|---|
 | `RECORD_MODE` | `off` | `off`, `long-living`, or `follow-schedule`. Anything else warns and falls back to `off`. |
 | `RECORD_LIST_ENABLED` | `false` | The List Recorder Switch. On, the automator starts and watches the List Recorder (see "List Recording" below); off, it never looks for, adopts, starts, or stops one. Accepts `true/false`, `1/0`, `yes/no`, `on/off`, any case. |
 | `RECORD_STREAM_URL` | *(empty)* | The stream address to record. Empty means recording cannot start. |
-| `RECORDINGS_DIR` | the `Recordings` folder next to the program | Folder for the records. **Must be an absolute path** — a drive path like `D:\Recordings` or a UNC path like `\\server\share\clips`. A relative or empty value warns and falls back to the default. Created when missing. |
+| `RECORDINGS_DIR` | the `Recordings` folder next to the program | Folder holding the Day Folders. **Must be an absolute path** — a drive path like `D:\Recordings` or a UNC path like `\\server\share\clips`. A relative or empty value warns and falls back to the default. Created when missing. |
+| `FOLDER_PREFIX` | *(empty)* | The lead on a Day Folder's name, so a day becomes `<FOLDER_PREFIX>-<YYYYMMDD>`. An empty or absent line means the folder is named by its date alone, with no leading dash, and never warns. Read once at startup: editing it mid-run is not picked up, and Clips already written stay where they are. The List Recorder reads the same setting. |
 | `RECORD_CLIP_SECONDS` | `7200` | Length of one recorded file, in seconds. |
 | `RECORD_RECONNECT_SECONDS` | `5` | Wait after the recorder stops unexpectedly before it reconnects. |
 | `RECORD_FFMPEG_PATH` | `ffmpeg` | The recorder program. A bare name is looked up on the system path; a full path is used as given. |
@@ -116,7 +119,7 @@ The eleven settings (all optional, see `example.env`):
 | `CLEANUP_TIME` | `04:00` | Clock time, written `HH:MM`, at which the Daily Cleanup is handed the day that just ended, under Long-living and with no schedule file. Fires once per day and only when that day's Day Folder exists. Anything that is not a real clock time warns and falls back to `04:00`. |
 | `LOG_LEVEL` | `INFO` | How much is written to the log: `DEBUG`, `INFO`, `WARNING`, or `ERROR` (case-insensitive). Anything else warns and falls back to `INFO`. Set `DEBUG` to see the recorder's own words. |
 
-**Where recordings land.** Each recorded file covers one stretch of the stream and is named by the moment it started, e.g. `20261019_140000.mp4`, inside `RECORDINGS_DIR`.
+**Where recordings land.** Each recorded file covers one stretch of the stream and is named by the moment it started, e.g. `20261019_140000.mp4`. It goes into the Day Folder of the day it belongs to, e.g. `D:\Recordings\Clips-20261019\20261019_140000.mp4`, where `Clips` is `FOLDER_PREFIX` and the date is the Recording Day — not always the calendar date the file started, when a Time Range crosses midnight.
 
 **Where it starts.** Before recording begins — on the first start and on every reconnection — the automator looks at the stream's playlist and finds the newest segment that really exists, then tells the recorder to begin just behind it. This matters because the playlist advertises far more history than the server keeps, so the older entries answer "not found". If the stream cannot be read in time, recording still starts, using a safe default position, and says so in the log.
 
@@ -131,6 +134,42 @@ The dry run (`--dry-run`) never records: a rehearsal is window work only.
 **The Daily Cleanup.** When a Recording Day's recording is over, the automator hands that one Day Folder to `daily_cleanup.py` as a child process and never waits on it. Under Follow-schedule that moment is the clock leaving the day's last Time Range; under Long-living, and with no schedule file, it is the clock reaching `CLEANUP_TIME` (`04:00` by default). One automatic run covers exactly one day: nothing sweeps an older unfinished day, and a failed automatic run is never retried — one log line, and the hand run is the only recovery. A day with no Day Folder starts nothing. On Ctrl+C the cleanup is stopped the same way the List Recorder is.
 
 The old `ffmpeg_cmd.ps1` PowerShell script stays in the repository as a manual backup only. It is not supported and is not used by the automator.
+
+## Daily Cleanup (optional)
+
+Every recording lands in a **Day Folder** named for its day — `<FOLDER_PREFIX>-<YYYYMMDD>`, or just the date when the prefix is empty. Inside it, the screen recording's files sit at the top level, each listed person's files sit in a folder of their own named after them, and a note called `cleanup-day.txt` records what the cleanup has handled. The day a file belongs to comes from `schedule.json` when the file started inside a Time Range that began the day before: a Clip at 01:30 in a 22:00–06:00 range belongs to yesterday's folder.
+
+The automator hands one finished day to `daily_cleanup.py` and never waits on it (see "Recording" above for when that happens). You can also run it by hand on exactly one Day Folder, which is the recovery after a failed automatic run:
+
+```bash
+python daily_cleanup.py "D:\Recordings\Clips-20260105"
+```
+
+Ask whether this computer is ready, changing nothing (`--check` is the short form):
+
+```bash
+python daily_cleanup.py --check-cleanup "D:\Recordings\Clips-20260105"
+```
+
+**What it does to one day.** Every Clip is closed properly. A person with several Clips gets them re-encoded to one fixed format — 1280x720 letterboxed, 30 frames per second, AAC stereo sound — and joined into exactly one file for the day, named like a Clip with the day's first start time. A person with a single Clip keeps its picture untouched and only gets its sound treated, so it takes the same name shape. Each person's folder ends holding that day's file and nothing else.
+
+**Nothing is ever destroyed.** The finished file is written under a temporary name, decoded, and compared with the Clips that went into it; only after that check passes do the Originals go to the Windows **recycle bin** and the file take its real name. A failed check removes only the half-written output and leaves every original in place. The one hard deletion is the cleanup's own scratch.
+
+**It never frees space.** Recycling does not empty the bin, so a cleaned day still costs its bytes twice until you empty it, and a merge needs room for the originals, the working copies, and the result. Empty the recycle bin yourself when space gets tight; the cleanup never does.
+
+**A person still recording is waited for, not interrupted.** A file whose size is still changing is never touched. The cleanup waits up to two hours for it to settle, then stops, reports, and leaves the day unfinished.
+
+**Where to read it.** `cleanup.log` beside the program, rotating at 5 MB with 5 kept copies, mirrored to the console — and a short summary block kept forever inside the day's own note. An automatic failure is one log line only: nothing pops up, so a day that failed is found by reading the log or by its note having no complete line. The hand run prints the same summary and ends with a clear pass or fail.
+
+It needs the `send2trash` package (`pip install send2trash`), and a recording tool it finds the same way the List Recorder does (`STREAMS_FFMPEG_PATH`). `--check-cleanup` reports either one missing, and does not touch a single Clip. Given a Day Folder too, it also proves that folder accepts a file by creating one tiny file and removing it.
+
+**Moving old recordings (one-off).** A separate program puts recordings written before Day Folders existed into the new layout. Point it at the whole old save folder:
+
+```bash
+python move_old_recordings.py "D:\Recordings"
+```
+
+Each file's day comes from the date in its name alone — no past Schedule is replayed, and two-digit years mean 20xx. Screen files and nameless files go to their date's Day Folder top level; an old person folder is split per date. Names are never changed, and a file that is not a recording — the marker file, logs, anything unrelated — stays exactly where it is and is listed in the report. A file is removed from the old folder only after a copy with the same name and size exists in the new one, so running it twice is safe. It refuses to run while a recording is still growing. Afterwards the old folder is kept with a short report note.
 
 ## Broadcasting (optional)
 The automator can send **this whole screen** out to a stream site through OBS Studio while it keeps looking after the windows. Nobody presses *Start Streaming* or *Stop Streaming*: the automator presses both, at the right moments, and keeps an eye on the stream in between.
@@ -200,7 +239,7 @@ No step in that list can start a stream by itself.
 - Broadcast trouble never stops the window job. Telegram keeps being managed exactly as usual, and the automator never exits because of OBS.
 
 ## List Recording (optional)
-A second, separate program records **everyone on the live stream list** — the people a local bridge reports as streaming right now. The automator starts and watches it for you when `RECORD_LIST_ENABLED` is on: it starts it, starts it again if it dies, and stops it when you stop the automator. You can still start it by hand in its own console. It reads no Schedule and no Recording Mode, and it does no window or screen work.
+A second, separate program records **everyone on the live stream list** — the people a local bridge reports as streaming right now. The automator starts and watches it for you when `RECORD_LIST_ENABLED` is on: it starts it, starts it again if it dies, and stops it when you stop the automator. You can still start it by hand in its own console. It reads no Recording Mode, and reads `schedule.json` only to answer which day a Clip belongs to — never to decide when recording runs. It does no window or screen work.
 
 It needs two things: the list address answering, and the recorder program available. The list is a plain JSON array published by the bridge (`STREAMS_URL`, `http://127.0.0.1:8479/` by default). The recorder program is `STREAMS_FFMPEG_PATH` (`ffmpeg` by default). If the recorder program cannot be found the program says so and stops, because nothing could ever be recorded; every other problem is only logged and the program carries on.
 
@@ -224,9 +263,9 @@ The nine settings (all optional, see `example.env`):
 | `STREAMS_DISK_WARN_GB` | `10` | Free space, in gigabytes, below which a warning is logged once per crossing. |
 | `STREAMS_DISK_STOP_GB` | `2` | Free space, in gigabytes, below which every List Recording stops. Must be below the warning level. |
 
-It also reads `RECORDINGS_DIR` and `LOG_LEVEL`, exactly as the automator does. Those two are the only shared values.
+It also reads `RECORDINGS_DIR`, `FOLDER_PREFIX` and `LOG_LEVEL`, exactly as the automator does. Those three are the only shared values.
 
-**Where Clips land.** Inside `RECORDINGS_DIR`, the same folder the automator's own recordings go in, every person gets a folder of their own named exactly after them, and all their Clips go in it. A List Recording is named after the person first, then the moment it started: `Alif_Naim\Alif_Naim_261025_143000.mp4` is the person `Alif Naim`, starting on 2026-10-25 at 14:30:00, in their own folder `Alif_Naim`. The shape is the Clean Name, an underscore, a two-digit year, month, day, underscore, hour, minute, second, then `.mp4`. In the Clean Name, spaces become underscores and the characters Windows refuses in a file name become underscores; two people whose names end up the same get `_2`, `_3`, and so on, and their folders get the same name as their Clips. That folder is made when the person's first recording starts; if it cannot be made, the start fails honestly, is logged and retried, and never falls back to writing at the top level. Nothing is ever moved or deleted, and Clips recorded before this change stay flat where they are. The leading name is what tells the two kinds of file apart: a List Recording starts with the person's name, the automator's own files start with the year, e.g. `20261019_140000.mp4`, and those keep landing at the top of the folder, not in a person's folder.
+**Where Clips land.** Inside `RECORDINGS_DIR`, in a Day Folder named for the Clip's Recording Day, every person gets a folder of their own named exactly after them, and all their Clips for that day go in it. A List Recording is named after the person first, then its day and start: `Clips-20261025\Alif_Naim\Alif_Naim_20261025_143000.mp4` is the person `Alif Naim`, starting on 2026-10-25 at 14:30:00, in their own folder inside that day's Day Folder. The shape is the Clean Name, an underscore, a four-digit year, month, day, underscore, hour, minute, second, then `.mp4`, and the date is the Clip's Recording Day — so a Clip starting just after midnight inside a range that began yesterday carries yesterday's date and sits in yesterday's folder. In the Clean Name, spaces become underscores and the characters Windows refuses in a file name become underscores; two people whose names end up the same get `_2`, `_3`, and so on, and their folders get the same name as their Clips. The folder is made when the person's first recording of the day starts; if it cannot be made, the start fails honestly, is logged and retried, and never falls back to writing at the top level. A Person Folder is never deleted, and Clips recorded before Day Folders existed stay flat where they are until the one-off move puts them right. The leading name is what tells the two kinds of file apart: a List Recording starts with the person's name, the automator's own files start with the year, e.g. `20261019_140000.mp4`, and those sit at the top of the Day Folder, not in a person's folder.
 
 **Files roll every 15 minutes.** One file covers one stretch of one person's stream. When it reaches `STREAMS_CLIP_SECONDS` (15 minutes by default) the recorder closes it and starts the next one, each file playable on its own. The source only makes a clean cut point about every 30 seconds, so a file may run a few seconds over or under the length you set.
 
@@ -238,9 +277,9 @@ It also reads `RECORDINGS_DIR` and `LOG_LEVEL`, exactly as the automator does. T
 
 **Where it writes.** Its own log file, `record_streams.log`, next to the program — and its console, when you start it by hand. Non-Latin names survive in it. The automator's `telegram_monitor.log` is never written to.
 
-**What it does not do.** No Schedule — it records at 3 a.m. as happily as at noon. No Recording Mode. No Telegram and no screen work: it never moves a window, clicks, or changes the resolution. It is not a Clip manager: it never deletes, moves, compresses, or uploads a file. It does not install itself as a service or a scheduled task. With the switch on, the automator starts and stops it with its own run; with the switch off, you do.
+**What it does not do.** No Recording Mode. It records on the Stream List's schedule, not the automator's: it records at 3 a.m. as happily as at noon. No Telegram and no screen work: it never moves a window, clicks, or changes the resolution. It is not a Clip manager: it never deletes, moves, compresses, or uploads a file. It does not install itself as a service or a scheduled task. With the switch on, the automator starts and stops it with its own run; with the switch off, you do.
 
-**Both programs at once.** It runs alongside the automator, and with `RECORD_LIST_ENABLED` on it always does. Both share the Clips folder and neither disturbs the other: the automator's own files sit at the top of it, each person's Clips sit one level down in that person's folder, and the two sets of names cannot clash because one kind leads with the person's name and the other with the year. The disk simply fills faster when both are recording.
+**Both programs at once.** It runs alongside the automator, and with `RECORD_LIST_ENABLED` on it always does. Both share the Day Folder layout and neither disturbs the other: the automator's own files sit at the top of a Day Folder, each person's Clips sit one level down in that person's folder, and the two sets of names cannot clash because one kind leads with the person's name and the other with the year. The disk simply fills faster when both are recording.
 
 ## Configuration (`.env`)
 All settings are optional and fall back to sensible defaults (see `example.env`):
@@ -260,7 +299,7 @@ All settings are optional and fall back to sensible defaults (see `example.env`)
 | `CLICK_RETRY_INTERVAL` | `3.0` | Seconds between click retry attempts. |
 | `CLICK_DELAY_SECONDS` | `0.5` | Seconds to wait after each click of the click sequence before the next one. Fractions allowed; raise it when a slow machine misses the next click. The other pauses around the window work keep their own fixed timing. |
 
-The ten recording settings are listed in "Recording" above, the nine List Recording settings in "List Recording" above, and the five broadcasting settings in "Broadcasting" above.
+The twelve recording settings are listed in "Recording" above, the nine List Recording settings in "List Recording" above, and the five broadcasting settings in "Broadcasting" above.
 
 **If the Telegram program is missing.** When the file `TELEGRAM_PATH` names is not there — or when the default location is empty too — the automator keeps running and says so once, but it does no window work at all: no launching Telegram, no Click Sequence or Click Retry, no resizing, restoring, or activating its window, no Target Window work, and no Recovery. The screen fix and broadcasting carry on, the automator's own recording and the List Recorder are untouched, and the check repeats every few seconds, so putting the file back resumes everything by itself. The log speaks once when the file goes missing and once when it comes back.
 

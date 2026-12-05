@@ -1,5 +1,7 @@
 # The automator owns the List Recorder's lifetime; the two programs stay separate
 
+_Contradicted in part by ADR-0010 (the participant recorder reads the Schedule for the day): "no Schedule ... reaches it" no longer holds, because the Schedule file answers which **Recording Day** a Clip belongs to, and a List Recording now lands in a Person Folder inside that day's Day Folder rather than directly in the Clips folder. The automator's ownership of the helper and its separate process and settings are untouched._
+
 _Contradicts ADR-0005 (List Recording is a separate program) on one point: its consequence "There are two entry points to run, each with its own log file and its own settings. Neither starts the other." The automator now starts the List Recorder, keeps it alive, and stops it with its own run. Everything else ADR-0005 decided still stands._
 
 Two programs means two things a person must remember to start, and a List Recorder left stopped is silent in the worst way: the automator looks healthy, the Clips folder simply stops filling with other people's Clips, and nothing says so until somebody notices a person missing. The automator is already the only time keeper (ADR-0002) and already owns a recorder child and OBS itself (ADR-0004, ADR-0006), so it is the one thing on the machine that already knows when a run begins and when it ends.
