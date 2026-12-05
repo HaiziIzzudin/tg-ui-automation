@@ -93,7 +93,7 @@ Capturing the live stream straight from the network and writing it to disk, done
 _Avoid_: Taping, capture session
 
 **Clip**:
-One recorded file covering a stretch of stream. A Clip is closed properly so it plays on its own, and is named by the moment it started. A Clip belonging to a List Recording also begins with the person's Clean Name and uses a two-digit year, and sits in that person's own folder.
+One recorded file covering a stretch of stream. A Clip is closed properly so it plays on its own, and is named by the moment it started. A Clip sits in the Day Folder of its Recording Day. A Clip belonging to a List Recording also begins with the person's Clean Name, uses a four-digit year, and sits in that person's own folder; its date is the Recording Day, so a Clip starting after midnight inside a crossing Time Range carries yesterday's date. A screen Clip keeps the calendar date in its name. A Clip is written crash-safe: killed mid-write it stays readable, because the recorder hands the file writer the fragmented-output flags. Dropping those flags is a regression, not a style choice.
 _Avoid_: Segment, chunk, part, video file
 
 **Recording Mode**:
@@ -101,7 +101,7 @@ The setting deciding when recording happens. Exactly one of three values: off, L
 _Avoid_: Record setting, capture mode
 
 **Long-living**:
-A Recording Mode where recording runs day and night and never consults the Schedule, even while the automator Suspend.
+A Recording Mode where recording runs day and night, including while the automator is in Suspend. It never consults the Schedule for *when* to record; the Schedule still names the Recording Day each Clip is filed under when one exists.
 _Avoid_: 24/7 mode, continuous mode
 
 **Follow-schedule**:
@@ -173,7 +173,7 @@ A Listed Person's display name after the characters Windows refuses are replaced
 _Avoid_: Sanitized name, safe name, slug
 
 **Person Folder**:
-The folder holding one Listed Person's Clips, directly inside the Clips folder and named by exactly that person's Clean Name, so folder and Clip name always agree. Made at that person's first start attempt and never moved or deleted; the automator's own Clips keep writing at the top level beside it.
+The folder holding one Listed Person's Clips for one Recording Day, directly inside that day's Day Folder and named by exactly that person's Clean Name, so folder and Clip name always agree. Made when that person's first recording of the day starts, and never moved or deleted, even when the cleanup leaves it holding only the day's file. The Day Folder's own top level holds screen Clips and nameless Clips, not a person's.
 _Avoid_: Subfolder, per-person folder, person directory
 
 **Absence Grace**:
@@ -189,7 +189,7 @@ A Listed Person whose recording stopped after the Retry Limit and is no longer r
 _Avoid_: Failed, dead, errored
 
 **List Recorder**:
-The separate program that keeps one List Recording per Listed Person. It reads no Schedule and no Recording Mode; the only setting it shares with the automator is the Clips folder. While the List Recorder Switch is on, the automator starts it, keeps it alive, and stops it when its own run ends; with the switch off a person starts it by hand, exactly as before.
+The separate program that keeps one List Recording per Listed Person. It reads no Recording Mode, and reads the Schedule file only to answer which Recording Day a Clip belongs to — never to decide when recording runs. It shares the Clips folder, the Day Folder prefix, and the log level with the automator. While the List Recorder Switch is on, the automator starts it, keeps it alive, and stops it when its own run ends; with the switch off a person starts it by hand, exactly as before.
 _Avoid_: Multi recorder, stream farm, bulk recorder
 
 **List Recorder Switch**:
@@ -199,26 +199,26 @@ _Avoid_: List mode, list recording switch, streams toggle
 ## Daily organization
 
 **Recording Day**:
-The day a Clip belongs to, set by the Schedule and not by the calendar: a Clip that lands after midnight inside a Time Range that started the previous day belongs to that previous day. With no Schedule, the day simply starts at midnight.
+The day a Clip belongs to, set by the Schedule and not by the calendar: a Clip that lands after midnight inside a Time Range that started the previous day belongs to that previous day. A moment outside every Time Range, and every moment with no Schedule file, takes its plain calendar date. Latched by the recorder at each recording start, so a Schedule edited mid-day never moves a Clip that is already open.
 _Avoid_: Calendar day, folder date
 
 **Day Folder**:
-The folder holding one Recording Day's recordings, named by the folder prefix plus that Recording Day's date. Person Folders sit inside it, and the screen recording's Clips sit at its top level.
+The folder holding one Recording Day's recordings, named by the folder prefix plus that Recording Day's date. Person Folders sit inside it, and the screen recording's Clips and any nameless Clips sit at its top level.
 _Avoid_: Date folder, daily folder
 
 **Daily Cleanup**:
-The end-of-day run that closes every Clip of one Recording Day properly, merges each person's Clips into one Merged Clip, and tidies that person's folder. The automator runs it after the day's recording session ends, and it can also be run by hand.
+The end-of-day run that closes every Clip of one Recording Day properly, turns each person's Clips into that day's one file (re-encoding and merging several, or closing a single one), tidies that person's folder, and writes the day note. The automator runs it after the day's recording session ends, and it can also be run by hand. It is never a space-maker: it recycles Originals but frees nothing until the bin is emptied.
 _Avoid_: Cleanup pass, post-processing
 
 **Merged Clip**:
-The file a person's day ends with: a run of that person's Clips for the Recording Day that match each other, in order, carrying the creation time of the first Clip. A day whose stream settings changed ends with more than one.
+The one file a person's Recording Day ends with: all of that person's Clips for the day, in order, carrying the creation time of the first Clip. Several Clips have their picture re-encoded to one fixed format and are joined, so a day whose stream settings changed mid-day still ends with one uniform file rather than one per run. A single-Clip day keeps its picture untouched and only has its sound treated; it still takes the same name shape.
 _Avoid_: Combined file, daily video
 
 **Original Clip**:
-A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful merge it goes to the Windows recycle bin.
+A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful merge, and after a one-Clip day is closed, it goes to the Windows recycle bin.
 _Avoid_: Raw file, source file
 
 **Fixed Copy**:
-The temporary, properly closed copy of a Clip that the Daily Cleanup merges and then discards, carrying its own creation time. Never the only copy of anything.
+The temporary, properly closed file the Daily Cleanup writes under a temporary name and verifies before it takes the day file's real name. It is the cleanup's own scratch, hard-deleted or renamed away once it passes, and never the only copy of anything.
 _Avoid_: Working file, temp clip
 

@@ -2,6 +2,7 @@ pyautogui
 pygetwindow
 psutil
 python-dotenv
+send2trash
 pytest
 rotate-screen
 obsws-python
