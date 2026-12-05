@@ -1,0 +1,495 @@
+"""Tests for the one-off move of old recordings into Day Folders.
+
+Every test builds a real temporary folder tree with tiny dummy files, because
+the whole job is disk work: what a Clash means, what is removed afterwards, and
+what the note says. File contents are chosen only so sizes match or differ; no
+video is ever played.
+
+The recording guard is the one place a fake is used: sizes are read through an
+injected callable, so a file can be made to grow without a recorder.
+"""
+import datetime
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import move_old_recordings
+from move_old_recordings import (
+    NAME_CLASH,
+    NOT_A_CLIP,
+    PATH_TOO_LONG,
+    REPORT_FILENAME,
+    find_case_collisions,
+    move_recordings,
+)
+
+
+def write_file(path, content=b"\x00\x01\x02"):
+    """Write *path* with *content*, creating its folders first."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def quiet_run(save_folder, prefix="Clips", **options):
+    """Run the move with the growth pause removed, so tests stay fast."""
+    options.setdefault("pause", lambda seconds: None)
+    return move_recordings(str(save_folder), prefix, **options)
+
+
+class TestTheDayComesFromTheName:
+    """No Schedule is replayed; the date in the name is the day."""
+
+    def test_a_screen_clip_lands_at_its_days_top_level(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "20240101_120000.mp4")
+
+        quiet_run(old)
+
+        assert (old / "Clips-20240101" / "20240101_120000.mp4").is_file()
+        assert not (old / "20240101_120000.mp4").exists()
+
+    def test_a_two_digit_year_expands_to_twenty_hundreds(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Alif" / "Alif_240102_130000.mp4")
+
+        quiet_run(old)
+
+        assert (old / "Clips-20240102" / "Alif" / "Alif_240102_130000.mp4").is_file()
+
+    def test_a_four_digit_person_clip_keeps_its_four_digit_day(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Alif" / "Alif_20240103_130000.mp4")
+
+        quiet_run(old)
+
+        assert (old / "Clips-20240103" / "Alif" / "Alif_20240103_130000.mp4").is_file()
+
+    def test_a_night_clock_does_not_move_the_day_to_the_next_one(self, tmp_path):
+        # Without a past Schedule the name is all there is: 23:50 on the 1st
+        # stays on the 1st, and 00:10 on the 2nd is the 2nd.
+        old = tmp_path / "old"
+        write_file(old / "20240101_235000.mp4")
+        write_file(old / "20240102_001000.mp4")
+
+        quiet_run(old)
+
+        assert (old / "Clips-20240101" / "20240101_235000.mp4").is_file()
+        assert (old / "Clips-20240102" / "20240102_001000.mp4").is_file()
+
+
+class TestWhereThingsGo:
+    """Screen Clips at the top level, Person Clips one level down, split by date."""
+
+    def test_an_old_person_folder_is_split_per_date(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Alif" / "Alif_240101_100000.mp4", b"a")
+        write_file(old / "Alif" / "Alif_240102_100000.mp4", b"bb")
+
+        quiet_run(old)
+
+        assert (old / "Clips-20240101" / "Alif" / "Alif_240101_100000.mp4").is_file()
+        assert (old / "Clips-20240102" / "Alif" / "Alif_240102_100000.mp4").is_file()
+        assert not (old / "Alif").exists()
+
+    def test_a_nameless_clip_inside_a_person_folder_goes_to_the_day_top(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Alif" / "20240101_120000.mp4")
+
+        quiet_run(old)
+
+        assert (old / "Clips-20240101" / "20240101_120000.mp4").is_file()
+        assert not (old / "Clips-20240101" / "Alif").exists()
+
+    def test_a_non_clip_stays_put_and_is_listed(self, tmp_path):
+        old = tmp_path / "old"
+        marker = write_file(old / "marker.txt", b"mine")
+        log = write_file(old / "old.log", b"lines")
+
+        outcome = quiet_run(old)
+
+        assert marker.read_bytes() == b"mine"
+        assert log.read_bytes() == b"lines"
+        reasons = dict((name, reason) for name, reason in outcome.left)
+        assert reasons["marker.txt"] == NOT_A_CLIP
+        assert reasons["old.log"] == NOT_A_CLIP
+
+    def test_a_non_clip_inside_a_person_folder_stays_and_keeps_it(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Alif" / "Alif_240101_100000.mp4")
+        note = write_file(old / "Alif" / "readme.txt", b"keep")
+
+        quiet_run(old)
+
+        assert note.is_file()
+        assert (old / "Alif").is_dir()
+
+    def test_a_file_that_fits_no_shape_is_left_and_reported(self, tmp_path):
+        old = tmp_path / "old"
+        odd = write_file(old / "strange.mp4", b"?")
+
+        outcome = quiet_run(old)
+
+        assert odd.is_file()
+        assert ("strange.mp4", NOT_A_CLIP) in outcome.left
+
+
+class TestClashes:
+    """The clash rules, and the one rule the whole safety story rests on."""
+
+    def test_the_same_name_and_size_is_an_earlier_runs_leftover(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Clips-20240101" / "20240101_120000.mp4", b"same")
+        write_file(old / "20240101_120000.mp4", b"same")
+
+        outcome = quiet_run(old)
+
+        assert outcome.already_moved == ["20240101_120000.mp4"]
+        assert (old / "Clips-20240101" / "20240101_120000.mp4").read_bytes() == b"same"
+        # The source copy is gone, and only one copy is left.
+        assert not (old / "20240101_120000.mp4").exists()
+        assert outcome.left == []
+        assert outcome.moved == []
+
+    def test_the_same_name_at_another_size_is_two_different_clips(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Clips-20240101" / "20240101_120000.mp4", b"one")
+        incoming = write_file(old / "20240101_120000.mp4", b"two different")
+
+        outcome = quiet_run(old)
+
+        assert incoming.is_file()
+        assert ("20240101_120000.mp4", NAME_CLASH) in outcome.left
+        # Neither file was overwritten.
+        assert (old / "Clips-20240101" / "20240101_120000.mp4").read_bytes() == b"one"
+
+    def test_the_source_is_not_removed_when_the_copy_is_the_wrong_size(
+        self, tmp_path, monkeypatch
+    ):
+        # Across disks the move is a copy. If the copy's size does not match,
+        # the source must stay and no target may appear.
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+
+        def refuse_the_rename(from_path, to_path):
+            raise OSError("simulated a different disk")
+
+        monkeypatch.setattr(os, "rename", refuse_the_rename)
+
+        def lying_size(path):
+            if os.path.basename(path).startswith(
+                move_old_recordings.TEMP_NAME_PREFIX
+            ):
+                return 999
+            return os.path.getsize(path)
+
+        try:
+            move_old_recordings._move_file(str(source), str(target), 7, lying_size)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the move should have refused a size mismatch")
+
+        assert source.is_file()
+        assert not target.exists()
+        assert not any(
+            name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+            for name in os.listdir(target.parent)
+        )
+
+    def test_a_second_run_says_everything_is_already_moved(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "20240101_120000.mp4")
+        write_file(old / "Alif" / "Alif_240101_100000.mp4")
+
+        first = quiet_run(old)
+        second = quiet_run(old)
+
+        assert len(first.moved) == 2
+        assert second.moved == []
+        assert second.already_moved == []
+        # The report note left by the first run is not a stray file to the
+        # second one.
+        assert second.left == []
+
+
+class TestTheRecordingGuard:
+    """A still-growing file refuses the whole run; no process scan decides it."""
+
+    def test_a_growing_clip_refuses_the_run_and_touches_nothing(self, tmp_path):
+        old = tmp_path / "old"
+        growing = write_file(old / "20240101_120000.mp4", b"a")
+        settled = write_file(old / "20240102_120000.mp4", b"b")
+
+        state = {"paused": False}
+
+        def fake_pause(seconds):
+            state["paused"] = True
+
+        def size_reader(path):
+            if path == str(growing) and state["paused"]:
+                return os.path.getsize(path) + 10
+            return os.path.getsize(path)
+
+        outcome = move_recordings(
+            str(old), "Clips", pause=fake_pause, size_reader=size_reader
+        )
+
+        assert outcome.exit_code == 1
+        assert growing.is_file()
+        assert settled.is_file()
+        assert not (old / "Clips-20240101").exists()
+        assert not (old / REPORT_FILENAME).exists()
+
+    def test_a_growing_clip_inside_a_day_folder_also_refuses_the_run(self, tmp_path):
+        # The automator writes into Day Folders now, so a file growing there
+        # is proof of a live run just as an old Clip is.
+        old = tmp_path / "old"
+        growing = write_file(old / "Clips-20240105" / "20240105_080000.mp4", b"a")
+        write_file(old / "20240101_120000.mp4")
+
+        state = {"paused": False}
+
+        def fake_pause(seconds):
+            state["paused"] = True
+
+        def size_reader(path):
+            if state["paused"] and path == str(growing):
+                return os.path.getsize(path) + 10
+            return os.path.getsize(path)
+
+        outcome = move_recordings(
+            str(old), "Clips", pause=fake_pause, size_reader=size_reader
+        )
+
+        assert outcome.exit_code == 1
+        assert "Clips-20240105" in outcome.notes[0]
+        assert (old / "20240101_120000.mp4").is_file()
+
+    def test_a_file_that_grows_after_the_guard_is_skipped_not_moved(self, tmp_path):
+        # The guard's two reads can pass and a file can still start growing
+        # again a moment later. The per-file check before the move catches it.
+        old = tmp_path / "old"
+        clip = write_file(old / "20240101_120000.mp4", b"started")
+
+        state = {"paused": False}
+
+        def fake_pause(seconds):
+            state["paused"] = True
+
+        def size_reader(path):
+            size = os.path.getsize(path)
+            if state["paused"] and path == str(clip):
+                return size + 5
+            return size
+
+        move_recordings(str(old), "Clips", pause=fake_pause, size_reader=size_reader)
+
+        assert clip.is_file()
+        assert not (old / "Clips-20240101").exists()
+
+    def test_the_guard_is_sizes_not_a_process_scan(self):
+        # Neither the program nor its helpers look at the process table; the
+        # refusal above is the only guard there is.
+        for forbidden in ("subprocess", "psutil", "tasklist"):
+            assert forbidden not in move_old_recordings.__dict__
+
+
+class TestDayFolderReuse:
+    """A folder already ending in the date is reused, whatever its prefix."""
+
+    def test_an_old_prefix_edit_does_not_make_a_second_folder(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "OldName-20240101" / "20240101_115959.mp4", b"early")
+        write_file(old / "20240101_120000.mp4", b"new")
+
+        quiet_run(old, prefix="NewName")
+
+        day = old / "OldName-20240101"
+        assert (day / "20240101_115959.mp4").is_file()
+        assert (day / "20240101_120000.mp4").is_file()
+        assert not (old / "NewName-20240101").exists()
+
+    def test_the_prefix_names_a_fresh_day_folder(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "20240101_120000.mp4")
+
+        quiet_run(old, prefix="NewName")
+
+        assert (old / "NewName-20240101" / "20240101_120000.mp4").is_file()
+
+    def test_two_folders_ending_in_one_date_are_noted_and_only_one_is_used(
+        self, tmp_path
+    ):
+        old = tmp_path / "old"
+        write_file(old / "A-20240101" / "20240101_110000.mp4", b"a")
+        write_file(old / "B-20240101" / "20240101_110001.mp4", b"b")
+        write_file(old / "20240101_120000.mp4", b"c")
+
+        outcome = quiet_run(old, prefix="A")
+
+        assert (old / "A-20240101" / "20240101_120000.mp4").is_file()
+        assert (old / "B-20240101" / "20240101_110001.mp4").is_file()
+        assert any("more than one Day Folder" in note for note in outcome.notes)
+
+    def test_a_folder_that_does_not_end_in_the_date_is_a_person_folder(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "Alif" / "Alif_240101_100000.mp4")
+
+        quiet_run(old)
+
+        assert (old / "Clips-20240101" / "Alif" / "Alif_240101_100000.mp4").is_file()
+
+
+class TestTroubleHeadedOff:
+    """Long paths and letter-case collisions are reported, never fatal."""
+
+    def test_an_over_long_target_is_skipped_and_reported(self, tmp_path):
+        old = tmp_path / "old"
+        clip = write_file(old / "Alif" / "Alif_240101_100000.mp4")
+
+        outcome = quiet_run(old, path_length_limit=30)
+
+        assert outcome.exit_code == 0
+        assert clip.is_file()
+        assert ("Alif/Alif_240101_100000.mp4", PATH_TOO_LONG) in [
+            (name.replace(os.sep, "/"), reason) for name, reason in outcome.left
+        ]
+
+    def test_two_person_folders_differing_only_in_case_are_reported(self):
+        assert find_case_collisions(["alif", "Alif", "Bob"]) == [("Alif", "alif")]
+
+    def test_person_folders_with_no_collision_are_silent(self):
+        assert find_case_collisions(["Alif", "Bob"]) == []
+
+    def test_a_case_collision_reaches_the_report_note(self):
+        notes = move_old_recordings._case_collision_notes(["alif", "Alif"])
+
+        note = move_old_recordings.build_report(
+            move_old_recordings.MoveOutcome(exit_code=0, notes=notes),
+            datetime.datetime(2024, 1, 1, 1, 0, 0),
+            datetime.datetime(2024, 1, 1, 1, 1, 0),
+        )
+
+        assert "'Alif' and 'alif'" in note
+        assert "share one folder on Windows" in note
+
+
+class TestAfterwards:
+    """The old folder is kept, emptied of Clips, with a short note."""
+
+    def test_the_note_counts_moved_and_left_behind(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "20240101_120000.mp4")
+        write_file(old / "marker.txt")
+
+        outcome = quiet_run(old)
+        note = (old / REPORT_FILENAME).read_text(encoding="utf-8")
+
+        assert outcome.exit_code == 0
+        assert "MOVED     20240101_120000.mp4 -> Clips-20240101" in note
+        assert "LEFT      marker.txt" in note
+        assert "SUMMARY   moved=1 already_moved=0 left_behind=1" in note
+        assert "FINISHED" in note
+
+    def test_the_old_folder_stays_with_what_is_not_a_clip(self, tmp_path):
+        old = tmp_path / "old"
+        write_file(old / "20240101_120000.mp4")
+        marker = write_file(old / "marker.txt")
+
+        quiet_run(old)
+
+        assert old.is_dir()
+        assert marker.is_file()
+
+    def test_a_refused_run_writes_no_note(self, tmp_path):
+        old = tmp_path / "old"
+        growing = write_file(old / "20240101_120000.mp4")
+
+        state = {"paused": False}
+
+        def fake_pause(seconds):
+            state["paused"] = True
+
+        def size_reader(path):
+            if state["paused"] and path == str(growing):
+                return os.path.getsize(path) + 1
+            return os.path.getsize(path)
+
+        move_recordings(str(old), "Clips", pause=fake_pause, size_reader=size_reader)
+
+        assert not (old / REPORT_FILENAME).exists()
+
+    def test_a_missing_folder_is_bad_input_and_touches_nothing(self, tmp_path):
+        outcome = quiet_run(tmp_path / "nowhere")
+
+        assert outcome.exit_code == 2
+        assert not (tmp_path / "nowhere").exists()
+
+
+class TestInterruptionSafety:
+    """A copy across disks goes through a temporary name, and leftovers are swept."""
+
+    def test_a_failed_rename_falls_back_to_a_copy(self, tmp_path, monkeypatch):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+
+        real_rename = os.rename
+        calls = {"count": 0}
+
+        def flaky_rename(from_path, to_path):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("simulated a different disk")
+            return real_rename(from_path, to_path)
+
+        monkeypatch.setattr(os, "rename", flaky_rename)
+
+        outcome = quiet_run(old)
+
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        assert target.read_bytes() == b"payload"
+        assert not source.exists()
+        assert outcome.moved == [
+            (
+                "20240101_120000.mp4",
+                os.path.join("Clips-20240101", "20240101_120000.mp4"),
+            )
+        ]
+        # No temporary file is left behind.
+        assert not any(
+            name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+            for name in os.listdir(old / "Clips-20240101")
+        )
+
+    def test_a_leftover_temporary_file_from_an_interruption_is_swept(self, tmp_path):
+        old = tmp_path / "old"
+        leftover = write_file(
+            old
+            / "Clips-20240101"
+            / (move_old_recordings.TEMP_NAME_PREFIX + "half.mp4"),
+            b"half",
+        )
+        write_file(old / "20240101_120000.mp4")
+
+        quiet_run(old)
+
+        assert not leftover.exists()
+        assert (old / "Clips-20240101" / "20240101_120000.mp4").is_file()
+
+
+class TestNoClockOrScheduleIsReplayed:
+    """The move never asks the clock or the Schedule for a day."""
+
+    def test_a_clip_is_filed_by_its_name_even_when_the_clock_says_otherwise(
+        self, tmp_path
+    ):
+        old = tmp_path / "old"
+        write_file(old / "20200105_090000.mp4")
+
+        quiet_run(old, now=lambda: datetime.datetime(2030, 12, 31, 23, 59))
+
+        assert (old / "Clips-20200105" / "20200105_090000.mp4").is_file()

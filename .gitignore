@@ -11,6 +11,7 @@ __pycache__/
 # Logs
 telegram_monitor.log
 record_streams.log
+move_old_recordings.log
 
 # Other
 SetResolution.xml
