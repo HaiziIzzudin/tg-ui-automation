@@ -1189,6 +1189,131 @@ class TestTheDayLatch:
 
 
 # ==============================================================================
+# A running Long-living recorder moves day without a new explicit start
+# ==============================================================================
+
+class TestBeginningANewDay:
+    """The cycle hook that moves a never-stopping child into a new Day Folder."""
+
+    def test_a_new_day_closes_one_clip_and_opens_one_in_the_new_folder(
+        self, tmp_path, monkeypatch
+    ):
+        # Long-living never issues another start, so the caller asks this every
+        # cycle. One crossing of the day boundary must close one Clip and start
+        # exactly one fresh one, in the new day's folder.
+        monday_child, tuesday_child = FakeChild(), FakeChild()
+        spawner = install_spawner(monkeypatch, monday_child, tuesday_child)
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+
+        rule.day = _TUESDAY_DAY
+        assert rec.begin_new_day_if_needed(datetime.datetime(2024, 1, 2, 0, 5)) is True
+
+        assert monday_child.stdin.written == [b"q"]
+        assert rec._child is tuesday_child
+        assert len(spawner.calls) == 2
+        assert os.path.dirname(spawner.calls[1]["command"][-1]) == str(
+            folder_named(tmp_path, _TUESDAY_DAY)
+        )
+
+    def test_the_same_day_closes_nothing(self, tmp_path, monkeypatch):
+        child = FakeChild()
+        spawner = install_spawner(monkeypatch, child)
+        rec = Recorder(
+            make_settings(tmp_path, recording_day_rule=lambda moment: _MONDAY_DAY)
+        )
+        rec.start(datetime.datetime(2024, 1, 1, 12, 0))
+
+        assert rec.begin_new_day_if_needed(datetime.datetime(2024, 1, 1, 18, 0)) is False
+
+        assert child.stdin.written == []
+        assert len(spawner.calls) == 1
+
+    def test_a_recorder_that_is_not_running_is_left_alone(self, tmp_path, monkeypatch):
+        # A recorder waiting to reconnect must never be moved to another day:
+        # its own run latched the folder and a reconnection keeps it.
+        spawner = install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(
+            make_settings(tmp_path, recording_day_rule=lambda moment: _TUESDAY_DAY)
+        )
+
+        assert rec.begin_new_day_if_needed(datetime.datetime(2024, 1, 2, 12, 0)) is False
+        assert spawner.calls == []
+
+    def test_it_leaves_a_pending_reconnection_and_its_count_alone(
+        self, tmp_path, monkeypatch
+    ):
+        # The point of a separate method: calling it every cycle must not clear
+        # the retry wait or the failed-attempt count the way an explicit start
+        # does, or a pending reconnection would be bypassed.
+        first = FakeChild()
+        install_spawner(monkeypatch, first, FakeChild())
+        rec = Recorder(
+            make_settings(
+                tmp_path, reconnect_seconds=5.0, recording_day_rule=lambda m: _MONDAY_DAY
+            )
+        )
+        rec.start(datetime.datetime(2024, 1, 1, 12, 0))
+        first.die()
+        rec.supervise(datetime.datetime(2024, 1, 1, 12, 0))  # notices the drop
+        wait_at = rec._retry_at
+
+        rec.begin_new_day_if_needed(datetime.datetime(2024, 1, 1, 12, 1))
+
+        assert rec._retry_at == wait_at
+        assert rec._failed_attempts == 0
+    def test_a_reconnection_still_lands_in_the_folder_of_its_own_day(
+        self, tmp_path, monkeypatch
+    ):
+        # After the hook moved the run to Tuesday, a drop and its reconnection
+        # stay on Tuesday: the hook latched the new day, and a reconnection
+        # reuses it rather than asking the rule again.
+        monday_child, tuesday_child, reconnected = FakeChild(), FakeChild(), FakeChild()
+        spawner = install_spawner(monkeypatch, monday_child, tuesday_child, reconnected)
+        rule = FakeDayRule(_MONDAY_DAY)
+        rec = Recorder(
+            make_settings(
+                tmp_path, reconnect_seconds=0.0, recording_day_rule=rule
+            )
+        )
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+
+        rule.day = _TUESDAY_DAY
+        rec.begin_new_day_if_needed(datetime.datetime(2024, 1, 2, 0, 5))
+        tuesday_child.die()
+
+        # The rule now says Wednesday, but a reconnection must not move the run.
+        rule.day = datetime.date(2024, 1, 3)
+        rec.supervise(datetime.datetime(2024, 1, 2, 0, 10))
+        rec.supervise(datetime.datetime(2024, 1, 2, 0, 10))
+
+        assert len(spawner.calls) == 3
+        assert os.path.dirname(spawner.calls[2]["command"][-1]) == str(
+            folder_named(tmp_path, _TUESDAY_DAY)
+        )
+        assert rec._recording_day == _TUESDAY_DAY
+
+    def test_a_follow_schedule_period_change_is_safe_too(self, tmp_path, monkeypatch):
+        # Under Follow-schedule the period end stops the recorder and the next
+        # period starts fresh; the hook must not add a second close or start in
+        # between.
+        days = iter([_MONDAY_DAY, _MONDAY_DAY])
+        rec = Recorder(
+            make_settings(tmp_path, recording_day_rule=lambda moment: next(days))
+        )
+        first = FakeChild()
+        install_spawner(monkeypatch, first, FakeChild())
+        rec.start(datetime.datetime(2024, 1, 1, 9, 0))
+        rec.stop()
+
+        # A stopped recorder has nothing to move, and the next start is a plain
+        # start in the next day's folder.
+        assert rec.begin_new_day_if_needed(datetime.datetime(2024, 1, 2, 9, 0)) is False
+        assert rec.start(datetime.datetime(2024, 1, 2, 9, 0)) is True
+
+
+# ==============================================================================
 # Stop
 # ==============================================================================
 

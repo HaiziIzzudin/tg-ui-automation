@@ -61,6 +61,7 @@ def _patched(argv, calls=None, **overrides):
         run_monitor_cycle=step("cycle"),
         stop_list_recorder=step("stop-helper"),
         stop_recording=step("stop-recording"),
+        stop_cleanup=step("stop-cleanup"),
         stop_broadcast=step("stop-broadcast"),
         restore_screen_state=step("restore"),
         time=MagicMock(),
@@ -129,9 +130,10 @@ class TestTheWayOut:
             main.main()
 
         assert calls[-1] == "restore"
-        assert calls[-4:] == [
+        assert calls[-5:] == [
             "stop-helper",
             "stop-recording",
+            "stop-cleanup",
             "stop-broadcast",
             "restore",
         ]

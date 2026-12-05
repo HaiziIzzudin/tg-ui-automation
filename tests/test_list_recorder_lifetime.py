@@ -640,6 +640,7 @@ def _cycle_mocks(config=None, **overrides):
         ensure_correct_screen=MagicMock(),
         update_broadcast=MagicMock(),
         update_recording=MagicMock(),
+        hand_off_finished_day=MagicMock(),
         keep_list_recorder_alive=MagicMock(),
         telegram_program_present=MagicMock(return_value=True),
         remember_screen_state=MagicMock(),
