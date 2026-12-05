@@ -246,6 +246,10 @@ class TestHandRun:
         self, day_folder, monkeypatch
     ):
         """One full run through the entry program, with only the tool faked."""
+        # The entry program reads the disk levels from the settings; pin them
+        # small so this test never depends on how full the machine's drive is.
+        monkeypatch.setenv("STREAMS_DISK_WARN_GB", "0.002")
+        monkeypatch.setenv("STREAMS_DISK_STOP_GB", "0.001")
         person = day_folder / "Alif"
         person.mkdir()
         source = person / "Alif_260105_231500.mp4"
@@ -282,6 +286,35 @@ class TestHandRun:
         assert (person / "Alif_20260105_231500.mp4").is_file()
         assert not source.exists()
         assert (day_folder / cleanup_engine.DAY_NOTE_NAME).is_file()
+
+    def test_a_tight_run_prints_the_empty_the_recycle_bin_reminder(
+        self, day_folder, monkeypatch, capsys
+    ):
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=DaySummary(
+                    day=None,
+                    people=1,
+                    fixed=0,
+                    merged=0,
+                    recycled=0,
+                    skipped=0,
+                    screen_clips=0,
+                    complete=False,
+                    reminder=cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER,
+                ),
+                reason="not enough room for the whole day",
+            )
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        assert daily_cleanup.main([str(day_folder)]) == EXIT_STOPPED
+
+        printed = capsys.readouterr().out
+        assert "Empty the Windows recycle bin" in printed
+        assert "Day not complete: not enough room for the whole day." in printed
 
 
 class TestLogging:

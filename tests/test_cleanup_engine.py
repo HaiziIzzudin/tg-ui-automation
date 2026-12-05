@@ -190,6 +190,47 @@ class FakeBin:
         os.remove(path)
 
 
+class FakeDrive:
+    """Free space a test can raise or lower at a named moment.
+
+    ``free`` is the number the engine reads; ``reads`` keeps every answer so a
+    test can prove how many times the drive was asked. The bin is a real folder
+    here, so a test can watch a recycled Original keep its bytes: the engine
+    never counts the bin's room as free.
+    """
+
+    def __init__(self, free):
+        self.free = free
+        self.reads = []
+
+    def __call__(self, folder: str) -> int:
+        self.reads.append(self.free)
+        return self.free
+
+
+def tool_failing_close_when_full(tool, drive, free_when_full, only_for=None):
+    """Wrap the fake tool so its first real write fills the drive and fails.
+
+    The write puts a half-written file on disk, then the drive drops below its
+    floor and the tool reports a failure, exactly as a real encoder does when
+    the disk it writes to runs out mid-file. Every other command is answered by
+    the ordinary fake, so the decode checks and the encoder trial still work.
+    ``only_for`` limits the fill to commands writing into that folder, which is
+    how a test lets one person finish before the next one hits the full drive.
+    """
+    original = tool.__call__
+
+    def run(command):
+        writing = "-progress" not in command and command[-1] != "-"
+        if writing and (only_for is None or os.path.dirname(command[-1]) == only_for):
+            Path(command[-1]).write_bytes(b"half written")
+            drive.free = free_when_full
+            return clip_normalizer.CommandOutcome(1, "no space left on device")
+        return original(command)
+
+    return run
+
+
 class Settings:
     """One ready answer from the capability probe."""
 
@@ -246,27 +287,37 @@ def make_engine(
     capability=None,
     recycle_problem=None,
     free_bytes=10 ** 13,
+    free_space=None,
+    runner=None,
     max_wait_seconds=60.0,
     wait_poll_seconds=15.0,
+    disk_warn_bytes=cleanup_engine.DISK_WARN_BYTES,
+    disk_stop_bytes=cleanup_engine.DISK_STOP_BYTES,
 ):
     """Build the engine with every boundary faked.
 
     ``growth_check_seconds`` is zero so a test never waits: the fake clock's
     sleep hooks still run, which is what makes a file "grow" during the check.
+    ``free_space`` replaces the fixed ``free_bytes`` number when a test needs the
+    drive to change between reads, as a mid-run fill does, and ``runner`` wraps
+    the fake tool when a test needs a write to fail halfway.
     """
+    reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
         str(day_folder),
         tool_path="ffmpeg",
-        runner=tool,
+        runner=runner or tool,
         capability_probe=lambda: capability or Settings(),
         recycle=FakeBin() if bin_folder is None else _bin_writer(bin_folder),
         recycle_probe=lambda: recycle_problem,
-        free_space_bytes=lambda folder: free_bytes,
+        free_space_bytes=reader,
         clock=clock.monotonic,
         sleep=clock.sleep,
         max_wait_seconds=max_wait_seconds,
         wait_poll_seconds=wait_poll_seconds,
         growth_check_seconds=0.0,
+        disk_warn_bytes=disk_warn_bytes,
+        disk_stop_bytes=disk_stop_bytes,
     )
 
 
@@ -1152,6 +1203,601 @@ class TestDiskGate:
         assert any("no room" in message for message in result.messages)
 
 
+class TestDiskRule:
+    """The rule itself: twice the real bytes, and the recording levels."""
+
+    def test_the_room_needed_is_twice_the_clip_bytes(self):
+        rule = cleanup_engine.DiskRule(warn_bytes=10, stop_bytes=2)
+        assert rule.room_needed(0) == 0
+        assert rule.room_needed(1_000) == 2_000
+        assert rule.room_needed(4 * 1024 ** 3) == 8 * 1024 ** 3
+
+    def test_the_floor_is_the_warning_level_when_it_is_the_higher_one(self):
+        # Recording wins: the cleanup stops at the warning level, never using
+        # the band between it and the stop level.
+        rule = cleanup_engine.DiskRule(
+            warn_bytes=10 * 1024 ** 3, stop_bytes=2 * 1024 ** 3
+        )
+        assert rule.floor_bytes() == 10 * 1024 ** 3
+
+    def test_the_stop_level_still_wins_when_a_pairing_puts_it_higher(self):
+        # The settings refuse this pairing, but the rule must never let work
+        # push free space below the stop level even if the pair is broken.
+        rule = cleanup_engine.DiskRule(warn_bytes=100, stop_bytes=1_000)
+        assert rule.floor_bytes() == 1_000
+
+    def test_a_gate_needs_both_the_room_and_the_floor_after_it(self):
+        gate = cleanup_engine.DiskGate(
+            free=2_999, needed=2_000, floor=1_000, clip_bytes=1_000
+        )
+        assert gate.enough is False
+
+        exact = cleanup_engine.DiskGate(
+            free=3_000, needed=2_000, floor=1_000, clip_bytes=1_000
+        )
+        assert exact.enough is True
+
+    def test_the_voice_names_the_room_needed_the_clips_and_the_room_found(self):
+        gate = cleanup_engine.DiskGate(
+            free=5 * 1024 ** 3,
+            needed=30 * 1024 ** 3,
+            floor=10 * 1024 ** 3,
+            clip_bytes=15 * 1024 ** 3,
+        )
+        sentence = gate.voice("Alif's day")
+        assert "30.0 GB" in sentence
+        assert "15.0 GB" in sentence
+        assert "10.0 GB" in sentence
+        assert "5.0 GB" in sentence
+        assert "Nothing was touched" in sentence
+
+    def test_the_defaults_are_the_ten_gigabyte_warning_and_two_gigabyte_stop(self):
+        rule = cleanup_engine.disk_rule_from_settings({})
+        gib = 1024 ** 3
+        assert rule.warn_bytes == 10 * gib
+        assert rule.stop_bytes == 2 * gib
+        assert rule.floor_bytes() == 10 * gib
+
+    def test_the_levels_come_from_the_recording_settings(self):
+        rule = cleanup_engine.disk_rule_from_settings(
+            {"STREAMS_DISK_WARN_GB": "25", "STREAMS_DISK_STOP_GB": "5"}
+        )
+        gib = 1024 ** 3
+        assert rule.warn_bytes == 25 * gib
+        assert rule.stop_bytes == 5 * gib
+        assert rule.floor_bytes() == 25 * gib
+
+    def test_a_broken_pairing_falls_back_to_the_defaults(self):
+        rule = cleanup_engine.disk_rule_from_settings(
+            {"STREAMS_DISK_WARN_GB": "2", "STREAMS_DISK_STOP_GB": "10"}
+        )
+        gib = 1024 ** 3
+        assert rule.warn_bytes == 10 * gib
+        assert rule.stop_bytes == 2 * gib
+
+
+class TestDiskPressureDuringRun:
+    """The cleanup refuses a day it cannot afford and stops when the drive fills."""
+
+    # Small levels keep the arithmetic in a test readable: with a 1000-byte
+    # warning level and a 100-byte stop level, a 600-byte Clip needs 1200 for its
+    # peak and 2200 free in total.
+    LEVELS = dict(disk_warn_bytes=1_000, disk_stop_bytes=100)
+
+    def test_the_gate_needs_twice_the_real_clip_bytes(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person, "Alif_260105_231500.mp4", tool, content=b"x" * 600
+        )
+
+        # 2 x 600 Clip bytes plus the 1000-byte warning floor is 2200.
+        refused = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=2_199, **self.LEVELS
+        ).run()
+        assert refused.exit_code == EXIT_STOPPED
+        assert source.is_file()
+        assert tool.commands == []
+
+        # One byte more and the same day fits.
+        accepted = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=2_200, **self.LEVELS
+        ).run()
+        assert accepted.exit_code == EXIT_COMPLETE
+
+    def test_the_real_sizes_are_weighed_not_the_clip_lengths(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # Two Clips with the same length but very different byte counts: the gate
+        # must follow the bytes, because that is what the drive feels.
+        person = day_folder / "Alif"
+        person.mkdir()
+        small = write_clip(
+            person,
+            "Alif_260105_230000.mp4",
+            tool,
+            frames=300,
+            seconds=10.0,
+            content=b"s" * 100,
+        )
+        large = write_clip(
+            person,
+            "Alif_260105_233000.mp4",
+            tool,
+            frames=300,
+            seconds=10.0,
+            content=b"l" * 900,
+        )
+
+        # Peak is twice 1000 bytes; with the warning level that is 3000 free.
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=2_999, **self.LEVELS
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert small.is_file() and large.is_file()
+        assert tool.commands == []
+
+    def test_the_whole_day_is_weighed_before_any_person_is_touched(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        alif_clip = write_clip(alif, "Alif_260105_230000.mp4", tool)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        bilal_clip = write_clip(bilal, "Bilal_260105_230000.mp4", tool)
+
+        # Enough for either person alone (2 x 10 + 1000 bytes) and one byte
+        # short of both.
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_bytes=2 * 20 + 1_000 - 1,
+            **self.LEVELS,
+        )
+        asked = []
+        original = engine.person_disk_gate
+
+        def gate(person_name, clip_paths):
+            asked.append(person_name)
+            return original(person_name, clip_paths)
+
+        engine.person_disk_gate = gate
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        # The whole day was refused before any person's gate was asked.
+        assert asked == []
+        assert alif_clip.is_file() and bilal_clip.is_file()
+        assert tool.commands == []
+        assert any(message.startswith("The day") for message in result.messages)
+
+    def test_a_refused_day_changes_nothing_and_stays_unfinished(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+        before = snapshot(day_folder)
+
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=0, **self.LEVELS
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert snapshot(day_folder) == before
+        assert note_lines(day_folder) == []
+        assert result.summary.complete is False
+        assert not any(line.startswith("COMPLETE") for line in note_lines(day_folder))
+
+    def test_the_cleanup_stops_at_the_warning_level_not_the_stop_level(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+
+        # 2 x 600 bytes of Clips, and 2199 bytes free. A 1000-byte warning level
+        # refuses it; a 100-byte warning level would accept it, so the refusal
+        # comes from recording's life-support band, not from the room alone.
+        refused = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_bytes=2_199,
+            disk_warn_bytes=1_000,
+            disk_stop_bytes=100,
+        ).run()
+        assert refused.exit_code == EXIT_STOPPED
+        assert tool.commands == []
+
+        accepted = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_bytes=2_199,
+            disk_warn_bytes=100,
+            disk_stop_bytes=10,
+        ).run()
+        assert accepted.exit_code == EXIT_COMPLETE
+
+    def test_the_run_never_pushes_free_space_below_the_stop_level(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+
+        # A broken pairing puts the stop level above the warning level; the run
+        # must still refuse rather than cross the stop level.
+        refused = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_bytes=2_199,
+            disk_warn_bytes=100,
+            disk_stop_bytes=1_000,
+        ).run()
+        assert refused.exit_code == EXIT_STOPPED
+        assert tool.commands == []
+
+        accepted = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_bytes=2_199,
+            disk_warn_bytes=100,
+            disk_stop_bytes=10,
+        ).run()
+        assert accepted.exit_code == EXIT_COMPLETE
+
+    def test_space_that_fits_exactly_still_lets_the_day_finish(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=2_200, **self.LEVELS
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert result.summary.reminder == ""
+
+    def test_a_mid_run_fill_removes_only_the_half_written_output(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        drive = FakeDrive(10 ** 13)
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=tool_failing_close_when_full(tool, drive, free_when_full=5),
+            **self.LEVELS,
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        # The Original is kept; only the run's own half-written output is gone.
+        assert source.is_file()
+        assert not list(person.glob(TEMP_PREFIX + "*"))
+        assert not (person / "Alif_20260105_231500.mp4").exists()
+        # The report names the person and the step it died at.
+        joined = " ".join(result.messages)
+        assert "Alif" in joined
+        assert "closing failed" in joined
+        assert "disk filled while finishing Alif's day" in joined
+
+    def test_a_mid_run_fill_during_a_merge_keeps_every_original(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        first = write_clip(person, "Alif_260105_230000.mp4", tool)
+        second = write_clip(person, "Alif_260105_233000.mp4", tool)
+
+        drive = FakeDrive(10 ** 13)
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=tool_failing_close_when_full(tool, drive, free_when_full=5),
+            **self.LEVELS,
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        # Both Originals survive; only the half-written merge is gone.
+        assert first.is_file() and second.is_file()
+        assert not list(person.glob(TEMP_PREFIX + "*"))
+        assert not any(
+            line.startswith("RECYCLED") for line in note_lines(day_folder)
+        )
+        assert any("disk filled" in message for message in result.messages)
+
+    def test_the_people_finished_before_the_fill_stay_finished(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        alif_clip = write_clip(alif, "Alif_260105_231500.mp4", tool)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        bilal_clip = write_clip(bilal, "Bilal_260105_231500.mp4", tool)
+
+        drive = FakeDrive(10 ** 13)
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=tool_failing_close_when_full(
+                tool, drive, free_when_full=5, only_for=str(bilal)
+            ),
+            **self.LEVELS,
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        # Alif's day really is done: the day file is there and the Original is
+        # in the bin, not deleted.
+        assert (alif / "Alif_20260105_231500.mp4").is_file()
+        assert (bin_folder / alif_clip.name).is_file()
+        note = note_lines(day_folder)
+        assert any(line.startswith("FIXED") and "Alif/" in line for line in note)
+        assert any(line.startswith("RECYCLED") and "Alif/" in line for line in note)
+        # Bilal was not touched and no half-written piece was left behind.
+        assert bilal_clip.is_file()
+        assert not list(bilal.glob(TEMP_PREFIX + "*"))
+        assert not any(line.startswith("COMPLETE") for line in note)
+
+    def test_each_person_is_rechecked_after_earlier_people_took_room(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The whole day fits at the start, and Alif fits. Alif's finished day
+        # then takes room, so Bilal's own gate — not the whole-day one — is what
+        # refuses him. Alif stays finished; Bilal stays untouched.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        alif_clip = write_clip(
+            alif, "Alif_260105_231500.mp4", tool, content=b"a" * 100
+        )
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        bilal_clip = write_clip(
+            bilal, "Bilal_260105_231500.mp4", tool, content=b"b" * 400
+        )
+
+        # Start at exactly the whole day's need: 2 x 500 Clip bytes + 1000.
+        drive = FakeDrive(2_000)
+        original = tool.__call__
+
+        def alif_eats_room(command):
+            outcome = original(command)
+            if "-progress" not in command and command[-1] != "-":
+                drive.free = 1_700
+            return outcome
+
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=alif_eats_room,
+            **self.LEVELS,
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert (alif / "Alif_20260105_231500.mp4").is_file()
+        assert (bin_folder / alif_clip.name).is_file()
+        assert bilal_clip.is_file()
+        assert not list(bilal.glob(TEMP_PREFIX + "*"))
+        assert any("Bilal's day" in message for message in result.messages)
+
+    def test_a_drive_that_slides_below_the_floor_stops_before_the_next_person(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # Alif's step writes more than the gate budgeted for: at the end of the
+        # step the drive sits below the floor, even though Alif's own day passed
+        # its check. The run stops; Bilal is never touched.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        alif_clip = write_clip(alif, "Alif_260105_231500.mp4", tool)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        bilal_clip = write_clip(bilal, "Bilal_260105_231500.mp4", tool)
+
+        drive = FakeDrive(10 ** 13)
+        original = tool.__call__
+
+        def drain(command):
+            outcome = original(command)
+            if "-progress" not in command and command[-1] != "-":
+                drive.free = 5
+            return outcome
+
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=drain,
+            **self.LEVELS,
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        # Alif stays finished, Bilal stays untouched, nothing is half-written.
+        assert (alif / "Alif_20260105_231500.mp4").is_file()
+        assert (bin_folder / alif_clip.name).is_file()
+        assert bilal_clip.is_file()
+        assert not list(bilal.glob(TEMP_PREFIX + "*"))
+        assert any("disk filled" in message for message in result.messages)
+
+    def test_the_summary_carries_the_empty_the_recycle_bin_reminder_when_tight(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=0, **self.LEVELS
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert result.summary.reminder == cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER
+        assert "recycle bin" in result.summary.note_line()
+        assert "recycle bin" in result.summary.payload()
+
+    def test_a_mid_run_fill_also_carries_the_reminder_in_the_summary(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        drive = FakeDrive(10 ** 13)
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=tool_failing_close_when_full(tool, drive, free_when_full=5),
+            **self.LEVELS,
+        )
+        result = engine.run()
+
+        assert result.summary.reminder == cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER
+
+    def test_a_roomy_run_carries_no_reminder_and_never_empties_the_bin(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+        size = source.stat().st_size
+
+        drive = FakeDrive(10 ** 13)
+        engine = make_engine(day_folder, tool, bin_folder, clock, free_space=drive)
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert result.summary.reminder == ""
+        # The recycled Original still takes its bytes in the bin. The drive is
+        # only ever read, never credited with the space recycling would return
+        # if the bin were emptied.
+        recycled = bin_folder / source.name
+        assert recycled.is_file()
+        assert recycled.stat().st_size == size
+        assert drive.reads == [10 ** 13] * len(drive.reads)
+
+    def test_a_tight_but_finished_day_keeps_the_reminder_in_the_note(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        drive = FakeDrive(10 ** 13)
+        original = tool.__call__
+
+        def drain(command):
+            outcome = original(command)
+            if "-progress" not in command and command[-1] != "-":
+                drive.free = 5
+            return outcome
+
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=drain,
+            **self.LEVELS,
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert result.summary.reminder == cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER
+        summary_lines = [
+            line for line in note_lines(day_folder) if line.startswith("SUMMARY")
+        ]
+        assert len(summary_lines) == 1
+        assert "recycle bin" in summary_lines[0]
+        assert any(line.startswith("COMPLETE") for line in note_lines(day_folder))
+
+    def test_the_cleanup_has_no_way_to_empty_the_recycle_bin(self):
+        # The cleanup is never a space-maker. Anything that empties the bin, or
+        # deletes a folder outright, would let a run destroy a record without a
+        # human saying so. None of it may exist in this module.
+        source = Path(cleanup_engine.__file__).read_text(encoding="utf-8")
+        for word in (
+            "SHEmptyRecycleBin",
+            "empty_recycle",
+            "winshell",
+            "shutil.rmtree",
+            "send2trash_empty",
+        ):
+            assert word not in source
+
+    def test_a_person_partly_done_is_weighed_only_by_the_clips_still_pending(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        # The note says the first Clip is done; only the late Clip needs room.
+        write_clip(
+            person,
+            "Alif_260105_233000.mp4",
+            tool,
+            content=b"x" * 600,
+        )
+        (person / "Alif_20260105_225900.mp4").write_bytes(b"already fixed")
+        (day_folder / DAY_NOTE_NAME).write_text(
+            "FIXED     Alif/Alif_20260105_225900.mp4  single-clip\n"
+            "RECYCLED  Alif/Alif_260105_225900.mp4\n",
+            encoding="utf-8",
+        )
+
+        # Room for the pending 600 bytes twice plus the floor, and no more.
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=2_200, **self.LEVELS
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE
+
+
 # ---------------------------------------------------------------------------
 # Bad input
 # ---------------------------------------------------------------------------
@@ -1224,6 +1870,10 @@ def test_a_real_synthetic_clip_goes_through_the_whole_single_clip_path(tmp_path)
         recycle_probe=lambda: None,
         growth_check_seconds=0.2,
         wait_poll_seconds=0.2,
+        # The real encode is checked for its picture, not for the machine's free
+        # space, so the disk levels are pinned small enough to fit anywhere.
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
     )
     result = engine.run()
 
