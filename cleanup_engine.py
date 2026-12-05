@@ -1,0 +1,1432 @@
+"""The engine that cleans one Day Folder, shared by every cleanup entry program.
+
+A Day Folder is self-describing: its name carries the Recording Day, and every
+Clip's name carries the moment it started. So this module needs no Schedule, no
+automator, and no settings beyond the recording tool's location. It reads one
+folder and leaves that folder tidy.
+
+The job has to be safe to repeat, because a crash, a reboot, or a human running
+it twice must never damage a record. Three things make it safe:
+
+* the day note (``cleanup-day.txt``) at the top of the Day Folder. One line per
+  handled file, and a ``COMPLETE`` line written last. A folder whose note has
+  no ``COMPLETE`` line is unfinished and is resumed; a file already named in
+  the note is skipped. This is what keeps the sound from being treated twice,
+  which would degrade it a little on every run.
+* the size reads. A file that changes size between two reads is still being
+  written by a recorder, so it is never touched; a person still recording is
+  waited for, bounded, because recording always wins.
+* the temporary name. Anything written here carries ``.daycleanup-tmp-``, is
+  verified before it is trusted, and only then takes its real name. Originals
+  go to the Windows recycle bin and are never hard-deleted; the only hard
+  deletions are this module's own scratch and its own half-written output.
+
+What it deliberately does not do: it never scans for processes (a name in a
+command line proves nothing and breaks when a copy is renamed), it never
+invents a name for a file that fits neither Clip shape, it never merges a
+person's several Clips (that is the merge ticket's job, and an unhandled person
+is reported rather than guessed at), and it never touches a screen Clip or a
+nameless Clip at the Day Folder's top level.
+
+The boundaries are injected: running the recording tool, probing it, reading
+free space, recycling, the clock, and sleeping. Tests pass fakes, so no test
+starts a process or touches a recycle bin by accident.
+"""
+
+import datetime
+import logging
+import os
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import clip_normalizer
+import day_folders
+
+logger = logging.getLogger(__name__)
+
+# The note that makes a re-run cheap. It sits at the Day Folder's top level, so
+# every Person Folder stays clean enough to be the signal "this person's day is
+# finished".
+DAY_NOTE_NAME = "cleanup-day.txt"
+
+# Every file this module writes under a temporary name starts with this, so a
+# resumed run can tell its own leftovers from a record.
+TEMP_PREFIX = ".daycleanup-tmp-"
+
+# The scratch file the write check creates and removes. It carries the temp
+# prefix so a crash during the check cannot leave an unrecognisable file.
+WRITE_PROBE_NAME = TEMP_PREFIX + "write-check.txt"
+
+# The bounded wait for a person who is still recording. Two hours is the
+# automator's own default Clip length, so one full Clip roll always settles
+# inside it, and a person who streams longer than that keeps their recording and
+# loses only the cleanup run (a human runs it again).
+MAX_WAIT_SECONDS = 7200.0
+
+# How often a growing Clip's size is read again while waiting.
+WAIT_POLL_SECONDS = 15.0
+
+# The gap between the two size reads of the guard that runs before any work
+# starts. A few seconds is enough for a recorder's buffered write to show up.
+GROWTH_CHECK_SECONDS = 3.0
+
+# A leftover temporary file older than this is swept. The age test is what keeps
+# a second cleanup run from deleting a file the first one is still writing.
+STALE_TEMP_SECONDS = 3600.0
+
+# The spec's tolerance for the decoded length of a fixed copy against its
+# Original. Frame counts must match exactly, because the picture is copied.
+DURATION_TOLERANCE_SECONDS = 1.0
+
+# Exit codes, the only three this program ever uses.
+EXIT_COMPLETE = 0
+EXIT_STOPPED = 1
+EXIT_BAD_INPUT = 2
+
+# The note's record kinds, exactly as the shared design names them.
+NOTE_FIXED = "FIXED"
+NOTE_MERGED = "MERGED"
+NOTE_RECYCLED = "RECYCLED"
+NOTE_SKIPPED = "SKIPPED"
+NOTE_UNREADABLE = "UNREADABLE"
+NOTE_SUMMARY = "SUMMARY"
+NOTE_COMPLETE = "COMPLETE"
+
+NOTE_KINDS = (
+    NOTE_FIXED,
+    NOTE_MERGED,
+    NOTE_RECYCLED,
+    NOTE_SKIPPED,
+    NOTE_UNREADABLE,
+    NOTE_SUMMARY,
+    NOTE_COMPLETE,
+)
+
+# The record kinds that mean "this file is finished, do not touch it again".
+#
+# Only the files a run actually produced or safely disposed of count. A SKIPPED
+# or UNREADABLE line is a report, not a done mark: the file it names is still
+# exactly as it was, so a later run must be free to try again (a hand run is the
+# only recovery there is). Those lines are written once, so retrying does not
+# grow the note.
+_DONE_KINDS = (NOTE_FIXED, NOTE_MERGED, NOTE_RECYCLED)
+
+# The width of the record kind column, so the note reads as a table.
+_KIND_WIDTH = 10
+
+# Two Clip name shapes, one pattern. The person part may be empty (a screen Clip
+# or a nameless Clip); the date is four digits for the new shape and two for the
+# old one, which is expanded to 20xx. The person group is greedy so a name that
+# itself contains an underscore keeps all of it.
+CLIP_NAME_PATTERN = re.compile(
+    r"^(?:(?P<person>.+)_)?(?P<date>\d{8}|\d{6})_(?P<time>\d{6})\.mp4$",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Clip names
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ClipName:
+    """The three pieces a Clip's name carries: who, which day, what clock time.
+
+    ``person`` is empty for a screen Clip or a nameless Clip. The date is always
+    a real four-digit year, because the old two-digit shape is expanded when the
+    name is read, never later.
+    """
+
+    person: str
+    date: datetime.date
+    time: datetime.time
+
+    def moment(self) -> datetime.datetime:
+        """Return the wall-clock moment the Clip started."""
+        return datetime.datetime.combine(self.date, self.time)
+
+
+def parse_clip_name(file_name: str) -> Optional[ClipName]:
+    """Return the pieces of *file_name*, or ``None`` when it is not a Clip.
+
+    A name fitting neither shape is not a Clip and is never guessed at. The
+    caller leaves it alone and says so; inventing a person or a date here would
+    put a file in the wrong place with no way to notice.
+    """
+    match = CLIP_NAME_PATTERN.match(file_name)
+    if match is None:
+        return None
+
+    date_text = match.group("date")
+    if len(date_text) == 6:
+        date_text = "20" + date_text
+    try:
+        day = datetime.datetime.strptime(date_text, "%Y%m%d").date()
+        clock = datetime.datetime.strptime(match.group("time"), "%H%M%S").time()
+    except ValueError:
+        return None
+
+    return ClipName(person=match.group("person") or "", date=day, time=clock)
+
+
+def is_clip_file_name(file_name: str) -> bool:
+    """Return True when *file_name* fits one of the two Clip shapes."""
+    return parse_clip_name(file_name) is not None
+
+
+def day_file_name(person_name: str, clip: ClipName) -> str:
+    """Return the day-file name a person's handled Clip takes.
+
+    The shape is the same as a Clip's, which is the point: a Person Folder looks
+    the same on a one-Clip day and on a many-Clip day, the files sort in viewing
+    order, and the cleanup recognises a file it already handled. The clock time
+    is the run's first Clip's start.
+    """
+    return (
+        f"{person_name}_"
+        f"{clip.date.strftime(day_folders.DAY_FOLDER_DATE_FORMAT)}_"
+        f"{clip.time.strftime('%H%M%S')}.mp4"
+    )
+
+
+def recording_day_from_folder_name(folder_name: str) -> Optional[datetime.date]:
+    """Return the Recording Day a Day Folder's name carries, or ``None``.
+
+    The name is the prefix, one dash, and eight digits, or the eight digits
+    alone when there is no prefix. The date must be a real calendar date: a
+    folder called ``Clips-20241301`` is not a Day Folder, and guessing a nearby
+    day would be worse than refusing.
+    """
+    text = folder_name.strip()
+    if len(text) < 8 or not text[-8:].isdigit():
+        return None
+    if len(text) > 8 and text[-9] != "-":
+        return None
+    try:
+        return datetime.datetime.strptime(text[-8:], "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# The recycle bin
+# ---------------------------------------------------------------------------
+
+def recycle_to_bin(path: str) -> None:
+    """Send *path* to the Windows recycle bin.
+
+    The helper is imported here, not at module import, so this module loads on a
+    machine without the package; the preflight reports the package as missing
+    with one clear message instead of an ImportError at startup. A recycled file
+    still occupies the drive until a human empties the bin, which the report
+    says out loud.
+    """
+    from send2trash import send2trash
+
+    send2trash(path)
+
+
+def recycling_problem() -> Optional[str]:
+    """Return one plain sentence when the recycle helper cannot load, else None.
+
+    The helper is *loaded*, not used: recycling a real file to prove it works
+    would put a record in the bin as a side effect of a check.
+    """
+    try:
+        from send2trash import send2trash  # noqa: F401
+    except Exception as error:  # a broken install raises more than ImportError
+        return (
+            "the recycle helper 'send2trash' cannot be loaded "
+            f"({error}). Install it with 'pip install send2trash'. The cleanup "
+            "sends Originals to the recycle bin and never deletes them."
+        )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Disk
+# ---------------------------------------------------------------------------
+
+def nearest_existing_folder(folder: str) -> str:
+    """Return *folder*, or its nearest ancestor that exists right now."""
+    current = os.path.abspath(folder)
+    while not os.path.exists(current):
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return current
+
+
+def free_bytes(folder: str) -> int:
+    """Return the free bytes on the drive that holds *folder*.
+
+    The Day Folder always exists here, but the nearest-existing-parent rule is
+    copied from the List Recorder so both programs answer the same question the
+    same way.
+    """
+    return shutil.disk_usage(nearest_existing_folder(folder)).free
+
+
+# ---------------------------------------------------------------------------
+# Reading what the recording tool actually produced
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DecodedFacts:
+    """What a full decode of one file proved: how many frames, how long.
+
+    Both numbers come from decoding to the null sink, never from the declared
+    container duration. The declared duration is exactly what a broken join
+    gets wrong while still reporting success.
+    """
+
+    frame_count: int
+    seconds: float
+
+
+def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that decodes *path* and reports what it found.
+
+    ``-progress pipe:1`` is what makes the answer machine-readable: it prints
+    ``frame=`` and ``out_time_us=`` lines regardless of the log level, so the
+    parse does not depend on the tool's wording or on the machine's language.
+    The picture stream is decoded to the null sink, so nothing is written.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-nostats",
+        "-progress", "pipe:1",
+        "-i", path,
+        "-map", "0:v:0",
+        "-f", "null",
+        "-",
+    ]
+
+
+def parse_decoded_facts(output: str) -> Optional[DecodedFacts]:
+    """Return the frame count and length buried in a progress report.
+
+    The last frame count wins, because the progress lines repeat. A report with
+    no frame count at all means the decode produced nothing usable, which the
+    caller treats as a failure rather than as an empty success.
+    """
+    frames: Optional[int] = None
+    microseconds: Optional[int] = None
+    for line in output.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        key = key.strip()
+        value = value.strip()
+        if key == "frame" and value.isdigit():
+            frames = int(value)
+        elif key == "out_time_us" and value.isdigit():
+            microseconds = int(value)
+
+    if frames is None:
+        return None
+    seconds = (microseconds or 0) / 1_000_000
+    return DecodedFacts(frame_count=frames, seconds=seconds)
+
+
+# ---------------------------------------------------------------------------
+# The day note
+# ---------------------------------------------------------------------------
+
+class NoteError(Exception):
+    """Raised when the day note cannot be trusted, so no work is done.
+
+    A line this program does not understand is not skipped: guessing which file
+    it referred to could fix a file twice, and fixing twice degrades the sound.
+    Refusing and asking a human to look is the honest answer.
+    """
+
+
+@dataclass(frozen=True)
+class NoteRecord:
+    """One line of the day note, kept as its three parts.
+
+    ``path`` is relative to the Day Folder and always uses a forward slash, so
+    the note reads the same on any machine. The summary and complete records
+    carry their payload in ``detail`` only.
+    """
+
+    kind: str
+    path: str = ""
+    detail: str = ""
+
+    def line(self) -> str:
+        """Return the record as the one line that goes into the note.
+
+        The kind is padded to a column so the note reads as a table, but a kind
+        as long as the column (``UNREADABLE``) still gets one space after it, so
+        the path never runs into the kind.
+        """
+        if self.kind in (NOTE_SUMMARY, NOTE_COMPLETE):
+            return f"{self.kind.ljust(_KIND_WIDTH)}{self.detail}"
+
+        column = self.kind.ljust(_KIND_WIDTH)
+        if not column.endswith(" "):
+            column += " "
+        text = f"{column}{self.path}"
+        if self.detail:
+            text += f"  {self.detail}"
+        return text
+
+    @classmethod
+    def parse(cls, line: str) -> Optional["NoteRecord"]:
+        """Return the record *line* describes, or ``None`` for a blank line.
+
+        The kind is the first word, so the note survives a change to the column
+        width. Raises :class:`NoteError` for a line that is neither blank nor a
+        record this program wrote, so a hand-edited note is caught before any
+        work.
+        """
+        stripped = line.strip()
+        if not stripped:
+            return None
+
+        kind, _, rest = stripped.partition(" ")
+        if kind not in NOTE_KINDS:
+            raise NoteError(
+                f"The day note has a line this program does not understand: "
+                f"'{line.rstrip()}'. Fix or remove that line, then run the "
+                f"cleanup again."
+            )
+
+        rest = rest.strip()
+        if kind in (NOTE_SUMMARY, NOTE_COMPLETE):
+            return cls(kind=kind, detail=rest)
+
+        path, _, detail = rest.partition("  ")
+        return cls(kind=kind, path=path.strip(), detail=detail.strip())
+
+
+class DayNote:
+    """The day note of one Day Folder, read once and appended to as work lands.
+
+    Every append is flushed immediately, so a crash leaves a note that is true
+    up to the last finished file. The note is never a Clip: it is excluded from
+    every count and from every list handed to a merge.
+    """
+
+    def __init__(self, path: str, records: Sequence[NoteRecord] = ()) -> None:
+        self._path = path
+        self._records: List[NoteRecord] = list(records)
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    @classmethod
+    def load(cls, day_folder: str) -> "DayNote":
+        """Read the note in *day_folder*, or return an empty one."""
+        path = os.path.join(day_folder, DAY_NOTE_NAME)
+        if not os.path.isfile(path):
+            return cls(path)
+
+        records: List[NoteRecord] = []
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            for line in handle:
+                record = NoteRecord.parse(line)
+                if record is not None:
+                    records.append(record)
+        return cls(path, records)
+
+    @property
+    def records(self) -> Tuple[NoteRecord, ...]:
+        return tuple(self._records)
+
+    @property
+    def complete(self) -> bool:
+        """True when the day-complete line is present: the day is finished."""
+        return any(record.kind == NOTE_COMPLETE for record in self._records)
+
+    def count(self, kind: str) -> int:
+        """Return how many records of *kind* the note holds, across all runs."""
+        return sum(1 for record in self._records if record.kind == kind)
+
+    def has(self, record: NoteRecord) -> bool:
+        """Return True when this exact record is already in the note."""
+        return any(
+            existing.kind == record.kind
+            and existing.path == record.path
+            and existing.detail == record.detail
+            for existing in self._records
+        )
+
+    def handled_paths(self) -> set:
+        """Return the lower-case relative paths of every file already handled.
+
+        The set holds only file records. A person the run skipped as a whole
+        (several Clips, no merge yet) does not appear here, so the merge ticket
+        is free to handle that person later.
+        """
+        return {
+            record.path.casefold()
+            for record in self._records
+            if record.kind in _DONE_KINDS and record.path
+        }
+
+    def append(self, record: NoteRecord) -> None:
+        """Write *record* as one line and flush it at once."""
+        self._append_lines([record.line()])
+        self._records.append(record)
+
+    def append_once(self, record: NoteRecord) -> bool:
+        """Write *record* only when it is not already there.
+
+        Used for records that describe a state rather than a finished file, so a
+        resumed run cannot grow the note by repeating itself.
+        """
+        if self.has(record):
+            return False
+        self.append(record)
+        return True
+
+    def reopen(self) -> None:
+        """Drop the summary and the complete lines, leaving the handled files.
+
+        A Clip that closed after the day was marked done reopens the day. The
+        done marks for files stay, because those files really are done; only the
+        day's "finished" claim goes away.
+        """
+        kept = [
+            record
+            for record in self._records
+            if record.kind not in (NOTE_SUMMARY, NOTE_COMPLETE)
+        ]
+        temporary = os.path.join(
+            os.path.dirname(self._path), TEMP_PREFIX + os.path.basename(self._path)
+        )
+        with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+            for record in kept:
+                handle.write(record.line() + "\n")
+        os.replace(temporary, self._path)
+        self._records = kept
+
+    def _append_lines(self, lines: Sequence[str]) -> None:
+        with open(self._path, "a", encoding="utf-8", newline="\n") as handle:
+            for line in lines:
+                handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+# ---------------------------------------------------------------------------
+# What one run found and decided
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Readiness:
+    """The answer to "is this machine ready?" — and nothing else changed.
+
+    ``lines`` are the report's own sentences, one per question. ``problem`` is
+    the first thing that was missing, worded to stand alone as the run's reason,
+    so a refused run ends with the real cause rather than with a line that says
+    something else was fine.
+    """
+
+    ready: bool
+    lines: Tuple[str, ...]
+    problem: str = ""
+
+
+@dataclass(frozen=True)
+class ClipFile:
+    """One Clip on disk: where it is and what its name says about it."""
+
+    path: str
+    name: ClipName
+
+
+@dataclass(frozen=True)
+class DayLayout:
+    """Everything one Day Folder holds, sorted into the three groups that matter.
+
+    ``people`` are the Person Folders, ``clips`` their Clips, ``screen_clips``
+    the Clips at the top level (screen Clips and nameless Clips, never touched),
+    and ``strays`` the files inside a Person Folder whose names fit neither Clip
+    shape (left alone and reported).
+    """
+
+    day: datetime.date
+    people: Tuple[str, ...]
+    clips: Dict[str, Tuple[ClipFile, ...]]
+    screen_clips: Tuple[str, ...]
+    strays: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PersonResult:
+    """What one person's step did, and whether the run may carry on."""
+
+    person: str
+    handled: bool = True
+    reason: str = ""
+    fixed: int = 0
+    merged: int = 0
+    recycled: int = 0
+    skipped: int = 0
+
+    @classmethod
+    def failed(cls, person: str, reason: str) -> "PersonResult":
+        return cls(person=person, handled=False, reason=reason)
+
+
+@dataclass(frozen=True)
+class DaySummary:
+    """The numbers one day's cleanup reports, in the note's own wording.
+
+    The counts are read from the note, so they describe the whole day across
+    however many runs it took. That is what makes a resumed run's summary
+    truthful instead of a count of only the last run's work.
+    """
+
+    day: Optional[datetime.date]
+    people: int
+    fixed: int
+    merged: int
+    recycled: int
+    skipped: int
+    screen_clips: int
+    complete: bool
+    reason: str = ""
+
+    def payload(self) -> str:
+        """Return ``key=value`` pairs, the shape the note's SUMMARY line uses."""
+        day_text = self.day.isoformat() if self.day else "unknown"
+        return (
+            f"day={day_text} people={self.people} fixed={self.fixed} "
+            f"merged={self.merged} recycled={self.recycled} "
+            f"skipped={self.skipped} screen-clips={self.screen_clips}"
+        )
+
+    def note_line(self) -> str:
+        return f"SUMMARY   {self.payload()}"
+
+
+@dataclass(frozen=True)
+class DayResult:
+    """What the entry program prints, and the exit code it ends with."""
+
+    exit_code: int
+    summary: Optional[DaySummary]
+    messages: Tuple[str, ...] = ()
+    reason: str = ""
+
+    @property
+    def completed(self) -> bool:
+        return self.exit_code == EXIT_COMPLETE
+
+    def ending_line(self) -> str:
+        """Return the clear pass-or-fail sentence the hand run ends with."""
+        if self.completed:
+            return "Day complete."
+        reason = self.reason.rstrip(".")
+        if not reason:
+            return "Day not complete."
+        return f"Day not complete: {reason}."
+
+
+@dataclass(frozen=True)
+class GrowthScan:
+    """What the front guard found: the files that are growing, split by owner.
+
+    A growing file inside a Person Folder belongs to a person who may still be
+    recording, so the run waits for that person. A growing file anywhere else
+    means the day is live in a way this run can never handle (a screen Clip, a
+    nameless Clip, an unknown file), so it refuses straight away instead of
+    waiting two hours for something it would still not touch.
+    """
+
+    waiting: Tuple[str, ...] = ()
+    blocking: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WaitOutcome:
+    """Whether a still-growing file settled, and which ones did not."""
+
+    stable: bool
+    growing: Tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# The engine
+# ---------------------------------------------------------------------------
+
+class DayCleanup:
+    """Cleans exactly one Day Folder: one run, one day, no sweeping.
+
+    The caller points it at a Day Folder and either asks :meth:`check_readiness`
+    (which changes nothing) or calls :meth:`run` (which finishes the day or
+    leaves it unfinished, never half-done by accident).
+
+    Every boundary is a parameter: *runner* starts the recording tool,
+    *capability_probe* answers whether that tool can do the work, *recycle*
+    moves an Original to the recycle bin, *recycle_probe* says whether the
+    recycle helper loads, *free_space_bytes* reads the disk, and *clock* and
+    *sleep* are time. The defaults are the real ones.
+    """
+
+    def __init__(
+        self,
+        day_folder: Optional[str],
+        *,
+        tool_path: str = clip_normalizer.DEFAULT_VIDEO_TOOL,
+        runner: Optional[Callable] = None,
+        capability_probe: Optional[Callable] = None,
+        recycle: Optional[Callable[[str], None]] = None,
+        recycle_probe: Optional[Callable[[], Optional[str]]] = None,
+        free_space_bytes: Optional[Callable[[str], int]] = None,
+        clock: Optional[Callable[[], float]] = None,
+        sleep: Optional[Callable[[float], None]] = None,
+        max_wait_seconds: float = MAX_WAIT_SECONDS,
+        wait_poll_seconds: float = WAIT_POLL_SECONDS,
+        growth_check_seconds: float = GROWTH_CHECK_SECONDS,
+    ) -> None:
+        self._day_folder = os.path.abspath(day_folder) if day_folder else None
+        self._tool_path = tool_path
+        self._run = runner or clip_normalizer.run_command
+        self._capability_probe = capability_probe or (
+            lambda: clip_normalizer.probe_recording_tool(tool_path, runner=runner)
+        )
+        self._recycle = recycle or recycle_to_bin
+        # A supplied recycle callable is by definition available; only the real
+        # helper has to prove that it loads.
+        self._recycle_probe = recycle_probe or (
+            recycling_problem if recycle is None else (lambda: None)
+        )
+        self._free_space_bytes = free_space_bytes or free_bytes
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._max_wait_seconds = max_wait_seconds
+        self._wait_poll_seconds = wait_poll_seconds
+        self._growth_check_seconds = growth_check_seconds
+
+        self._note: Optional[DayNote] = None
+        self._layout: Optional[DayLayout] = None
+        # Files the front guard read twice at the same size in this run. They
+        # have already proved they are settled, so the per-person step does not
+        # make a finished day wait a second time.
+        self._settled: set = set()
+
+    # ------------------------------------------------------------------
+    # Is this machine ready?
+    # ------------------------------------------------------------------
+
+    def check_readiness(self) -> Readiness:
+        """Answer whether the cleanup can run here, changing nothing.
+
+        Three questions, each answered in its own line: can the recording tool
+        really do the pipeline's work (a capability probe, never a version
+        number), does the recycle helper load, and can this account write in the
+        Day Folder. The write check creates one tiny file and removes it again;
+        no Clip, no note, and no setting is touched.
+
+        Without a Day Folder the write question cannot be asked, and the answer
+        says so rather than pretending.
+        """
+        lines: List[str] = []
+        ready = True
+        problem = ""
+
+        capability = self._capability_probe()
+        if capability.ready:
+            lines.append(f"Recording tool: ready. {capability.reason}")
+        else:
+            ready = False
+            lines.append(
+                f"Recording tool: {capability.reason} Set STREAMS_FFMPEG_PATH "
+                f"(default '{clip_normalizer.DEFAULT_VIDEO_TOOL}') to the tool's "
+                f"location, then check again."
+            )
+            problem = (
+                "the recording tool is not ready (see the line above); nothing "
+                "was changed"
+            )
+
+        recycle_problem = self._recycle_probe()
+        if recycle_problem is None:
+            lines.append("Recycle helper: ready. Originals go to the recycle bin.")
+        else:
+            ready = False
+            lines.append(f"Recycle helper: {recycle_problem}")
+            problem = problem or (
+                "the recycle helper is missing (see the line above); nothing was "
+                "changed"
+            )
+
+        if self._day_folder is None:
+            lines.append(
+                "Write access: not checked, because no Day Folder was given. "
+                "Pass the Day Folder as well to check writing."
+            )
+        else:
+            write_problem = self._probe_write(self._day_folder)
+            if write_problem is None:
+                lines.append(
+                    f"Write access: ready. '{self._day_folder}' accepts creating "
+                    f"and removing a file."
+                )
+            else:
+                ready = False
+                lines.append(f"Write access: {write_problem}")
+                problem = problem or (
+                    "the Day Folder cannot be written to (see the line above); "
+                    "nothing was changed"
+                )
+
+        return Readiness(ready=ready, lines=tuple(lines), problem=problem)
+
+    def _bad_input_reason(self) -> Optional[str]:
+        """Return one sentence when the day folder cannot be a Day Folder.
+
+        This runs before the preflight so a mistyped path answers with the bad
+        input code straight away, instead of reporting a machine that is
+        perfectly ready for a folder that does not exist.
+        """
+        if not os.path.isdir(self._day_folder):
+            return (
+                f"'{self._day_folder}' is not a folder, so nothing was cleaned."
+            )
+        name = os.path.basename(self._day_folder)
+        if recording_day_from_folder_name(name) is None:
+            return (
+                f"'{name}' does not end in a Recording Day's date, so it is not "
+                f"a Day Folder. Nothing was cleaned."
+            )
+        return None
+
+    def _probe_write(self, folder: str) -> Optional[str]:
+        """Create and remove one tiny file in *folder*, or explain why not.
+
+        Readiness covers writing and renaming, because the cleanup's whole job
+        is to write a new file and give it its real name. A network share or a
+        folder owned by another Windows account can refuse renaming even when
+        writing works, which is why the same message names the folder.
+        """
+        probe = os.path.join(folder, WRITE_PROBE_NAME)
+        try:
+            with open(probe, "wb") as handle:
+                handle.write(b"cleanup write check\n")
+            os.replace(probe, probe + ".renamed")
+            os.remove(probe + ".renamed")
+        except OSError as error:
+            for leftover in (probe, probe + ".renamed"):
+                try:
+                    if os.path.isfile(leftover):
+                        os.remove(leftover)
+                except OSError:
+                    pass
+            return (
+                f"'{folder}' does not accept creating, renaming, and removing a "
+                f"file ({error}). The cleanup needs read, write, and rename "
+                f"inside the Day Folder and its Person Folders."
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # One day
+    # ------------------------------------------------------------------
+
+    def run(self) -> DayResult:
+        """Clean the Day Folder, or explain why the day is left unfinished.
+
+        The order is fixed: preflight, the note, the folder's contents, the
+        still-growing guard, then the people one by one. Nothing is written
+        before the preflight passes, so a refused run leaves the folder exactly
+        as it was.
+        """
+        if self._day_folder is None:
+            return DayResult(
+                exit_code=EXIT_BAD_INPUT,
+                summary=None,
+                reason="no Day Folder was given",
+            )
+
+        bad_input = self._bad_input_reason()
+        if bad_input is not None:
+            return DayResult(
+                exit_code=EXIT_BAD_INPUT,
+                summary=None,
+                messages=(bad_input,),
+                reason="the argument does not describe a Day Folder",
+            )
+
+        readiness = self.check_readiness()
+        if not readiness.ready:
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=None,
+                messages=readiness.lines,
+                reason=readiness.problem,
+            )
+
+        try:
+            note = DayNote.load(self._day_folder)
+        except NoteError as error:
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=None,
+                messages=(str(error),),
+                reason="the day note cannot be read safely",
+            )
+        self._note = note
+
+        try:
+            layout = self._discover()
+        except OSError as error:
+            return DayResult(
+                exit_code=EXIT_BAD_INPUT,
+                summary=None,
+                messages=(f"The Day Folder could not be read: {error}",),
+                reason="the Day Folder could not be read",
+            )
+        self._layout = layout
+
+        if note.complete:
+            if not self._has_pending_work(layout):
+                summary = self._summarise(layout, complete=True)
+                return DayResult(
+                    exit_code=EXIT_COMPLETE,
+                    summary=summary,
+                    messages=("This day was already complete; nothing was changed.",),
+                )
+            logger.info(
+                "The day was complete, but a Clip is not in the note; the day "
+                "reopens."
+            )
+            note.reopen()
+
+        growth = self._scan_growth(layout)
+        if growth.blocking:
+            listing = ", ".join(self._relative(path) for path in growth.blocking)
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=self._summarise(layout, complete=False),
+                messages=(
+                    f"These files are still growing, so the day is still being "
+                    f"recorded and nothing was touched: {listing}. Run the "
+                    f"cleanup again once recording has stopped.",
+                ),
+                reason="a file in the day is still growing",
+            )
+
+        if growth.waiting:
+            logger.info(
+                "These Clips are still growing, so their people may still be "
+                "recording; each is waited for inside this run: "
+                + ", ".join(self._relative(path) for path in growth.waiting)
+            )
+
+        self._report_strays(layout)
+        self._sweep_leftovers()
+        self._log_day_start(layout)
+
+        for person in layout.people:
+            clip_paths = [clip.path for clip in layout.clips.get(person, ())]
+            if all(self._is_handled(path) for path in clip_paths):
+                continue
+            gate_problem = self.person_disk_gate(person, clip_paths)
+            if gate_problem is not None:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=self._summarise(layout, complete=False),
+                    messages=(f"{person}: {gate_problem}",),
+                    reason=f"not enough room for {person}'s day",
+                )
+            result = self.finish_person(person, clip_paths)
+            if not result.handled:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=self._summarise(layout, complete=False),
+                    messages=(f"{person}: {result.reason}",),
+                    reason=f"{person} was not finished",
+                )
+
+        summary = self._summarise(layout, complete=True)
+        note.append(NoteRecord(NOTE_SUMMARY, detail=summary.payload()))
+        note.append(
+            NoteRecord(
+                NOTE_COMPLETE,
+                detail=datetime.datetime.now().isoformat(timespec="seconds"),
+            )
+        )
+        return DayResult(exit_code=EXIT_COMPLETE, summary=summary)
+
+    # ------------------------------------------------------------------
+    # The per-person step
+    # ------------------------------------------------------------------
+
+    def person_disk_gate(
+        self, person_name: str, clip_paths: Sequence[str]
+    ) -> Optional[str]:
+        """Return a plain sentence when there is not enough room for a person.
+
+        This is the seam the disk ticket replaces: every rule about the warning
+        level, the stop level, and twice the day's real sizes lives here and
+        nowhere else. The version that stands today is deliberately the
+        smallest honest one — it asks the drive and reports what it found — and
+        it changes nothing by itself.
+
+        ``None`` means "there is room"; anything else is the reason the run
+        stops before that person is touched.
+        """
+        try:
+            available = self._free_space_bytes(self._day_folder)
+        except OSError as error:
+            return f"free space could not be read ({error}), so nothing was done"
+        logger.debug(
+            f"{person_name}: {available} bytes free on the day's drive for "
+            f"{len(clip_paths)} Clip(s)."
+        )
+        return None
+
+    def finish_person(self, person_name: str, clip_paths: Sequence[str]) -> PersonResult:
+        """Finish one person's day: handle their Clips and write their lines.
+
+        This is the one function the merge ticket replaces. Its body decides
+        what a person's day becomes, while everything around it — the note, the
+        done marks, the still-growing wait, the summary, the exit codes — stays
+        exactly as it is here.
+
+        Today only a single-Clip day is handled end to end. A person with
+        several Clips is deliberately left alone and reported: nothing of theirs
+        is recycled, renamed, or half-merged, and the day stays unfinished so
+        the merge run can finish it. That is why the several-Clip branch is a
+        plain refusal rather than a fake success.
+        """
+        folder = day_folders.person_folder_path(self._day_folder, person_name)
+        pending = [path for path in clip_paths if not self._is_handled(path)]
+
+        if not pending:
+            logger.info(f"{person_name}: every Clip is already in the day note.")
+            return PersonResult(
+                person=person_name, handled=True, skipped=len(clip_paths)
+            )
+
+        unsettled = [
+            path for path in pending if path.casefold() not in self._settled
+        ]
+        if unsettled:
+            outcome = self._wait_until_stable(unsettled)
+            if not outcome.stable:
+                listing = ", ".join(
+                    self._relative(path) for path in outcome.growing
+                )
+                return PersonResult.failed(
+                    person_name,
+                    f"still recording after {int(self._max_wait_seconds)} seconds "
+                    f"({listing}); the Clip was not touched",
+                )
+
+        if len(pending) > 1:
+            # The merge ticket fills this in. Until then the Clips stay exactly
+            # as the recorder wrote them.
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=self._relative(folder),
+                    detail="several-clips",
+                )
+            )
+            return PersonResult.failed(
+                person_name,
+                f"this run handles one Clip per person; {len(pending)} Clips are "
+                f"waiting for the merge, and every one of them was left untouched",
+            )
+
+        return self._finish_single_clip(person_name, pending[0])
+
+    def _finish_single_clip(self, person_name: str, clip_path: str) -> PersonResult:
+        """Close one Clip, treat its sound, and make it the person's day file.
+
+        The picture is copied untouched: there is nothing to reconcile with on a
+        one-Clip day, so re-encoding it would only lose quality. The output is
+        written under the temporary name, decoded and compared with its
+        Original, and only then is the Original recycled and the real name
+        given. If anything fails, only the half-written output is removed; the
+        Original is never at risk.
+        """
+        clip = parse_clip_name(os.path.basename(clip_path))
+        if clip is None:
+            return PersonResult.failed(
+                person_name,
+                f"'{os.path.basename(clip_path)}' is not a Clip name, so it was "
+                f"left untouched",
+            )
+
+        folder = os.path.dirname(clip_path)
+        final_path = os.path.join(folder, day_file_name(person_name, clip))
+        temporary_path = os.path.join(folder, TEMP_PREFIX + os.path.basename(final_path))
+        relative_source = self._relative(clip_path)
+
+        command = clip_normalizer.build_single_clip_command(
+            clip_path, temporary_path, clip.moment(), self._tool_path
+        )
+        outcome = self._run(command)
+        if outcome.return_code != 0 or not self._has_content(temporary_path):
+            self._remove_quietly(temporary_path)
+            reason = f"closing failed with status {outcome.return_code}"
+            self._note.append_once(
+                NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=reason)
+            )
+            return PersonResult.failed(
+                person_name, f"{relative_source}: {reason}; the Original was kept"
+            )
+
+        problem = self._verify_against_original(clip_path, temporary_path)
+        if problem is not None:
+            self._remove_quietly(temporary_path)
+            self._note.append_once(
+                NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=problem)
+            )
+            return PersonResult.failed(
+                person_name, f"{relative_source}: {problem}; the Original was kept"
+            )
+
+        if final_path.casefold() != clip_path.casefold() and os.path.exists(final_path):
+            self._remove_quietly(temporary_path)
+            reason = "the day-file name is already taken by a file this run did not write"
+            self._note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative_source, detail=reason)
+            )
+            return PersonResult.failed(person_name, f"{relative_source}: {reason}")
+
+        try:
+            self._recycle(clip_path)
+        except Exception as error:
+            # The Original is still here, so nothing is lost. Our own scratch
+            # goes away and the folder is exactly as it was before the run.
+            self._remove_quietly(temporary_path)
+            reason = f"the Original could not be recycled: {error}"
+            self._note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative_source, detail=reason)
+            )
+            return PersonResult.failed(person_name, f"{relative_source}: {reason}")
+
+        os.replace(temporary_path, final_path)
+        self._note.append(
+            NoteRecord(
+                NOTE_FIXED,
+                path=self._relative(final_path),
+                detail="single-clip",
+            )
+        )
+        self._note.append(NoteRecord(NOTE_RECYCLED, path=relative_source))
+        logger.info(
+            f"{person_name}: one Clip closed and sound treated; the Original is "
+            f"in the recycle bin."
+        )
+        return PersonResult(person=person_name, fixed=1, recycled=1)
+
+    def _verify_against_original(self, source_path: str, output_path: str) -> Optional[str]:
+        """Return a plain sentence when *output_path* is not a good copy.
+
+        The picture is copied, so the frame count must match exactly and the
+        decoded length must be within a second. Both numbers come from a full
+        decode, never from the declared duration: a declared duration is exactly
+        what a bad file reports correctly while playing wrongly.
+        """
+        before = self._decoded_facts(source_path)
+        if before is None:
+            return "the Original could not be decoded before the fix"
+        after = self._decoded_facts(output_path)
+        if after is None:
+            return "the fixed copy could not be decoded"
+
+        if after.frame_count != before.frame_count:
+            return (
+                f"the fixed copy has {after.frame_count} frames where the "
+                f"Original has {before.frame_count}"
+            )
+        difference = abs(after.seconds - before.seconds)
+        if difference > DURATION_TOLERANCE_SECONDS:
+            return (
+                f"the fixed copy is {after.seconds:.2f} seconds long where the "
+                f"Original is {before.seconds:.2f}"
+            )
+        return None
+
+    def _decoded_facts(self, path: str) -> Optional[DecodedFacts]:
+        """Decode *path* to the null sink and return what the decode proved."""
+        outcome = self._run(build_decoded_facts_command(self._tool_path, path))
+        if outcome.return_code != 0:
+            return None
+        return parse_decoded_facts(outcome.output)
+
+    # ------------------------------------------------------------------
+    # Reading the Day Folder
+    # ------------------------------------------------------------------
+
+    def _discover(self) -> DayLayout:
+        """Read the Day Folder and sort what is inside it into safe groups."""
+        day = recording_day_from_folder_name(os.path.basename(self._day_folder))
+        if day is None:
+            raise OSError(
+                f"'{os.path.basename(self._day_folder)}' does not end in a date, "
+                f"so it is not a Day Folder"
+            )
+
+        people: List[str] = []
+        screen_clips: List[str] = []
+        with os.scandir(self._day_folder) as entries:
+            for entry in sorted(entries, key=lambda item: item.name.casefold()):
+                if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
+                    continue
+                if entry.is_dir():
+                    people.append(entry.name)
+                elif entry.is_file() and is_clip_file_name(entry.name):
+                    screen_clips.append(entry.path)
+
+        clips: Dict[str, Tuple[ClipFile, ...]] = {}
+        strays: List[str] = []
+        for person in people:
+            folder = day_folders.person_folder_path(self._day_folder, person)
+            found: List[ClipFile] = []
+            with os.scandir(folder) as entries:
+                for entry in sorted(entries, key=lambda item: item.name.casefold()):
+                    if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
+                        continue
+                    if not entry.is_file():
+                        continue
+                    name = parse_clip_name(entry.name)
+                    if name is None:
+                        strays.append(entry.path)
+                        continue
+                    found.append(ClipFile(path=entry.path, name=name))
+            found.sort(key=lambda clip: clip.name.moment())
+            clips[person] = tuple(found)
+
+        return DayLayout(
+            day=day,
+            people=tuple(people),
+            clips=clips,
+            screen_clips=tuple(screen_clips),
+            strays=tuple(strays),
+        )
+
+    def _has_pending_work(self, layout: DayLayout) -> bool:
+        """Return True when any person's Clip is not yet in the note."""
+        for person in layout.people:
+            for clip in layout.clips.get(person, ()):
+                if not self._is_handled(clip.path):
+                    return True
+        return False
+
+    def _report_strays(self, layout: DayLayout) -> None:
+        """Name the files inside Person Folders whose names are not Clips."""
+        for path in layout.strays:
+            relative = self._relative(path)
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_UNREADABLE,
+                    path=relative,
+                    detail="the name fits no Clip shape, so it was left untouched",
+                )
+            )
+            logger.warning(
+                f"'{relative}' is not a Clip name; it was left untouched."
+            )
+
+    # ------------------------------------------------------------------
+    # Still-growing files
+    # ------------------------------------------------------------------
+
+    def _scan_growth(self, layout: DayLayout) -> GrowthScan:
+        """Read every file's size twice and split the ones that changed.
+
+        This is the whole recording guard. No process is scanned for: a name in
+        a command line proves nothing on another machine, while a size that
+        moves between two reads is the file itself saying a recorder is writing.
+        """
+        files = [path for path in self._all_files() if not self._is_bookkeeping(path)]
+        if not files:
+            return GrowthScan()
+
+        before = {path: self._size_of(path) for path in files}
+        self._sleep(self._growth_check_seconds)
+
+        person_folders = {
+            day_folders.person_folder_path(self._day_folder, person).casefold()
+            for person in layout.people
+        }
+        waiting: List[str] = []
+        blocking: List[str] = []
+        for path, old_size in before.items():
+            new_size = self._size_of(path)
+            if old_size is None or new_size is None or new_size == old_size:
+                self._settled.add(path.casefold())
+                continue
+            parent = os.path.dirname(path).casefold()
+            if parent in person_folders and is_clip_file_name(os.path.basename(path)):
+                waiting.append(path)
+            else:
+                blocking.append(path)
+        return GrowthScan(waiting=tuple(waiting), blocking=tuple(blocking))
+
+    def _wait_until_stable(self, paths: Sequence[str]) -> WaitOutcome:
+        """Wait, bounded, for every file in *paths* to stop growing.
+
+        A recorder closes its Clip on its own; waiting is the only thing that
+        lets a person still recording be handled without ever interrupting them.
+        The size is read, the poll gap is slept, and the size is read again; the
+        wait ends at the first pair that matches. The cap is what keeps a person
+        who streams for hours from holding the run forever: when it is reached
+        the run stops and the day stays unfinished.
+
+        Only files the front guard already caught growing are passed in, so a
+        settled day never pays for this wait at all.
+        """
+        sizes = {path: self._size_of(path) for path in paths}
+        started = self._clock()
+        self._sleep(self._wait_poll_seconds)
+        growing = self._growing(sizes)
+
+        if not growing:
+            return WaitOutcome(stable=True)
+
+        while growing:
+            if self._clock() - started >= self._max_wait_seconds:
+                return WaitOutcome(stable=False, growing=tuple(growing))
+            logger.info(
+                f"Still growing after {int(self._clock() - started)} seconds: "
+                f"{', '.join(self._relative(path) for path in growing)}."
+            )
+            self._sleep(self._wait_poll_seconds)
+            growing = self._growing(sizes)
+
+        return WaitOutcome(stable=True)
+
+    def _growing(self, sizes: Dict[str, Optional[int]]) -> List[str]:
+        """Read every file again, remember its size, and return the grown ones.
+
+        A file that vanished between reads is not growing; it is gone, and the
+        later steps will report it rather than wait for it.
+        """
+        grown: List[str] = []
+        for path, old_size in sizes.items():
+            new_size = self._size_of(path)
+            if new_size is None:
+                continue
+            if new_size != old_size:
+                grown.append(path)
+            sizes[path] = new_size
+        return grown
+
+    # ------------------------------------------------------------------
+    # Leftovers
+    # ------------------------------------------------------------------
+
+    def _sweep_leftovers(self) -> None:
+        """Remove this program's own temporary files left by a dead run.
+
+        Only files older than an hour are removed: a younger one may belong to a
+        second cleanup run that is working right now, and deleting a file
+        another process is writing would be the one mistake this program exists
+        to avoid.
+        """
+        now = time.time()
+        for path in self._all_files():
+            name = os.path.basename(path)
+            if not name.startswith(TEMP_PREFIX):
+                continue
+            try:
+                age = now - os.path.getmtime(path)
+            except OSError:
+                continue
+            if age < STALE_TEMP_SECONDS:
+                continue
+            self._remove_quietly(path)
+            logger.info(f"Removed the leftover temporary file '{self._relative(path)}'.")
+
+    def _all_files(self) -> List[str]:
+        """Return every file inside the Day Folder, at any depth."""
+        files: List[str] = []
+        for root, _folders, names in os.walk(self._day_folder):
+            for name in names:
+                files.append(os.path.join(root, name))
+        return files
+
+    @staticmethod
+    def _is_bookkeeping(path: str) -> bool:
+        """Return True for the note and for this program's own scratch files."""
+        name = os.path.basename(path)
+        return name == DAY_NOTE_NAME or name.startswith(TEMP_PREFIX)
+
+    # ------------------------------------------------------------------
+    # The summary
+    # ------------------------------------------------------------------
+
+    def _summarise(self, layout: DayLayout, complete: bool) -> DaySummary:
+        """Return the day's numbers, counted from the note across all runs."""
+        return DaySummary(
+            day=layout.day,
+            people=len(layout.people),
+            fixed=self._note.count(NOTE_FIXED) if self._note else 0,
+            merged=self._note.count(NOTE_MERGED) if self._note else 0,
+            recycled=self._note.count(NOTE_RECYCLED) if self._note else 0,
+            skipped=self._note.count(NOTE_SKIPPED) if self._note else 0,
+            screen_clips=len(layout.screen_clips),
+            complete=complete,
+        )
+
+    def _log_day_start(self, layout: DayLayout) -> None:
+        """Write the few lines a human reads when a run starts."""
+        logger.info(
+            f"Cleaning the Day Folder of {layout.day.isoformat()}: "
+            f"{len(layout.people)} person folder(s), "
+            f"{len(layout.screen_clips)} screen or nameless Clip(s) left untouched."
+        )
+        try:
+            free = self._free_space_bytes(self._day_folder)
+        except OSError as error:
+            logger.warning(f"Free space could not be read: {error}")
+            return
+        logger.info(f"Free space on the day's drive: {free / 1024 ** 3:.1f} GiB.")
+
+    # ------------------------------------------------------------------
+    # Small helpers
+    # ------------------------------------------------------------------
+
+    def _is_handled(self, path: str) -> bool:
+        """Return True when the note already names this file."""
+        return self._relative(path).casefold() in self._note.handled_paths()
+
+    def _relative(self, path: str) -> str:
+        """Return *path* relative to the Day Folder, with forward slashes."""
+        return os.path.relpath(path, self._day_folder).replace(os.sep, "/")
+
+    @staticmethod
+    def _size_of(path: str) -> Optional[int]:
+        """Return the file's size, or None when it cannot be read right now."""
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _has_content(path: str) -> bool:
+        """Return True when *path* exists and holds at least one byte."""
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
+
+    @staticmethod
+    def _remove_quietly(path: str) -> None:
+        """Remove *path* if it is there; a missing file is not an error."""
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError as error:
+            logger.debug(f"Could not remove '{path}': {error}")

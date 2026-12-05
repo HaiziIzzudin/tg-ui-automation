@@ -1,0 +1,304 @@
+"""Tests for the hand-run entry program of the Daily Cleanup.
+
+The entry program's whole job is the command line, the log, the printed report,
+and the exit code. Every question it asks of the machine is answered through the
+engine's injected boundaries, so no test starts a real recording tool, touches a
+real recycle bin, or writes in a real Day Folder beyond the temporary one it
+made.
+
+The engine itself is replaced where a test only wants to check what gets printed;
+the filesystem and the command line stay real, because those are the parts the
+entry program exists to get right.
+"""
+import logging
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+# Add the parent directory to sys.path so we can import daily_cleanup
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import cleanup_engine
+import daily_cleanup
+from cleanup_engine import (
+    EXIT_BAD_INPUT,
+    EXIT_COMPLETE,
+    EXIT_STOPPED,
+    DayResult,
+    DaySummary,
+)
+
+DAY_FOLDER_NAME = "Clips-20260105"
+
+
+@pytest.fixture(autouse=True)
+def quiet_logging(tmp_path, monkeypatch):
+    """Point the log at a temporary folder and start every test with no handlers.
+
+    Without this a test would write ``cleanup.log`` beside the program and the
+    second test would find logging already configured. The root logger's level
+    is put back as well: the entry program lowers it to the settings' level, and
+    a test that left it lowered would make another test file's log capture see
+    records that file never expected.
+    """
+    log_path = tmp_path / "logs" / "cleanup.log"
+    monkeypatch.setattr(daily_cleanup, "log_file_path", lambda: str(log_path))
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
+    root.handlers = []
+    yield
+    for handler in list(root.handlers):
+        handler.close()
+    root.handlers = saved_handlers
+    root.setLevel(saved_level)
+
+
+@pytest.fixture
+def day_folder(tmp_path):
+    folder = tmp_path / DAY_FOLDER_NAME
+    folder.mkdir()
+    return folder
+
+
+def ready_engine(monkeypatch):
+    """Make the entry program build an engine that answers "ready"."""
+    class Ready:
+        ready = True
+        identity = "ffmpeg test build"
+        encoder = None
+        reason = "the recording tool 'ffmpeg' is ready."
+
+    original = daily_cleanup.DayCleanup
+
+    def build(*args, **kwargs):
+        kwargs.setdefault("capability_probe", lambda: Ready())
+        kwargs.setdefault("recycle_probe", lambda: None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
+
+
+def summary(fixed=0, merged=0, recycled=0, skipped=0, screen=0, complete=True):
+    return DaySummary(
+        day=None,
+        people=0,
+        fixed=fixed,
+        merged=merged,
+        recycled=recycled,
+        skipped=skipped,
+        screen_clips=screen,
+        complete=complete,
+    )
+
+
+class TestBadInput:
+    """Code 2 means the command line never described a Day Folder."""
+
+    def test_no_folder_is_bad_input(self):
+        assert daily_cleanup.main([]) == EXIT_BAD_INPUT
+
+    def test_a_path_that_is_not_a_folder_is_bad_input(self, tmp_path):
+        missing = tmp_path / DAY_FOLDER_NAME
+        assert daily_cleanup.main([str(missing)]) == EXIT_BAD_INPUT
+
+    def test_a_folder_without_a_date_is_bad_input(self, tmp_path):
+        folder = tmp_path / "not-a-day"
+        folder.mkdir()
+        assert daily_cleanup.main([str(folder)]) == EXIT_BAD_INPUT
+
+    def test_an_unknown_switch_is_bad_input(self):
+        with pytest.raises(SystemExit) as stopped:
+            daily_cleanup.main(["--nonsense"])
+        assert stopped.value.code == EXIT_BAD_INPUT
+
+    def test_a_bad_check_path_is_bad_input(self, tmp_path):
+        missing = tmp_path / DAY_FOLDER_NAME
+        assert daily_cleanup.main(["--check", str(missing)]) == EXIT_BAD_INPUT
+
+
+class TestCheckSwitch:
+    """``--check`` answers readiness and changes nothing."""
+
+    def test_a_ready_machine_ends_with_code_zero(self, day_folder, monkeypatch):
+        ready_engine(monkeypatch)
+        before = sorted(day_folder.iterdir())
+        assert daily_cleanup.main(["--check", str(day_folder)]) == EXIT_COMPLETE
+        assert sorted(day_folder.iterdir()) == before
+
+    def test_a_missing_tool_ends_with_code_one(self, day_folder, monkeypatch):
+        class NotReady:
+            ready = False
+            identity = ""
+            encoder = None
+            reason = "the recording tool 'ffmpeg' could not be started."
+
+        original = daily_cleanup.DayCleanup
+
+        def build(*args, **kwargs):
+            kwargs.setdefault("capability_probe", lambda: NotReady())
+            kwargs.setdefault("recycle_probe", lambda: None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
+        assert daily_cleanup.main(["--check", str(day_folder)]) == EXIT_STOPPED
+
+    def test_the_check_with_no_folder_still_answers(self, monkeypatch):
+        ready_engine(monkeypatch)
+        assert daily_cleanup.main(["--check"]) == EXIT_COMPLETE
+
+    def test_the_check_does_not_clean_a_finished_day(self, day_folder, monkeypatch):
+        ready_engine(monkeypatch)
+        person = day_folder / "Alif"
+        person.mkdir()
+        clip = person / "Alif_260105_231500.mp4"
+        clip.write_bytes(b"clip bytes")
+
+        assert daily_cleanup.main(["--check", str(day_folder)]) == EXIT_COMPLETE
+        assert clip.is_file()
+        assert not (day_folder / cleanup_engine.DAY_NOTE_NAME).exists()
+
+
+class TestHandRun:
+    """A real run prints the summary, the screen-Clip count, and the ending."""
+
+    def test_a_complete_day_ends_with_code_zero(self, day_folder, monkeypatch, capsys):
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(
+                exit_code=EXIT_COMPLETE,
+                summary=summary(fixed=1, recycled=1),
+            )
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        assert daily_cleanup.main([str(day_folder)]) == EXIT_COMPLETE
+
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        assert "SUMMARY" in printed
+        assert "screen Clips left untouched: 0" in printed
+        assert "Day complete." in printed
+
+    def test_a_stopped_day_ends_with_code_one(self, day_folder, monkeypatch, capsys):
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=summary(complete=False),
+                reason="a file in the day is still growing",
+            )
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        assert daily_cleanup.main([str(day_folder)]) == EXIT_STOPPED
+        assert "Day not complete: a file in the day is still growing." in capsys.readouterr().out
+
+    def test_the_screen_clip_count_is_one_line(self, day_folder, monkeypatch, capsys):
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(
+                exit_code=EXIT_COMPLETE,
+                summary=summary(screen=3),
+            )
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        daily_cleanup.main([str(day_folder)])
+
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        assert printed.count("screen Clips left untouched: 3") == 1
+
+    def test_the_run_report_matches_the_note_wording(
+        self, day_folder, monkeypatch, capsys
+    ):
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(
+                exit_code=EXIT_COMPLETE,
+                summary=summary(fixed=2, merged=0, recycled=2, screen=1),
+            )
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        daily_cleanup.main([str(day_folder)])
+
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        # The same key=value pairs the note's SUMMARY line carries.
+        assert "fixed=2" in printed
+        assert "recycled=2" in printed
+        assert "screen-clips=1" in printed
+
+    def test_the_ready_machine_with_a_real_engine_cleans_the_day(
+        self, day_folder, monkeypatch
+    ):
+        """One full run through the entry program, with only the tool faked."""
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = person / "Alif_260105_231500.mp4"
+        source.write_bytes(b"clip bytes")
+
+        class Ready:
+            ready = True
+            identity = "ffmpeg test build"
+            encoder = None
+            reason = "the recording tool 'ffmpeg' is ready."
+
+        class Tool:
+            def __call__(self, command):
+                command = list(command)
+                if "-progress" in command:
+                    return cleanup_engine.clip_normalizer.CommandOutcome(
+                        0, "frame=300\nout_time_us=10000000\n"
+                    )
+                Path(command[-1]).write_bytes(b"fixed")
+                return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
+
+        original = daily_cleanup.DayCleanup
+
+        def build(*args, **kwargs):
+            kwargs["runner"] = Tool()
+            kwargs.setdefault("capability_probe", lambda: Ready())
+            kwargs.setdefault("recycle", lambda path: os.remove(path))
+            kwargs.setdefault("recycle_probe", lambda: None)
+            kwargs.setdefault("growth_check_seconds", 0.0)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
+        assert daily_cleanup.main([str(day_folder)]) == EXIT_COMPLETE
+        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert not source.exists()
+        assert (day_folder / cleanup_engine.DAY_NOTE_NAME).is_file()
+
+
+class TestLogging:
+    """The log rotates at the decided cap and keeps the decided number of copies."""
+
+    def test_the_cap_and_the_kept_copies_are_the_decided_numbers(self):
+        assert daily_cleanup.LOG_MAX_BYTES == 5 * 1024 * 1024
+        assert daily_cleanup.LOG_BACKUP_COUNT == 5
+
+    def test_the_log_lands_beside_the_program_unless_a_test_moves_it(self):
+        assert daily_cleanup.log_file_path().endswith(daily_cleanup.LOG_FILE_NAME)
+
+    def test_the_line_format_matches_the_other_programs(self):
+        assert daily_cleanup.LOG_FORMAT == "%(asctime)s [%(levelname)s] %(message)s"
+
+    def test_a_hand_run_writes_its_lines_to_the_log(self, day_folder, monkeypatch, tmp_path):
+        log_path = tmp_path / "logs" / "cleanup.log"
+        log_path.parent.mkdir(exist_ok=True)
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(exit_code=EXIT_COMPLETE, summary=summary())
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        assert daily_cleanup.main([str(day_folder)]) == EXIT_COMPLETE
+
+        text = log_path.read_text(encoding="utf-8")
+        assert "[INFO]" in text
+        assert "Day complete." in text
