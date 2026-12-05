@@ -518,7 +518,7 @@ class ClipFile:
 
 @dataclass(frozen=True)
 class DayLayout:
-    """Everything one Day Folder holds, sorted into the three groups that matter.
+    """Everything one Day Folder holds, sorted into the groups that matter.
 
     ``people`` are the Person Folders, ``clips`` their Clips, ``screen_clips``
     the Clips at the top level (screen Clips and nameless Clips, never touched),
@@ -535,7 +535,12 @@ class DayLayout:
 
 @dataclass(frozen=True)
 class PersonResult:
-    """What one person's step did, and whether the run may carry on."""
+    """What one person's step did, and whether the run may carry on.
+
+    ``handled`` is False when the person's day was deliberately left for a
+    later run, which is the only honest answer for a person this run does not
+    finish: their files are untouched and the day stays incomplete.
+    """
 
     person: str
     handled: bool = True
@@ -548,6 +553,20 @@ class PersonResult:
     @classmethod
     def failed(cls, person: str, reason: str) -> "PersonResult":
         return cls(person=person, handled=False, reason=reason)
+
+    @classmethod
+    def waiting_for_merge(cls, person: str, clip_count: int) -> "PersonResult":
+        """Return the answer for a person whose several Clips need a merge.
+
+        Nothing of theirs has been touched, so this is a stop, not a success:
+        the day stays unfinished and a later run with the merge in place
+        finishes it.
+        """
+        return cls.failed(
+            person,
+            f"this run handles one Clip per person; {clip_count} Clips are "
+            f"waiting for the merge, and every one of them was left untouched",
+        )
 
 
 @dataclass(frozen=True)
@@ -1008,11 +1027,7 @@ class DayCleanup:
                     detail="several-clips",
                 )
             )
-            return PersonResult.failed(
-                person_name,
-                f"this run handles one Clip per person; {len(pending)} Clips are "
-                f"waiting for the merge, and every one of them was left untouched",
-            )
+            return PersonResult.waiting_for_merge(person_name, len(pending))
 
         return self._finish_single_clip(person_name, pending[0])
 
