@@ -623,6 +623,99 @@ class TestFirstStartRetries:
 
 
 # ---------------------------------------------------------------------------
+# A Schedule edited while a Recording Day is in progress
+# ---------------------------------------------------------------------------
+
+class MutableDayRule:
+    """A Recording Day rule whose answer a test can change, like an edit.
+
+    The real reader re-reads the Schedule file every few seconds and hands the
+    recorder only the answer. Changing ``day`` here stands for an edit that the
+    reader has already picked up.
+    """
+
+    def __init__(self, day):
+        self.day = day
+        self.asked = []
+
+    def __call__(self, moment):
+        self.asked.append(moment)
+        return self.day
+
+
+class TestScheduleEditMidDay:
+    """The farm never moves a session; only a new start may change the day."""
+
+    def test_the_rule_changing_mid_day_stops_and_starts_nobody(self):
+        # The day rule is re-read constantly, so its answer changes mid-run.
+        # The farm must not react: the latch lives with the recorder.
+        rule = MutableDayRule(datetime.date(2024, 1, 1))
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+        )
+        farm.cycle(at(0), [listed("Jevv")])
+        engine = factory.made[0]
+
+        rule.day = datetime.date(2024, 1, 2)
+        farm.cycle(at(5), [listed("Jevv")])
+        farm.cycle(at(10), [listed("Jevv")])
+
+        assert engine.stops == 0
+        assert engine.starts == [at(0)]
+        assert engine.is_running()
+        assert len(factory.made) == 1
+
+    def test_the_engines_keep_one_day_rule_and_the_reader_owns_the_edits(self):
+        # The engine is handed the rule once, at its start; the reader is free
+        # to replace what that rule answers without the engine being rebuilt.
+        rule = MutableDayRule(datetime.date(2024, 1, 1))
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+        )
+
+        farm.cycle(at(0), [listed("Jevv")])
+        first_settings = factory.made[0].settings
+
+        rule.day = datetime.date(2024, 1, 2)
+        farm.cycle(at(5), [listed("Jevv")])
+
+        assert first_settings.recording_day_rule is rule
+        assert factory.made[0].settings is first_settings
+
+    def test_a_person_returning_after_an_edit_starts_with_the_new_answer(self):
+        # Nothing is stopped by the edit, but a person who leaves and returns
+        # gets a new engine and therefore the newest answer.
+        rule = MutableDayRule(datetime.date(2024, 1, 1))
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+        )
+        farm.cycle(at(0), [listed("Jevv")])
+        rule.day = datetime.date(2024, 1, 2)
+        farm.cycle(at(5), [])
+        farm.cycle(at(10), [])
+
+        farm.cycle(at(15), [listed("Jevv")])
+
+        assert len(factory.made) == 2
+        assert factory.made[1].settings.recording_day_rule is rule
+        assert factory.made[1].settings.recording_day_rule(at(15)) == datetime.date(
+            2024, 1, 2
+        )
+
+
+# ---------------------------------------------------------------------------
 # A reply that cannot be read
 # ---------------------------------------------------------------------------
 
@@ -1155,6 +1248,60 @@ class TestProgramEntry:
         assert rule is not None
         assert rule(datetime.datetime(2024, 1, 2, 1, 30)) == datetime.date(2024, 1, 1)
         assert rule(datetime.datetime(2024, 1, 2, 12, 0)) == datetime.date(2024, 1, 2)
+
+    def test_the_schedule_is_read_again_on_every_poll(self, monkeypatch):
+        # The reader re-reads the file every few seconds; the latch that stops
+        # a running Clip moving lives with the recorder, not here.
+        reads = []
+
+        def fake_schedule(previous=None):
+            reads.append(previous)
+            return parse_schedule('{"all": ["00:00-23:59"]}')
+
+        run_program(
+            monkeypatch,
+            make_settings(),
+            [GOOD_REPLY, GOOD_REPLY],
+            sleeps_before_stop=2,
+        )
+        monkeypatch.setattr(record_streams, "load_day_schedule", fake_schedule)
+
+        record_streams.main()
+
+        # Once before the loop, then again on each of its two polls.
+        assert len(reads) == 3
+
+    def test_an_edit_mid_run_reaches_the_day_rule_the_next_start_uses(
+        self, monkeypatch
+    ):
+        # The rule handed to the farm reads the Schedule the loop currently
+        # holds, so an edit applies from the next start. Clips already open
+        # keep their day because the recorder latched it at their start.
+        calls, _clock = run_program(
+            monkeypatch,
+            make_settings(),
+            [GOOD_REPLY, GOOD_REPLY],
+            sleeps_before_stop=2,
+        )
+        edits = iter(
+            [
+                parse_schedule('{"all": ["22:00-02:00"]}'),
+                parse_schedule('{"all": ["12:00-14:00"]}'),
+                parse_schedule('{"all": ["22:00-02:00"]}'),
+            ]
+        )
+
+        monkeypatch.setattr(
+            record_streams, "load_day_schedule", lambda previous=None: next(edits)
+        )
+
+        record_streams.main()
+
+        rule = calls["recording_day_rule"]
+        # The last edit the reader saw is the one the next start will use: a
+        # moment after midnight inside that crossing range belongs to Monday.
+        assert rule(datetime.datetime(2024, 1, 2, 1, 0)) == datetime.date(2024, 1, 1)
+
 
     def test_a_missing_recorder_program_exits_1_and_names_the_setting(
         self, monkeypatch, caplog
