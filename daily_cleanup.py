@@ -76,7 +76,8 @@ def log_file_path() -> str:
 
 def log_level_value() -> int:
     """Return the logging level named by ``LOG_LEVEL``, defaulting to INFO."""
-    return getattr(logging, config.parse_log_level(os.getenv("LOG_LEVEL", "INFO")), logging.INFO)
+    name = config.parse_log_level(os.getenv("LOG_LEVEL", "INFO"))
+    return getattr(logging, name, logging.INFO)
 
 
 def configure_logging(level: Optional[int] = None) -> None:

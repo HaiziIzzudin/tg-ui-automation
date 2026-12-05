@@ -566,6 +566,27 @@ class TestSingleClipDay:
         assert result.summary.recycled == 1
         assert result.summary.complete is True
 
+    def test_a_clip_that_already_carries_the_day_file_name_is_still_replaced(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The recorder now writes four-digit years, so an Original can already
+        # carry the day-file name. The temporary-name-then-rename rule has to
+        # cope with the final name being the source's own name: the Original
+        # must still reach the recycle bin and the fixed copy must take its
+        # place.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_20260105_231500.mp4", tool)
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert (bin_folder / source.name).read_bytes() == b"clip bytes"
+        final = person / "Alif_20260105_231500.mp4"
+        assert final.is_file()
+        assert final.read_bytes() == b"fixed copy"
+
     def test_the_picture_is_copied_and_only_the_sound_is_treated(
         self, day_folder, tool, bin_folder, clock
     ):
@@ -858,6 +879,24 @@ class TestRepeatSafety:
         engine.run()
 
         assert fresh.is_file()
+
+
+    def test_a_skipped_person_is_not_a_done_mark_for_their_clips(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A person with several Clips is recorded as skipped at the folder
+        # level only, so the merge ticket's later run still sees their Clips as
+        # waiting work.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+        write_clip(person, "Alif_260105_233000.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        note = cleanup_engine.DayNote.load(str(day_folder))
+        assert note.count(cleanup_engine.NOTE_SKIPPED) == 1
+        assert note.handled_paths() == set()
 
 
 # ---------------------------------------------------------------------------
