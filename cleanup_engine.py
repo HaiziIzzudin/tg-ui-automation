@@ -410,10 +410,6 @@ class DayNote:
         return cls(path, records)
 
     @property
-    def records(self) -> Tuple[NoteRecord, ...]:
-        return tuple(self._records)
-
-    @property
     def complete(self) -> bool:
         """True when the day-complete line is present: the day is finished."""
         return any(record.kind == NOTE_COMPLETE for record in self._records)
@@ -701,7 +697,6 @@ class DayCleanup:
         self._growth_check_seconds = growth_check_seconds
 
         self._note: Optional[DayNote] = None
-        self._layout: Optional[DayLayout] = None
         # Files the front guard read twice at the same size in this run. They
         # have already proved they are settled, so the per-person step does not
         # make a finished day wait a second time.
@@ -879,7 +874,6 @@ class DayCleanup:
                 messages=(f"The Day Folder could not be read: {error}",),
                 reason="the Day Folder could not be read",
             )
-        self._layout = layout
 
         # A finished day with nothing new in it is answered before any size read,
         # so asking a finished folder for its summary costs no waiting.
