@@ -153,9 +153,11 @@ python daily_cleanup.py --check-cleanup "D:\Recordings\Clips-20260105"
 
 **What it does to one day.** Every Clip is closed properly. A person with several Clips gets them re-encoded to one fixed format — 1280x720 letterboxed, 30 frames per second, AAC stereo sound — and joined into exactly one file for the day, named like a Clip with the day's first start time. A person with a single Clip keeps its picture untouched and only gets its sound treated, so it takes the same name shape. Each person's folder ends holding that day's file and nothing else.
 
-**Nothing is ever destroyed.** The finished file is written under a temporary name, decoded, and compared with the Clips that went into it; only after that check passes do the Originals go to the Windows **recycle bin** and the file take its real name. A failed check removes only the half-written output and leaves every original in place. The one hard deletion is the cleanup's own scratch.
+**Nothing is ever destroyed.** The finished file is written under a temporary name, decoded, and compared with the Clips that went into it; only after that check passes do the Originals go to the Windows **recycle bin** and the file take its real name. A failed check removes only the half-written output and leaves every original in place. The one hard deletion is the cleanup's own scratch. If a single Original cannot be recycled, the day's file still keeps its name and the report names the file that stayed behind.
 
 **It never frees space.** Recycling does not empty the bin, so a cleaned day still costs its bytes twice until you empty it, and a merge needs room for the originals, the working copies, and the result. Empty the recycle bin yourself when space gets tight; the cleanup never does.
+
+**It refuses a day it cannot afford.** Before touching anything it asks for twice the real size of that day's Clips and keeps the recording warning level clear, so recording always wins. Not enough room means the day is left exactly as it was, reported, and finished later by hand once space is free. If the disk fills during a run, it stops at once and removes only its own half-written file; people already finished stay finished.
 
 **A person still recording is waited for, not interrupted.** A file whose size is still changing is never touched. The cleanup waits up to two hours for it to settle, then stops, reports, and leaves the day unfinished.
 
