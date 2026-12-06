@@ -97,7 +97,6 @@ DAY_NOTE_NAME = "cleanup-day.txt"
 # Every file this module writes under a temporary name starts with this, so a
 # resumed run can tell its own leftovers from a record.
 TEMP_PREFIX = ".daycleanup-tmp-"
-
 # The scratch file the write check creates and removes. It carries the temp
 # prefix so a crash during the check cannot leave an unrecognisable file.
 WRITE_PROBE_NAME = TEMP_PREFIX + "write-check.txt"
@@ -133,6 +132,9 @@ DURATION_TOLERANCE_SECONDS = 1.0
 # group, because one Clip can never be split.
 MERGE_GROUP_MAX_BYTES = 4 * 1024 ** 3
 MERGE_GROUP_MAX_CLIPS = 20
+# Below this much usable room the fixed cap is used instead of a disk-sized one:
+# a tiny amount of free space would otherwise cut every day into single Clips.
+MERGE_GROUP_MIN_BYTES = 512 * 1024 ** 2
 
 # The frame-count tolerance of the merge check. Forcing every input to the one
 # frame rate rounds each Clip's length to whole frames, so the expected total is
@@ -228,15 +230,21 @@ def recording_day_from_folder_name(folder_name: str) -> Optional[datetime.date]:
     The name is the prefix, one dash, and eight digits, or the eight digits
     alone when there is no prefix. The date must be a real calendar date: a
     folder called ``Clips-20241301`` is not a Day Folder, and guessing a nearby
-    day would be worse than refusing.
+    day would be worse than refusing. The date format comes from ``day_folders``
+    so this reader and the writer can never disagree about the shape.
     """
     text = folder_name.strip()
-    if len(text) < 8 or not text[-8:].isdigit():
+    date_text_length = len(datetime.date(2000, 1, 1).strftime(
+        day_folders.DAY_FOLDER_DATE_FORMAT
+    ))
+    if len(text) < date_text_length or not text[-date_text_length:].isdigit():
         return None
-    if len(text) > 8 and text[-9] != "-":
+    if len(text) > date_text_length and text[-date_text_length - 1] != "-":
         return None
     try:
-        return datetime.datetime.strptime(text[-8:], "%Y%m%d").date()
+        return datetime.datetime.strptime(
+            text[-date_text_length:], day_folders.DAY_FOLDER_DATE_FORMAT
+        ).date()
     except ValueError:
         return None
 
@@ -769,16 +777,14 @@ class PersonResult:
 
     ``handled`` is False when the person's day was deliberately left for a
     later run, which is the only honest answer for a person this run does not
-    finish: their files are untouched and the day stays incomplete.
+    finish: their files are untouched and the day stays incomplete. The counts
+    in the summary are read back from the day note, not accumulated here, so
+    the note stays the one record of truth.
     """
 
     person: str
     handled: bool = True
     reason: str = ""
-    fixed: int = 0
-    merged: int = 0
-    recycled: int = 0
-    skipped: int = 0
 
     @classmethod
     def failed(cls, person: str, reason: str) -> "PersonResult":
@@ -850,9 +856,6 @@ class DaySummary:
         if self.reminder:
             text += f" reminder=\"{self.reminder}\""
         return text
-
-    def note_line(self) -> str:
-        return f"SUMMARY   {self.payload()}"
 
     def report_lines(self) -> Tuple[str, ...]:
         """Return the summary as the sentences a human reads, in one order.
@@ -1013,6 +1016,7 @@ class DayCleanup:
         recycle_probe: Optional[Callable[[], Optional[str]]] = None,
         free_space_bytes: Optional[Callable[[str], int]] = None,
         clock: Optional[Callable[[], float]] = None,
+        wall_clock: Optional[Callable[[], datetime.datetime]] = None,
         sleep: Optional[Callable[[float], None]] = None,
         max_wait_seconds: float = MAX_WAIT_SECONDS,
         wait_poll_seconds: float = WAIT_POLL_SECONDS,
@@ -1034,6 +1038,10 @@ class DayCleanup:
         )
         self._free_space_bytes = free_space_bytes or free_bytes
         self._clock = clock or time.monotonic
+        # The wall clock is separate from the monotonic clock the waits measure
+        # with: one stamps the day note, the other measures how long a wait has
+        # run. Both are injected, so no test depends on the real time.
+        self._wall_clock = wall_clock or datetime.datetime.now
         self._sleep = sleep or time.sleep
         self._max_wait_seconds = max_wait_seconds
         self._wait_poll_seconds = wait_poll_seconds
@@ -1363,7 +1371,7 @@ class DayCleanup:
         note.append(
             NoteRecord(
                 NOTE_COMPLETE,
-                detail=datetime.datetime.now().isoformat(timespec="seconds"),
+                detail=self._wall_clock().isoformat(timespec="seconds"),
             )
         )
         return DayResult(exit_code=EXIT_COMPLETE, summary=summary)
@@ -1511,7 +1519,7 @@ class DayCleanup:
         if not pending:
             logger.info(f"{person_name}: every Clip is already in the day note.")
             return PersonResult(
-                person=person_name, handled=True, skipped=len(clip_paths)
+                person=person_name, handled=True
             )
 
         unsettled = [
@@ -1589,11 +1597,16 @@ class DayCleanup:
             )
             return PersonResult.failed(person_name, f"{relative_source}: {reason}")
 
+        # The Original is disposed of before the real name is given, because the
+        # day-file name can already belong to that very Original (the recorder
+        # names a Clip by its own start moment, and the day file takes the first
+        # Clip's moment). Recycling never destroys anything: a failure still
+        # leaves every byte recoverable from the recycle bin.
         try:
             self._recycle(clip_path)
         except Exception as error:
-            # The Original is still here, so nothing is lost. Our own scratch
-            # goes away and the folder is exactly as it was before the run.
+            # The Original is untouched, so nothing is lost. Our own scratch goes
+            # away and the folder is exactly as it was before the run.
             self._remove_quietly(temporary_path)
             reason = f"the Original could not be recycled: {error}"
             self._note.append_once(
@@ -1601,7 +1614,22 @@ class DayCleanup:
             )
             return PersonResult.failed(person_name, f"{relative_source}: {reason}")
 
-        os.replace(temporary_path, final_path)
+        try:
+            os.replace(temporary_path, final_path)
+        except OSError as error:
+            # The Original is already in the recycle bin and the verified copy is
+            # still under its temporary name, so nothing is destroyed. The note
+            # names that temporary file so a human can rename it by hand.
+            reason = (
+                f"could not take the name '{os.path.basename(final_path)}' "
+                f"({error}); the good copy is '{os.path.basename(temporary_path)}' "
+                f"and the Original is in the recycle bin"
+            )
+            self._note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative_source, detail=reason)
+            )
+            return PersonResult.failed(person_name, f"{relative_source}: {reason}")
+
         self._note.append(
             NoteRecord(
                 NOTE_FIXED,
@@ -1614,7 +1642,7 @@ class DayCleanup:
             f"{person_name}: one Clip closed and sound treated; the Original is "
             f"in the recycle bin."
         )
-        return PersonResult(person=person_name, fixed=1, recycled=1)
+        return PersonResult(person=person_name)
 
     def _verify_against_original(self, source_path: str, output_path: str) -> Optional[str]:
         """Return a plain sentence when *output_path* is not a good copy.
@@ -1735,20 +1763,56 @@ class DayCleanup:
                 f"the recording tool could not be run ({error})",
             )
 
-        # Recycle before renaming, because the day-file name may already belong to
-        # one of these Originals; renaming first would overwrite a record.
-        problem, remaining = self._recycle_originals(prepared)
-        if problem is not None:
-            # Nothing more is touched. The verified output stays under its
-            # temporary name, the un-recycled Originals stay readable, and the
-            # next hand run rebuilds the file from what is left.
-            return self._fail_merge(person_name, prepared, final_path, problem)
-
-        os.replace(temporary_path, final_path)
-        for clip in prepared:
-            self._note.append(
-                NoteRecord(NOTE_RECYCLED, path=self._relative(clip.path))
+        # The day-file name may already belong to one of these Originals (the
+        # recorder names a Clip by its start moment, and the day file takes the
+        # first Clip's moment). Those colliding Originals go to the bin first, so
+        # the rename below can never overwrite a record. Nothing else is recycled
+        # yet: until the output owns its real name, it is only a temporary file.
+        colliding = [
+            clip for clip in prepared
+            if os.path.abspath(clip.path).casefold() == final_path.casefold()
+        ]
+        recycled, collided_away = self._recycle_originals(colliding)
+        if collided_away:
+            # The one name that blocks the rename could not be freed, so the
+            # rename is impossible. Remove only our own output and keep every
+            # Original: the folder is exactly as it was before this run.
+            self._remove_quietly(temporary_path)
+            return self._fail_merge(
+                person_name,
+                prepared,
+                final_path,
+                "the Original holding the day's name could not be recycled ("
+                + ", ".join(collided_away)
+                + ")",
+                expected,
             )
+
+        try:
+            os.replace(temporary_path, final_path)
+        except OSError as error:
+            # Nothing was recycled apart from a name collision, which cannot
+            # happen here in practice; the output is still only a temporary
+            # file, so removing it keeps the folder as it was found.
+            self._remove_quietly(temporary_path)
+            return self._fail_merge(
+                person_name,
+                prepared,
+                final_path,
+                f"the day's file could not be given its name ({error})",
+                expected,
+            )
+
+        # The verified output now owns its real name, so the remaining Originals
+        # can be disposed of. A failure here loses no footage: the day file
+        # already holds every frame, and whatever stayed behind is still on disk
+        # for a hand run, which adds it as one more file for the day.
+        rest = [clip for clip in prepared if clip not in colliding]
+        recycled_more, remaining = self._recycle_originals(rest)
+        recycled.extend(recycled_more)
+
+        for relative in recycled:
+            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
         self._note.append(
             NoteRecord(
                 NOTE_MERGED,
@@ -1757,12 +1821,22 @@ class DayCleanup:
             )
         )
         self._remove_scratch(scratch)
+
+        if remaining:
+            return PersonResult.failed(
+                person_name,
+                f"'{os.path.basename(final_path)}' was written from "
+                f"{len(prepared)} Clips, but {len(remaining)} Original(s) could "
+                f"not be recycled and were kept: {', '.join(remaining)}. Run the "
+                f"cleanup by hand to add them to the day",
+            )
+
         logger.info(
             f"{person_name}: {len(prepared)} Clips became one Merged Clip "
             f"'{os.path.basename(final_path)}'; the Originals are in the recycle "
             f"bin."
         )
-        return PersonResult(person=person_name, merged=1, recycled=len(prepared))
+        return PersonResult(person=person_name)
 
     def _readable_clips(
         self, clip_paths: Sequence[str]
@@ -1913,20 +1987,24 @@ class DayCleanup:
     def _clip_groups(
         self, clips: Sequence["PreparedClip"]
     ) -> List[List["PreparedClip"]]:
-        """Split the Clips into groups bounded by the shared byte and count caps.
+        """Split the Clips into groups bounded by the room the disk really has.
 
-        A group never holds more than 4 GiB of input or 20 Clips, whichever
-        limit comes first. A single Clip larger than the byte cap is its own
-        group, because one Clip cannot be split, and a day that fits one group
-        needs no second join at all.
+        A group never holds more than :data:`MERGE_GROUP_MAX_CLIPS` Clips, and
+        never more than :data:`MERGE_GROUP_MAX_BYTES` of input — whichever limit
+        comes first. The byte limit is additionally narrowed to what the drive
+        can hold while the work happens: a long day on a nearly full disk is cut
+        into more, smaller groups instead of failing halfway. A single Clip
+        larger than the cap is its own group, because one Clip cannot be split,
+        and a day that fits one group needs no second join at all.
         """
+        cap = self._group_byte_cap()
         groups: List[List[PreparedClip]] = []
         current: List[PreparedClip] = []
         current_bytes = 0
         for clip in clips:
             size = self._size_of(clip.path) or 0
             too_many = len(current) >= MERGE_GROUP_MAX_CLIPS
-            too_big = current_bytes + size > MERGE_GROUP_MAX_BYTES
+            too_big = current_bytes + size > cap
             if current and (too_many or too_big):
                 groups.append(current)
                 current = []
@@ -1937,6 +2015,32 @@ class DayCleanup:
         if current:
             groups.append(current)
         return groups
+
+    def _group_byte_cap(self) -> int:
+        """Return how many bytes of input one group may hold on this drive.
+
+        The fixed cap is the ceiling. The drive's free space, less the floor the
+        cleanup always keeps clear for recording, is the real limit: a group
+        needs room for its own encoded output beside the input it reads. Keeping
+        each group inside that room is what lets a long day finish on a drive
+        that could not hold the whole day's scratch at once. A drive that cannot
+        be read, or has less room than one Clip, falls back to the fixed cap, so
+        the merge is never refused here — the disk gate has already decided
+        whether the run may start.
+        """
+        try:
+            available = self._free_space_bytes(self._day_folder)
+        except OSError:
+            return MERGE_GROUP_MAX_BYTES
+        usable = available - self._disk_rule.floor_bytes()
+        if usable <= 0:
+            return MERGE_GROUP_MAX_BYTES
+        # Half the usable room: one group produces an output of roughly its own
+        # size, so the input that fits is half of what is free.
+        allowed = usable // 2
+        if allowed < MERGE_GROUP_MIN_BYTES:
+            return MERGE_GROUP_MAX_BYTES
+        return min(MERGE_GROUP_MAX_BYTES, allowed)
 
     def _verify_merge(
         self, output_path: str, expected: DecodedFacts
@@ -1972,28 +2076,29 @@ class DayCleanup:
 
     def _recycle_originals(
         self, clips: Sequence["PreparedClip"]
-    ) -> Tuple[Optional[str], List[str]]:
-        """Recycle every Original, and say which ones could not go.
+    ) -> Tuple[List[str], List[str]]:
+        """Recycle every Original, and say which went and which stayed.
 
         Recycling is the last irreversible step of a successful merge, so it
         runs only after the output passed its check. It never hard-deletes and
         never stops early: one locked file must not keep the others from being
         disposed of, and the un-recycled file must stay readable for a hand run.
+
+        The two lists are what the caller needs to tell the truth: every clip
+        that really went to the bin must be recorded as recycled, and every clip
+        that stayed must be named in the report. Reporting "nothing was
+        recycled" when some were would be a lie a later hand run cannot undo.
         """
+        recycled: List[str] = []
         remaining: List[str] = []
-        problem: Optional[str] = None
         for clip in clips:
+            relative = self._relative(clip.path)
             try:
                 self._recycle(clip.path)
+                recycled.append(relative)
             except Exception as error:
-                relative = self._relative(clip.path)
-                remaining.append(relative)
-                problem = (
-                    f"the Original '{relative}' could not be recycled ({error})"
-                    if problem is None
-                    else problem
-                )
-        return problem, remaining
+                remaining.append(f"{relative} ({error})")
+        return recycled, remaining
 
     def _fail_merge(
         self,
@@ -2207,7 +2312,7 @@ class DayCleanup:
         another process is writing would be the one mistake this program exists
         to avoid.
         """
-        now = time.time()
+        now = self._wall_clock().timestamp()
         for path in self._all_files():
             name = os.path.basename(path)
             if not name.startswith(TEMP_PREFIX):

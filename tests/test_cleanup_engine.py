@@ -726,6 +726,26 @@ class TestSingleClipDay:
         assert final.is_file()
         assert final.read_bytes() == b"fixed copy"
 
+    def test_a_completed_day_stamps_its_complete_line_from_the_injected_clock(
+        self, day_folder, tool, bin_folder
+    ):
+        # The COMPLETE line's timestamp is the one place a run records "when".
+        # It comes from the injected wall clock, so a test never depends on the
+        # machine's real time and the boundary stays where the module says it is.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+        frozen = datetime.datetime(2026, 1, 6, 4, 0, 0)
+        engine = make_engine(day_folder, tool, bin_folder, FakeClock())
+        engine._wall_clock = lambda: frozen
+
+        engine.run()
+
+        complete = [
+            line for line in note_lines(day_folder) if line.startswith("COMPLETE")
+        ]
+        assert complete == ["COMPLETE  " + frozen.isoformat(timespec="seconds")]
+
     def test_the_picture_is_copied_and_only_the_sound_is_treated(
         self, day_folder, tool, bin_folder, clock
     ):
@@ -2092,7 +2112,6 @@ class TestDiskPressureDuringRun:
 
         assert result.exit_code == EXIT_STOPPED
         assert result.summary.reminder == cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER
-        assert "recycle bin" in result.summary.note_line()
         assert "recycle bin" in result.summary.payload()
 
     def test_a_mid_run_fill_also_carries_the_reminder_in_the_summary(

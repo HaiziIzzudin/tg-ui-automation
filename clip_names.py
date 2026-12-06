@@ -3,7 +3,7 @@
 Three shapes exist, and all must keep working forever because Clips written
 before this effort stay readable:
 
-- ``[name]_YYYYMMDD_HHMMSS.mp4`` — a participant Clip today, four-digit year.
+- ``[name]_YYYYMMDD_HHMMSS.mp4`` - a Listed Person's Clip today, four-digit year.
 - ``[name]_YYMMDD_HHMMSS.mp4`` — the same Clip as older runs wrote it, with a
   two-digit year; the century is always 20xx, because no Clip predates 2000.
 - ``YYYYMMDD_HHMMSS.mp4`` — a screen Clip, or any other nameless Clip.

@@ -1312,6 +1312,34 @@ class TestBeginningANewDay:
         assert rec.begin_new_day_if_needed(datetime.datetime(2024, 1, 2, 9, 0)) is False
         assert rec.start(datetime.datetime(2024, 1, 2, 9, 0)) is True
 
+    def test_an_edited_schedule_reaches_a_running_recorder_without_moving_it(
+        self, tmp_path, monkeypatch
+    ):
+        # The automator re-reads the Schedule every cycle, so a running recorder
+        # must adopt the new rule. The swap itself must close nothing: the open
+        # Clip keeps the day it started with, and the next start is what uses the
+        # edited Schedule.
+        rec = Recorder(
+            make_settings(tmp_path, recording_day_rule=lambda moment: _MONDAY_DAY)
+        )
+        spawner = install_spawner(monkeypatch, FakeChild(), FakeChild())
+        rec.start(datetime.datetime(2024, 1, 1, 9, 0))
+        assert len(spawner.calls) == 1
+
+        # The Schedule now files the same moment under Tuesday.
+        rec.use_recording_day_rule(lambda moment: _TUESDAY_DAY)
+
+        # The open Clip is untouched: the latched day is still Monday, and no
+        # second child was started by the swap itself.
+        assert rec._recording_day == _MONDAY_DAY
+        assert rec.is_running()
+        assert len(spawner.calls) == 1
+
+        # From the next start, the edited Schedule applies.
+        rec.stop()
+        rec.start(datetime.datetime(2024, 1, 1, 9, 0))
+        assert rec._recording_day == _TUESDAY_DAY
+
 
 # ==============================================================================
 # Stop

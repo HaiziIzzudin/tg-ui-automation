@@ -1066,9 +1066,14 @@ def _should_record(moment, schedule) -> bool:
     there is nothing at ``RECORD_STREAM_URL`` to record and the automator
     records nothing at all. With the switch on, the Recording Mode answers as
     before — ``off`` never records; ``long-living`` always does and ignores the
-    Schedule entirely (so it keeps recording while the automator is in
-    Suspend); and ``follow-schedule`` records when there is no Schedule file or
-    when the moment is inside an Allowed Period.
+    Schedule for *when* to record (so it keeps recording while the automator is
+    in Suspend); and ``follow-schedule`` records when there is no Schedule file
+    or when the moment is inside an Allowed Period.
+
+    Long-living is not Schedule-blind altogether: the Schedule still answers
+    *which Recording Day* a Clip belongs to, which is what files it into the
+    right Day Folder (ADR-0010). That question is asked by the recorder at each
+    start, not here.
 
     The List Recorder is never affected: it records one Listed Person's stream,
     not this screen's broadcast, and the automator keeps it alive whatever this
@@ -1162,6 +1167,15 @@ def update_recording(moment, schedule, dry_run=False) -> None:
             if not recorder.start(moment):
                 _recorder = None
         else:
+            # The Schedule is re-read every cycle, so a running recorder must be
+            # told which Schedule it now belongs to: under Long-living the
+            # recorder is never rebuilt, and without this an edit would only
+            # apply after a restart. The day rule is swapped in place; a Clip
+            # already open keeps the day it started with, because the latch is
+            # only re-read at a start.
+            _recorder.use_recording_day_rule(
+                schedule.recording_day if schedule is not None else None
+            )
             # A Long-living run never issues another explicit start, so the
             # Recording Day is asked here every cycle: only when it has moved
             # does the recorder close the open Clip and open one in the new Day

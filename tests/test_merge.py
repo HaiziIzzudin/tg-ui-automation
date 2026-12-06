@@ -397,6 +397,46 @@ class TestMergedDay:
         assert sorted(path.name for path in person.iterdir()) == [final.name]
 
 
+class TestAPartialRecycle:
+    """A bin that refuses some Originals must never cost the day's picture."""
+
+    def test_the_day_file_keeps_its_name_and_every_recycled_clip_is_reported(
+        self, day_folder, person, tool, clock, tmp_path
+    ):
+        # The output passed its check and owns its real name; one Original then
+        # refuses to go to the bin. The day file must keep its name — not slide
+        # back to a temporary name a later run would sweep — and the note must
+        # name every Original that really went, because undoing that is
+        # impossible.
+        stuck = write_clip(person, "Alif_260105_233000.mp4", tool)
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+        bin_folder = tmp_path / "recycle-bin"
+
+        def picky_recycle(path: str) -> None:
+            if os.path.basename(path) == stuck.name:
+                raise OSError("the file is held open by another program")
+            shutil.move(path, str(bin_folder / os.path.basename(path)))
+
+        result = make_engine(
+            day_folder,
+            tool,
+            FakeBin(bin_folder),
+            clock,
+            recycle=picky_recycle,
+        ).run()
+
+        final = person / "Alif_20260105_230000.mp4"
+        assert final.read_bytes() == b"merged picture"
+        assert stuck.read_bytes() == b"clip bytes"
+        assert result.exit_code == EXIT_STOPPED
+        recycled = [
+            line for line in note_lines(day_folder) if line.startswith("RECYCLED")
+        ]
+        assert len(recycled) == 1
+        assert "Alif_260105_230000.mp4" in recycled[0]
+        assert "could not be recycled" in result.summary.stopped
+
+
 # ---------------------------------------------------------------------------
 # The check
 # ---------------------------------------------------------------------------
@@ -477,6 +517,63 @@ class TestTheCheck:
         result = make_engine(day_folder, tool, bin_box, clock, runner=slightly_long).run()
 
         assert result.exit_code == EXIT_COMPLETE
+
+
+class TestTheGroupSizeFollowsTheDisk:
+    """A long day is cut into as many groups as the drive can afford."""
+
+    def test_a_nearly_full_drive_makes_more_smaller_groups(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # Three Clips of 1 GB each would fit the fixed 4 GiB cap in one group.
+        # With 3 GB free and the warning floor kept clear, only 1.5 GB of input
+        # may go into a group, so the day must be split into three.
+        for moment in ("220000", "223000", "230000"):
+            write_clip(
+                person, f"Alif_260105_{moment}.mp4", tool, content=b"x" * 1000
+            )
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_box,
+            clock,
+            free_space_bytes=lambda folder: 3 * 1024 ** 3,
+            disk_stop_bytes=0,
+            disk_warn_bytes=0,
+        )
+
+        clips = [
+            cleanup_engine.PreparedClip(
+                path=str(path),
+                name=cleanup_engine.parse_clip_name(path.name),
+                facts=cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0),
+            )
+            for path in sorted(person.iterdir())
+        ]
+        # Every Clip is treated as 1 GB for the grouping question alone, so the
+        # 1.5 GB cap admits exactly one per group.
+        engine._size_of = lambda path: 1024 ** 3
+
+        groups = engine._clip_groups(clips)
+
+        assert len(groups) == 3
+        assert all(len(group) == 1 for group in groups)
+
+    def test_a_roomy_drive_keeps_the_fixed_cap(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+        engine = make_engine(day_folder, tool, bin_box, clock)
+        engine._size_of = lambda path: 100 * 1024 ** 2
+        clips = [
+            cleanup_engine.PreparedClip(
+                path=str(next(person.iterdir())),
+                name=cleanup_engine.parse_clip_name("Alif_260105_230000.mp4"),
+                facts=cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0),
+            )
+        ]
+
+        assert engine._group_byte_cap() == MERGE_GROUP_MAX_BYTES
 
 
 # ---------------------------------------------------------------------------
