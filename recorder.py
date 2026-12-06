@@ -45,7 +45,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Tuple
 
 import day_folders
@@ -816,6 +816,17 @@ class Recorder:
         self._recording_day = recording_day
         self._clip_folder = folder
         return self._start_child(moment)
+
+    def use_recording_day_rule(self, rule) -> None:
+        """Adopt *rule* as this recorder's answer to "which day is it?".
+
+        The automator re-reads the Schedule every cycle, so an edit must reach a
+        recorder that is already running. The rule is swapped in place: no Clip
+        is closed here, and a Clip already open keeps the day it started with,
+        because the day is only read again at a start. That is what makes an
+        edit apply from the next start and never move a session mid-Clip.
+        """
+        self._settings = replace(self._settings, recording_day_rule=rule)
 
     def _close_clip_for_new_day(
         self, recording_day: datetime.date, folder: str

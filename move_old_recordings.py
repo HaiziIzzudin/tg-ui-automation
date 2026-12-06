@@ -81,8 +81,8 @@ TEMP_NAME_PREFIX = ".move-old-tmp-"
 DEFAULT_PATH_LENGTH_LIMIT = 260
 
 # One poll of a Clip's size is not proof that it is still; two reads a few
-# seconds apart are what the cleanup uses too. Fifteen seconds matches the
-# cleanup's growing-file poll.
+# seconds apart are what the cleanup's own front guard uses too, before it
+# touches anything.
 GROWTH_CHECK_SECONDS = 15.0
 
 EXIT_DONE = 0
@@ -572,7 +572,9 @@ def _day_folder_date(folder_name: str) -> Optional[datetime.date]:
     if matched is None:
         return None
     try:
-        return datetime.datetime.strptime(matched.group("date"), "%Y%m%d").date()
+        return datetime.datetime.strptime(
+            matched.group("date"), day_folders.DAY_FOLDER_DATE_FORMAT
+        ).date()
     except ValueError:
         return None
 
