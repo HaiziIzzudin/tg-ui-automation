@@ -354,6 +354,29 @@ def note_lines(day_folder):
     return path.read_text(encoding="utf-8").splitlines()
 
 
+def summary_payloads(day_folder):
+    """Return the machine-readable payload of every SUMMARY line in the note.
+
+    The note's summary is a block now: one ``key=value`` line followed by the
+    sentences a human reads. Only the payload lines carry ``=``, so they are the
+    ones a test counts when it asks whether the block doubled up.
+    """
+    return [
+        line[len("SUMMARY   "):]
+        for line in note_lines(day_folder)
+        if line.startswith("SUMMARY") and "=" in line
+    ]
+
+
+def summary_block(day_folder):
+    """Return the summary sentences the note holds, in note order."""
+    return [
+        line[len("SUMMARY   "):]
+        for line in note_lines(day_folder)
+        if line.startswith("SUMMARY") and "=" not in line
+    ]
+
+
 def snapshot(folder):
     """Return every path and size under *folder*, for "nothing changed" checks."""
     found = {}
@@ -650,7 +673,7 @@ class TestStillGrowing:
 
         assert result.exit_code == EXIT_STOPPED
         assert any("still recording after 60 seconds" in message for message in result.messages)
-        assert "not complete" in result.ending_line()
+        assert "Day complete:   NO" in result.ending_line()
         assert note_lines(day_folder) == []
         assert growing.exists()
         # Four polls of fifteen seconds is the wait this run was given.
@@ -935,7 +958,11 @@ class TestRepeatSafety:
         lines = note_lines(day_folder)
         assert sum(1 for line in lines if line.startswith("COMPLETE")) == 1
         assert lines[-1].startswith("COMPLETE")
-        assert sum(1 for line in lines if line.startswith("SUMMARY")) == 1
+        # The reopened day replaces the old summary block; one payload line
+        # remains, and the block never doubles up.
+        payloads = summary_payloads(day_folder)
+        assert len(payloads) == 1
+        assert "fixed=2" in payloads[0]
 
     def test_a_failed_fix_is_not_a_done_mark_so_a_later_run_retries_it(
         self, day_folder, tool, bin_folder, clock
@@ -1089,9 +1116,9 @@ class TestScreenClipsAndSummary:
         result = engine.run()
 
         assert result.summary.screen_clips == 0
-        summary_line = [line for line in note_lines(day_folder) if line.startswith("SUMMARY")]
-        assert len(summary_line) == 1
-        assert "screen-clips=0" in summary_line[0]
+        payloads = summary_payloads(day_folder)
+        assert len(payloads) == 1
+        assert "screen-clips=0" in payloads[0]
 
     def test_an_existing_note_is_not_counted_as_a_screen_clip(
         self, day_folder, tool, bin_folder, clock
@@ -1160,6 +1187,397 @@ class TestScreenClipsAndSummary:
 
         assert result.exit_code == EXIT_COMPLETE
         assert person.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# The report: the summary block in the note
+# ---------------------------------------------------------------------------
+
+class TestTheSummaryBlock:
+    """The note keeps a summary block a human and a script can both read."""
+
+    def test_the_block_carries_every_item_the_ticket_lists(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+        write_clip(day_folder, "20260105_230000.mp4", tool, frames=300)
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        result = engine.run()
+        assert result.exit_code == EXIT_COMPLETE
+
+        block = " ".join(summary_block(day_folder))
+        assert "Day:            2026-01-05" in block
+        assert "People:         1" in block
+        assert "Files fixed:    1" in block
+        assert "Files merged:   0" in block
+        assert "Files recycled: 1" in block
+        assert "Files skipped:  0" in block
+        assert "screen Clips left untouched: 1" in block
+        assert "Day complete:   yes" in block
+        assert cleanup_engine.ACCEPTED_LIMIT in block
+
+    def test_the_block_starts_with_one_machine_readable_payload_line(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        payloads = summary_payloads(day_folder)
+        assert len(payloads) == 1
+        payload = payloads[0]
+        assert "day=2026-01-05" in payload
+        assert "people=1" in payload
+        assert "fixed=1" in payload
+        assert "recycled=1" in payload
+        assert "complete=yes" in payload
+
+    def test_the_block_sits_before_the_complete_line_in_the_note(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        lines = note_lines(day_folder)
+        last_summary = max(
+            index for index, line in enumerate(lines) if line.startswith("SUMMARY")
+        )
+        complete = next(
+            index for index, line in enumerate(lines) if line.startswith("COMPLETE")
+        )
+        assert last_summary < complete
+
+    def test_a_skipped_merge_states_the_reason_in_the_block(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+        write_clip(person, "Alif_260105_233000.mp4", tool)
+
+        original = tool.__call__
+
+        def lose_frames(command):
+            outcome = original(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.media[command[-1]] = (100, 5.0)
+            return outcome
+
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, runner=lose_frames
+        )
+        result = engine.run()
+        assert result.exit_code == EXIT_STOPPED
+
+        block = " ".join(summary_block(day_folder))
+        assert "Files skipped:  1" in block
+        # The reason is quoted, not summarised: a human sees what to look at.
+        assert "seconds long where the Clips add up to" in block
+        assert "Day complete:   NO" in block
+
+    def test_every_file_left_behind_is_named_with_its_reason(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        stray = person / "a note from me.txt"
+        stray.write_text("hello", encoding="utf-8")
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        engine.run()
+
+        block = summary_block(day_folder)
+        left = [line for line in block if line.startswith("Left behind:")]
+        assert any(
+            "a note from me.txt" in line and "no Clip shape" in line for line in left
+        )
+
+    def test_a_finished_day_leaves_nothing_to_name(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        block = summary_block(day_folder)
+        assert not any(line.startswith("Left behind:") for line in block)
+
+    def test_a_tight_day_keeps_the_recycle_bin_reminder_in_the_block(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+
+        drive = FakeDrive(10 ** 13)
+        original = tool.__call__
+
+        def drain(command):
+            outcome = original(command)
+            if "-progress" not in command and command[-1] != "-":
+                drive.free = 5
+            return outcome
+
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=drain,
+            disk_warn_bytes=1_000,
+            disk_stop_bytes=100,
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        block = " ".join(summary_block(day_folder))
+        assert cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER in block
+
+    def test_a_roomy_day_keeps_no_reminder_in_the_block(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        block = " ".join(summary_block(day_folder))
+        assert cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER not in block
+
+    def test_the_accepted_limit_is_stated_in_the_block(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        block = " ".join(summary_block(day_folder))
+        assert "A Clip always ends where the recorder died" in block
+        assert "nothing after that moment exists" in block
+
+    def test_a_reopened_day_that_then_stops_keeps_one_honest_block(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A completed day, then a late Clip arrives and its close fails. The old
+        # block went with the reopen, so the run must leave exactly one block,
+        # saying the day is unfinished.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_233000.mp4", tool)
+        (day_folder / DAY_NOTE_NAME).write_text(
+            "FIXED     Alif/Alif_20260105_225900.mp4  single-clip\n"
+            "RECYCLED  Alif/Alif_260105_225900.mp4\n"
+            "SUMMARY   day=2026-01-05 people=1 fixed=1 merged=0 recycled=1 skipped=0 screen-clips=0 complete=yes\n"
+            "COMPLETE  2026-01-06T04:00:00\n",
+            encoding="utf-8",
+        )
+
+        def failing_close(command):
+            if "-progress" not in command:
+                return clip_normalizer.CommandOutcome(1, "encoder failed")
+            return tool(command)
+
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, runner=failing_close
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        payloads = summary_payloads(day_folder)
+        assert len(payloads) == 1
+        assert "complete=no" in payloads[0]
+        assert "fixed=1" in payloads[0]
+        assert not any(
+            line.startswith("COMPLETE") for line in note_lines(day_folder)
+        )
+
+    def test_the_screen_clip_count_is_on_the_blocks_count_line_only(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+        write_clip(day_folder, "20260105_230000.mp4", tool)
+        write_clip(day_folder, "260105_231000.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        block = summary_block(day_folder)
+        count_lines = [
+            line for line in block if "screen Clips left untouched" in line
+        ]
+        assert count_lines == ["screen Clips left untouched: 2"]
+        # Silence after the count: no per-file screen line anywhere in the note.
+        note_text = " ".join(note_lines(day_folder))
+        assert "20260105_230000.mp4" not in note_text
+        assert "260105_231000.mp4" not in note_text
+
+    def test_a_people_line_splits_finished_from_stopped(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        finished = day_folder / "Alif"
+        finished.mkdir()
+        write_clip(finished, "Alif_260105_231500.mp4", tool)
+        stopped = day_folder / "Bilal"
+        stopped.mkdir()
+        growing = write_clip(stopped, "Bilal_260105_231500.mp4", tool)
+        clock.on_sleep.append(
+            lambda: growing.write_bytes(growing.read_bytes() + b"x")
+        )
+
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            max_wait_seconds=60.0,
+        )
+        result = engine.run()
+        assert result.exit_code == EXIT_STOPPED
+
+        lines = [
+            line
+            for line in summary_block(day_folder)
+            if line.startswith("People:")
+        ]
+        assert lines and "2 (1 finished, 1 stopped)" in lines[0]
+
+
+class TestTheDayFolderHoldsNoLog:
+    """Nothing but Clips, Person Folders, and the note lands in the Day Folder."""
+
+    def test_a_full_run_adds_no_file_that_is_not_a_clip(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+        write_clip(person, "Alif_260105_233000.mp4", tool)
+        write_clip(day_folder, "20260105_230000.mp4", tool)
+        stray = person / "a note from me.txt"
+        stray.write_text("hello", encoding="utf-8")
+
+        before = {
+            os.path.relpath(os.path.join(root, name), str(day_folder))
+            for root, _folders, names in os.walk(str(day_folder))
+            for name in names
+        }
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        allowed = {
+            DAY_NOTE_NAME,
+            "20260105_230000.mp4",
+            os.path.join("Alif", "Alif_20260105_230000.mp4"),
+            os.path.join("Alif", "a note from me.txt"),
+        }
+        after = {
+            os.path.relpath(os.path.join(root, name), str(day_folder))
+            for root, _folders, names in os.walk(str(day_folder))
+            for name in names
+        }
+        assert after == allowed
+        assert before - after <= {os.path.join("Alif", "Alif_260105_230000.mp4"),
+                                  os.path.join("Alif", "Alif_260105_233000.mp4")}
+
+    def test_no_file_the_run_wrote_carries_a_log_suffix(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        written = [
+            os.path.join(root, name)
+            for root, _folders, names in os.walk(str(day_folder))
+            for name in names
+        ]
+        for path in written:
+            assert not path.endswith(".log")
+        assert (day_folder / DAY_NOTE_NAME).is_file()
+
+    def test_the_start_of_the_day_says_nothing_about_screen_clips_by_name(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        import logging as logging_module
+
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+        write_clip(day_folder, "20260105_230000.mp4", tool)
+
+        caplog.set_level(logging_module.INFO, logger=cleanup_engine.__name__)
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        trail = "\n".join(record.getMessage() for record in caplog.records)
+        assert "20260105_230000.mp4" not in trail
+        assert "screen clips are never touched" in trail.lower()
+
+    def test_the_trail_names_the_person_and_the_step_it_reached(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        import logging as logging_module
+
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        caplog.set_level(logging_module.INFO, logger=cleanup_engine.__name__)
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        trail = " ".join(record.getMessage() for record in caplog.records)
+        assert "Cleaning the Day Folder of 2026-01-05" in trail
+        assert "Alif: 1 Clip(s) to handle" in trail
+
+
+class TestThePassOrFailEnding:
+    """The console's last line and the note's line are the same words."""
+
+    def test_a_finished_day_says_the_note_s_word(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.ending_line() == result.summary.complete_line() + "."
+        assert "Day complete:   yes" in result.ending_line()
+
+    def test_a_refused_day_says_the_note_s_word_and_its_cause(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, free_bytes=0,
+            disk_warn_bytes=1_000, disk_stop_bytes=100,
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert "Day complete:   NO" in result.ending_line()
+        assert "not enough room for the whole day" in result.ending_line()
+        assert "run the cleanup by hand" in result.ending_line().lower()
 
 
 class TestDiskGate:
@@ -1749,11 +2167,10 @@ class TestDiskPressureDuringRun:
 
         assert result.exit_code == EXIT_COMPLETE
         assert result.summary.reminder == cleanup_engine.EMPTY_RECYCLE_BIN_REMINDER
-        summary_lines = [
-            line for line in note_lines(day_folder) if line.startswith("SUMMARY")
-        ]
-        assert len(summary_lines) == 1
-        assert "recycle bin" in summary_lines[0]
+        payloads = summary_payloads(day_folder)
+        assert len(payloads) == 1
+        assert "recycle bin" in payloads[0]
+        assert any("recycle bin" in line for line in summary_block(day_folder))
         assert any(line.startswith("COMPLETE") for line in note_lines(day_folder))
 
     def test_the_cleanup_has_no_way_to_empty_the_recycle_bin(self):

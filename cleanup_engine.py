@@ -52,6 +52,26 @@ else. Both levels are settings, injected like every other boundary.
 The boundaries are injected: running the recording tool, probing it, reading
 free space, recycling, the clock, and sleeping. Tests pass fakes, so no test
 starts a process or touches a recycle bin by accident.
+
+A run reports in three places, and this module owns the wording of two of them.
+The day note keeps the day's history forever: the per-file lines, then a summary
+block, then the ``COMPLETE`` line. The block starts with one machine-readable
+``key=value`` line and continues with the sentences a human reads — the day, the
+people, the four counts, the reason behind every skip, every file still on disk
+and why, whether the day completed, the empty-the-recycle-bin reminder when space
+was tight, one count line for the screen Clips and then silence about them, and
+the accepted limit of every recording: a Clip always ends where the recorder
+died, and nothing after that moment exists. The hand run prints those same
+sentences, so the console and the folder teach one wording. The log beside the
+program is the third surface, and it holds the step-by-step trail for diagnosis;
+the note is the record of truth because it survives the log rotating away.
+
+A run that changed nothing writes no block, so a refusal leaves the folder
+exactly as it was. A run that changed something and then stopped writes its
+block, with the pass-or-fail line saying the day is unfinished; that block,
+sitting in a folder with no ``COMPLETE`` line, is the one in-folder hint a human
+will trip over. No per-day log file is ever written inside a Day Folder: it would
+add a non-Clip name to the folder the merge reads.
 """
 
 import datetime
@@ -303,6 +323,21 @@ EMPTY_RECYCLE_BIN_REMINDER = (
     "their room on the drive until the bin is emptied, and the cleanup never "
     "empties it."
 )
+
+# The accepted limit of every recording, stated in the report so a short Clip is
+# read as "the recorder stopped" rather than as a bug in the cleanup. Nothing
+# after the moment the recorder died was ever captured, so there is nothing to
+# recover and no repair tool that could invent it.
+ACCEPTED_LIMIT = (
+    "A Clip always ends where the recorder died; nothing after that moment "
+    "exists. A short Clip means the recorder stopped, not that the cleanup lost "
+    "something."
+)
+
+# The one sentence that tells a human what a failed day needs. It is shared by
+# the note's summary block and the hand run's last line, so both surfaces say the
+# same thing and a person learns one wording.
+NOT_COMPLETE_ACTION = "Run the cleanup by hand once the cause is fixed"
 
 
 @dataclass(frozen=True)
@@ -570,9 +605,22 @@ class DayNote:
         """True when the day-complete line is present: the day is finished."""
         return any(record.kind == NOTE_COMPLETE for record in self._records)
 
+    @property
+    def record_count(self) -> int:
+        """Return how many records the note holds, for "did this run change it?"."""
+        return len(self._records)
+
     def count(self, kind: str) -> int:
         """Return how many records of *kind* the note holds, across all runs."""
         return sum(1 for record in self._records if record.kind == kind)
+
+    def records(self, kind: str) -> Tuple[NoteRecord, ...]:
+        """Return every record of *kind*, in the order the note holds them.
+
+        The summary needs the reasons behind the counts, not just the counts, so
+        the note is read back rather than a second tally being kept beside it.
+        """
+        return tuple(record for record in self._records if record.kind == kind)
 
     def has(self, record: NoteRecord) -> bool:
         """Return True when this exact record is already in the note."""
@@ -624,14 +672,29 @@ class DayNote:
             for record in self._records
             if record.kind not in (NOTE_SUMMARY, NOTE_COMPLETE)
         ]
+        self._rewrite(kept)
+
+    def set_summary(self, records: Sequence[NoteRecord]) -> None:
+        """Replace the note's summary block with *records*.
+
+        A run that stopped still reports, and a second hand run must not leave
+        two summary blocks behind: the old block is dropped in the same atomic
+        rewrite that writes the new one. Done marks, skip reports, and the
+        complete line are all kept exactly as they are.
+        """
+        kept = [record for record in self._records if record.kind != NOTE_SUMMARY]
+        self._rewrite(kept + list(records))
+
+    def _rewrite(self, records: Sequence[NoteRecord]) -> None:
+        """Write *records* as the whole note, atomically, and adopt them."""
         temporary = os.path.join(
             os.path.dirname(self._path), TEMP_PREFIX + os.path.basename(self._path)
         )
         with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-            for record in kept:
+            for record in records:
                 handle.write(record.line() + "\n")
         os.replace(temporary, self._path)
-        self._records = kept
+        self._records = list(records)
 
     def _append_lines(self, lines: Sequence[str]) -> None:
         with open(self._path, "a", encoding="utf-8", newline="\n") as handle:
@@ -734,6 +797,24 @@ class DaySummary:
     tight. It is carried here, with the counts, so every surface that already
     prints the summary prints the reminder too, rather than growing a second
     reporting path of its own.
+
+    ``skips`` and ``left_behind`` carry the *reasons* behind the counts: one
+    sentence per skipped step, and one sentence per file still on disk that this
+    day did not dispose of. A count says something happened; a reason says what
+    to do next, which is why both travel with the numbers.
+
+    ``report_lines`` is the one human rendering of the summary. The day note
+    keeps it forever under ``SUMMARY`` lines and the hand run prints the same
+    sentences, so a human comparing the two sees identical wording.
+
+    ``people_finished`` is how many people's day this run or an earlier one
+    actually closed. It is carried apart from ``people`` because the note knows
+    the finished count from the files it lists, while ``people`` is the Day
+    Folder's own count of Person Folders.
+
+    ``stopped`` is why the run gave up when the day did not complete. It is kept
+    apart from ``skips`` because a refused day can skip no file at all yet still
+    need its reason stated: "not enough disk room" is about the run, not a file.
     """
 
     day: Optional[datetime.date]
@@ -745,19 +826,26 @@ class DaySummary:
     screen_clips: int
     complete: bool
     reminder: str = ""
+    skips: Tuple[str, ...] = ()
+    left_behind: Tuple[str, ...] = ()
+    people_finished: Optional[int] = None
+    stopped: str = ""
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
 
-        The reminder, when there is one, rides on the end as its own plain
-        sentence: the note keeps it forever beside the counts, which is where a
-        human reading the folder will look.
+        The machine-readable line comes first in the note's summary block so a
+        script can read the counts without parsing the sentences under it. The
+        reminder, when there is one, rides on the end as its own plain sentence:
+        the note keeps it forever beside the counts, which is where a human
+        reading the folder will look.
         """
         day_text = self.day.isoformat() if self.day else "unknown"
         text = (
             f"day={day_text} people={self.people} fixed={self.fixed} "
             f"merged={self.merged} recycled={self.recycled} "
-            f"skipped={self.skipped} screen-clips={self.screen_clips}"
+            f"skipped={self.skipped} screen-clips={self.screen_clips} "
+            f"complete={'yes' if self.complete else 'no'}"
         )
         if self.reminder:
             text += f" reminder=\"{self.reminder}\""
@@ -765,6 +853,71 @@ class DaySummary:
 
     def note_line(self) -> str:
         return f"SUMMARY   {self.payload()}"
+
+    def report_lines(self) -> Tuple[str, ...]:
+        """Return the summary as the sentences a human reads, in one order.
+
+        Every item the spec demands is here: the day, the people, the four
+        counts, the reason behind each skip, the files left behind and why,
+        whether the day completed, the empty-the-recycle-bin reminder when space
+        was tight, the single screen-Clip count, and the accepted limit of every
+        recording. Both the note and the console render these exact sentences.
+        """
+        day_text = self.day.isoformat() if self.day else "unknown"
+        lines: List[str] = [
+            f"Day:            {day_text}",
+            self.people_line(),
+            f"Files fixed:    {self.fixed}",
+            f"Files merged:   {self.merged}",
+            f"Files recycled: {self.recycled}",
+            self.skipped_line(),
+            f"screen Clips left untouched: {self.screen_clips}",
+        ]
+        for item in self.left_behind:
+            lines.append(f"Left behind:    {item}")
+        lines.append(self.complete_line())
+        if self.reminder:
+            lines.append(self.reminder)
+        lines.append(ACCEPTED_LIMIT)
+        return tuple(lines)
+
+    def people_line(self) -> str:
+        """Return the people count, with how many finished and how many stopped.
+
+        The split is what the decision ticket's worked example shows, and it is
+        the number a human wants: three people, two done, one still waiting.
+        Without a finished count the plain total is the honest answer.
+        """
+        if self.people_finished is None:
+            return f"People:         {self.people}"
+        stopped = max(self.people - self.people_finished, 0)
+        if not stopped:
+            return f"People:         {self.people} (all finished)"
+        return (
+            f"People:         {self.people} ({self.people_finished} finished, "
+            f"{stopped} stopped)"
+        )
+
+    def skipped_line(self) -> str:
+        """Return the skip count with every reason after it, or the bare count."""
+        if not self.skips:
+            return f"Files skipped:  {self.skipped}"
+        return f"Files skipped:  {self.skipped} - " + "; ".join(self.skips)
+
+    def complete_line(self) -> str:
+        """Return the pass-or-fail line, worded as the note and the console use it.
+
+        A stopped run names its own reason when it has one, so a folder read
+        months later still says why the day never finished. The sentence never
+        runs past a line or two, because the detail is already in the skip list
+        and the left-behind list above it.
+        """
+        if self.complete:
+            return "Day complete:   yes"
+        if self.stopped:
+            reason = self.stopped.rstrip(".")
+            return f"Day complete:   NO - {reason}. {NOT_COMPLETE_ACTION}."
+        return f"Day complete:   NO - {NOT_COMPLETE_ACTION}."
 
 
 @dataclass(frozen=True)
@@ -781,13 +934,31 @@ class DayResult:
         return self.exit_code == EXIT_COMPLETE
 
     def ending_line(self) -> str:
-        """Return the clear pass-or-fail sentence the hand run ends with."""
-        if self.completed:
-            return "Day complete."
+        """Return the clear pass-or-fail sentence the hand run ends with.
+
+        It is the note's own pass-or-fail sentence, character for character, so
+        the console and the folder teach one wording rather than two. A run whose
+        summary does not already carry a cause names its reason between the label
+        and the action; a real run's summary always does, because the block states
+        why it stopped.
+        """
+        if self.summary is not None:
+            line = self.summary.complete_line()
+        else:
+            line = self._complete_word()
+            if not self.completed:
+                line += f" - {NOT_COMPLETE_ACTION}"
+
         reason = self.reason.rstrip(".")
-        if not reason:
-            return "Day not complete."
-        return f"Day not complete: {reason}."
+        if not self.completed and reason and reason not in line:
+            line = f"{self._complete_word()} - {reason}. {NOT_COMPLETE_ACTION}"
+        # The note's block is a table and carries no full stop; the console's last
+        # line is a sentence and does. Both still say exactly the same words.
+        return line if line.endswith(".") else line + "."
+
+    def _complete_word(self) -> str:
+        """Return the note's own pass-or-fail label for the run's exit code."""
+        return "Day complete:   yes" if self.completed else "Day complete:   NO"
 
 
 @dataclass(frozen=True)
@@ -872,6 +1043,9 @@ class DayCleanup:
         )
 
         self._note: Optional[DayNote] = None
+        # The note's record count when this run started, so a run that changed
+        # nothing never writes a summary of its own refusal.
+        self._note_start_count = 0
         # Files the front guard read twice at the same size in this run. They
         # have already proved they are settled, so the per-person step does not
         # make a finished day wait a second time.
@@ -1046,6 +1220,10 @@ class DayCleanup:
                 reason="the day note cannot be read safely",
             )
         self._note = note
+        # How much the note held when this run arrived. A run that changes
+        # nothing must leave the folder exactly as it was, which includes not
+        # adding a summary of its own refusal.
+        self._note_start_count = note.record_count
 
         try:
             layout = self._discover()
@@ -1071,15 +1249,14 @@ class DayCleanup:
         growth = self._scan_growth(layout)
         if growth.blocking:
             listing = ", ".join(self._relative(path) for path in growth.blocking)
-            return DayResult(
-                exit_code=EXIT_STOPPED,
-                summary=self._summarise(layout, complete=False),
+            return self._stopped(
+                layout,
+                reason="a file in the day is still growing",
                 messages=(
                     f"These files are still growing, so the day is still being "
                     f"recorded and nothing was touched: {listing}. Run the "
                     f"cleanup again once recording has stopped.",
                 ),
-                reason="a file in the day is still growing",
             )
 
         # The whole day is weighed before anything is written, so a day that
@@ -1090,11 +1267,11 @@ class DayCleanup:
         # not final yet: the sizes here are the finished day's sizes.
         day_room_problem = self._day_room_problem(layout)
         if day_room_problem is not None:
-            return DayResult(
-                exit_code=EXIT_STOPPED,
-                summary=self._summarise(layout, complete=False),
-                messages=(day_room_problem,),
+            return self._stopped(
+                layout,
                 reason="not enough room for the whole day",
+                messages=(day_room_problem,),
+                problem="the day was refused because there is not enough disk room",
             )
 
         # Only now is anything written: a Clip that is not in the note reopens a
@@ -1105,6 +1282,11 @@ class DayCleanup:
                 "reopens."
             )
             note.reopen()
+            # The reopen dropped the old summary and complete lines, so the
+            # baseline for "did this run change the note?" moves down with them;
+            # otherwise a day reopened and then stopped would look unchanged and
+            # lose its summary altogether.
+            self._note_start_count = note.record_count
 
         if growth.waiting:
             logger.info(
@@ -1123,16 +1305,21 @@ class DayCleanup:
                 path for path in clip_paths if not self._is_handled(path)
             ]
             if not pending_paths:
+                logger.info(f"{person}: every Clip is already in the day note.")
                 continue
+            logger.info(
+                f"{person}: {len(pending_paths)} Clip(s) to handle, "
+                f"{len(clip_paths)} Clip(s) in the folder."
+            )
             # The gate weighs only the Clips still to be worked on; a Clip a
             # previous run already finished is a day file now, not a Clip.
             gate_problem = self.person_disk_gate(person, pending_paths)
             if gate_problem is not None:
-                return DayResult(
-                    exit_code=EXIT_STOPPED,
-                    summary=self._summarise(layout, complete=False),
-                    messages=(gate_problem,),
+                return self._stopped(
+                    layout,
                     reason=f"not enough room for {person}'s day",
+                    messages=(gate_problem,),
+                    problem=f"not enough disk room for {person}'s day",
                 )
             result = self.finish_person(person, clip_paths)
             if not result.handled:
@@ -1148,11 +1335,11 @@ class DayCleanup:
                 if disk_problem is not None:
                     messages.append(disk_problem)
                     reason = f"{person} was not finished because the disk filled"
-                return DayResult(
-                    exit_code=EXIT_STOPPED,
-                    summary=self._summarise(layout, complete=False),
-                    messages=tuple(messages),
+                return self._stopped(
+                    layout,
                     reason=reason,
+                    messages=tuple(messages),
+                    problem=f"{person}: {result.reason}",
                 )
             # A step that finished can still have eaten more than the gate
             # budgeted. The day's end state keeps the recycled Originals in the
@@ -1165,15 +1352,14 @@ class DayCleanup:
                 f"after {person}'s day"
             )
             if below_floor is not None and self._has_pending_work(layout):
-                return DayResult(
-                    exit_code=EXIT_STOPPED,
-                    summary=self._summarise(layout, complete=False),
-                    messages=(below_floor,),
+                return self._stopped(
+                    layout,
                     reason="the disk filled after a person's day was finished",
+                    messages=(below_floor,),
                 )
 
         summary = self._summarise(layout, complete=True)
-        note.append(NoteRecord(NOTE_SUMMARY, detail=summary.payload()))
+        self._write_summary_block(summary)
         note.append(
             NoteRecord(
                 NOTE_COMPLETE,
@@ -2053,31 +2239,180 @@ class DayCleanup:
     # The summary
     # ------------------------------------------------------------------
 
-    def _summarise(self, layout: DayLayout, complete: bool) -> DaySummary:
-        """Return the day's numbers, counted from the note across all runs.
+    def _summarise(
+        self, layout: DayLayout, complete: bool, problem: str = ""
+    ) -> DaySummary:
+        """Return the day's numbers and the reasons behind them, from the note.
 
-        The reminder is added here rather than at each refusal site, so every
-        summary the run produces — a finished day, a refused one, one stopped
-        mid-run — carries it whenever this run found the drive tight.
+        Everything is read back from the note, so the summary describes the whole
+        day across however many runs it took: that is what makes a resumed run's
+        report truthful instead of a count of only its own work. The reminder is
+        added here rather than at each refusal site, so every summary the run
+        produces — a finished day, a refused one, one stopped mid-run — carries it
+        whenever this run found the drive tight.
+
+        *problem* is the run's own stopping reason, kept apart from the skip list
+        because it is about the run rather than about one file: a day refused for
+        disk room skips nothing, yet still has to say why it stopped.
         """
+        note = self._note
+        skips = list(self._skip_details(note))
+        skipped = note.count(NOTE_SKIPPED) if note else 0
+
         return DaySummary(
             day=layout.day,
             people=len(layout.people),
-            fixed=self._note.count(NOTE_FIXED) if self._note else 0,
-            merged=self._note.count(NOTE_MERGED) if self._note else 0,
-            recycled=self._note.count(NOTE_RECYCLED) if self._note else 0,
-            skipped=self._note.count(NOTE_SKIPPED) if self._note else 0,
+            fixed=note.count(NOTE_FIXED) if note else 0,
+            merged=note.count(NOTE_MERGED) if note else 0,
+            recycled=note.count(NOTE_RECYCLED) if note else 0,
+            skipped=skipped,
             screen_clips=len(layout.screen_clips),
             complete=complete,
             reminder=EMPTY_RECYCLE_BIN_REMINDER if self._space_was_tight else "",
+            skips=tuple(skips),
+            left_behind=self._left_behind(layout),
+            people_finished=self._people_finished(layout),
+            stopped="" if complete else problem,
+        )
+
+    def _skip_details(self, note: Optional[DayNote]) -> List[str]:
+        """Return one sentence per skipped file, quoted from the note's own line.
+
+        A skipped line's own detail is the reason a human needs, so it is quoted
+        rather than summarised: "the merged file is 158.52 seconds long where the
+        Clips add up to 161.07" tells someone what to look at, while "length
+        check failed" does not. The count beside it is the note's count, so the
+        two can never disagree.
+        """
+        if note is None:
+            return []
+        details: List[str] = []
+        for record in note.records(NOTE_SKIPPED):
+            if record.path:
+                details.append(f"{record.path} ({record.detail})")
+            elif record.detail:
+                details.append(record.detail)
+        return details
+
+    def _left_behind(self, layout: DayLayout) -> Tuple[str, ...]:
+        """Return every file this day still leaves on disk, with the reason.
+
+        The list is built by walking what is actually there, not by trusting a
+        count: anything the note does not mark done is still a file a human may
+        trip over, and that is exactly what the report must name. Three things
+        are deliberately absent:
+
+        * the note itself and this program's own scratch, which are not records;
+        * a screen Clip or nameless Clip at the top level, which is not the
+          cleanup's to report one by one — the summary has one count line for
+          those instead;
+        * a file the note marks FIXED, MERGED, or RECYCLED, because it was
+          disposed of.
+
+        The reason comes from the note's own SKIPPED or UNREADABLE line when it
+        has one, so a failed merge says why; otherwise the file simply did not
+        finish, and the sentence says that.
+        """
+        reasons: Dict[str, str] = {}
+        if self._note is not None:
+            for kind in (NOTE_SKIPPED, NOTE_UNREADABLE):
+                for record in self._note.records(kind):
+                    if record.path and record.path.casefold() not in reasons:
+                        reasons[record.path.casefold()] = (
+                            record.detail or "left untouched"
+                        )
+
+        handled = self._note.handled_paths() if self._note else set()
+        screen = {
+            os.path.abspath(path).casefold() for path in layout.screen_clips
+        }
+        items: List[str] = []
+        for path in sorted(self._all_files(), key=str.casefold):
+            if self._is_bookkeeping(path):
+                continue
+            absolute = os.path.abspath(path)
+            if absolute.casefold() in screen:
+                continue
+            relative = self._relative(path)
+            if relative.casefold() in handled:
+                continue
+            reason = reasons.get(
+                relative.casefold(), "not finished by this run, so it was left as it was"
+            )
+            items.append(f"{relative} - {reason}")
+        return tuple(items)
+
+    def _people_finished(self, layout: DayLayout) -> int:
+        """Return how many Person Folders have no Clip still waiting."""
+        finished = 0
+        for person in layout.people:
+            waiting = [
+                clip
+                for clip in layout.clips.get(person, ())
+                if not self._is_handled(clip.path)
+            ]
+            if not waiting:
+                finished += 1
+        return finished
+
+    def _write_summary_block(self, summary: DaySummary) -> None:
+        """Put the day's summary block into the note, one sentence per line.
+
+        The first line is the machine-readable ``key=value`` payload, so a script
+        can read the counts without parsing prose; the lines under it are the same
+        sentences the hand run prints. The stale block, if one is left from an
+        earlier run, is replaced in the same atomic rewrite, so a resumed day can
+        never end with two summaries in its history.
+        """
+        records = [NoteRecord(NOTE_SUMMARY, detail=summary.payload())]
+        records += [
+            NoteRecord(NOTE_SUMMARY, detail=line)
+            for line in summary.report_lines()
+        ]
+        self._note.set_summary(records)
+
+    def _stopped(
+        self,
+        layout: DayLayout,
+        reason: str,
+        messages: Sequence[str],
+        problem: str = "",
+    ) -> DayResult:
+        """Return a stopped run's result, and report in the note when work was done.
+
+        A run that changed nothing leaves the folder exactly as it was, so its
+        summary appears on the console and in the log only. A run that did change
+        something writes its summary block too, with the pass-or-fail line saying
+        the day is unfinished: that block, sitting in the folder without a
+        ``COMPLETE`` line, is the one in-folder hint a human will trip over.
+        """
+        summary = self._summarise(layout, complete=False, problem=problem or reason)
+        if self._note is not None and self._note.record_count > self._note_start_count:
+            self._write_summary_block(summary)
+        return DayResult(
+            exit_code=EXIT_STOPPED,
+            summary=summary,
+            messages=tuple(messages),
+            reason=reason,
         )
 
     def _log_day_start(self, layout: DayLayout) -> None:
-        """Write the few lines a human reads when a run starts."""
+        """Write the few lines a human reads when a run starts.
+
+        The screen-Clip count is *not* repeated here: the summary carries the one
+        count line the ticket asks for, and a second count in the trail would
+        start the drift the report is meant to end.
+        """
+        waiting = sum(
+            1
+            for person in layout.people
+            for clip in layout.clips.get(person, ())
+            if not self._is_handled(clip.path)
+        )
         logger.info(
             f"Cleaning the Day Folder of {layout.day.isoformat()}: "
-            f"{len(layout.people)} person folder(s), "
-            f"{len(layout.screen_clips)} screen or nameless Clip(s) left untouched."
+            f"{len(layout.people)} Person Folder(s), {waiting} Clip(s) to handle. "
+            f"Screen Clips are never touched and are counted in the summary."
         )
         try:
             free = self._free_space_bytes(self._day_folder)

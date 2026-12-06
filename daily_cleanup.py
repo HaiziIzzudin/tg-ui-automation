@@ -26,13 +26,20 @@ Exit codes are the only three a script can read:
 * ``2`` the input was not usable (not a folder, not a Day Folder, bad argument).
 
 The log goes beside this program, rotating at a size cap, and is mirrored to the
-console the way the other programs do it. Nothing is written inside the Day
-Folder except the note and the day's own files.
+console the way the other programs do it. This program and the one-off move share
+one logging setup, so every log in the project has the same line format, the same
+five-megabyte cap, and the same five kept copies; a non-Latin Clean Name survives
+both ways. The log is for diagnosis, and the day note inside each Day Folder is
+the record of truth, because it survives the log rotating away.
+
+Nothing is written inside the Day Folder except the note and the day's own files:
+no per-day log file ever lands there, because it would add a non-Clip name to the
+folder the merge reads. The day note keeps the day's summary block forever, and
+the hand run prints that same block plus one clear pass-or-fail ending.
 """
 
 import argparse
 import logging
-import logging.handlers
 import os
 import sys
 from typing import Optional, Sequence
@@ -40,6 +47,7 @@ from typing import Optional, Sequence
 from dotenv import load_dotenv
 
 import config
+import logging_setup
 import streams_config
 from cleanup_engine import (
     EXIT_BAD_INPUT,
@@ -53,9 +61,12 @@ from cleanup_engine import (
 
 # The log sits beside the program, like the automator's and the List Recorder's.
 LOG_FILE_NAME = "cleanup.log"
-LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
-LOG_MAX_BYTES = 5 * 1024 * 1024
-LOG_BACKUP_COUNT = 5
+# The line format and the cap come from the one shared setup, so every log in
+# this project reads the same way. The names are kept here because the programs
+# and their tests refer to them.
+LOG_FORMAT = logging_setup.LOG_FORMAT
+LOG_MAX_BYTES = logging_setup.DEFAULT_MAX_BYTES
+LOG_BACKUP_COUNT = logging_setup.DEFAULT_BACKUP_COUNT
 
 # The check switch, named after the automator's own ``--check-obs``: a switch
 # that asks one question and changes nothing. ``--check`` is kept as a short
@@ -93,40 +104,13 @@ def configure_logging(level: Optional[int] = None) -> None:
     kept copies. The console is mirrored, so a human running the cleanup by hand
     sees the same trail that lands in the file.
     """
-    root = logging.getLogger()
-    if any(getattr(handler, "_daily_cleanup_handler", False) for handler in root.handlers):
-        # A second call would double every line; only this program's own handler
-        # is checked, because another program (or the test runner) may have
-        # installed handlers of its own.
-        return
-
-    root.setLevel(log_level_value() if level is None else level)
-    formatter = logging.Formatter(LOG_FORMAT)
-
-    log_path = log_file_path()
-    log_folder = os.path.dirname(log_path)
-    if log_folder:
-        os.makedirs(log_folder, exist_ok=True)
-    file_handler = logging.handlers.RotatingFileHandler(
-        log_path,
-        maxBytes=LOG_MAX_BYTES,
-        backupCount=LOG_BACKUP_COUNT,
-        encoding="utf-8",
+    logging_setup.configure_logging(
+        log_file_path(),
+        level=log_level_value() if level is None else level,
+        tag="daily_cleanup",
+        max_bytes=LOG_MAX_BYTES,
+        backup_count=LOG_BACKUP_COUNT,
     )
-    file_handler.setFormatter(formatter)
-    file_handler._daily_cleanup_handler = True
-    root.addHandler(file_handler)
-
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-    # The report is this program's output, so the mirror goes to the standard
-    # output: a person running it by hand reads it, and a script that captures
-    # standard output gets the same summary the note holds.
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
-    console_handler._daily_cleanup_handler = True
-    root.addHandler(console_handler)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -186,19 +170,23 @@ def print_readiness(engine: DayCleanup) -> int:
 
 
 def print_result(result: DayResult) -> None:
-    """Print the day's summary and every line the run left behind.
+    """Print the day's summary, every line the run left behind, and the ending.
 
-    The wording is the note's own, so a human comparing the console with the
-    note sees the same numbers. The screen-Clip count is a single line and then
-    silence, because those files are never touched.
+    The summary block is the same block the day note now carries, sentence for
+    sentence, so a human comparing the console with the folder sees one wording
+    rather than two. The screen-Clip count appears once inside that block and the
+    report says nothing else about those files, because they are never touched.
+    The accepted limit of every recording closes the block, so a short Clip is
+    read as "the recorder stopped" rather than as a bug here.
     """
     for message in result.messages:
         logger.info(message)
 
     summary = result.summary
     if summary is not None:
-        logger.info(summary.note_line())
-        logger.info(f"screen Clips left untouched: {summary.screen_clips}")
+        logger.info("Day summary")
+        for line in summary.report_lines():
+            logger.info(f"  {line}")
 
     logger.info(result.ending_line())
 

@@ -31,6 +31,15 @@ This module owns the disk and the clock boundaries. It reads the folder-prefix
 setting for the Day Folder name, but never reads a Schedule and never asks the
 recorder anything. It exits 0 when the move ran, 1 when it refused, and 2 when
 the argument is not a folder.
+
+Reporting has two surfaces here, and the second is not the cleanup's. The log
+beside the program is the step-by-step trail for diagnosis, and it follows the
+project's one logging setup: same line format, same size cap, same kept copies,
+so a non-Latin Clean Name survives and one habit reads every log. The report note
+inside the old folder is this program's own artifact: it says what moved, what
+was skipped, and what was left behind, with reasons, and it is rewritten on each
+run. The setup is shared with the cleanup rather than copied, because two
+programs that each spell their own logging invite the drift it exists to end.
 """
 
 import datetime
@@ -41,12 +50,12 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass, field
-from logging.handlers import RotatingFileHandler
 from typing import Callable, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
 import day_folders
+import logging_setup
 from clip_names import read_clip_name
 from streams_config import load_streams_settings
 
@@ -688,26 +697,18 @@ def _write_report_note(
 def configure_logging() -> None:
     """Send log lines to the console and to ``move_old_recordings.log``.
 
-    The line format and the UTF-8 handling match the other programs, so a
-    non-Latin Clean Name survives in the log and one habit reads them all.
+    The line format, the size cap, the kept copies, and the UTF-8 handling all
+    come from the one shared setup, so this program's log reads exactly like the
+    cleanup's and a non-Latin Clean Name survives in both. The report note this
+    program leaves inside the old folder is a different artifact and is written
+    by :func:`write_report`, unchanged.
     """
-    log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG_FILENAME)
-
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-
-    handler = RotatingFileHandler(
-        log_file,
-        maxBytes=LOG_MAX_BYTES,
-        backupCount=LOG_BACKUPS,
-        encoding="utf-8",
-    )
-    logging.basicConfig(
+    logging_setup.configure_logging(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG_FILENAME),
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[handler, logging.StreamHandler()],
+        tag="move_old_recordings",
+        max_bytes=LOG_MAX_BYTES,
+        backup_count=LOG_BACKUPS,
     )
 
 

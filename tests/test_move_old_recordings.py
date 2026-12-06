@@ -9,9 +9,12 @@ The recording guard is the one place a fake is used: sizes are read through an
 injected callable, so a file can be made to grow without a recorder.
 """
 import datetime
+import logging
 import os
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -493,3 +496,88 @@ class TestNoClockOrScheduleIsReplayed:
         quiet_run(old, now=lambda: datetime.datetime(2030, 12, 31, 23, 59))
 
         assert (old / "Clips-20200105" / "20200105_090000.mp4").is_file()
+
+
+class TestTheMoveKeepsOneLoggingStory:
+    """The move's log follows the same rule as the cleanup's."""
+
+    @pytest.fixture(autouse=True)
+    def quiet_root_logger(self):
+        """Give each test a bare root logger, and put the real one back after.
+
+        The logging setup adds handlers to the root logger, so the test runner's
+        own capture has to be set aside while a test changes it. Restoring it is
+        what keeps a later test file's log capture working.
+        """
+        root = logging.getLogger()
+        saved_handlers = list(root.handlers)
+        saved_level = root.level
+        for handler in list(root.handlers):
+            handler.close()
+        root.handlers = []
+        yield
+        for handler in list(root.handlers):
+            handler.flush()
+            handler.close()
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)
+
+    def test_the_cap_and_the_kept_copies_match_the_cleanup(self):
+        assert (
+            move_old_recordings.LOG_MAX_BYTES
+            == move_old_recordings.logging_setup.DEFAULT_MAX_BYTES
+        )
+        assert (
+            move_old_recordings.LOG_BACKUPS
+            == move_old_recordings.logging_setup.DEFAULT_BACKUP_COUNT
+        )
+
+    def test_the_line_format_is_the_shared_one(self):
+        assert move_old_recordings.logging_setup.LOG_FORMAT == (
+            "%(asctime)s [%(levelname)s] %(message)s"
+        )
+
+    def test_the_log_rotates_instead_of_growing_without_limit(
+        self, tmp_path, monkeypatch
+    ):
+        log_path = tmp_path / "logs" / "move_old_recordings.log"
+        monkeypatch.setattr(
+            move_old_recordings,
+            "configure_logging",
+            lambda: move_old_recordings.logging_setup.configure_logging(
+                str(log_path),
+                level=logging.INFO,
+                tag="move_old_recordings_test",
+                max_bytes=4_000,
+                backup_count=5,
+            ),
+        )
+
+        move_old_recordings.configure_logging()
+        for index in range(200):
+            logging.getLogger("rotation").info("x" * 200 + str(index))
+
+        assert log_path.is_file()
+        assert log_path.stat().st_size <= 4_000
+        kept = list((tmp_path / "logs").glob("move_old_recordings.log.*"))
+        assert kept, "rotating the log must keep at least one copy"
+        assert len(kept) <= 5
+
+    def test_a_second_setup_does_not_double_every_line(self, tmp_path):
+        log_path = tmp_path / "logs" / "move_old_recordings.log"
+
+        move_old_recordings.logging_setup.configure_logging(
+            str(log_path), tag="move_old_recordings_twice"
+        )
+        move_old_recordings.logging_setup.configure_logging(
+            str(log_path), tag="move_old_recordings_twice"
+        )
+
+        root = logging.getLogger()
+        count = sum(
+            1
+            for handler in root.handlers
+            if getattr(handler, "_log_setup_tag", None)
+            == "move_old_recordings_twice"
+        )
+        assert count == 2  # one file handler and one console handler
