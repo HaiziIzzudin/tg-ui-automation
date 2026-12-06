@@ -366,11 +366,15 @@ def clean_creation_time_tag(value: str) -> str:
 class SoundFacts:
     """What one Clip's own decode proved, in the two facts the builders need.
 
-    ``picture_frames`` is the number of picture frames its decode produced. The
-    sound's target length is that count divided by the frame rate, never the
-    container's declared duration: the declared duration is a little longer than
-    the picture, and padding to it changed the bytes of a healthy merge
-    (measured).
+    ``picture_frames`` is the number of picture frames the Clip will have after
+    the normalizer has re-timed it: the picture's decoded length rounded onto the
+    target frame rate, which is not the frame count a source recorded at another
+    rate decodes to. A 25 fps Clip of ten seconds decodes to 250 frames but comes
+    out of the normalizer as 300, and the sound has to match the picture that is
+    actually written. The sound's target length is that count divided by the
+    frame rate, never the container's declared duration: the declared duration
+    is a little longer than the picture, and padding to it changed the bytes of a
+    healthy merge (measured).
 
     ``has_usable_sound`` is one yes/no the caller decides from its own decode:
     the sound decoded to the end without an error, and it produced more than
@@ -427,13 +431,20 @@ def silent_sound_input(sound: SoundFacts) -> List[str]:
 # ---------------------------------------------------------------------------
 
 def filter_chain_for_input(
-    index: int, sound: SoundFacts, silent_input: Optional[int] = None
+    index: int,
+    sound: Optional[SoundFacts] = None,
+    silent_input: Optional[int] = None,
 ) -> str:
     """Return the normalizer chains for one merge input, already labelled.
 
     The merge builds one graph out of many inputs, so each input's picture and
     sound need their own labels. Keeping the shape here means a merge cannot
     quietly use a different chain than a single Clip does.
+
+    *sound* is what this Clip's own decode proved. ``None`` means no facts were
+    handed in, so the chain is exactly today's: the Clip's own sound through the
+    normalizer with no length matched to it. That keeps a caller that knows
+    nothing about sound on the old graph, byte for byte.
 
     *silent_input* is the ffmpeg input number of the synthetic silent source
     that replaces this Clip's sound, or ``None`` when the Clip keeps its own.
@@ -442,7 +453,9 @@ def filter_chain_for_input(
     mixes real and synthetic sound into one stream and both must arrive in the
     same shape by construction rather than by coincidence.
     """
-    if silent_input is None:
+    if sound is None:
+        audio = f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
+    elif silent_input is None:
         audio = f"[{index}:a]{sound_chain(sound)}[a{index}]"
     else:
         audio = f"[{silent_input}:a]{AUDIO_NORMALIZER}[a{index}]"
@@ -594,7 +607,9 @@ def build_merge_command(
     its own picture's length instead of its broken track, so the sound encoder
     always receives frames. When *sounds* is omitted the builder cannot know
     either fact, so it builds exactly today's graph; the caller that wants the
-    fill must pass the facts in.
+    fill must pass the facts in. Each input's chain comes from
+    :func:`filter_chain_for_input`, which owns that shape for every caller, so a
+    merge cannot drift away from what a single Clip does.
 
     The creation time is the first Clip's own, stamped explicitly with the same
     ``use_metadata_tags`` flag the rest of the pipeline uses. Global metadata is
@@ -619,13 +634,10 @@ def build_merge_command(
     # its silence index are different numbers. Each one is computed here rather
     # than guessed later.
     next_input = len(source_paths)
-    for index, path in enumerate(source_paths):
+    for index in range(len(source_paths)):
         if sounds is None:
             # No facts were handed in, so this is today's graph exactly.
-            chains.append(
-                f"[{index}:v]{PICTURE_NORMALIZER}[v{index}];"
-                f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
-            )
+            chains.append(filter_chain_for_input(index))
             continue
 
         sound = sounds[index]

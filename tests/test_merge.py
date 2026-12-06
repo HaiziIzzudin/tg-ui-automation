@@ -466,7 +466,7 @@ class TestTheCheck:
         result = make_engine(day_folder, tool, bin_box, clock, runner=lose_frames).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert "frames" in result.messages[0]
+        assert "frames" in result.summary.unfinished[0]
         assert bin_box.recycled == []
 
     def test_a_merged_file_that_is_too_short_is_refused(
@@ -485,7 +485,7 @@ class TestTheCheck:
         result = make_engine(day_folder, tool, bin_box, clock, runner=shorten).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert "seconds long" in result.messages[0]
+        assert "seconds long" in result.summary.unfinished[0]
 
     def test_the_expected_length_is_the_sum_of_the_clips_decoded_lengths(
         self, day_folder, person, tool, bin_box, clock
@@ -648,10 +648,11 @@ class TestEndState:
         result = make_engine(day_folder, tool, bin_box, clock, runner=failing_merge).run()
 
         assert "Alif" in result.reason
-        assert "Alif_20260105_230000.mp4" in result.messages[0]
-        assert "encoder failed" in result.messages[0]
-        # The step's own words also travel in the summary's unfinished list.
-        assert any("encoder failed" in line for line in result.summary.unfinished)
+        # The step's own words travel in the summary's unfinished list, which the
+        # hand run prints; the messages no longer repeat them.
+        assert "Alif_20260105_230000.mp4" in result.summary.unfinished[0]
+        assert "encoder failed" in result.summary.unfinished[0]
+        assert len(result.summary.unfinished) == 1
 
     def test_a_failed_merge_is_reported_once_and_is_not_a_done_mark(
         self, day_folder, person, tool, bin_box, clock

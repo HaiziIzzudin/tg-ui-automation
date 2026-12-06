@@ -307,6 +307,40 @@ class TestHandRun:
         # And nothing on the console is a line the note does not also carry.
         assert "=" not in printed.split("Day summary", 1)[0]
 
+    def test_an_unfinished_person_is_printed_once(
+        self, day_folder, monkeypatch, capsys
+    ):
+        # The summary block already carries one Unfinished line per person. A
+        # message saying the same thing would print the person twice on screen.
+        ready_engine(monkeypatch)
+        summary_of_the_day = DaySummary(
+            day=None,
+            people=2,
+            fixed=1,
+            merged=0,
+            recycled=1,
+            skipped=0,
+            screen_clips=0,
+            complete=False,
+            stopped="A_Life was left unfinished",
+            unfinished=("A_Life: its sound could not be decoded",),
+        )
+
+        def fake_run(self):
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=summary_of_the_day,
+                reason="A_Life was left unfinished",
+            )
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        daily_cleanup.main([str(day_folder)])
+
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        assert printed.count("its sound could not be decoded") == 1
+        assert "Unfinished:     A_Life: its sound could not be decoded" in printed
+
     def test_the_ready_machine_with_a_real_engine_cleans_the_day(
         self, day_folder, monkeypatch
     ):

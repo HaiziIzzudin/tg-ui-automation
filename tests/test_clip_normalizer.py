@@ -519,6 +519,20 @@ def test_a_merge_without_sound_facts_is_todays_graph_untouched():
     assert "anullsrc" not in graph
 
 
+def test_a_chain_without_sound_facts_is_todays_chain_for_that_input():
+    """The one chain owner must build today's shape when it has no facts.
+
+    The merge used to re-inline this chain for a caller with no facts, which
+    meant the graph had two places deciding what an input looks like. Omitting
+    the facts now reaches the same chain through the one owner, so the two
+    cannot drift apart.
+    """
+    assert filter_chain_for_input(3) == (
+        f"[3:v]{PICTURE_NORMALIZER}[v3];"
+        f"[3:a]{AUDIO_NORMALIZER}[a3]"
+    )
+
+
 def test_a_merge_with_the_wrong_number_of_sound_facts_is_refused_plainly():
     with pytest.raises(ValueError):
         build_merge_command(

@@ -78,8 +78,9 @@ class FakeRecordingTool:
     ``media`` maps a path to the ``(frames, seconds)`` the picture decode will
     report for it. Writing a Clip's fixed copy copies those facts, exactly as a
     real remux carries the picture across. A merge or a group join adds the
-    facts of the Clips that went into it, which is what a real uniform join
-    does.
+    times of the Clips that went into it and re-times the total to the target
+    frame rate, exactly as the real normalizer does, so a 25 fps source really
+    comes out as 30 frames per second.
 
     ``sounds`` maps a path to what its SOUND decode answers, as
     ``(return_code, microseconds)``. A Clip with no entry answers like a healthy
@@ -124,8 +125,10 @@ class FakeRecordingTool:
             content = b"fixed copy"
         elif "-filter_complex" in command:
             content = b"merged picture"
+            frames = round(seconds * clip_normalizer.TARGET_FRAME_RATE)
         else:
             content = b"joined groups"
+            frames = round(seconds * clip_normalizer.TARGET_FRAME_RATE)
         Path(output).write_bytes(content)
         self.media[output] = (frames, seconds)
         return clip_normalizer.CommandOutcome(0, "")
@@ -337,6 +340,7 @@ def make_engine(
     *,
     capability=None,
     recycle_problem=None,
+    recycle=None,
     free_bytes=10 ** 13,
     free_space=None,
     runner=None,
@@ -351,7 +355,8 @@ def make_engine(
     sleep hooks still run, which is what makes a file "grow" during the check.
     ``free_space`` replaces the fixed ``free_bytes`` number when a test needs the
     drive to change between reads, as a mid-run fill does, and ``runner`` wraps
-    the fake tool when a test needs a write to fail halfway.
+    the fake tool when a test needs a write to fail halfway. ``recycle`` replaces
+    the bin that simply moves files when a test needs it to refuse.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -359,7 +364,11 @@ def make_engine(
         tool_path="ffmpeg",
         runner=runner or tool,
         capability_probe=lambda: capability or Settings(),
-        recycle=FakeBin() if bin_folder is None else _bin_writer(bin_folder),
+        recycle=(
+            recycle
+            if recycle is not None
+            else (FakeBin() if bin_folder is None else _bin_writer(bin_folder))
+        ),
         recycle_probe=lambda: recycle_problem,
         free_space_bytes=reader,
         clock=clock.monotonic,
@@ -450,6 +459,10 @@ SOUND_ABSENT = (-22, None)
 # The bytes are garbage: the decode runs most of the way and prints a plausible
 # length, then fails. This is the shape padding kills the whole merge with.
 SOUND_CORRUPT = (69, 5_080_000)
+# The bytes are garbage and the tool gives up before any time comes out. The
+# report looks exactly like an empty track; only the failing status says the
+# difference, which is what makes the status the deciding fact.
+SOUND_CORRUPT_AT_ONCE = (69, None)
 
 
 def write_silent_clip(folder, name, tool=None, frames=150, seconds=5.0):
@@ -749,7 +762,12 @@ class TestStillGrowing:
         result = engine.run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert any("still recording after 60 seconds" in message for message in result.messages)
+        # The bounded wait's own words are the person's reason, which the summary
+        # block names once; the messages no longer repeat it.
+        assert any(
+            "still recording after 60 seconds" in line
+            for line in result.summary.unfinished
+        )
         assert "Day complete:   NO" in result.ending_line()
         assert note_lines(day_folder) == []
         assert growing.exists()
@@ -1313,7 +1331,9 @@ class TestSoundFacts:
     def test_a_clip_with_no_sound_stream_at_all_needs_silence(self):
         # The real tool refuses the option parser here (status -22) and prints
         # no time, which is the same "nothing came out" answer.
-        reading = cleanup_engine.SoundReading(decodes=False, seconds=0.0)
+        reading = cleanup_engine.SoundReading(
+            decodes=False, seconds=0.0, absent_stream=True
+        )
         assert reading.usable is False
         assert reading.broken is False
         assert reading.needs_silence is True
@@ -1325,6 +1345,22 @@ class TestSoundFacts:
         assert reading.usable is False
         assert reading.broken is True
         assert reading.needs_silence is False
+
+    def test_garbage_that_fails_at_zero_seconds_is_broken_too(self):
+        # No time came out, but the decode still failed over bytes that exist.
+        # Only a missing stream may be filled, so this must be reported.
+        reading = cleanup_engine.SoundReading(decodes=False, seconds=0.0)
+        assert reading.usable is False
+        assert reading.broken is True
+        assert reading.needs_silence is False
+
+    def test_the_no_such_stream_refusal_is_read_as_the_missing_stream_shape(self):
+        # The sound command's optional map makes this the one refusal that means
+        # "there was never anything here", and it is the only -22 that is filled.
+        reading = cleanup_engine.parse_sound_reading("out_time_us=N/A\n", -22)
+        assert reading.absent_stream is True
+        assert reading.needs_silence is True
+        assert reading.broken is False
 
     def test_the_sound_decode_report_is_read_from_its_time_line(self):
         report = "bitrate=N/A\nout_time_us=5080000\nout_time=N/A\nprogress=end\n"
@@ -1398,6 +1434,39 @@ class TestSoundFacts:
         # A corrupt sound is reported, never filled.
         assert facts.sound_needs_fill is False
 
+    def test_garbage_that_dies_before_any_time_is_still_broken(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # Corrupt bytes that fail at once print no time, which is the same report
+        # an empty track prints. Only the no-such-stream refusal means "nothing
+        # was recorded"; every other failed decode is damaged sound, and padding
+        # it was measured to kill the whole merge.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_230000.mp4", tool)
+        tool.sounds[str(source)] = SOUND_CORRUPT_AT_ONCE
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        facts = engine._clip_facts(str(source))
+
+        assert facts.sound_decode_failed is True
+        assert facts.sound_needs_fill is False
+
+    def test_the_sound_facts_are_the_pictures_output_frame_count(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The normalizer re-times every Clip, so the pad target has to be the
+        # frame count the output will have, not the count the source decoded to.
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+
+        fast = cleanup_engine.DecodedFacts(frame_count=250, seconds=10.0)
+        assert fast.sound_facts().picture_frames == 300
+        assert fast.sound_facts().picture_seconds == 10.0
+
+        same = cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0)
+        assert same.sound_facts().picture_frames == 300
+        assert same.sound_facts().picture_seconds == 10.0
+
 
 # ---------------------------------------------------------------------------
 # Filling silence into a day
@@ -1449,6 +1518,37 @@ class TestSilenceFill:
         assert "[2:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a1]" in graph
         # The healthy Clip keeps its own sound, padded to its own picture.
         assert ",apad=whole_dur=10.000000[a0]" in graph
+
+    def test_the_merge_fills_a_25_fps_clip_to_its_real_picture_length(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A 25 fps Clip of ten seconds decodes to 250 frames but is written as
+        # 300, so its silence must be ten seconds, not 8.33. Both Clips are ten
+        # seconds of picture and each must get a ten-second pad or fill.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=250, seconds=10.0)
+        write_silent_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=250, seconds=10.0
+        )
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        # The check agrees with the fill: both use the output frame count.
+        assert result.exit_code == EXIT_COMPLETE
+        command = tool.merge_commands()[0]
+        graph = command[command.index("-filter_complex") + 1]
+        inputs = [
+            command[position + 1]
+            for position, argument in enumerate(command)
+            if argument == "-i"
+        ]
+        # The healthy 25 fps Clip keeps its sound, padded to the ten seconds the
+        # picture will really last.
+        assert ",apad=whole_dur=10.000000[a0]" in graph
+        # The silent Clip's fill is ten seconds too, not the source decode's
+        # 8.33 seconds.
+        assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=10.000000"
 
     def test_the_note_names_the_silent_clip_and_says_what_was_done(
         self, day_folder, tool, bin_folder, clock
@@ -1533,6 +1633,54 @@ class TestSilenceFill:
             line.startswith("SILENCE") for line in note_lines(day_folder)
         )
 
+    def test_garbage_that_dies_before_any_time_is_reported_not_filled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The report looks like an empty track, but the decode failed over bytes
+        # that exist. Filling it was measured to kill the whole merge, so the
+        # person must be reported and left untouched instead.
+        person = day_folder / "Alif"
+        person.mkdir()
+        good = write_clip(person, "Alif_260105_230000.mp4", tool)
+        corrupt = write_clip(person, "Alif_260105_233000.mp4", tool)
+        tool.sounds[str(corrupt)] = SOUND_CORRUPT_AT_ONCE
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert good.is_file() and corrupt.is_file()
+        assert tool.merge_commands() == []
+        assert not any(
+            line.startswith("SILENCE") for line in note_lines(day_folder)
+        )
+        unreadable = [
+            line for line in note_lines(day_folder) if line.startswith("UNREADABLE")
+        ]
+        assert any("Alif_260105_233000.mp4" in line for line in unreadable)
+        assert len(result.summary.unfinished) == 1
+        assert result.summary.unfinished[0].startswith("Alif:")
+
+    def test_a_clip_with_no_sound_stream_at_all_is_still_filled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The refusal for a missing stream is the one failed decode that really
+        # means "nothing was ever recorded", so it stays a fill case.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        absent = write_clip(person, "Alif_260105_233000.mp4", tool)
+        tool.sounds[str(absent)] = SOUND_ABSENT
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert result.summary.merged == 1
+        silence = [
+            line for line in note_lines(day_folder) if line.startswith("SILENCE")
+        ]
+        assert len(silence) == 1
+        assert "Alif_260105_233000.mp4" in silence[0]
+
     def test_a_clip_that_will_not_open_is_still_broken_not_filled(
         self, day_folder, tool, bin_folder, clock
     ):
@@ -1594,6 +1742,28 @@ class TestSilenceFillOnAOneClipDay:
         assert "1:a:0" in command
         assert command[command.index("-af") + 1] == clip_normalizer.AUDIO_NORMALIZER
 
+    def test_a_25_fps_clip_is_filled_to_its_real_picture_length(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The source decodes to 250 frames but the normalizer writes 300, so the
+        # fill must be 10 seconds. Using the source count would cut 1.67 seconds
+        # off the sound of a ten-second picture.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_silent_clip(
+            person, "Alif_260105_231500.mp4", tool, frames=250, seconds=10.0
+        )
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        command = tool.single_clip_commands()[0]
+        inputs = [
+            command[position + 1]
+            for position, argument in enumerate(command)
+            if argument == "-i"
+        ]
+        assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=10.000000"
+
     def test_the_note_names_the_one_clip_whose_sound_was_filled(
         self, day_folder, tool, bin_folder, clock
     ):
@@ -1640,6 +1810,33 @@ class TestSilenceFillOnAOneClipDay:
             line.startswith("UNREADABLE") and "sound could not be decoded" in line
             for line in note_lines(day_folder)
         )
+
+    def test_a_one_clip_recycle_failure_leads_with_plain_words(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A raw exception is not a headline. The cause is said plainly and the
+        # exception's own words ride in the detail, as the merge path already
+        # does. The person stays unfinished and the Original is kept.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        def refuse(path):
+            raise OSError("the file is held open by another program")
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, recycle=refuse
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert source.is_file()
+        line = result.summary.unfinished[0]
+        body = line.split(": ", 1)[1]
+        sentence, _, detail = body.partition("(detail:")
+        assert "the Original could not be moved to the recycle bin" in sentence
+        assert "the Clip was left untouched" in sentence
+        assert "held open" not in sentence
+        assert "the file is held open by another program" in detail
 
     def test_the_silence_line_survives_a_reread_of_the_note(
         self, day_folder, tool, bin_folder, clock
@@ -2404,11 +2601,13 @@ class TestDiskPressureDuringRun:
         assert not list(person.glob(TEMP_PREFIX + "*"))
         assert not (person / "Alif_20260105_231500.mp4").exists()
         # The report names the person and the step it died at, in plain words:
-        # the drive, not a raw status, is what a human reads first.
+        # the drive, not a raw status, is what a human reads first. The person's
+        # own reason travels in the summary's unfinished line, printed once.
+        unfinished = " ".join(result.summary.unfinished)
+        assert "Alif" in unfinished
+        assert "closing the Clip failed" in unfinished
+        assert "the drive ran out of room while writing" in unfinished
         joined = " ".join(result.messages)
-        assert "Alif" in joined
-        assert "closing the Clip failed" in joined
-        assert "the drive ran out of room while writing" in joined
         assert "disk filled while finishing Alif's day" in joined
 
     def test_a_mid_run_fill_during_a_merge_keeps_every_original(
