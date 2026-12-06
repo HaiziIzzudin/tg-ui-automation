@@ -187,9 +187,10 @@ class TestHandRun:
 
         captured = capsys.readouterr()
         printed = captured.out + captured.err
-        assert "SUMMARY" in printed
+        assert "Day summary" in printed
+        assert "Day complete:   yes" in printed
         assert "screen Clips left untouched: 0" in printed
-        assert "Day complete." in printed
+        assert "Day complete:   yes." in printed
 
     def test_a_stopped_day_ends_with_code_one(self, day_folder, monkeypatch, capsys):
         ready_engine(monkeypatch)
@@ -203,7 +204,9 @@ class TestHandRun:
 
         monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
         assert daily_cleanup.main([str(day_folder)]) == EXIT_STOPPED
-        assert "Day not complete: a file in the day is still growing." in capsys.readouterr().out
+        printed = capsys.readouterr().out
+        assert "Day complete:   NO" in printed
+        assert "a file in the day is still growing" in printed
 
     def test_the_screen_clip_count_is_one_line(self, day_folder, monkeypatch, capsys):
         ready_engine(monkeypatch)
@@ -221,6 +224,66 @@ class TestHandRun:
         printed = captured.out + captured.err
         assert printed.count("screen Clips left untouched: 3") == 1
 
+    def test_no_per_file_screen_line_is_ever_printed(
+        self, day_folder, monkeypatch, capsys
+    ):
+        # A person and three screen Clips, through the real engine. The console
+        # must mention the screen Clips once, as a count, and name none of them.
+        monkeypatch.setenv("STREAMS_DISK_WARN_GB", "0.002")
+        monkeypatch.setenv("STREAMS_DISK_STOP_GB", "0.001")
+        person = day_folder / "Alif"
+        person.mkdir()
+        (person / "Alif_260105_231500.mp4").write_bytes(b"clip bytes")
+        for name in ("20260105_230000.mp4", "20260105_231000.mp4", "20260105_232000.mp4"):
+            (day_folder / name).write_bytes(b"screen clip")
+
+        class Ready:
+            ready = True
+            identity = "ffmpeg test build"
+            encoder = None
+            reason = "the recording tool 'ffmpeg' is ready."
+
+        class Tool:
+            def __call__(self, command):
+                command = list(command)
+                if "-progress" in command:
+                    return cleanup_engine.clip_normalizer.CommandOutcome(
+                        0, "frame=300\nout_time_us=10000000\n"
+                    )
+                Path(command[-1]).write_bytes(b"fixed")
+                return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
+
+        original = daily_cleanup.DayCleanup
+
+        def build(*args, **kwargs):
+            kwargs["runner"] = Tool()
+            kwargs.setdefault("capability_probe", lambda: Ready())
+            kwargs.setdefault("recycle", lambda path: os.remove(path))
+            kwargs.setdefault("recycle_probe", lambda: None)
+            kwargs.setdefault("growth_check_seconds", 0.0)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
+        assert daily_cleanup.main([str(day_folder)]) == EXIT_COMPLETE
+
+        printed = capsys.readouterr().out
+        assert printed.count("screen Clips left untouched: 3") == 1
+        for name in ("20260105_230000.mp4", "20260105_231000.mp4", "20260105_232000.mp4"):
+            assert name not in printed
+
+    def test_the_report_states_the_accepted_limit(self, day_folder, monkeypatch, capsys):
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(exit_code=EXIT_COMPLETE, summary=summary())
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        daily_cleanup.main([str(day_folder)])
+
+        printed = capsys.readouterr().out
+        assert "A Clip always ends where the recorder died" in printed
+        assert "nothing after that moment exists" in printed
+
     def test_the_run_report_matches_the_note_wording(
         self, day_folder, monkeypatch, capsys
     ):
@@ -237,10 +300,12 @@ class TestHandRun:
 
         captured = capsys.readouterr()
         printed = captured.out + captured.err
-        # The same key=value pairs the note's SUMMARY line carries.
-        assert "fixed=2" in printed
-        assert "recycled=2" in printed
-        assert "screen-clips=1" in printed
+        # The console renders the same sentences the note's summary block holds,
+        # not the machine-readable payload line.
+        for line in summary(fixed=2, merged=0, recycled=2, screen=1).report_lines():
+            assert line in printed
+        # And nothing on the console is a line the note does not also carry.
+        assert "=" not in printed.split("Day summary", 1)[0]
 
     def test_the_ready_machine_with_a_real_engine_cleans_the_day(
         self, day_folder, monkeypatch
@@ -314,7 +379,8 @@ class TestHandRun:
 
         printed = capsys.readouterr().out
         assert "Empty the Windows recycle bin" in printed
-        assert "Day not complete: not enough room for the whole day." in printed
+        assert "Day complete:   NO" in printed
+        assert "not enough room for the whole day" in printed
 
 
 class TestLogging:
@@ -343,4 +409,53 @@ class TestLogging:
 
         text = log_path.read_text(encoding="utf-8")
         assert "[INFO]" in text
-        assert "Day complete." in text
+        assert "Day complete:   yes." in text
+
+    def test_the_log_rotates_instead_of_growing_without_limit(self, tmp_path, monkeypatch):
+        # The cap is a real number, so this test writes past it rather than
+        # trusting the constant: a few lines larger than the cap must leave the
+        # live file near the cap and the overflow in a kept copy.
+        log_path = tmp_path / "logs" / "cleanup.log"
+        monkeypatch.setattr(daily_cleanup, "log_file_path", lambda: str(log_path))
+        monkeypatch.setattr(daily_cleanup, "LOG_MAX_BYTES", 4_000)
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            handler.close()
+        root.handlers = []
+
+        daily_cleanup.configure_logging(level=logging.INFO)
+        try:
+            for index in range(200):
+                logging.getLogger("rotation").info("x" * 200 + str(index))
+        finally:
+            for handler in list(root.handlers):
+                handler.flush()
+                handler.close()
+            root.handlers = []
+
+        assert log_path.is_file()
+        assert log_path.stat().st_size <= daily_cleanup.LOG_MAX_BYTES
+        kept = list((tmp_path / "logs").glob("cleanup.log.*"))
+        assert kept, "rotating the log must keep at least one copy"
+        assert len(kept) <= daily_cleanup.LOG_BACKUP_COUNT
+
+    def test_a_non_latin_name_survives_the_log(self, day_folder, monkeypatch, capsys):
+        # UTF-8 both ways: a Clean Name in Arabic or Cyrillic must read back.
+        log_path = day_folder.parent / "logs" / "cleanup.log"
+
+        monkeypatch.setattr(daily_cleanup, "log_file_path", lambda: str(log_path))
+        ready_engine(monkeypatch)
+
+        def fake_run(self):
+            return DayResult(
+                exit_code=EXIT_COMPLETE,
+                summary=summary(fixed=1, recycled=1),
+                messages=("Алиф and علياء finished.",),
+            )
+
+        monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
+        daily_cleanup.main([str(day_folder)])
+
+        text = log_path.read_text(encoding="utf-8")
+        assert "Алиф" in text
+        assert "علياء" in text
