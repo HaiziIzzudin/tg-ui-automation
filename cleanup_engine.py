@@ -667,12 +667,17 @@ class DecodedFacts:
     usable sound is kept, a silent one is filled with silence, and a corrupt one
     is a broken Clip. Both default to "healthy", so a caller that only ever asked
     about the picture (and every existing test) keeps an answer that is true.
+
+    ``shape`` is the picture's real size, read from one written frame. It is
+    ``None`` when the frame could not be read, which means "nobody measured this
+    Clip": the builders then keep the wide box, exactly as they always did.
     """
 
     frame_count: int
     seconds: float
     has_usable_sound: bool = True
     sound_decode_failed: bool = False
+    shape: Optional[clip_normalizer.PictureShape] = None
 
     @property
     def sound_needs_fill(self) -> bool:
@@ -1318,10 +1323,10 @@ class DayCleanup:
     leaves it unfinished, never half-done by accident).
 
     Every boundary is a parameter: *runner* starts the recording tool,
-    *capability_probe* answers whether that tool can do the work, *recycle*
-    moves an Original to the recycle bin, *recycle_probe* says whether the
-    recycle helper loads, *free_space_bytes* reads the disk, and *clock* and
-    *sleep* are time. The defaults are the real ones.
+    *capability_probe* answers whether that tool can do the work, *shape_reader*
+    reads a picture's real size, *recycle* moves an Original to the recycle bin,
+    *recycle_probe* says whether the recycle helper loads, *free_space_bytes* reads
+    the disk, and *clock* and *sleep* are time. The defaults are the real ones.
     """
 
     def __init__(
@@ -1330,6 +1335,7 @@ class DayCleanup:
         *,
         tool_path: str = clip_normalizer.DEFAULT_VIDEO_TOOL,
         runner: Optional[Callable] = None,
+        shape_reader: Optional[Callable[[str, str], Optional[object]]] = None,
         capability_probe: Optional[Callable] = None,
         recycle: Optional[Callable[[str], None]] = None,
         recycle_probe: Optional[Callable[[], Optional[str]]] = None,
@@ -1346,6 +1352,10 @@ class DayCleanup:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
         self._run = runner or clip_normalizer.run_command
+        # Reading a picture's size needs the tool's raw bytes, not its text, so the
+        # reader is its own injection. Tests replace it, so no test starts a tool
+        # for its own bytes; the default is the real measurement.
+        self._read_shape = shape_reader or clip_normalizer.read_picture_shape
         self._capability_probe = capability_probe or (
             lambda: clip_normalizer.probe_recording_tool(tool_path, runner=runner)
         )
@@ -1952,6 +1962,7 @@ class DayCleanup:
             clip_moment(clip),
             self._tool_path,
             sound=facts.sound_facts(),
+            shape=facts.shape,
         )
         outcome = self._run(command)
         if outcome.return_code != 0 or not self._has_content(temporary_path):
@@ -2048,10 +2059,16 @@ class DayCleanup:
     ) -> Optional[str]:
         """Return a plain sentence when *output_path* is not a good copy.
 
-        The picture is copied, so the frame count must match exactly and the
-        decoded length must be within a second. Both numbers come from a full
+        A wide Clip's picture is copied, so the frame count must match exactly and
+        the decoded length must be within a second. Both numbers come from a full
         decode, never from the declared duration: a declared duration is exactly
         what a bad file reports correctly while playing wrongly.
+
+        A portrait Clip's picture is rebuilt into the portrait box, so it is
+        re-timed to the target rate and its frame count legitimately changes. For
+        that Clip the length is the check - the same tolerance, because a wrong
+        length is what a lost picture looks like from here - and the frames are
+        expected at the target rate rather than compared with the source's own.
 
         *before* is the Original's own decoded facts when the caller already read
         them, so a Clip is not decoded twice for the one question. It carries the
@@ -2059,14 +2076,15 @@ class DayCleanup:
         that the output's sound differs from an Original that had none.
         """
         if before is None:
-            before = self._decoded_facts(source_path)
+            before = self._clip_facts(source_path)
         if before is None:
             return "the Original could not be decoded before the fix"
         after = self._decoded_facts(output_path)
         if after is None:
             return "the fixed copy could not be decoded"
 
-        if after.frame_count != before.frame_count:
+        reshaped = before.shape is not None and before.shape.portrait
+        if not reshaped and after.frame_count != before.frame_count:
             return (
                 f"the fixed copy has {after.frame_count} frames where the "
                 f"Original has {before.frame_count}"
@@ -2101,6 +2119,13 @@ class DayCleanup:
         what let a fine picture pass for a Clip whose sound was dead, so the two
         measurements are kept apart.
 
+        A third reading asks the picture's own size, by writing one real frame and
+        reading it. That answer is what decides whether this Clip is written
+        portrait or wide, so it is taken here, with the other facts, and never
+        guessed from a file name. A picture whose size cannot be read still counts
+        as usable: the frames decoded, so the Clip is mergeable, and the builders
+        fall back to the wide box.
+
         ``None`` means the picture could not be decoded at all, which is the
         picture-broken Clip. A sound that will not decode is not ``None``: it is
         a fact recorded in the answer, because a broken sound is reported, not
@@ -2112,24 +2137,31 @@ class DayCleanup:
 
         outcome = self._run(build_sound_facts_command(self._tool_path, path))
         reading = parse_sound_reading(outcome.output, outcome.return_code)
+        shape = self._read_shape(self._tool_path, path)
 
         # The three shapes the sound decode can prove are decided here once, so
         # no caller has to re-derive them: a usable sound is kept, one that was
         # never recorded is filled, and anything else failed over real bytes and
         # is a broken Clip.
         if reading.usable:
-            return picture
+            return DecodedFacts(
+                frame_count=picture.frame_count,
+                seconds=picture.seconds,
+                shape=shape,
+            )
         if reading.needs_silence:
             return DecodedFacts(
                 frame_count=picture.frame_count,
                 seconds=picture.seconds,
                 has_usable_sound=False,
+                shape=shape,
             )
         return DecodedFacts(
             frame_count=picture.frame_count,
             seconds=picture.seconds,
             has_usable_sound=False,
             sound_decode_failed=True,
+            shape=shape,
         )
 
     # ------------------------------------------------------------------
@@ -2478,6 +2510,7 @@ class DayCleanup:
             encoder=encoder,
             tool_path=self._tool_path,
             sounds=[clip.facts.sound_facts() for clip in group],
+            shapes=[clip.facts.shape for clip in group],
         )
         outcome = self._run(command)
         if outcome.return_code != 0 or not self._has_content(output_path):

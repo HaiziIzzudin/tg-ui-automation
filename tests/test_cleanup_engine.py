@@ -88,12 +88,21 @@ class FakeRecordingTool:
     are spelled by :data:`SOUND_EMPTY`, :data:`SOUND_ABSENT` and
     :data:`SOUND_CORRUPT`, and each is the exact report the real tool was
     measured to print.
+
+    ``shapes`` maps a path to the picture size the frame reading answers. A Clip
+    with no entry is wide, which is what every Clip was written as before a shape
+    was read, so no older test had to change.
     """
 
     def __init__(self):
         self.commands = []
         self.media = {}
         self.sounds = {}
+        self.shapes = {}
+
+    def shape(self, tool_path, path):
+        """Answer the picture's size the way one written frame would."""
+        return self.shapes.get(str(path), clip_normalizer.LANDSCAPE)
 
     def __call__(self, command):
         command = list(command)
@@ -363,6 +372,10 @@ def make_engine(
         str(day_folder),
         tool_path="ffmpeg",
         runner=runner or tool,
+        # The fake tool answers the picture's size itself, so a test never starts a
+        # real process for its bytes. An explicit shape on a Clip wins over the
+        # source's own, which is how a test spells "this Clip is portrait".
+        shape_reader=tool.shape,
         capability_probe=lambda: capability or Settings(),
         recycle=(
             recycle
@@ -649,6 +662,7 @@ class TestPreflight:
         engine = DayCleanup(
             str(day_folder),
             runner=tool,
+            shape_reader=tool.shape,
             capability_probe=probe,
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
@@ -683,6 +697,7 @@ class TestPreflight:
         engine = DayCleanup(
             None,
             runner=tool,
+            shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
@@ -897,6 +912,7 @@ class TestSingleClipDay:
         engine = DayCleanup(
             str(day_folder),
             runner=lose_frames,
+            shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
@@ -927,6 +943,7 @@ class TestSingleClipDay:
         engine = DayCleanup(
             str(day_folder),
             runner=failing_close,
+            shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
             recycle=lambda path: (_ for _ in ()).throw(AssertionError("recycled")),
             recycle_probe=lambda: None,
@@ -1099,6 +1116,7 @@ class TestRepeatSafety:
         failing = DayCleanup(
             str(day_folder),
             runner=failing_close,
+            shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
@@ -1466,6 +1484,146 @@ class TestSoundFacts:
         same = cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0)
         assert same.sound_facts().picture_frames == 300
         assert same.sound_facts().picture_seconds == 10.0
+
+
+# ---------------------------------------------------------------------------
+# A portrait day stays portrait
+# ---------------------------------------------------------------------------
+
+class TestPortraitDays:
+    """A portrait Clip is written portrait, from the frame it really shows.
+
+    Orientation is decided by comparing width with height, and nothing else: a
+    source can be any proportions, so "is it 16:9" is the wrong question. The
+    picture is fitted inside the box and letterboxed, so a source whose pixels
+    were stretched wide keeps its true shape instead of being squashed.
+    """
+
+    def test_a_portrait_clip_goes_through_the_portrait_box(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+        tool.shapes[str(source)] = clip_normalizer.PORTRAIT
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        closing = [
+            command for command in tool.commands
+            if "-filter_complex" in command and "0:v" in " ".join(command)
+        ]
+        assert closing, "a portrait Clip must be rebuilt, not copied"
+        graph = closing[-1][closing[-1].index("-filter_complex") + 1]
+        assert "scale=720:1280" in graph
+
+    def test_a_wide_clip_is_still_copied_untouched(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The wide path is the one that already worked. A shape reading must not
+        # make it re-encode anything.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+        tool.shapes[str(source)] = clip_normalizer.LANDSCAPE
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert any("copy" in command for command in tool.commands)
+
+    def test_a_day_of_portrait_clips_merges_into_one_portrait_file(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        first = write_clip(person, "Alif_260105_230000.mp4", tool)
+        second = write_clip(person, "Alif_260105_233000.mp4", tool)
+        tool.shapes[str(first)] = clip_normalizer.PORTRAIT
+        tool.shapes[str(second)] = clip_normalizer.PORTRAIT
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        merging = [
+            command for command in tool.commands
+            if "concat=n=" in " ".join(command)
+        ]
+        assert merging
+        graph = merging[-1][merging[-1].index("-filter_complex") + 1]
+        assert graph.count("scale=720:1280") == 2
+        assert "scale=1280:720" not in graph
+
+    def test_a_mixed_day_takes_the_first_clips_orientation(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # One person's day is one file, so one box. The first Clip decides, and a
+        # later Clip of the other orientation is fitted into it - never turned on
+        # its side and never joined into a file of two different shapes.
+        person = day_folder / "Alif"
+        person.mkdir()
+        first = write_clip(person, "Alif_260105_230000.mp4", tool)
+        second = write_clip(person, "Alif_260105_233000.mp4", tool)
+        tool.shapes[str(first)] = clip_normalizer.PORTRAIT
+        tool.shapes[str(second)] = clip_normalizer.LANDSCAPE
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        merging = [
+            command for command in tool.commands
+            if "concat=n=" in " ".join(command)
+        ]
+        graph = merging[-1][merging[-1].index("-filter_complex") + 1]
+        assert graph.count("scale=720:1280") == 2
+
+    def test_a_clip_whose_shape_cannot_be_read_still_finishes_wider(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The frame could not be read. That is not a broken Clip - its pictures
+        # decoded - so it is still finished, on the wide box every command used
+        # before a shape could be measured.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_230000.mp4", tool)
+        second = write_clip(person, "Alif_260105_233000.mp4", tool)
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        engine._read_shape = lambda tool_path, path: None
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert (person / "Alif_20260105_230000.mp4").is_file()
+        assert not source.exists() and not second.exists()
+
+    def test_the_shape_reading_asks_for_one_frame_of_the_first_picture(self):
+        command = clip_normalizer.build_picture_shape_command("ffmpeg", "clip.mp4")
+
+        assert command[0] == "ffmpeg"
+        assert command[command.index("-map") + 1] == "0:v:0"
+        assert command[command.index("-frames:v") + 1] == "1"
+        assert command[command.index("-vcodec") + 1] == "png"
+        assert command[-1] == "-"
+
+    def test_a_png_header_is_read_as_the_pictures_size(self):
+        header = (
+            b"\x89PNG\r\n\x1a\n"
+            + b"\x00\x00\x00\x0dIHDR"
+            + (1080).to_bytes(4, "big")
+            + (1920).to_bytes(4, "big")
+            + b"\x08\x06\x00\x00\x00"
+        )
+        shape = clip_normalizer.parse_picture_shape(header)
+        assert shape == clip_normalizer.PictureShape(1080, 1920)
+        assert shape.portrait is True
+
+    def test_an_answer_that_is_not_a_frame_is_not_guessed_at(self):
+        assert clip_normalizer.parse_picture_shape(b"") is None
+        assert clip_normalizer.parse_picture_shape(b"ffmpeg: bad option\n") is None
+        assert clip_normalizer.parse_picture_shape(
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+        ) is None
 
 
 # ---------------------------------------------------------------------------

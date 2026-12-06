@@ -31,10 +31,14 @@ from clip_normalizer import (
     ENCODER_LADDER,
     METADATA_FLAGS,
     FINISHED_METADATA_FLAGS,
+    LANDSCAPE,
+    PORTRAIT,
     NoEncoderAvailable,
     PICTURE_NORMALIZER,
     PROBE_FRAMES,
+    PictureShape,
     SQUARE_PIXEL_FILTER,
+    SoundFacts,
     TARGET_AUDIO_BITRATE,
     TARGET_AUDIO_CHANNELS,
     TARGET_AUDIO_SAMPLE_RATE,
@@ -52,8 +56,11 @@ from clip_normalizer import (
     build_single_clip_command,
     choose_encoder,
     clean_creation_time_tag,
+    box_for,
     filter_chain_for_input,
     format_creation_time,
+    pick_day_box,
+    picture_chain,
     probe_encoder,
     probe_recording_tool,
     reset_encoder_cache,
@@ -133,6 +140,125 @@ def test_the_picture_chain_fits_pads_squares_and_forces_the_rate():
     assert "pad=1280:720:(ow-iw)/2:(oh-ih)/2" in PICTURE_NORMALIZER
     assert "setsar=1" in PICTURE_NORMALIZER
     assert "fps=30" in PICTURE_NORMALIZER
+
+
+class TestPictureOrientation:
+    """A portrait Clip is written portrait; a picture that does not fit is letterboxed.
+
+    The two questions are separate on purpose. Orientation is decided by comparing
+    width against height, because a source can be any proportions at all. Proportions
+    are handled by fitting the picture inside the box and padding the rest, so
+    nothing is ever stretched to fill it.
+    """
+
+    def test_the_box_follows_the_pictures_own_orientation(self):
+        assert LANDSCAPE == PictureShape(1280, 720)
+        assert PORTRAIT == PictureShape(720, 1280)
+        assert box_for(PictureShape(1920, 1080)) == LANDSCAPE
+        assert box_for(PictureShape(1080, 1920)) == PORTRAIT
+
+    def test_orientation_is_only_the_width_against_the_height(self):
+        # Nothing here asks "is it 16:9". A wide picture that is not 16:9 is still
+        # wide, and a tall one that is not 9:16 is still tall.
+        assert PictureShape(1920, 1000).portrait is False
+        assert PictureShape(1080, 1500).portrait is True
+        assert PictureShape(100, 101).portrait is True
+        assert PictureShape(101, 100).portrait is False
+        assert PictureShape(1000, 1000).portrait is False
+
+    def test_a_portrait_box_scales_and_pads_in_portrait(self):
+        chain = picture_chain(PORTRAIT)
+        assert "scale=720:1280:force_original_aspect_ratio=decrease" in chain
+        assert "pad=720:1280:(ow-iw)/2:(oh-ih)/2" in chain
+        assert "setsar=1" in chain and "fps=30" in chain
+
+    def test_a_picture_that_is_not_the_box_shape_keeps_its_ratio_with_bars(self):
+        # The scale never grows the picture past the box, and the pad fills the rest:
+        # those two together are what letterbox a stretched-looking source instead of
+        # squashing it into the box.
+        chain = picture_chain(LANDSCAPE)
+        assert "force_original_aspect_ratio=decrease" in chain
+        assert "pad=1280:720" in chain
+
+    def test_the_first_clip_decides_the_one_box_for_the_whole_day(self):
+        # A day is one orientation, so every input lands in the same box or the
+        # pictures cannot be joined at all.
+        assert pick_day_box([PORTRAIT, LANDSCAPE]) == PORTRAIT
+        assert pick_day_box([LANDSCAPE, PORTRAIT]) == LANDSCAPE
+        assert pick_day_box([]) == LANDSCAPE
+        assert pick_day_box(None) == LANDSCAPE
+
+    def test_a_clip_whose_shape_could_not_be_read_still_gets_a_box(self):
+        # An unreadable frame is "nobody measured this Clip", not a crash: the wide
+        # box is what every command produced before a shape could be read.
+        assert pick_day_box([None]) == LANDSCAPE
+        assert pick_day_box([None, PORTRAIT]) == PORTRAIT
+
+    def test_a_merge_asks_every_input_to_come_out_in_the_days_box(self):
+        command = build_merge_command(
+            ["a.mp4", "b.mp4"],
+            "out.mp4",
+            MOMENT,
+            encoder=CPU_ENCODER,
+            shapes=[PORTRAIT, PORTRAIT],
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        assert graph.count("scale=720:1280") == 2
+        assert "scale=1280:720" not in graph
+
+    def test_a_merge_without_shapes_is_the_wide_box_as_before(self):
+        command = build_merge_command(
+            ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        assert graph.count("scale=1280:720") == 2
+
+    def test_the_somewhat_unusual_case_of_one_portrait_clip_is_still_the_portrait_box(self):
+        command = build_merge_command(
+            ["a.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER,
+            shapes=[PictureShape(1080, 1500)],
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        assert "scale=720:1280" in graph
+
+    def test_a_portrait_close_rebuilds_the_picture_instead_of_copying_it(self):
+        command = build_single_clip_command(
+            "in.mp4", "out.mp4", MOMENT, shape=PORTRAIT, encoder=CPU_ENCODER
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        assert "scale=720:1280" in graph
+        assert "copy" not in command
+
+    def test_a_wide_close_still_copies_the_picture_untouched(self):
+        # The wide path is the one that already worked, so it must not change.
+        command = build_single_clip_command(
+            "in.mp4", "out.mp4", MOMENT, shape=LANDSCAPE
+        )
+        assert "copy" in command
+        assert "-filter_complex" not in command
+
+    def test_a_portrait_close_with_no_usable_sound_fills_it_and_keeps_the_box(self):
+        command = build_single_clip_command(
+            "in.mp4", "out.mp4", MOMENT,
+            shape=PORTRAIT,
+            sound=SoundFacts(picture_frames=300, has_usable_sound=False),
+            encoder=CPU_ENCODER,
+        )
+        assert any("anullsrc" in argument for argument in command)
+        graph = command[command.index("-filter_complex") + 1]
+        assert "scale=720:1280" in graph
+        assert "[1:a]" in graph
+
+    def test_a_portrait_close_pads_a_usable_sound_to_the_picture(self):
+        command = build_single_clip_command(
+            "in.mp4", "out.mp4", MOMENT,
+            shape=PORTRAIT,
+            sound=SoundFacts(picture_frames=300, has_usable_sound=True),
+            encoder=CPU_ENCODER,
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        assert "[0:a]" in graph
+        assert "apad=whole_dur=10.000000" in graph
 
 
 def test_the_audio_chain_resamples_to_stereo_then_treats_loudness():

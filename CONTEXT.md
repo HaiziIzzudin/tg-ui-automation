@@ -211,7 +211,7 @@ The end-of-day run that closes every Clip of one Recording Day properly, turns e
 _Avoid_: Cleanup pass, post-processing
 
 **Merged Clip**:
-The one file a person's Recording Day ends with: all of that person's Clips for the day, in order, carrying the creation time of the first Clip. Several Clips have their picture re-encoded to one fixed format and are joined, so a day whose stream settings changed mid-day still ends with one uniform file rather than one per run. A single-Clip day keeps its picture untouched and only has its sound treated; it still takes the same name shape.
+The one file a person's Recording Day ends with: all of that person's Clips for the day, in order, carrying the creation time of the first Clip. Several Clips have their picture re-encoded to one fixed format and are joined, so a day whose stream settings changed mid-day still ends with one uniform file rather than one per run. The format is 720p in the day's own orientation — wide (1280×720) or portrait (720×1280) — chosen by comparing the first Clip's picture width against its height, and a picture whose proportions do not match the box is fitted inside it with black bars rather than stretched. A single-Clip day keeps its picture untouched and only has its sound treated, unless that Clip is portrait, in which case its picture is rebuilt into the portrait format; either way it takes the same name shape.
 _Avoid_: Combined file, daily video
 
 **Original Clip**:

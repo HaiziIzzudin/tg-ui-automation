@@ -1,14 +1,15 @@
 """Builds every video command the pipeline uses, so one format is decided once.
 
-Two jobs live here. First, one target format: H.264 in an MP4, exactly
-1280x720 letterboxed, 30 fixed frames per second, square pixels, and AAC at
-192k, 48 kHz, stereo, loudness treated. Every command that re-encodes a picture
-is built from the constants below, so no later step can re-invent a flag and
-drift away from the format a merge depends on. Second, the choice of encoder:
-the ladder is tried in order by encoding a few frames for real, because being
-listed by the tool proves nothing. On the machine this was written on
-``h264_nvenc`` and ``h264_amf`` are both listed and both fail at run time,
-while ``h264_qsv`` and ``libx264`` succeed.
+Two jobs live here. First, one target format: H.264 in an MP4, letterboxed to a
+720-high landscape box or a 720-wide portrait box depending on how the Clip is
+actually shaped, 30 fixed frames per second, square pixels, and AAC at 192k,
+48 kHz, stereo, loudness treated. Every command that re-encodes a picture is
+built from the constants below, so no later step can re-invent a flag and drift
+away from the format a merge depends on. Second, the choice of encoder: the
+ladder is tried in order by encoding a few frames for real, because being listed
+by the tool proves nothing. On the machine this was written on ``h264_nvenc`` and
+``h264_amf`` are both listed and both fail at run time, while ``h264_qsv`` and
+``libx264`` succeed.
 
 The module deliberately owns no policy beyond that: it does not decide which
 Clips to touch, where scratch files live, whether an output is good enough, or
@@ -25,6 +26,7 @@ hand, so the stamp is never left to a carry-over.
 import datetime
 import logging
 import os
+import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -33,12 +35,47 @@ from typing import List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
+# The shape of a picture
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PictureShape:
+    """One picture's size, as the pixels that are really there.
+
+    ``width`` and ``height`` are the size a viewer sees, so a Clip a phone stored
+    sideways reports the upright shape: the tool turns such a frame before the
+    pipeline ever sees it (measured). That matters because the stored numbers say
+    "landscape" for a portrait phone Clip, and choosing the box from them would
+    produce exactly the wrong frame.
+    """
+
+    width: int
+    height: int
+
+    @property
+    def portrait(self) -> bool:
+        """True when the picture stands taller than it is wide.
+
+        The comparison is the whole test, deliberately. A picture's proportions
+        can be anything - a phone camera stretched to a wide-looking frame, a
+        screen capture of a tall window - so asking whether it is "16:9 enough"
+        would answer a question nobody asked and refuse to name half the shapes
+        the recorder can meet.
+        """
+        return self.height > self.width
+
+
+# ---------------------------------------------------------------------------
 # The target format
 # ---------------------------------------------------------------------------
 # These numbers are the whole point of the module: a person's day is merged by
 # filter-level concatenation, which is only safe when every input matches. They
-# are deliberately not settings. A 4:3 or portrait source gets black bars, never
-# distortion, and a smaller source is scaled up, because uniformity beats
+# are deliberately not settings. A portrait Clip is written portrait, standing
+# 720 pixels wide and 1280 tall, because turning it into a wide frame would shrink
+# a person standing upright into a stripe with bars down both sides. A Clip that
+# does not hold the box's own shape gets black bars, never distortion: the picture
+# is fitted inside the box at its real proportions and the leftover space is
+# filled with black. A smaller source is scaled up, because uniformity beats
 # one-off sharpness.
 TARGET_WIDTH = 1280
 TARGET_HEIGHT = 720
@@ -51,6 +88,12 @@ TARGET_AUDIO_BITRATE = "192k"
 TARGET_AUDIO_SAMPLE_RATE = 48000
 TARGET_AUDIO_CHANNELS = 2
 
+# The two boxes every Clip is fitted into. Which one a Clip gets is decided by its
+# own shape, never by the file's name, its settings, or another Clip's shape: one
+# person's day has to land in one box, or the pictures cannot be joined.
+LANDSCAPE = PictureShape(TARGET_WIDTH, TARGET_HEIGHT)
+PORTRAIT = PictureShape(TARGET_HEIGHT, TARGET_WIDTH)
+
 # H.264 High profile is defined over 4:2:0 and 8 bits; the tool's own default
 # pixel format for some sources is 4:4:4, and the encoder then refuses the
 # profile with "high profile doesn't support 4:4:4". Naming the pixel format
@@ -61,14 +104,57 @@ TARGET_PIXEL_FORMAT = "yuv420p"
 # unless it is squared afterwards, which is why this filter is not optional.
 SQUARE_PIXEL_FILTER = "setsar=1"
 
-# The picture chain: fit inside the box without cropping, centre on black,
-# square the pixels, then force the one frame rate.
-PICTURE_NORMALIZER = (
-    f"scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=decrease,"
-    f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
-    f"{SQUARE_PIXEL_FILTER},"
-    f"fps={TARGET_FRAME_RATE}"
-)
+
+def picture_chain(box: PictureShape) -> str:
+    """Return the filters that put any picture inside *box* without distortion.
+
+    The scale fits the picture inside the box at its own proportions, then the pad
+    fills whatever is left with black, centred. So a picture that is not the
+    box's shape is letterboxed - black above and below a wide picture in a wide
+    box, black beside a narrow one - and never stretched to fill the box. This is
+    the "keep ratio" half of the target format, and it is why a source whose
+    pixels were stretched wide still comes out looking right.
+    """
+    return (
+        f"scale={box.width}:{box.height}:force_original_aspect_ratio=decrease,"
+        f"pad={box.width}:{box.height}:(ow-iw)/2:(oh-ih)/2,"
+        f"{SQUARE_PIXEL_FILTER},"
+        f"fps={TARGET_FRAME_RATE}"
+    )
+
+
+def box_for(shape: PictureShape) -> PictureShape:
+    """Return the target box that keeps *shape*'s orientation at 720p.
+
+    A portrait picture goes in the portrait box, anything else in the wide one.
+    This is the one decision the whole pipeline makes from a Clip's shape, so it
+    lives here rather than in each caller.
+    """
+    return PORTRAIT if shape.portrait else LANDSCAPE
+
+
+def pick_day_box(shapes: Optional[Sequence[PictureShape]]) -> PictureShape:
+    """Return the one box a whole file is fitted into.
+
+    The first Clip decides, because a person's day is recorded in one orientation:
+    the recorder starts a Clip, and the person keeps holding the phone the same way.
+    When a day does mix them, a later Clip is fitted into the same box, so the file
+    stays joinable rather than turning half its pictures on their side.
+
+    No shapes at all, or a first Clip whose shape could not be read, means nobody
+    measured this file, so it gets the wide box: the shape every command produced
+    before a Clip's own shape could be read.
+    """
+    for shape in shapes or ():
+        if shape is not None:
+            return box_for(shape)
+    return LANDSCAPE
+
+
+# The wide box's chain, named for callers that only ever want the wide shape: the
+# capability probe and the one-Clip normalizer both work on a synthetic wide
+# source, so they never need to measure anything.
+PICTURE_NORMALIZER = picture_chain(LANDSCAPE)
 
 # The audio chain: the target sample rate first, then exactly two channels, then
 # the loudness treatment the re-encode notes already used. The order matters:
@@ -434,6 +520,7 @@ def filter_chain_for_input(
     index: int,
     sound: Optional[SoundFacts] = None,
     silent_input: Optional[int] = None,
+    box: Optional[PictureShape] = None,
 ) -> str:
     """Return the normalizer chains for one merge input, already labelled.
 
@@ -452,6 +539,9 @@ def filter_chain_for_input(
     ``apad``; it does go through the same sound chain, because the concat below
     mixes real and synthetic sound into one stream and both must arrive in the
     same shape by construction rather than by coincidence.
+
+    *box* is the target size this input must come out as. ``None`` means the wide
+    box, which is what every caller got before a Clip's own shape could be read.
     """
     if sound is None:
         audio = f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
@@ -459,7 +549,7 @@ def filter_chain_for_input(
         audio = f"[{index}:a]{sound_chain(sound)}[a{index}]"
     else:
         audio = f"[{silent_input}:a]{AUDIO_NORMALIZER}[a{index}]"
-    return f"[{index}:v]{PICTURE_NORMALIZER}[v{index}];{audio}"
+    return f"[{index}:v]{picture_chain(box or LANDSCAPE)}[v{index}];{audio}"
 
 
 def build_normalize_command(
@@ -469,20 +559,26 @@ def build_normalize_command(
     encoder: Optional[Encoder] = None,
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
+    shape: Optional[PictureShape] = None,
 ) -> List[str]:
     """Return the command that turns one Clip into the target format.
 
-    Any resolution and any frame rate come out as exactly 1280x720 at 30 frames
-    per second, letterboxed and with square pixels, and the sound comes out as
-    AAC 192k, 48 kHz, stereo, loudness treated. The picture is re-encoded, which
-    is the accepted price of one uniform file per person-day.
+    Any resolution and any frame rate come out at 30 frames per second, letterboxed
+    and with square pixels, in the box this Clip's own orientation calls for: the
+    wide box for a wide picture, the portrait box for a portrait one. A picture
+    that is not the box's own proportions is fitted inside it with black bars, so
+    nothing is ever stretched. The sound comes out as AAC 192k, 48 kHz, stereo,
+    loudness treated. The picture is re-encoded, which is the accepted price of one
+    uniform file per person-day.
 
     *encoder* is the rung chosen once per run; it is looked up when omitted. The
     creation time is stamped explicitly and the metadata is asked for by hand,
-    because a re-encode drops it otherwise.
+    because a re-encode drops it otherwise. Omitting *shape* gives the wide box,
+    which is what a caller that never measured its Clip gets.
     """
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
+    box = box_for(shape) if shape is not None else LANDSCAPE
     return [
         tool_path,
         "-hide_banner",
@@ -491,7 +587,7 @@ def build_normalize_command(
         "-y",
         "-i", source_path,
         "-filter_complex",
-        f"[0:v]{PICTURE_NORMALIZER}[v];[0:a]{AUDIO_NORMALIZER}[a]",
+        f"[0:v]{picture_chain(box)}[v];[0:a]{AUDIO_NORMALIZER}[a]",
         "-map", "[v]",
         "-map", "[a]",
         *chosen.video_arguments(),
@@ -510,6 +606,9 @@ def build_single_clip_command(
     creation_time: datetime.datetime,
     tool_path: str = DEFAULT_VIDEO_TOOL,
     sound: Optional[SoundFacts] = None,
+    shape: Optional[PictureShape] = None,
+    encoder: Optional[Encoder] = None,
+    runner=None,
 ) -> List[str]:
     """Return the command that closes one Clip and treats only its sound.
 
@@ -532,6 +631,15 @@ def build_single_clip_command(
     - a sound that is not usable cannot be mapped at all, so a synthetic silent
       input sized to the picture is added and its sound is mapped instead. Both
       streams are named by position, so nothing is taken on trust.
+
+    *shape* is this Clip's own picture shape. A wide Clip keeps its picture
+    untouched, exactly as before: nothing is gained by re-encoding it. A portrait
+    Clip is re-encoded into the portrait box instead of being copied, because
+    copying it would leave the day's one file in a different shape from every
+    other day, and the target format is 720p in the Clip's own orientation. The
+    picture is fitted and letterboxed, never stretched, so a portrait picture that
+    is not the box's own proportions keeps its true shape with bars beside it.
+    Omitting *shape* means nobody measured the Clip, and its picture is copied.
     """
     moment = format_creation_time(creation_time)
     common = [
@@ -551,6 +659,38 @@ def build_single_clip_command(
         "-metadata", f"creation_time={moment}",
         output_path,
     ]
+
+    if shape is not None and shape.portrait:
+        # A portrait day is written portrait, so the picture has to be rebuilt:
+        # copying it would keep whatever size the recorder happened to use. This is
+        # the one price the portrait orientation costs, and it buys a day file that
+        # matches the target format instead of standing outside it.
+        chosen = encoder or choose_encoder(tool_path, runner)
+        sound_index = 0
+        if sound is not None and not sound.has_usable_sound:
+            common = [*common, *silent_sound_input(sound)]
+            sound_index = 1
+        sound_filter = (
+            sound_chain(sound)
+            if sound is not None and sound.has_usable_sound
+            else AUDIO_NORMALIZER
+        )
+        return [
+            *common,
+            "-filter_complex",
+            f"[0:v]{picture_chain(box_for(shape))}[v];"
+            f"[{sound_index}:a]{sound_filter}[a]",
+            "-map", "[v]",
+            "-map", "[a]",
+            *chosen.video_arguments(),
+            "-pix_fmt", TARGET_PIXEL_FORMAT,
+            "-c:a", TARGET_AUDIO_CODEC,
+            "-b:a", TARGET_AUDIO_BITRATE,
+            "-map_metadata", "0",
+            "-movflags", FINISHED_METADATA_FLAGS,
+            "-metadata", f"creation_time={moment}",
+            output_path,
+        ]
 
     if sound is None:
         return [
@@ -591,6 +731,7 @@ def build_merge_command(
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
     sounds: Optional[Sequence[SoundFacts]] = None,
+    shapes: Optional[Sequence[PictureShape]] = None,
 ) -> List[str]:
     """Return the command that joins several Clips into one Merged Clip.
 
@@ -611,6 +752,14 @@ def build_merge_command(
     :func:`filter_chain_for_input`, which owns that shape for every caller, so a
     merge cannot drift away from what a single Clip does.
 
+    *shapes* carries each Clip's own picture shape, in the same order. It decides
+    one box for the whole file, taken from the first Clip: a person's day is one
+    orientation, so every input is fitted into that one box and the pictures match
+    each other. A portrait day therefore comes out portrait, standing 720 wide and
+    1280 tall. A Clip whose proportions are not the box's own is fitted inside it
+    and letterboxed, never stretched. Omitting *shapes* gives the wide box, which
+    is what every caller got before a Clip's shape could be measured.
+
     The creation time is the first Clip's own, stamped explicitly with the same
     ``use_metadata_tags`` flag the rest of the pipeline uses. Global metadata is
     not copied from the first input on purpose: it would carry the doubled
@@ -629,6 +778,11 @@ def build_merge_command(
     for path in source_paths:
         inputs.extend(["-i", path])
 
+    # One box for the whole file, taken from the first Clip. Every input is fitted
+    # into that one box, so a day's Clips match each other by construction, which
+    # is what makes the filter-level join safe.
+    day_box = pick_day_box(shapes)
+
     chains: List[str] = []
     # Silent sources are appended after the Clips, so a Clip's picture index and
     # its silence index are different numbers. Each one is computed here rather
@@ -637,16 +791,20 @@ def build_merge_command(
     for index in range(len(source_paths)):
         if sounds is None:
             # No facts were handed in, so this is today's graph exactly.
-            chains.append(filter_chain_for_input(index))
+            chains.append(filter_chain_for_input(index, box=day_box))
             continue
 
         sound = sounds[index]
         if sound.has_usable_sound:
-            chains.append(filter_chain_for_input(index, sound))
+            chains.append(filter_chain_for_input(index, sound, box=day_box))
             continue
 
         inputs.extend(silent_sound_input(sound))
-        chains.append(filter_chain_for_input(index, sound, silent_input=next_input))
+        chains.append(
+            filter_chain_for_input(
+                index, sound, silent_input=next_input, box=day_box
+            )
+        )
         next_input += 1
 
     pictures = "".join(f"[v{index}]" for index in range(len(source_paths)))
@@ -715,6 +873,84 @@ def build_group_join_command(
         "-metadata", f"creation_time={moment}",
         output_path,
     ]
+
+
+# ---------------------------------------------------------------------------
+# Reading a picture's own shape
+# ---------------------------------------------------------------------------
+
+# The opening of every PNG, and the two numbers that follow it in the header.
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_HEADER_BYTES = 24
+
+
+def build_picture_shape_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that writes one real frame to the output pipe.
+
+    The frame is written as a PNG rather than asked about in words, because the
+    tool's own description is a sentence this project refuses to parse. Reading the
+    size out of the written image answers "how big is this picture, really" without
+    depending on the tool's wording, its language, or its version.
+
+    One frame is enough: a Clip holds one shape throughout, because a re-shape
+    mid-recording would already break the merge. The picture stream is named
+    first, so an extra stream in the file can never answer instead.
+
+    The tool turns a frame that carries a rotation note, which is what a phone
+    writes, so the size read is the size a viewer sees. That is the shape the
+    scaling filters will see too, so the box is chosen from the same numbers.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-nostats",
+        "-i", path,
+        "-map", "0:v:0",
+        "-frames:v", "1",
+        "-f", "image2pipe",
+        "-vcodec", "png",
+        "-",
+    ]
+
+
+def parse_picture_shape(output: bytes) -> Optional[PictureShape]:
+    """Return the size carried by a one-frame PNG, or ``None``.
+
+    Only the header is read: the PNG signature, then the width and height as two
+    big-endian numbers. An answer that is not a PNG means the frame never arrived,
+    and the caller treats it as "this Clip's shape is unknown" rather than
+    guessing one.
+    """
+    if len(output) < PNG_HEADER_BYTES or not output.startswith(PNG_SIGNATURE):
+        return None
+    width, height = struct.unpack(">II", output[16:PNG_HEADER_BYTES])
+    if width <= 0 or height <= 0:
+        return None
+    return PictureShape(width=width, height=height)
+
+
+def read_picture_shape(tool_path: str, source_path: str) -> Optional[PictureShape]:
+    """Measure *source_path*'s picture by writing one frame and reading its size.
+
+    This is the only place the pipeline starts a process for its own picture
+    bytes rather than a text answer, so the pipe is opened directly here instead
+    of through :func:`run_command`, which decodes its output as text. A tool that
+    cannot start, or writes nothing, gives ``None``: the caller decides what an
+    unreadable picture means for its own kind of Clip.
+    """
+    try:
+        completed = subprocess.run(
+            list(build_picture_shape_command(tool_path, source_path)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return None
+    return parse_picture_shape(completed.stdout or b"")
 
 
 # ---------------------------------------------------------------------------

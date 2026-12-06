@@ -59,6 +59,13 @@ class FakeRecordingTool:
         # The files each demuxer join was given, kept because the list itself is
         # deleted on success and a test must not read a file that should be gone.
         self.joined_inputs = []
+        # The picture size each Clip answers. An unrecorded Clip is wide, which is
+        # what every Clip was written as before a shape was read.
+        self.shapes = {}
+
+    def shape(self, tool_path, path):
+        """Answer the picture's size the way one written frame would."""
+        return self.shapes.get(str(path), clip_normalizer.LANDSCAPE)
 
     def __call__(self, command):
         command = list(command)
@@ -237,6 +244,7 @@ def make_engine(day_folder, tool, bin_box, clock, **overrides):
     options = dict(
         tool_path="ffmpeg",
         runner=tool,
+        shape_reader=tool.shape,
         capability_probe=lambda: Ready(),
         recycle=bin_box,
         recycle_probe=lambda: None,
@@ -976,3 +984,100 @@ def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_length(tmp_path):
     assert abs(facts.frame_count - expected_frames) <= cleanup_engine.MERGE_FRAME_TOLERANCE
 
     assert any(line.startswith("MERGED") for line in note_lines(day_folder))
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_a_real_portrait_day_comes_out_portrait_not_wide(tmp_path):
+    """Two real portrait Clips become one portrait file, letterboxed at 720 wide.
+
+    The source is deliberately not 9:16 (it is 600x1000), so this also proves the
+    second rule: a picture that is not the box's own proportions is fitted inside
+    it and padded rather than stretched to fill it. The output must really be 720
+    wide and 1280 tall, read back from the file the pipeline wrote.
+    """
+    day_folder = tmp_path / DAY_FOLDER_NAME
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    first = person / "Alif_260105_230000.mp4"
+    second = person / "Alif_260105_230100.mp4"
+    clip_normalizer.reset_encoder_cache()
+    if not _make_clip(first, "600x1000", 30, 2):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+    if not _make_clip(second, "600x1000", 30, 2):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+
+    result = DayCleanup(
+        str(day_folder),
+        recycle=FakeBin(tmp_path / "recycle-bin"),
+        recycle_probe=lambda: None,
+        growth_check_seconds=0.1,
+        wait_poll_seconds=0.1,
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = person / "Alif_20260105_230000.mp4"
+    assert final.is_file()
+
+    shape = _probe_shape(final)
+    assert (shape["width"], shape["height"]) == ("720", "1280")
+    assert shape["r_frame_rate"] == "30/1"
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_a_phone_clip_stored_sideways_is_written_upright(tmp_path):
+    """A Clip stored wide with a rotation note is portrait, and comes out portrait.
+
+    This is the case a stored width and height would get backwards: the file says
+    1920 by 1080, but a viewer turns it upright. The shape is read from a written
+    frame, which the tool turns, so the day follows what a person sees.
+    """
+    day_folder = tmp_path / DAY_FOLDER_NAME
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    upright = tmp_path / "upright.mp4"
+    first = person / "Alif_260105_230000.mp4"
+    clip_normalizer.reset_encoder_cache()
+    if not _make_clip(upright, "1920x1080", 30, 2):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+    rotated = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-display_rotation", "90",
+            "-i", str(upright), "-c", "copy", str(first),
+        ],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if rotated.returncode != 0:
+        pytest.skip(f"this tool cannot write a rotation note: {rotated.stderr[:120]}")
+
+    shape = cleanup_engine.DayCleanup(
+        None,
+    )._read_shape("ffmpeg", str(first))
+    assert shape is not None and shape.portrait, shape
+
+    result = DayCleanup(
+        str(day_folder),
+        recycle=FakeBin(tmp_path / "recycle-bin"),
+        recycle_probe=lambda: None,
+        growth_check_seconds=0.1,
+        wait_poll_seconds=0.1,
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = person / "Alif_20260105_230000.mp4"
+    probed = _probe_shape(final)
+    assert (probed["width"], probed["height"]) == ("720", "1280")
