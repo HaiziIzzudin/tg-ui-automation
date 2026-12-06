@@ -4,17 +4,28 @@ This is the Python replacement for the manual ``ffmpeg_cmd.ps1`` loop. It knows
 nothing about windows, the screen, the Schedule, or the clock: the caller
 supplies the moment and decides whether recording should run right now. The
 command it builds mirrors the old script argument for argument, so Clips keep
-their timestamped names and their clip length.
+their clip length and their timestamped names.
+
+A Clip is written into the Day Folder of its Recording Day, and a Listed
+Person's Clip into that person's own folder inside it. The day is decided once,
+when a recording starts, by the rule the caller supplies. Every later start of
+the same run (a reconnection) keeps the day it already has, because a Clip never
+moves folders mid-Clip. The folder changes at one moment only: an explicit
+start whose Recording Day differs from the day being written to closes the open
+Clip and opens a fresh one in the new Day Folder. ``day_folders`` owns the
+folder names, so the recorder, the cleanup and the one-off move can never spell
+them differently.
 
 The module never imports ``main``, ``config``, or ``schedule``, and it never
 reads the clock. Exactly one child process is owned here; its own words are
 read on a background thread, so nothing the recorder writes can block the
 automator. Before every start a Stream Check looks at the stream's playlist
-and picks the newest segment that really exists. The output folder alone is
+and picks the newest segment that really exists. The folder in use alone is
 watched, once per monitor cycle, to name the Clip being written in the log.
-The automator's own recording uses the defaults: endless reconnection and the
-timestamp-only Clip name. Two optional values let a List Recorder reuse the
-same engine with its own Clip-name prefix and a bounded Retry Limit.
+The automator's own recording uses the defaults: endless reconnection, no
+person folder, and no file-name lead. The optional values let a List Recorder
+reuse the same engine with a person's own folder, the Day Folder prefix, the
+Recording Day rule, and a bounded Retry Limit.
 
 Every child started here is placed in one Windows job object, so a recorder
 ends when the program that owns it ends, however it ends, including a hard
@@ -34,8 +45,10 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import Callable, List, Optional, Tuple
+
+import day_folders
 
 logger = logging.getLogger(__name__)
 
@@ -50,19 +63,23 @@ MIN_FREE_BYTES_STOP = 2 * 1024 ** 3
 QUIT_TIMEOUT_SECONDS = 5.0
 TERMINATE_TIMEOUT_SECONDS = 3.0
 
-# Clip name pattern, unchanged from the old script.
+# Clip name pattern, unchanged from the old script. The year is four digits so
+# a Clip keeps its full date in its own name; a screen Clip and a nameless Clip
+# use this shape at the Day Folder's top level.
 CLIP_NAME_PATTERN = "%Y%m%d_%H%M%S.mp4"
 
 # The flags the file writer needs so a Clip is readable while it is still
 # being written, and stays readable if the process is killed. They must reach
 # the writer that the "one file per Clip" wrapper creates, which is what
 # ``-segment_format_options`` does; a plain ``-movflags`` is ignored there.
+# Dropping these flags is a regression: a killed Clip must stay readable.
 SEGMENT_FORMAT_OPTIONS = "movflags=frag_keyframe+empty_moov"
 
-# Clip name pattern for a caller that leads the name with its own text. The
-# four-digit year becomes two digits here, because that is the shape the List
-# Recorder file names are specified with.
-CLIP_NAME_PREFIXED_PATTERN = "%y%m%d_%H%M%S.mp4"
+# The clock part of a Listed Person's Clip name. The date part is written out
+# from the Recording Day instead of being expanded by the recorder program, so
+# a Clip that starts after midnight inside a Time Range that began yesterday
+# still carries yesterday's date in its name.
+_PERSON_CLIP_TIME_PATTERN = "%H%M%S.mp4"
 
 # Where the recorder program starts reading the stream's playlist: three
 # entries back from the newest one. The playlist the stream publishes still
@@ -328,16 +345,23 @@ class ChildOutputReader(threading.Thread):
 class RecorderSettings:
     """Everything the recorder needs, already resolved by the caller.
 
-    ``output_dir`` is an absolute path; making it relative to the program is
-    the caller's job. ``reconnect_seconds`` is a positive wait between a drop
-    and the next attempt.
+    ``output_dir`` is the save folder the Day Folders live in; it is an absolute
+    path, and making it relative to the program is the caller's job.
+    ``reconnect_seconds`` is a positive wait between a drop and the next
+    attempt.
 
     The optional values are added last so positional callers keep working.
-    ``clip_name_prefix`` is file-name text, never a folder, and stays empty for
-    the automator's own timestamp-only Clips. ``retry_limit`` None keeps
-    today's endless reconnection; a number caps consecutive failed attempts.
-    ``retry_reset_seconds`` is how long a child must have lived for its exit
-    to count as a good run and start the attempt count over.
+    ``folder_prefix`` leads the Day Folder's name and is empty when the folder
+    is named by its date alone. ``person_name`` is a Listed Person's Clean Name:
+    when it is set, that person's Clips go into a folder of their own inside the
+    Day Folder and their name leads each Clip. ``clip_name_prefix`` is file-name
+    text, never a folder, and stays empty for the automator's own
+    timestamp-only Clips. ``recording_day_rule`` answers "which Recording Day
+    does this moment belong to?"; ``None`` means the plain calendar date, which
+    is what a run with no Schedule file uses. ``retry_limit`` None keeps today's
+    endless reconnection; a number caps consecutive failed attempts.
+    ``retry_reset_seconds`` is how long a child must have lived for its exit to
+    count as a good run and start the attempt count over.
     """
 
     stream_url: str
@@ -345,33 +369,82 @@ class RecorderSettings:
     clip_seconds: int
     reconnect_seconds: float
     ffmpeg_path: str
+    folder_prefix: str = ""
+    person_name: str = ""
     clip_name_prefix: str = ""
+    recording_day_rule: Optional[Callable[[datetime.datetime], datetime.date]] = None
     retry_limit: Optional[int] = None
     retry_reset_seconds: float = 120.0
 
 
-def _clip_name_pattern(settings: RecorderSettings) -> str:
-    """Return the Clip name pattern, led by the caller's prefix when it has one.
+def _clip_name_pattern(
+    settings: RecorderSettings, recording_day: Optional[datetime.date] = None
+) -> str:
+    """Return the writer's Clip name pattern for this run.
 
-    The prefix only leads the file name; the folder is always the output
-    folder. An empty prefix keeps the automator's existing name untouched.
+    The automator's own Clip keeps its timestamp shape: the recording program
+    expands the whole name when each Clip starts. A Listed Person's Clip must
+    carry its **Recording Day**, which the recording program cannot know — a
+    Clip starting after midnight inside a crossing Time Range belongs to
+    yesterday. That date is therefore written into the pattern here, and only
+    the clock is left for the program to expand at each Clip's own start.
     """
     if settings.clip_name_prefix:
-        return settings.clip_name_prefix + CLIP_NAME_PREFIXED_PATTERN
+        if recording_day is None:
+            return settings.clip_name_prefix + CLIP_NAME_PATTERN
+        date_text = recording_day.strftime(day_folders.DAY_FOLDER_DATE_FORMAT)
+        return settings.clip_name_prefix + date_text + "_" + _PERSON_CLIP_TIME_PATTERN
     return CLIP_NAME_PATTERN
 
 
+def recording_day_for(
+    settings: RecorderSettings, moment: datetime.datetime
+) -> datetime.date:
+    """Return the Recording Day *moment* belongs to, by the caller's rule.
+
+    The rule is the Schedule's own answer, supplied by the program that holds a
+    Schedule. With no rule the plain calendar date is the answer, which is what
+    a run with no Schedule file uses.
+    """
+    if settings.recording_day_rule is None:
+        return moment.date()
+    return settings.recording_day_rule(moment)
+
+
+def clip_folder_for(settings: RecorderSettings, recording_day: datetime.date) -> str:
+    """Return the folder a Clip of *recording_day* is written into.
+
+    A Listed Person's Clip goes into that person's own folder inside the Day
+    Folder; a screen Clip or a nameless Clip goes at the Day Folder's top
+    level.
+    """
+    return day_folders.clip_folder_path(
+        settings.output_dir,
+        settings.folder_prefix,
+        recording_day,
+        settings.person_name,
+    )
+
+
 def build_ffmpeg_command(
-    settings: RecorderSettings, start_index: int = LIVE_START_INDEX
+    settings: RecorderSettings,
+    start_index: int = LIVE_START_INDEX,
+    output_dir: Optional[str] = None,
+    recording_day: Optional[datetime.date] = None,
 ) -> List[str]:
     """Return the recorder argument list, mirroring ``ffmpeg_cmd.ps1``.
 
     ``start_index`` is the playlist position chosen by the Stream Check; it
-    falls back to ``LIVE_START_INDEX`` so a plain call keeps working. The last
-    argument is the timestamped Clip pattern: one new Clip every
-    ``clip_seconds``, named by the moment it started. ``-nostats`` silences the
-    continuous progress lines; ``-nostdin`` is not used, because the graceful
-    quit writes the quit key to the child's input.
+    falls back to ``LIVE_START_INDEX`` so a plain call keeps working.
+    *output_dir* is the folder the Clips are written into; the recorder passes
+    the folder of the Recording Day it latched at the start, while a plain call
+    uses the save folder itself. *recording_day* is the day that folder belongs
+    to; a Listed Person's Clip name carries it, so a Clip that starts after
+    midnight is still named for the day its Time Range began. The last argument
+    is the timestamped Clip pattern: one new Clip every ``clip_seconds``, named
+    by the moment it started. ``-nostats`` silences the continuous progress
+    lines; ``-nostdin`` is not used, because the graceful quit writes the quit
+    key to the child's input.
 
     The fragment flags are handed to the file writer that the "one file per
     Clip" wrapper creates, through ``-segment_format_options``. A plain
@@ -379,8 +452,10 @@ def build_ffmpeg_command(
     silently ignored, the index is written only when the child closes the
     file, and every Clip still open when the process is killed is unplayable.
     Written this way each Clip plays while it grows and after a hard stop.
+    Dropping these flags is a regression, not a style choice.
     """
-    output_pattern = os.path.join(settings.output_dir, _clip_name_pattern(settings))
+    folder = output_dir if output_dir is not None else settings.output_dir
+    output_pattern = os.path.join(folder, _clip_name_pattern(settings, recording_day))
     return [
         settings.ffmpeg_path,
         "-hide_banner",
@@ -629,6 +704,22 @@ class Recorder:
     The caller drives it: it says when to start, when to stop, and passes the
     moment every time. State is kept here so the caller can ask ``status`` and
     let ``supervise`` reconnect a dropped stream after the configured wait.
+
+    A Recording Day is decided once per recording start, and the folder a Clip
+    is written into follows that day. The day is latched here, not in the
+    Schedule reader: re-reading the Schedule mid-run therefore never moves the
+    session, and a Schedule edit applies from the next start. A reconnection
+    keeps the day and the folder it already has, because a Clip never moves
+    folders mid-Clip and a day's Clips must stay mergeable as one day.
+
+    The folder changes at exactly one moment. When the Recording Day being
+    asked for differs from the one being written to, the open Clip is closed and
+    a fresh Clip begins in the new Day Folder. Two callers reach that moment: an
+    explicit start whose day differs, and :meth:`begin_new_day_if_needed`, which
+    a Long-living run asks every cycle so a child that never stops still moves
+    at the day boundary. There is no switch at midnight: a crossing Time Range
+    keeps writing into yesterday's Day Folder, so yesterday's folder can still
+    receive a Clip after today's exists.
     """
 
     def __init__(self, settings: RecorderSettings):
@@ -638,12 +729,16 @@ class Recorder:
         self._started_at: Optional[datetime.datetime] = None
         self._retry_at: Optional[datetime.datetime] = None
         self._disk_stop = False
+        # The day and the folder this run was given at its explicit start. A
+        # reconnection reuses them unchanged.
+        self._recording_day: Optional[datetime.date] = None
+        self._clip_folder: Optional[str] = None
         # Consecutive failed reconnection attempts, and whether the Retry Limit
         # has been reached. Both start over on an explicit start.
         self._failed_attempts = 0
         self._gave_up = False
         # The Current Clip name already announced, and the file names that were
-        # in the output folder when this run started. The second set is what
+        # in the folder in use when this run started. The second set is what
         # keeps leftovers from an earlier run out of the log.
         self._last_clip: Optional[str] = None
         self._clips_at_start = set()
@@ -657,21 +752,108 @@ class Recorder:
 
         An explicit start clears the disk-stop latch and the Retry Limit count,
         including a ``gave-up`` state: the caller is asking for recording, so
-        the guard and the give-up are done suppressing restarts. The Clips
-        folder is created when missing. A failed spawn is logged loudly and
+        the guard and the give-up are done suppressing restarts.
+
+        The Recording Day is decided here, by the rule the caller supplied, and
+        the Day Folder follows it. This is the only moment the day can change,
+        so a Schedule edited mid-day applies from the next start while a Clip
+        already open keeps the day it began with.
+
+        While a child is already running, a start that lands on the same
+        Recording Day changes nothing. One that lands on a different day closes
+        the open Clip and opens a fresh Clip in the new Day Folder; that is the
+        one moment the folder ever changes. A failed spawn is logged loudly and
         leaves the recorder ``stopped``; it never raises.
         """
         self._disk_stop = False
         self._retry_at = None
         self._gave_up = False
         self._failed_attempts = 0
+
+        recording_day = recording_day_for(self._settings, moment)
+        folder = clip_folder_for(self._settings, recording_day)
+
+        if self.is_running():
+            if recording_day == self._recording_day:
+                logger.debug(
+                    "The Recording Day has not changed; the current Clip keeps "
+                    "recording into the folder it started in."
+                )
+                return True
+            self._close_clip_for_new_day(recording_day, folder)
+
+        self._recording_day = recording_day
+        self._clip_folder = folder
         return self._start_child(moment)
 
+    def begin_new_day_if_needed(self, moment: datetime.datetime) -> bool:
+        """Move a running recorder into a new Recording Day's folder.
+
+        Under Long-living the child never stops, so no explicit start ever
+        follows the first one and the folder would stay the one it was given on
+        the first day forever. The caller asks this every cycle instead: while
+        the child runs, a new Recording Day closes the open Clip and opens a
+        fresh one in that day's folder. That is the same single moment the
+        folder may change, reached without the side effects of an explicit
+        start, so a pending reconnection and the Retry Limit count are left
+        exactly as they were.
+
+        A recorder that is not running is left alone on purpose: a
+        reconnection keeps the day and folder its own run latched, so this can
+        never move a waiting recorder to another day. Returns True when a fresh
+        Clip was opened; a start that fails leaves the new day latched so the
+        reconnection retry lands in the new folder.
+        """
+        if not self.is_running():
+            return False
+
+        recording_day = recording_day_for(self._settings, moment)
+        if recording_day == self._recording_day:
+            return False
+
+        folder = clip_folder_for(self._settings, recording_day)
+        self._close_clip_for_new_day(recording_day, folder)
+        self._recording_day = recording_day
+        self._clip_folder = folder
+        return self._start_child(moment)
+
+    def use_recording_day_rule(self, rule) -> None:
+        """Adopt *rule* as this recorder's answer to "which day is it?".
+
+        The automator re-reads the Schedule every cycle, so an edit must reach a
+        recorder that is already running. The rule is swapped in place: no Clip
+        is closed here, and a Clip already open keeps the day it started with,
+        because the day is only read again at a start. That is what makes an
+        edit apply from the next start and never move a session mid-Clip.
+        """
+        self._settings = replace(self._settings, recording_day_rule=rule)
+
+    def _close_clip_for_new_day(
+        self, recording_day: datetime.date, folder: str
+    ) -> None:
+        """Close the open Clip so a fresh one can start in a new Day Folder.
+
+        This is the one place the folder ever changes. The Clip that was open
+        finishes in the folder it started in, so the old Day Folder keeps what
+        it holds and this run never writes there again. Called only while a
+        child is running, from :meth:`start` or
+        :meth:`begin_new_day_if_needed`.
+        """
+        logger.info(
+            f"The Recording Day changed from {self._recording_day} to "
+            f"{recording_day}; closing the current Clip and starting a new one "
+            f"in '{folder}'."
+        )
+        self.stop()
+
     def _start_child(self, moment: datetime.datetime) -> bool:
-        """Spawn the child and report whether it started.
+        """Spawn the child in the folder this run already holds, and report it.
 
         Reconnection uses this too, and must keep its failed-attempt count, so
-        the caller owns the counting and the state around it.
+        the caller owns the counting and the state around it. The folder is
+        the one the explicit start latched: a reconnection never moves a run to
+        another day. The folder is created here, just before the child starts,
+        so a Day Folder appears only when recording really begins.
         """
         if not self._settings.stream_url:
             logger.error(
@@ -684,13 +866,11 @@ class Recorder:
             logger.debug("Recorder is already running; not starting a second one.")
             return True
 
+        folder = self._clip_folder or self._settings.output_dir
         try:
-            os.makedirs(self._settings.output_dir, exist_ok=True)
+            os.makedirs(folder, exist_ok=True)
         except OSError as error:
-            logger.error(
-                f"Could not create the folder "
-                f"'{self._settings.output_dir}': {error}"
-            )
+            logger.error(f"Could not create the folder '{folder}': {error}")
             return False
 
         # Note what is already in the folder: those files belong to an earlier
@@ -702,7 +882,9 @@ class Recorder:
         # to the default position when it could not tell.
         start_index = choose_live_start_index(self._settings.stream_url)
 
-        command = build_ffmpeg_command(self._settings, start_index)
+        command = build_ffmpeg_command(
+            self._settings, start_index, folder, self._recording_day
+        )
         try:
             child = subprocess.Popen(
                 command,
@@ -727,7 +909,7 @@ class Recorder:
         self._start_output_reader(child)
         logger.info(
             f"Recording started: a new Clip every {self._settings.clip_seconds} "
-            f"seconds in '{self._settings.output_dir}'."
+            f"seconds in '{folder}'."
         )
         return True
 
@@ -770,7 +952,11 @@ class Recorder:
         return self.stop()
 
     def restart(self, moment: datetime.datetime) -> bool:
-        """Stop the current child, then start a fresh Clip. Returns the start."""
+        """Stop the current child, then start a fresh Clip. Returns the start.
+
+        This is a new start in every respect: the Recording Day is decided
+        again, so a restart on a new day opens the Clip in the new Day Folder.
+        """
         self.stop()
         return self.start(moment)
 
@@ -1021,17 +1207,20 @@ class Recorder:
         return max(fresh)
 
     def _list_clip_names(self) -> Optional[List[str]]:
-        """Return the file names in the output folder, or None when unlistable.
+        """Return the file names in the folder in use, or None when unlistable.
 
-        A missing folder, a folder that is really a file, or a denied read is
-        a quiet debug note: the recorder keeps running either way.
+        The folder is the one the run latched at its start, so a Day Folder
+        that has since stopped being the newest one is still watched correctly.
+        A missing folder, a folder that is really a file, or a denied read is a
+        quiet debug note: the recorder keeps running either way.
         """
+        folder = self._clip_folder or self._settings.output_dir
         try:
-            return os.listdir(self._settings.output_dir)
+            return os.listdir(folder)
         except OSError as error:
             logger.debug(
                 f"Could not read the output folder "
-                f"'{self._settings.output_dir}': {error}"
+                f"'{folder}': {error}"
             )
             return None
 

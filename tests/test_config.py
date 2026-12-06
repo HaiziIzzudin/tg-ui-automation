@@ -1,5 +1,6 @@
 import os
 import sys
+import datetime
 import pytest
 from pathlib import Path
 
@@ -19,9 +20,12 @@ from config import (
     parse_text,
     parse_log_level,
     parse_recordings_dir,
+    parse_folder_prefix,
     parse_bool,
     parse_port,
+    parse_clock_time,
     Config,
+    DEFAULT_CLEANUP_TIME,
     DEFAULT_OBS_PATH,
     DEFAULT_RECORDINGS_DIR,
     DEFAULT_TELEGRAM_PATH,
@@ -147,12 +151,14 @@ class TestConfig:
         monkeypatch.delenv("RECORD_MODE", raising=False)
         monkeypatch.delenv("RECORD_STREAM_URL", raising=False)
         monkeypatch.delenv("RECORDINGS_DIR", raising=False)
+        monkeypatch.delenv("FOLDER_PREFIX", raising=False)
         monkeypatch.delenv("RECORD_CLIP_SECONDS", raising=False)
         monkeypatch.delenv("RECORD_RECONNECT_SECONDS", raising=False)
         monkeypatch.delenv("RECORD_FFMPEG_PATH", raising=False)
         monkeypatch.delenv("RECORD_DISK_WARN_GB", raising=False)
         monkeypatch.delenv("RECORD_DISK_STOP_GB", raising=False)
         monkeypatch.delenv("LOG_LEVEL", raising=False)
+        monkeypatch.delenv("CLEANUP_TIME", raising=False)
 
         config = Config()
         assert config.second_window_title == "secondWindowTitle"
@@ -169,11 +175,13 @@ class TestConfig:
         assert config.record_stream_url == ""
         assert config.recordings_dir == DEFAULT_RECORDINGS_DIR
         assert os.path.isabs(config.recordings_dir)
+        assert config.folder_prefix == ""
         assert config.record_clip_seconds == 7200
         assert config.record_reconnect_seconds == 5.0
         assert config.record_ffmpeg_path == "ffmpeg"
         assert config.record_disk_warn_gb == 10
         assert config.record_disk_stop_gb == 2
+        assert config.cleanup_time == datetime.time(4, 0)
         assert config.log_level == "INFO"
         monkeypatch.setenv("SECOND_WINDOW_TITLE", "MyWindow")
         monkeypatch.setenv("SCREEN_RESOLUTION", "1080x1920")
@@ -188,6 +196,7 @@ class TestConfig:
         monkeypatch.setenv("RECORD_MODE", "follow-schedule")
         monkeypatch.setenv("RECORD_STREAM_URL", "rtmp://example.test/live")
         monkeypatch.setenv("RECORDINGS_DIR", "D:\\Clips")
+        monkeypatch.setenv("FOLDER_PREFIX", "Clips")
         monkeypatch.setenv("RECORD_CLIP_SECONDS", "1800")
         monkeypatch.setenv("RECORD_RECONNECT_SECONDS", "12.5")
         monkeypatch.setenv("RECORD_FFMPEG_PATH", "C:\\tools\\ffmpeg.exe")
@@ -209,6 +218,7 @@ class TestConfig:
         assert config.recording_mode == "follow-schedule"
         assert config.record_stream_url == "rtmp://example.test/live"
         assert config.recordings_dir == "D:\\Clips"
+        assert config.folder_prefix == "Clips"
         assert config.record_clip_seconds == 1800
         assert config.record_reconnect_seconds == 12.5
         assert config.record_ffmpeg_path == "C:\\tools\\ffmpeg.exe"
@@ -228,6 +238,7 @@ class TestConfig:
         monkeypatch.setenv("CLICK_DELAY_SECONDS", "abc")
         monkeypatch.setenv("RECORD_MODE", "sometimes")
         monkeypatch.setenv("RECORDINGS_DIR", "   ")
+        monkeypatch.setenv("FOLDER_PREFIX", "   ")
         monkeypatch.setenv("RECORD_CLIP_SECONDS", "abc")
         monkeypatch.setenv("RECORD_RECONNECT_SECONDS", "-2")
         monkeypatch.setenv("RECORD_FFMPEG_PATH", "  ")
@@ -247,6 +258,7 @@ class TestConfig:
         assert config.click_delay_seconds == 0.5  # default
         assert config.recording_mode == "off"  # default
         assert config.recordings_dir == DEFAULT_RECORDINGS_DIR  # default
+        assert config.folder_prefix == ""  # no prefix is a real answer
         assert config.record_clip_seconds == 7200  # default
         assert config.record_reconnect_seconds == 5.0  # default
         assert config.record_ffmpeg_path == "ffmpeg"  # default
@@ -270,6 +282,41 @@ class TestConfig:
     def test_click_delay_falls_back_on_bad_value(self, monkeypatch, bad):
         monkeypatch.setenv("CLICK_DELAY_SECONDS", bad)
         assert Config().click_delay_seconds == 0.5
+
+
+class TestFolderPrefix:
+    """The Day Folder prefix, where a cleared line means "no prefix"."""
+
+    def test_the_default_is_no_prefix(self, monkeypatch):
+        monkeypatch.delenv("FOLDER_PREFIX", raising=False)
+        assert Config().folder_prefix == ""
+
+    def test_a_value_is_kept_trimmed(self, monkeypatch):
+        monkeypatch.setenv("FOLDER_PREFIX", "  Clips  ")
+        assert Config().folder_prefix == "Clips"
+
+    def test_an_empty_line_is_a_real_answer_and_never_warns(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("FOLDER_PREFIX", "")
+        with caplog.at_level("WARNING"):
+            assert Config().folder_prefix == ""
+        assert not [
+            record for record in caplog.records if "FOLDER_PREFIX" in record.getMessage()
+        ]
+
+    def test_a_whitespace_only_line_is_no_prefix_and_never_warns(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("FOLDER_PREFIX", "   ")
+        with caplog.at_level("WARNING"):
+            assert Config().folder_prefix == ""
+        assert not [
+            record for record in caplog.records if "FOLDER_PREFIX" in record.getMessage()
+        ]
+
+    def test_an_absent_line_is_no_prefix(self):
+        assert config_module.parse_folder_prefix(None) == ""
 
 
 class TestRecordDiskThresholds:
@@ -340,6 +387,38 @@ class TestRecordDiskThresholds:
         assert config.record_disk_warn_gb == 10
         assert config.record_disk_stop_gb == 2
         assert any("RECORD_DISK_STOP_GB" in r.message for r in caplog.records)
+
+
+class TestCleanupTime:
+    """The cleanup clock time, where a bad value warns once and falls back."""
+
+    def test_the_default_is_four_in_the_morning(self, monkeypatch):
+        monkeypatch.delenv("CLEANUP_TIME", raising=False)
+        assert Config().cleanup_time == datetime.time(4, 0)
+        assert DEFAULT_CLEANUP_TIME == datetime.time(4, 0)
+
+    def test_a_value_is_parsed_as_a_clock_time(self, monkeypatch):
+        monkeypatch.setenv("CLEANUP_TIME", "02:30")
+        assert Config().cleanup_time == datetime.time(2, 30)
+
+    def test_surrounding_spaces_are_ignored(self, monkeypatch):
+        monkeypatch.setenv("CLEANUP_TIME", "  23:15  ")
+        assert Config().cleanup_time == datetime.time(23, 15)
+
+    @pytest.mark.parametrize(
+        "bad", ["", "  ", "2400", "25:00", "04:60", "four", "04-00", "04:00:00"]
+    )
+    def test_a_bad_value_warns_and_falls_back(self, monkeypatch, caplog, bad):
+        monkeypatch.setenv("CLEANUP_TIME", bad)
+        with caplog.at_level("WARNING"):
+            cfg = Config()
+        assert cfg.cleanup_time == datetime.time(4, 0)
+        assert any("CLEANUP_TIME" in r.message for r in caplog.records)
+
+    def test_parse_clock_time_names_the_default_it_falls_back_to(self, caplog):
+        with caplog.at_level("WARNING"):
+            assert parse_clock_time("nope", datetime.time(6, 45)) == datetime.time(6, 45)
+        assert any("06:45" in r.message for r in caplog.records)
 
 
 class TestRecordMode:

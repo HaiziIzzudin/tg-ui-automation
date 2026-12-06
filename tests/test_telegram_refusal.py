@@ -80,6 +80,7 @@ def _cycle_mocks(*, config, **overrides):
         ensure_correct_screen=MagicMock(),
         update_recording=MagicMock(),
         update_broadcast=MagicMock(),
+        hand_off_finished_day=MagicMock(),
         keep_list_recorder_alive=MagicMock(),
         _last_scale_factor=1.0,
     )

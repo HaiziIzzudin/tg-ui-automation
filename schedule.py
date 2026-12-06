@@ -1,9 +1,10 @@
 """Pure-logic schedule checker for Format A schedule files.
 
-Answers one question: given the content of a schedule file and a moment on the
-local clock, is running allowed? This module is pure logic — it never touches
-windows, the screen, processes, or the clock itself; the caller supplies the
-moment.
+Answers two questions: given the content of a schedule file and a moment on the
+local clock, is running allowed now, and on which calendar date did the Time
+Range containing that moment begin? The second answer is the Recording Day a
+Clip belongs to. This module is pure logic — it never touches windows, the
+screen, processes, or the clock itself; the caller supplies the moment.
 
 Format A:
     {
@@ -109,6 +110,84 @@ class Schedule:
                 elif time_range.covers(seconds) and day in entry.days:
                     return True
         return False
+
+    def recording_day(self, moment: datetime.datetime) -> datetime.date:
+        """Return the date on which the Time Range containing *moment* began.
+
+        That date is the Recording Day a Clip starting at *moment* belongs to,
+        so a moment after midnight inside a range that started the previous day
+        still maps to the previous day.
+
+        When several Time Ranges contain the moment, the earliest start wins:
+        one moment must never yield two days. A moment outside every Time Range
+        has no containing range, so its plain calendar date is returned.
+        """
+        earliest_start: Optional[datetime.datetime] = None
+        for entry in self.entries:
+            for time_range in entry.ranges:
+                start = _containing_range_start(time_range, entry.days, moment)
+                if start is None:
+                    continue
+                if earliest_start is None or start < earliest_start:
+                    earliest_start = start
+        if earliest_start is None:
+            return moment.date()
+        return earliest_start.date()
+
+
+def _clock_moment(day: datetime.date, seconds: int) -> datetime.datetime:
+    """Return the naive local moment at *seconds* since midnight on *day*.
+
+    Anchoring a range start to the day it began on is what makes two
+    overlapping starts comparable, so the earliest one can be chosen.
+    """
+    return datetime.datetime.combine(day, datetime.time()) + datetime.timedelta(
+        seconds=seconds
+    )
+
+
+def _containing_range_start(
+    time_range: TimeRange,
+    entry_days: FrozenSet[int],
+    moment: datetime.datetime,
+) -> Optional[datetime.datetime]:
+    """Return the moment *time_range* began, if it contains *moment*; else None.
+
+    A range crossing midnight is answered twice, because its part after
+    midnight belongs to the day it started on, not to the current day.
+    """
+    day = moment.weekday()  # Monday == 0 ... Sunday == 6
+    previous_day = (day - 1) % 7
+    seconds = (
+        moment.hour * _SECONDS_PER_HOUR
+        + moment.minute * _SECONDS_PER_MINUTE
+        + moment.second
+    )
+    if time_range.crosses_midnight:
+        if seconds >= time_range.start and day in entry_days:
+            return _clock_moment(moment.date(), time_range.start)
+        if seconds < time_range.end and previous_day in entry_days:
+            day_before = moment.date() - datetime.timedelta(days=1)
+            return _clock_moment(day_before, time_range.start)
+        return None
+    if time_range.covers(seconds) and day in entry_days:
+        return _clock_moment(moment.date(), time_range.start)
+    return None
+
+
+def recording_day(
+    schedule: Optional[Schedule], moment: datetime.datetime
+) -> datetime.date:
+    """Return the Recording Day *moment* belongs to.
+
+    The caller passes the Schedule it currently holds, which is ``None`` when
+    no schedule file exists. With no Schedule the day rule is the plain
+    calendar date, and this helper answers that without the caller needing a
+    branch of its own.
+    """
+    if schedule is None:
+        return moment.date()
+    return schedule.recording_day(moment)
 
 
 def _parse_day_key(key: str) -> FrozenSet[int]:

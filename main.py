@@ -22,6 +22,8 @@ from recorder import (
     ffmpeg_available,
 )
 from broadcaster import BroadcastSettings, Broadcaster, check_report
+import cleanup_trigger
+import day_folders
 
 # Load environment variables from .env file
 load_dotenv()
@@ -1012,14 +1014,23 @@ def resolve_recordings_dir() -> str:
     return config.recordings_dir
 
 
-def _build_recorder_settings(folder) -> RecorderSettings:
-    """Collect the recording values into the recorder's settings object."""
+def _build_recorder_settings(folder, schedule=None) -> RecorderSettings:
+    """Collect the recording values into the recorder's settings object.
+
+    *schedule* is the Schedule the automator currently holds, or ``None`` when
+    there is no schedule file. Its own answer to "which day does this moment
+    belong to?" is what files a screen Clip into its Day Folder; with no
+    Schedule the plain calendar date is the day.
+    """
+    day_rule = schedule.recording_day if schedule is not None else None
     return RecorderSettings(
         stream_url=config.record_stream_url,
         output_dir=folder,
         clip_seconds=config.record_clip_seconds,
         reconnect_seconds=config.record_reconnect_seconds,
         ffmpeg_path=config.record_ffmpeg_path,
+        folder_prefix=config.folder_prefix,
+        recording_day_rule=day_rule,
     )
 
 
@@ -1055,9 +1066,14 @@ def _should_record(moment, schedule) -> bool:
     there is nothing at ``RECORD_STREAM_URL`` to record and the automator
     records nothing at all. With the switch on, the Recording Mode answers as
     before — ``off`` never records; ``long-living`` always does and ignores the
-    Schedule entirely (so it keeps recording while the automator is in
-    Suspend); and ``follow-schedule`` records when there is no Schedule file or
-    when the moment is inside an Allowed Period.
+    Schedule for *when* to record (so it keeps recording while the automator is
+    in Suspend); and ``follow-schedule`` records when there is no Schedule file
+    or when the moment is inside an Allowed Period.
+
+    Long-living is not Schedule-blind altogether: the Schedule still answers
+    *which Recording Day* a Clip belongs to, which is what files it into the
+    right Day Folder (ADR-0010). That question is asked by the recorder at each
+    start, not here.
 
     The List Recorder is never affected: it records one Listed Person's stream,
     not this screen's broadcast, and the automator keeps it alive whatever this
@@ -1087,6 +1103,11 @@ def update_recording(moment, schedule, dry_run=False) -> None:
     once when it enters ``stop``. A Disk Stop suppresses starts and reconnects
     until free space is back at or above the warning level, then resumes with
     one log line. No Clip is ever deleted.
+
+    A recorder that is already running is asked, each cycle, whether a new
+    Recording Day has begun; only then does it close the open Clip and open one
+    in the new Day Folder. That is how a Long-living run, which never issues a
+    second explicit start, still moves its folder at midnight.
     """
     global _recorder, _recording_disk_latched, _recording_disk_level
 
@@ -1105,7 +1126,7 @@ def update_recording(moment, schedule, dry_run=False) -> None:
             return
 
         folder = resolve_recordings_dir()
-        settings = _build_recorder_settings(folder)
+        settings = _build_recorder_settings(folder, schedule)
         free_bytes = _free_space_bytes(folder)
         warn_bytes = int(config.record_disk_warn_gb * 1024 ** 3)
         stop_bytes = int(config.record_disk_stop_gb * 1024 ** 3)
@@ -1146,6 +1167,21 @@ def update_recording(moment, schedule, dry_run=False) -> None:
             if not recorder.start(moment):
                 _recorder = None
         else:
+            # The Schedule is re-read every cycle, so a running recorder must be
+            # told which Schedule it now belongs to: under Long-living the
+            # recorder is never rebuilt, and without this an edit would only
+            # apply after a restart. The day rule is swapped in place; a Clip
+            # already open keeps the day it started with, because the latch is
+            # only re-read at a start.
+            _recorder.use_recording_day_rule(
+                schedule.recording_day if schedule is not None else None
+            )
+            # A Long-living run never issues another explicit start, so the
+            # Recording Day is asked here every cycle: only when it has moved
+            # does the recorder close the open Clip and open one in the new Day
+            # Folder. Doing nothing on the same day is what keeps a pending
+            # reconnection and its Retry Limit count untouched.
+            _recorder.begin_new_day_if_needed(moment)
             # Already in the recording phase: let the recorder reconnect a
             # dropped stream after the configured wait.
             _recorder.supervise(moment)
@@ -1782,6 +1818,281 @@ def stop_list_recorder() -> None:
         logger.error(f"Unexpected problem while stopping the List Recorder: {error}")
 
 # ==============================================================================
+# THE DAILY CLEANUP
+# ==============================================================================
+# One finished Recording Day is handed to the cleanup program as a child
+# process, and the automator never waits on it: merging a day of video would
+# stall the monitor loop and delay the quit. The startup and the shutdown copy
+# the List Recorder's own shape — the same interpreter, its own process group,
+# no output, then the console stop signal, terminate, kill — so the two
+# programs cannot drift apart on how a child is owned.
+#
+# A day is offered only when its Day Folder exists, so an empty day starts
+# nothing. Exactly one day is offered per automatic run and nothing sweeps or
+# retries an older unfinished day: a human running the cleanup by hand is the
+# only recovery. Because of that deliberate choice, an automatic failure is one
+# log line and nothing more — no pop-up, no next-start warning banner. A human
+# who never opens the log learns of a failed day only from the unchanged day
+# note inside the folder, which is missing its complete line.
+
+# The cleanup program sits next to the automator's own file; no setting names
+# it. The stop on the way out gives it the same ten seconds to close a file.
+CLEANUP_PROGRAM = "daily_cleanup.py"
+CLEANUP_STOP_GRACE_SECONDS = 10.0
+CLEANUP_KILL_GRACE_SECONDS = 3.0
+
+# The one trigger and the one child, kept at module level so they survive
+# across monitor cycles. The trigger's memory is what makes an automatic run
+# cover one day exactly once. Both stay ``None`` in a rehearsal, so a rehearsal
+# never starts the cleanup.
+_cleanup_trigger = None
+_cleanup_child = None
+
+
+def cleanup_program_path() -> str:
+    """Return the cleanup program file: daily_cleanup.py next to this file."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), CLEANUP_PROGRAM)
+
+
+def launch_cleanup_process(
+    day_folder, program_path=None, interpreter=None, has_console=None
+):
+    """Start the cleanup for one Day Folder: same interpreter, own group, quiet.
+
+    Its standard output and error are discarded, so its chatter never reaches
+    the automator's console or log; its own rotating log is its record. The new
+    process group keeps the user's Ctrl+C to the automator alone, and the stop
+    signal sent on the way out reaches the child. Only when there is no console
+    to share does the child get the "no window" flag, exactly as the List
+    Recorder's launch does.
+    """
+    command = [
+        interpreter or sys.executable,
+        program_path or cleanup_program_path(),
+        str(day_folder),
+    ]
+    if has_console is None:
+        has_console = console_process_ids() is not None
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    if not has_console:
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen(
+        command,
+        creationflags=flags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+class CleanupChild:
+    """The one Daily Cleanup child the automator owns. Started, never waited on.
+
+    A start returns as soon as the process exists, so the monitor loop carries
+    on. The exit is handled like the List Recorder's: the console's stop signal
+    first, ten seconds to leave, then terminate, then kill. The seams (how to
+    spawn, how to ask it to stop, the clock, the sleep) are injected so tests
+    never start a real cleanup.
+    """
+
+    POLL_INTERVAL_SECONDS = 0.1
+
+    def __init__(
+        self,
+        program_path=None,
+        interpreter=None,
+        spawn=None,
+        ask=None,
+        clock=None,
+        sleep=None,
+        stop_grace_seconds=CLEANUP_STOP_GRACE_SECONDS,
+        kill_grace_seconds=CLEANUP_KILL_GRACE_SECONDS,
+    ):
+        self.program_path = program_path or cleanup_program_path()
+        self.interpreter = interpreter or sys.executable
+        self.stop_grace_seconds = stop_grace_seconds
+        self.kill_grace_seconds = kill_grace_seconds
+        self._spawn = spawn or launch_cleanup_process
+        self._ask = ask or send_console_stop_signal
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._child = None
+        self._stop_requested = False
+
+    def is_running(self) -> bool:
+        """Return True while the cleanup started here is still there."""
+        if self._child is None:
+            return False
+        return self._child.poll() is None
+
+    def _pid(self):
+        return getattr(self._child, "pid", None) if self._child is not None else None
+
+    def start(self, day_folder) -> bool:
+        """Launch the cleanup for *day_folder* and return at once.
+
+        A launch that fails is one log line: the day stays unfinished and a
+        hand run is the only recovery.
+        """
+        if self._stop_requested:
+            return False
+        if self.is_running():
+            logger.info(
+                "A Daily Cleanup is still running; this day is left for a hand run."
+            )
+            return False
+        try:
+            self._child = self._spawn(
+                str(day_folder), self.program_path, self.interpreter
+            )
+        except Exception as error:
+            self._child = None
+            logger.error(
+                f"Could not start the Daily Cleanup for '{day_folder}': {error}. "
+                f"The day is left unfinished; run the cleanup by hand to recover it."
+            )
+            return False
+        logger.info(
+            f"Daily Cleanup started for '{day_folder}'. "
+            f"The automator does not wait on it."
+        )
+        return True
+
+    def stop(self) -> None:
+        """Ask the cleanup to stop, then terminate, then kill it. Never raises."""
+        if self._stop_requested:
+            return
+        self._stop_requested = True
+
+        if not self.is_running():
+            self._child = None
+            return
+
+        asked = self._ask(self._pid())
+        if asked and self._wait_for_exit(self.stop_grace_seconds):
+            logger.info(
+                "Daily Cleanup stopped before it finished; the day is left "
+                "unfinished and a hand run recovers it."
+            )
+            self._child = None
+            return
+
+        logger.info(
+            "Daily Cleanup did not stop within 10 seconds; terminating it — the "
+            "day is left unfinished and a hand run recovers it."
+        )
+        self._terminate()
+        if self._wait_for_exit(self.kill_grace_seconds):
+            self._child = None
+            return
+
+        logger.info("Daily Cleanup still running; killing it.")
+        self._kill()
+        if not self._wait_for_exit(self.kill_grace_seconds):
+            logger.debug("The Daily Cleanup could not be killed.")
+        self._child = None
+
+    def _wait_for_exit(self, seconds) -> bool:
+        """Wait up to *seconds* for the cleanup to leave; True when it left."""
+        deadline = self._clock() + seconds
+        while True:
+            if not self.is_running():
+                return True
+            if self._clock() >= deadline:
+                return False
+            self._sleep(self.POLL_INTERVAL_SECONDS)
+
+    def _terminate(self) -> None:
+        try:
+            self._child.terminate()
+        except Exception as error:
+            logger.debug(f"Could not terminate the Daily Cleanup: {error}")
+
+    def _kill(self) -> None:
+        try:
+            self._child.kill()
+        except Exception as error:
+            logger.debug(f"Could not kill the Daily Cleanup: {error}")
+
+
+def get_cleanup_trigger() -> "cleanup_trigger.CleanupTrigger":
+    """Return the module-level trigger, creating it on first use.
+
+    Kept for the whole run so its "which day was already handed over" memory
+    survives across cycles. Tests replace it with a fake to drive the answer.
+    """
+    global _cleanup_trigger
+    if _cleanup_trigger is None:
+        _cleanup_trigger = cleanup_trigger.CleanupTrigger()
+    return _cleanup_trigger
+
+
+def get_cleanup_child() -> CleanupChild:
+    """Return the module-level cleanup child, creating it on first use."""
+    global _cleanup_child
+    if _cleanup_child is None:
+        _cleanup_child = CleanupChild()
+    return _cleanup_child
+
+
+def hand_off_finished_day(moment, schedule, dry_run=False) -> None:
+    """Offer one finished Recording Day to the cleanup, at most once a day.
+
+    The trigger decides whether this cycle is a hand-over moment and which day
+    is finished; this function is the machine boundary around it. A day with no
+    Day Folder starts nothing, because an empty day has nothing to clean and a
+    missing folder is not an error. A fault never reaches the monitor loop.
+
+    A rehearsal hands nothing over: the trigger is not even fed, so a dry run
+    leaves both the memory and the folder exactly as it found them.
+    """
+    if dry_run:
+        return
+
+    try:
+        trigger = get_cleanup_trigger()
+        day = trigger.consider(
+            moment,
+            schedule,
+            config.recording_mode,
+            config.cleanup_time,
+        )
+        if day is None:
+            return
+
+        folder = day_folders.day_folder_path(
+            resolve_recordings_dir(), config.folder_prefix, day
+        )
+        if not os.path.isdir(folder):
+            # The day produced no folder: nothing to clean, and no fault. The
+            # day is remembered as handed over, so the same day never fires a
+            # second time later today.
+            logger.debug(
+                f"No Day Folder for {day} at '{folder}'; nothing to clean."
+            )
+            return
+
+        get_cleanup_child().start(folder)
+    except Exception as error:
+        logger.error(f"Unexpected problem while handing a day to the cleanup: {error}")
+
+
+def stop_cleanup() -> None:
+    """Stop the cleanup on the way out, the same way the helper is stopped.
+
+    A no-op when none was started, and a fault here is logged and the quit
+    carries on. The cleanup could otherwise keep writing into a Day Folder
+    after the automator has gone, with nothing left to report to.
+    """
+    child = _cleanup_child
+    if child is None:
+        return
+    try:
+        child.stop()
+    except Exception as error:
+        logger.error(f"Unexpected problem while stopping the Daily Cleanup: {error}")
+
+# ==============================================================================
 # MAIN LOOP
 # ==============================================================================
 
@@ -1871,6 +2182,12 @@ def run_monitor_cycle(schedule, moment=None, dry_run=False):
     # Recording comes first, before the schedule gate and every early return:
     # Long-living must keep recording while the automator is in Suspend.
     update_recording(moment, schedule, dry_run)
+
+    # The finished day is offered to the cleanup beside the recording update:
+    # the gate below ends the cycle for a Follow-schedule period, so this is
+    # where the moment "the clock just left the last Time Range" is still
+    # visible. It never waits on the cleanup.
+    hand_off_finished_day(moment, schedule, dry_run)
 
     # Schedule gate: Suspend (and Shutdown when needed) outside allowed hours.
     if schedule is not None and not schedule.is_allowed(moment):
@@ -2104,12 +2421,13 @@ def main():
             logger.info("Monitor Service stopped by user.")
             # The helper first: it may own several recorder children and may
             # need up to ten seconds, then the automator's own recording, then
-            # the stream and OBS. The screen goes back in every case, even when
-            # a second Ctrl+C cuts the shutdown short: the user asked for their
-            # machine back.
+            # the cleanup, then the stream and OBS. The screen goes back in
+            # every case, even when a second Ctrl+C cuts the shutdown short:
+            # the user asked for their machine back.
             try:
                 stop_list_recorder()
                 stop_recording()
+                stop_cleanup()
                 stop_broadcast()
             finally:
                 restore_screen_state()

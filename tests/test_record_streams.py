@@ -18,6 +18,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import record_streams
+import recorder
 from record_streams import ListRecorderFarm
 from recorder import (
     STATUS_DISK_STOP,
@@ -28,6 +29,7 @@ from recorder import (
 )
 from stream_list import ListedStream
 from streams_config import StreamsSettings
+from schedule import parse_schedule
 
 GB = 1024 ** 3
 
@@ -197,13 +199,33 @@ class TestEngineSettings:
 
         engine_settings = factory.made[0].settings
         assert engine_settings.clip_name_prefix == "Alif_Naim_"
+        assert engine_settings.person_name == "Alif_Naim"
         assert engine_settings.stream_url == "http://bridge.test/8198214155/camera.m3u8"
-        assert engine_settings.output_dir == r"D:\Clips\Alif_Naim"
+        assert engine_settings.output_dir == r"D:\Clips"
         assert engine_settings.clip_seconds == 900
         assert engine_settings.reconnect_seconds == 5.0
         assert engine_settings.ffmpeg_path == "ffmpeg"
         assert engine_settings.retry_limit == 2
         assert engine_settings.retry_reset_seconds == 120.0
+
+    def test_the_engines_are_given_the_farms_day_rule(self):
+        # The day rule is the farm's answer to "which Recording Day does this
+        # moment belong to?". Every engine gets it so the recorder can decide
+        # the Day Folder at each start.
+        def rule(moment):
+            return moment.date()
+
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+        )
+
+        farm.cycle(at(0), [listed("Jevv")])
+
+        assert factory.made[0].settings.recording_day_rule is rule
 
     def test_the_free_space_read_asks_for_the_clips_folder(self):
         calls = []
@@ -225,33 +247,58 @@ class TestEngineSettings:
         prefixes = [engine.settings.clip_name_prefix for engine in factory.made]
         assert prefixes == ["a_b_", "a_b_2_"]
 
-    def test_the_person_folder_is_the_clip_name_without_its_underscore(self):
+    def test_the_person_folder_sits_inside_that_days_day_folder(self):
         farm, factory, _free = build_farm()
 
         farm.cycle(at(0), [listed("Alif Naim")])
 
         engine_settings = factory.made[0].settings
-        folder_name = engine_settings.output_dir.rsplit("\\", 1)[-1]
-        assert folder_name == engine_settings.clip_name_prefix.rstrip("_")
-        assert engine_settings.output_dir.startswith(r"D:\Clips" + "\\")
+        folder = recorder.clip_folder_for(engine_settings, at(0).date())
+        assert folder == r"D:\Clips\20240101\Alif_Naim"
+        assert folder.rsplit("\\", 1)[-1] == engine_settings.person_name
+
+    def test_the_folder_prefix_leads_the_day_folder(self):
+        settings = make_settings(output_dir=r"D:\Clips", folder_prefix="Clips")
+
+        engine_settings = record_streams.build_engine_settings(
+            settings, "http://bridge.test/1/camera.m3u8", "Jevv"
+        )
+
+        folder = recorder.clip_folder_for(engine_settings, at(0).date())
+        assert folder == r"D:\Clips\Clips-20240101\Jevv"
+
+    def test_an_empty_folder_prefix_has_no_leading_dash(self):
+        settings = make_settings(output_dir=r"D:\Clips", folder_prefix="")
+
+        engine_settings = record_streams.build_engine_settings(
+            settings, "http://bridge.test/1/camera.m3u8", "Jevv"
+        )
+
+        folder = recorder.clip_folder_for(engine_settings, at(0).date())
+        assert folder == r"D:\Clips\20240101\Jevv"
 
     def test_a_name_clash_gives_the_second_person_their_own_folder_too(self):
         farm, factory, _free = build_farm()
 
         farm.cycle(at(0), [listed("a b"), listed("a_b")])
 
-        folders = [engine.settings.output_dir for engine in factory.made]
-        assert folders == [r"D:\Clips\a_b", r"D:\Clips\a_b_2"]
+        folders = [
+            recorder.clip_folder_for(engine.settings, at(0).date())
+            for engine in factory.made
+        ]
+        assert folders == [r"D:\Clips\20240101\a_b", r"D:\Clips\20240101\a_b_2"]
 
-    def test_an_empty_name_keeps_the_shared_clips_folder(self):
+    def test_an_empty_name_keeps_the_day_folders_top_level(self):
         settings = make_settings(output_dir=r"D:\Clips")
 
         engine_settings = record_streams.build_engine_settings(
             settings, "http://bridge.test/1/camera.m3u8"
         )
 
-        assert engine_settings.output_dir == r"D:\Clips"
+        assert engine_settings.person_name == ""
         assert engine_settings.clip_name_prefix == ""
+        folder = recorder.clip_folder_for(engine_settings, at(0).date())
+        assert folder == r"D:\Clips\20240101"
 
     def test_a_failed_start_never_falls_back_to_the_shared_folder(self, caplog):
         caplog.set_level(logging.WARNING)
@@ -261,9 +308,12 @@ class TestEngineSettings:
         farm.cycle(at(5), [listed("Jevv")])
         farm.cycle(at(10), [listed("Jevv")])
 
-        folders = [engine.settings.output_dir for engine in factory.made]
+        folders = [
+            recorder.clip_folder_for(engine.settings, at(0).date())
+            for engine in factory.made
+        ]
         assert folders
-        assert all(folder == r"D:\Clips\Jevv" for folder in folders)
+        assert all(folder == r"D:\Clips\20240101\Jevv" for folder in folders)
         assert any("giving up" in text for text in messages(caplog))
 
     def test_one_engine_is_made_per_person(self):
@@ -570,6 +620,99 @@ class TestFirstStartRetries:
 
         # Two attempts only: the limit is two, and Given Up holds after that.
         assert engine.starts == [at(0), at(5)]
+
+
+# ---------------------------------------------------------------------------
+# A Schedule edited while a Recording Day is in progress
+# ---------------------------------------------------------------------------
+
+class MutableDayRule:
+    """A Recording Day rule whose answer a test can change, like an edit.
+
+    The real reader re-reads the Schedule file every few seconds and hands the
+    recorder only the answer. Changing ``day`` here stands for an edit that the
+    reader has already picked up.
+    """
+
+    def __init__(self, day):
+        self.day = day
+        self.asked = []
+
+    def __call__(self, moment):
+        self.asked.append(moment)
+        return self.day
+
+
+class TestScheduleEditMidDay:
+    """The farm never moves a session; only a new start may change the day."""
+
+    def test_the_rule_changing_mid_day_stops_and_starts_nobody(self):
+        # The day rule is re-read constantly, so its answer changes mid-run.
+        # The farm must not react: the latch lives with the recorder.
+        rule = MutableDayRule(datetime.date(2024, 1, 1))
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+        )
+        farm.cycle(at(0), [listed("Jevv")])
+        engine = factory.made[0]
+
+        rule.day = datetime.date(2024, 1, 2)
+        farm.cycle(at(5), [listed("Jevv")])
+        farm.cycle(at(10), [listed("Jevv")])
+
+        assert engine.stops == 0
+        assert engine.starts == [at(0)]
+        assert engine.is_running()
+        assert len(factory.made) == 1
+
+    def test_the_engines_keep_one_day_rule_and_the_reader_owns_the_edits(self):
+        # The engine is handed the rule once, at its start; the reader is free
+        # to replace what that rule answers without the engine being rebuilt.
+        rule = MutableDayRule(datetime.date(2024, 1, 1))
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+        )
+
+        farm.cycle(at(0), [listed("Jevv")])
+        first_settings = factory.made[0].settings
+
+        rule.day = datetime.date(2024, 1, 2)
+        farm.cycle(at(5), [listed("Jevv")])
+
+        assert first_settings.recording_day_rule is rule
+        assert factory.made[0].settings is first_settings
+
+    def test_a_person_returning_after_an_edit_starts_with_the_new_answer(self):
+        # Nothing is stopped by the edit, but a person who leaves and returns
+        # gets a new engine and therefore the newest answer.
+        rule = MutableDayRule(datetime.date(2024, 1, 1))
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+        )
+        farm.cycle(at(0), [listed("Jevv")])
+        rule.day = datetime.date(2024, 1, 2)
+        farm.cycle(at(5), [])
+        farm.cycle(at(10), [])
+
+        farm.cycle(at(15), [listed("Jevv")])
+
+        assert len(factory.made) == 2
+        assert factory.made[1].settings.recording_day_rule is rule
+        assert factory.made[1].settings.recording_day_rule(at(15)) == datetime.date(
+            2024, 1, 2
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1053,8 +1196,9 @@ def run_program(
         return ffmpeg_found
 
     class FakeFarm:
-        def __init__(self, farm_settings):
+        def __init__(self, farm_settings, recording_day_rule=None):
             calls["farm_settings"] = farm_settings
+            calls["recording_day_rule"] = recording_day_rule
 
         def cycle(self, moment, entries):
             calls["cycles"].append(entries)
@@ -1072,6 +1216,7 @@ def run_program(
     )
     monkeypatch.setattr(record_streams, "ffmpeg_available", check_ffmpeg)
     monkeypatch.setattr(record_streams, "ListRecorderFarm", FakeFarm)
+    monkeypatch.setattr(record_streams, "load_day_schedule", lambda previous=None: None)
     monkeypatch.setattr(record_streams, "fetch_stream_list_text", fetch)
     monkeypatch.setattr(record_streams, "time", clock)
     return calls, clock
@@ -1082,6 +1227,81 @@ GOOD_REPLY = '[{"username": "Jevv", "stream": "http://bridge.test/1/camera.m3u8"
 
 class TestProgramEntry:
     """Startup checks, the poll loop, and the Ctrl+C way out."""
+
+    def test_the_farm_gets_a_day_rule_that_follows_the_schedule(
+        self, monkeypatch, caplog
+    ):
+        # The List Recorder reads the Schedule only for the Recording Day
+        # answer: a moment after midnight inside a crossing range belongs to
+        # the day the range began.
+        caplog.set_level(logging.INFO)
+        calls, _clock = run_program(monkeypatch, make_settings(), [GOOD_REPLY])
+
+        def fake_schedule(previous=None):
+            return parse_schedule('{"all": ["22:00-02:00"]}')
+
+        monkeypatch.setattr(record_streams, "load_day_schedule", fake_schedule)
+
+        record_streams.main()
+
+        rule = calls["recording_day_rule"]
+        assert rule is not None
+        assert rule(datetime.datetime(2024, 1, 2, 1, 30)) == datetime.date(2024, 1, 1)
+        assert rule(datetime.datetime(2024, 1, 2, 12, 0)) == datetime.date(2024, 1, 2)
+
+    def test_the_schedule_is_read_again_on_every_poll(self, monkeypatch):
+        # The reader re-reads the file every few seconds; the latch that stops
+        # a running Clip moving lives with the recorder, not here.
+        reads = []
+
+        def fake_schedule(previous=None):
+            reads.append(previous)
+            return parse_schedule('{"all": ["00:00-23:59"]}')
+
+        run_program(
+            monkeypatch,
+            make_settings(),
+            [GOOD_REPLY, GOOD_REPLY],
+            sleeps_before_stop=2,
+        )
+        monkeypatch.setattr(record_streams, "load_day_schedule", fake_schedule)
+
+        record_streams.main()
+
+        # Once before the loop, then again on each of its two polls.
+        assert len(reads) == 3
+
+    def test_an_edit_mid_run_reaches_the_day_rule_the_next_start_uses(
+        self, monkeypatch
+    ):
+        # The rule handed to the farm reads the Schedule the loop currently
+        # holds, so an edit applies from the next start. Clips already open
+        # keep their day because the recorder latched it at their start.
+        calls, _clock = run_program(
+            monkeypatch,
+            make_settings(),
+            [GOOD_REPLY, GOOD_REPLY],
+            sleeps_before_stop=2,
+        )
+        edits = iter(
+            [
+                parse_schedule('{"all": ["22:00-02:00"]}'),
+                parse_schedule('{"all": ["12:00-14:00"]}'),
+                parse_schedule('{"all": ["22:00-02:00"]}'),
+            ]
+        )
+
+        monkeypatch.setattr(
+            record_streams, "load_day_schedule", lambda previous=None: next(edits)
+        )
+
+        record_streams.main()
+
+        rule = calls["recording_day_rule"]
+        # The last edit the reader saw is the one the next start will use: a
+        # moment after midnight inside that crossing range belongs to Monday.
+        assert rule(datetime.datetime(2024, 1, 2, 1, 0)) == datetime.date(2024, 1, 1)
+
 
     def test_a_missing_recorder_program_exits_1_and_names_the_setting(
         self, monkeypatch, caplog
@@ -1229,7 +1449,7 @@ class TestProgramEntry:
         caplog.set_level(logging.ERROR)
 
         class ExplodingFarm:
-            def __init__(self, settings):
+            def __init__(self, settings, recording_day_rule=None):
                 pass
 
             def cycle(self, moment, entries):

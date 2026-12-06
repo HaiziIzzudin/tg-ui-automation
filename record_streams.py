@@ -42,10 +42,25 @@ from recorder import (
     classify_free_space,
     ffmpeg_available,
 )
+from schedule import (
+    SCHEDULE_FILENAME,
+    Schedule,
+    ScheduleError,
+    load_schedule,
+    recording_day,
+)
 from stream_list import ListedStream, fetch_stream_list_text, parse_stream_list
 from streams_config import StreamsSettings, clean_name, load_streams_settings
 
 logger = logging.getLogger(__name__)
+
+# The Schedule file, one fixed name next to this program, the same file the
+# automator reads. Its absence means the Recording Day is the plain calendar
+# date. The List Recorder reads it only to answer which day a Clip belongs to;
+# it never uses it to decide when recording runs.
+DEFAULT_SCHEDULE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), SCHEDULE_FILENAME
+)
 
 # How many replies in a row a Listed Person may be missing before their
 # recording stops. One missing reply is not proof that they left.
@@ -68,30 +83,34 @@ LIST_REQUEST_TIMEOUT_MIN = 1.0
 
 
 def build_engine_settings(
-    settings: StreamsSettings, stream_url: str, person_name: str = ""
+    settings: StreamsSettings,
+    stream_url: str,
+    person_name: str = "",
+    recording_day_rule=None,
 ) -> RecorderSettings:
     """Return the engine settings for one Listed Person.
 
-    *person_name* is that person's Clean Name; it leads every Clip name as
-    ``<Clean Name>_``, so the engine writes
-    ``<Clean Name>_YYMMDD_HHMMSS.mp4`` inside a folder of its own,
-    ``<Clips folder>\\<Clean Name>\\``. An empty name keeps the plain timestamp
-    name in the shared Clips folder, which is what the startup check needs and
-    nothing else.
+    *person_name* is that person's Clean Name. Their Clips go into a folder of
+    their own inside the day's Day Folder, named
+    ``<Clips folder>\\<Day Folder>\\<Clean Name>\\``, and their name leads every
+    Clip as ``<Clean Name>_``. An empty name keeps the Day Folder's top level,
+    which holds screen Clips and nameless Clips.
+
+    *recording_day_rule* answers "which Recording Day does this moment belong
+    to?". The List Recorder passes the Schedule's own answer once it holds a
+    Schedule; with none, the engine falls back to the plain calendar date.
     """
     prefix = person_name + "_" if person_name else ""
-    output_dir = (
-        os.path.join(settings.output_dir, person_name)
-        if person_name
-        else settings.output_dir
-    )
     return RecorderSettings(
         stream_url=stream_url,
-        output_dir=output_dir,
+        output_dir=settings.output_dir,
         clip_seconds=settings.clip_seconds,
         reconnect_seconds=settings.reconnect_seconds,
         ffmpeg_path=settings.ffmpeg_path,
+        folder_prefix=settings.folder_prefix,
+        person_name=person_name,
         clip_name_prefix=prefix,
+        recording_day_rule=recording_day_rule,
         retry_limit=settings.retry_limit,
         retry_reset_seconds=settings.retry_reset_seconds,
     )
@@ -159,7 +178,13 @@ class ListRecorderFarm:
     touch a disk.
     """
 
-    def __init__(self, settings, recorder_factory=None, free_space_bytes=None):
+    def __init__(
+        self,
+        settings,
+        recorder_factory=None,
+        free_space_bytes=None,
+        recording_day_rule=None,
+    ):
         self._settings: StreamsSettings = settings
         if recorder_factory is None:
             self._recorder_factory = Recorder
@@ -169,6 +194,10 @@ class ListRecorderFarm:
             self._free_space_bytes = free_bytes_on_disk
         else:
             self._free_space_bytes = free_space_bytes
+        # The answer to "which Recording Day does this moment belong to?". The
+        # recorder asks it once per start, never inside a Clip, and a Clip that
+        # is already open keeps the day it began with.
+        self._recording_day_rule = recording_day_rule
 
         # People keyed by their display name without case, so a rename that
         # only changes letter case is still the same person.
@@ -368,7 +397,12 @@ class ListRecorderFarm:
         """Create one person's recorder and try to start it at once."""
         person_name = clean_name(entry.username, self._taken_names)
         engine = self._recorder_factory(
-            build_engine_settings(self._settings, entry.stream, person_name)
+            build_engine_settings(
+                self._settings,
+                entry.stream,
+                person_name,
+                self._recording_day_rule,
+            )
         )
         self._taken_names.add(person_name.lower())
         person = _Person(person_name, entry.stream, engine)
@@ -393,7 +427,12 @@ class ListRecorderFarm:
         )
         self._stop_person(person)
         person.recorder = self._recorder_factory(
-            build_engine_settings(self._settings, stream_url, person.clean_name)
+            build_engine_settings(
+                self._settings,
+                stream_url,
+                person.clean_name,
+                self._recording_day_rule,
+            )
         )
         person.stream_url = stream_url
         person.misses = 0
@@ -681,6 +720,10 @@ def main() -> int:
     Returns the exit code: 1 when the recorder program is missing (nothing
     could ever be recorded), 0 after Ctrl+C or the automator's stop signal has
     closed every Clip. Every other fault is logged and the loop carries on.
+
+    The Schedule file is read here only to answer which Recording Day a Clip
+    belongs to. A broken edit keeps the last good Schedule, and a missing file
+    means the plain calendar date; neither ever refuses recording.
     """
     load_dotenv()
     settings = load_streams_settings()
@@ -696,13 +739,18 @@ def main() -> int:
         )
         return 1
 
-    farm = ListRecorderFarm(settings)
+    schedule = load_day_schedule()
+    farm = ListRecorderFarm(
+        settings,
+        recording_day_rule=lambda moment: recording_day(schedule, moment),
+    )
     timeout = list_request_timeout(settings.poll_seconds)
 
     try:
         while True:
             started = time.monotonic()
             try:
+                schedule = load_day_schedule(schedule)
                 entries = read_list_entries(settings.list_url, timeout)
                 farm.cycle(datetime.datetime.now(), entries)
             except Exception as error:
@@ -716,6 +764,23 @@ def main() -> int:
         )
         farm.stop_all()
         return 0
+
+
+def load_day_schedule(previous=None) -> Optional[Schedule]:
+    """Read the Schedule file for the Recording Day answer, or keep the last one.
+
+    Three outcomes, the same ones the automator's own loop uses: a missing file
+    means no Schedule and the plain calendar date; a valid file replaces the
+    old one; a broken edit keeps *previous* and is logged once. The day rule is
+    asked again at every recording start, so a fixed edit applies from the next
+    start while a Clip already open keeps the day it began with.
+    """
+    try:
+        return load_schedule(DEFAULT_SCHEDULE_PATH)
+    except ScheduleError as error:
+        logger.error(f"Invalid schedule file '{DEFAULT_SCHEDULE_PATH}': {error}")
+        logger.error("Keeping the last good schedule. Fix the file to apply the change.")
+        return previous
 
 
 def _log_startup(settings: StreamsSettings) -> None:

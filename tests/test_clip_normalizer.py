@@ -1,0 +1,719 @@
+"""Tests for the one video format and the encoder chosen by trial.
+
+Most tests here are command-shape tests: the video tool is never started. A fake
+runner records the argument list and answers with a scripted exit status, so
+what is checked is the words that would be spoken, not a process.
+
+Three tests at the end do start the tool on a tiny synthetic Clip: one proves
+the target format and the creation time, one proves that two differently shaped
+inputs come out identical, and one proves that the single-Clip path leaves the
+picture untouched while re-encoding the sound. Each skips with a clear message
+on a machine without the tool rather than failing.
+"""
+import datetime
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+# Add the parent directory to sys.path so we can import clip_normalizer
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import clip_normalizer
+from clip_normalizer import (
+    AUDIO_NORMALIZER,
+    CAPABILITY_SECONDS,
+    CPU_ENCODER,
+    ENCODER_LADDER,
+    METADATA_FLAGS,
+    FINISHED_METADATA_FLAGS,
+    NoEncoderAvailable,
+    PICTURE_NORMALIZER,
+    PROBE_FRAMES,
+    SQUARE_PIXEL_FILTER,
+    TARGET_AUDIO_BITRATE,
+    TARGET_AUDIO_CHANNELS,
+    TARGET_AUDIO_SAMPLE_RATE,
+    TARGET_CONTAINER,
+    TARGET_FRAME_RATE,
+    TARGET_HEIGHT,
+    TARGET_PIXEL_FORMAT,
+    TARGET_VIDEO_CODEC,
+    TARGET_WIDTH,
+    CommandOutcome,
+    build_capability_command,
+    build_encoder_probe_command,
+    build_merge_command,
+    build_normalize_command,
+    build_single_clip_command,
+    choose_encoder,
+    clean_creation_time_tag,
+    filter_chain_for_input,
+    format_creation_time,
+    probe_encoder,
+    probe_recording_tool,
+    reset_encoder_cache,
+)
+
+# A fixed moment, so a stamped value can be compared word for word.
+MOMENT = datetime.datetime(2024, 1, 5, 12, 0, 0)
+
+
+class FakeRunner:
+    """Records every command and answers with a scripted exit status.
+
+    ``answers`` maps a fragment of the command to the exit status to report;
+    an encoder name is the usual key. Anything not named succeeds, so a test
+    only has to describe the interesting failure. With ``writes_output`` the
+    fake leaves a small file where the command would have written its output,
+    which is what a real encode does.
+    """
+
+    def __init__(self, answers=None, output="", writes_output=False):
+        self.answers = answers or {}
+        self.output = output
+        self.writes_output = writes_output
+        self.commands = []
+
+    def __call__(self, command):
+        self.commands.append(list(command))
+        status = 0
+        for fragment, answer in self.answers.items():
+            if fragment in command:
+                status = answer
+                break
+        if self.writes_output and status == 0:
+            target = command[-1]
+            if target.lower().endswith(".mp4"):
+                with open(target, "wb") as handle:
+                    handle.write(b"pretend clip")
+        return CommandOutcome(return_code=status, output=self.output)
+
+    def only(self):
+        """Return the single command that was run."""
+        assert len(self.commands) == 1, f"expected one command, got {self.commands}"
+        return self.commands[0]
+
+
+@pytest.fixture(autouse=True)
+def fresh_encoder_cache():
+    """Every test starts with no remembered encoder."""
+    clip_normalizer.reset_encoder_cache()
+    yield
+    clip_normalizer.reset_encoder_cache()
+
+
+def argument_after(command, flag):
+    """Return the argument that follows *flag* in *command*."""
+    return command[command.index(flag) + 1]
+
+
+# ---------------------------------------------------------------------------
+# The target format
+# ---------------------------------------------------------------------------
+
+def test_the_target_format_is_the_one_every_merged_clip_shares():
+    assert (TARGET_WIDTH, TARGET_HEIGHT) == (1280, 720)
+    assert TARGET_FRAME_RATE == 30
+    assert TARGET_AUDIO_SAMPLE_RATE == 48000
+    assert TARGET_AUDIO_BITRATE == "192k"
+    assert TARGET_AUDIO_CHANNELS == 2
+    assert TARGET_PIXEL_FORMAT == "yuv420p"
+    assert TARGET_VIDEO_CODEC == "h264"
+    assert TARGET_CONTAINER == "mp4"
+    assert SQUARE_PIXEL_FILTER == "setsar=1"
+
+
+def test_the_picture_chain_fits_pads_squares_and_forces_the_rate():
+    assert "scale=1280:720:force_original_aspect_ratio=decrease" in PICTURE_NORMALIZER
+    assert "pad=1280:720:(ow-iw)/2:(oh-ih)/2" in PICTURE_NORMALIZER
+    assert "setsar=1" in PICTURE_NORMALIZER
+    assert "fps=30" in PICTURE_NORMALIZER
+
+
+def test_the_audio_chain_resamples_to_stereo_then_treats_loudness():
+    resample = AUDIO_NORMALIZER.index("aresample=48000")
+    channels = AUDIO_NORMALIZER.index("aformat=channel_layouts=stereo")
+    loudness = AUDIO_NORMALIZER.index("dynaudnorm=f=10:g=3:m=35")
+    assert resample < channels < loudness
+
+
+def test_the_ladder_runs_nvidia_intel_amd_cpu():
+    assert [encoder.name for encoder in ENCODER_LADDER] == [
+        "h264_nvenc",
+        "h264_qsv",
+        "h264_amf",
+        "libx264",
+    ]
+    assert [encoder.rank for encoder in ENCODER_LADDER] == [1, 2, 3, 4]
+
+
+def test_each_encoder_carries_the_quality_spelling_of_the_spec():
+    by_name = {encoder.name: encoder for encoder in ENCODER_LADDER}
+    assert by_name["h264_nvenc"].quality_arguments == (
+        "-preset", "p5",
+        "-tune", "hq",
+        "-rc", "vbr",
+        "-cq", "23",
+        "-b:v", "0",
+        "-profile:v", "high",
+        "-spatial-aq", "1",
+    )
+    assert by_name["h264_qsv"].quality_arguments == (
+        "-preset", "medium", "-global_quality", "23", "-profile:v", "high",
+    )
+    assert by_name["h264_amf"].quality_arguments == (
+        "-quality", "quality", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23",
+        "-profile:v", "high",
+    )
+    assert by_name["libx264"].quality_arguments == (
+        "-preset", "medium", "-crf", "23", "-profile:v", "high",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Choosing the encoder by trial
+# ---------------------------------------------------------------------------
+
+def test_the_trial_encodes_three_frames_of_a_tiny_black_source():
+    command = build_encoder_probe_command("ffmpeg", CPU_ENCODER)
+    assert argument_after(command, "-i") == "color=c=black:s=256x144:r=30"
+    assert argument_after(command, "-frames:v") == str(PROBE_FRAMES)
+    # The sink is the last output: "-f null -".
+    assert command[-3:] == ["-f", "null", "-"]
+
+
+def test_the_trial_writes_nothing_to_disk():
+    command = build_encoder_probe_command("ffmpeg", CPU_ENCODER)
+    assert not any(argument.lower().endswith(".mp4") for argument in command)
+
+
+def test_a_failing_trial_is_the_answer_not_the_encoder_list():
+    runner = FakeRunner(answers={"h264_nvenc": 1})
+    assert probe_encoder("ffmpeg", ENCODER_LADDER[0], runner) is False
+
+
+def test_a_passing_trial_is_the_answer():
+    runner = FakeRunner()
+    assert probe_encoder("ffmpeg", CPU_ENCODER, runner) is True
+
+
+def test_a_missing_tool_is_a_failed_trial_and_not_an_exception():
+    def missing(command):
+        raise OSError("no such file")
+
+    assert probe_encoder("ffmpeg", CPU_ENCODER, missing) is False
+
+
+def test_the_first_working_rung_wins_in_rank_order():
+    runner = FakeRunner(answers={"h264_nvenc": 1, "h264_amf": 1})
+    chosen = choose_encoder("ffmpeg", runner)
+    assert chosen.name == "h264_qsv"
+
+
+def test_a_listed_but_broken_encoder_is_never_chosen():
+    """The measured case: NVIDIA and AMD are listed and both fail."""
+    runner = FakeRunner(answers={"h264_nvenc": -1, "h264_amf": -1313558101})
+    assert choose_encoder("ffmpeg", runner).name != "h264_nvenc"
+    assert choose_encoder("ffmpeg", runner).name != "h264_amf"
+
+
+def test_the_cpu_encoder_is_the_last_resort_and_always_works():
+    runner = FakeRunner(
+        answers={"h264_nvenc": 1, "h264_qsv": 1, "h264_amf": 1}
+    )
+    assert choose_encoder("ffmpeg", runner).name == "libx264"
+
+
+def test_the_chosen_encoder_is_probed_once_per_run():
+    runner = FakeRunner(
+        answers={"h264_nvenc": 1, "h264_qsv": 1, "h264_amf": 1}
+    )
+    choose_encoder("ffmpeg", runner)
+    choose_encoder("ffmpeg", runner)
+    choose_encoder("ffmpeg", runner)
+    assert len(runner.commands) == len(ENCODER_LADDER)
+
+
+def test_a_reset_makes_the_next_call_probe_again():
+    runner = FakeRunner()
+    choose_encoder("ffmpeg", runner)
+    reset_encoder_cache()
+    choose_encoder("ffmpeg", runner)
+    assert len(runner.commands) == 2
+
+
+def test_a_second_tool_gets_its_own_answer():
+    first = FakeRunner()
+    second = FakeRunner(
+        answers={"h264_nvenc": 1, "h264_qsv": 1, "h264_amf": 1}
+    )
+    assert choose_encoder("ffmpeg", first).name == "h264_nvenc"
+    assert choose_encoder("C:/other/ffmpeg.exe", second).name == "libx264"
+
+
+def test_when_even_the_cpu_encoder_fails_the_run_is_told_plainly():
+    runner = FakeRunner(
+        answers={
+            fragment: 1
+            for fragment in ("h264_nvenc", "h264_qsv", "h264_amf", "libx264")
+        }
+    )
+    with pytest.raises(NoEncoderAvailable) as caught:
+        choose_encoder("ffmpeg", runner)
+    assert "libx264" in str(caught.value)
+
+
+# ---------------------------------------------------------------------------
+# The creation time
+# ---------------------------------------------------------------------------
+
+def test_the_stamp_is_the_plain_wall_clock_with_no_zone_marker():
+    assert format_creation_time(MOMENT) == "2024-01-05 12:00:00"
+
+
+def test_a_doubled_tag_reads_back_as_the_first_half():
+    doubled = "2024-01-05T04:00:00.000000Z;2024-01-05 12:00:00"
+    assert clean_creation_time_tag(doubled) == "2024-01-05T04:00:00.000000Z"
+
+
+def test_a_plain_tag_is_returned_untouched():
+    assert clean_creation_time_tag("2024-01-05T04:00:00Z") == "2024-01-05T04:00:00Z"
+
+
+# ---------------------------------------------------------------------------
+# The normalized Clip command
+# ---------------------------------------------------------------------------
+
+def test_a_normalized_clip_is_always_the_target_format():
+    command = build_normalize_command(
+        "in.mp4", "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    graph = argument_after(command, "-filter_complex")
+    assert PICTURE_NORMALIZER in graph
+    assert AUDIO_NORMALIZER in graph
+    assert command[command.index("-map") + 1] == "[v]"
+    assert argument_after(command, "-pix_fmt") == TARGET_PIXEL_FORMAT
+    assert argument_after(command, "-c:a") == "aac"
+    assert argument_after(command, "-b:a") == TARGET_AUDIO_BITRATE
+    assert command[-1] == "out.mp4"
+
+
+def test_a_normalized_clip_carries_the_encoder_and_its_quality_words():
+    command = build_normalize_command(
+        "in.mp4", "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    encoder_at = command.index("-c:v")
+    assert command[encoder_at + 1] == "libx264"
+    for word in CPU_ENCODER.quality_arguments:
+        assert word in command
+
+
+def test_a_normalized_clip_stamps_its_creation_time_and_asks_for_tags():
+    command = build_normalize_command(
+        "in.mp4", "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    assert argument_after(command, "-movflags") == METADATA_FLAGS
+    assert "creation_time=2024-01-05 12:00:00" in command
+    assert "use_metadata_tags" in argument_after(command, "-movflags")
+
+
+def test_a_normalized_clip_is_explicitly_overwritten():
+    command = build_normalize_command(
+        "in.mp4", "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    assert "-y" in command
+
+
+def test_the_encoder_is_looked_up_when_none_is_handed_in():
+    runner = FakeRunner()
+    command = build_normalize_command(
+        "in.mp4", "out.mp4", MOMENT, tool_path="ffmpeg", runner=runner
+    )
+    assert "h264_nvenc" in command
+    assert "in.mp4" in command
+    assert "out.mp4" in command
+    # Looking the encoder up ran a trial first.
+    assert runner.commands[-1][-3:] == ["-f", "null", "-"]
+
+
+def test_the_merge_can_take_one_labelled_chain_per_input():
+    chain = filter_chain_for_input(2)
+    assert chain == (
+        f"[2:v]{PICTURE_NORMALIZER}[v2];[2:a]{AUDIO_NORMALIZER}[a2]"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The merged Clip command
+# ---------------------------------------------------------------------------
+
+def test_the_merge_joins_normalized_clips_with_the_filter_not_the_list():
+    command = build_merge_command(
+        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    graph = argument_after(command, "-filter_complex")
+    assert "[0:v]" + PICTURE_NORMALIZER + "[v0]" in graph
+    assert "[1:v]" + PICTURE_NORMALIZER + "[v1]" in graph
+    assert "[v0][v1]concat=n=2:v=1:a=0[v]" in graph
+    assert "[a0][a1]concat=n=2:v=0:a=1[a]" in graph
+    # The demuxer list-merge is the unsafe path and must not appear.
+    assert "-f" not in command
+    assert "concat" not in argument_after(command, "-i")
+
+
+def test_the_merge_stamps_the_first_clips_creation_time():
+    command = build_merge_command(
+        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    assert "creation_time=2024-01-05 12:00:00" in command
+    assert "use_metadata_tags" in argument_after(command, "-movflags")
+
+
+def test_the_merge_takes_every_input_in_order():
+    command = build_merge_command(
+        ["a.mp4", "b.mp4", "c.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    inputs = [
+        command[position + 1]
+        for position, argument in enumerate(command)
+        if argument == "-i"
+    ]
+    assert inputs == ["a.mp4", "b.mp4", "c.mp4"]
+
+
+def test_a_merge_with_no_clip_is_refused_plainly():
+    with pytest.raises(ValueError):
+        build_merge_command([], "out.mp4", MOMENT, encoder=CPU_ENCODER)
+
+
+# ---------------------------------------------------------------------------
+# The single-Clip command
+# ---------------------------------------------------------------------------
+
+def test_the_single_clip_copies_the_picture_and_treats_only_the_sound():
+    command = build_single_clip_command("in.mp4", "out.mp4", MOMENT)
+    assert argument_after(command, "-c:v") == "copy"
+    assert argument_after(command, "-af") == AUDIO_NORMALIZER
+    assert argument_after(command, "-c:a") == "aac"
+    assert PICTURE_NORMALIZER not in command
+
+
+def test_the_single_clip_takes_exactly_the_first_picture_and_sound():
+    command = build_single_clip_command("in.mp4", "out.mp4", MOMENT)
+    assert "0:v:0" in command
+    assert "0:a:0" in command
+
+
+def test_the_single_clip_is_closed_with_its_index_moved_to_the_front():
+    command = build_single_clip_command("in.mp4", "out.mp4", MOMENT)
+    assert argument_after(command, "-movflags") == FINISHED_METADATA_FLAGS
+    assert "faststart" in argument_after(command, "-movflags")
+
+
+def test_the_single_clip_stamps_its_own_creation_time():
+    command = build_single_clip_command("in.mp4", "out.mp4", MOMENT)
+    assert "creation_time=2024-01-05 12:00:00" in command
+    assert "-map_metadata" in command
+
+
+# ---------------------------------------------------------------------------
+# The recording tool's capability
+# ---------------------------------------------------------------------------
+
+def test_the_capability_encode_uses_every_option_the_pipeline_needs():
+    command = build_capability_command("ffmpeg", CPU_ENCODER, "check.mp4")
+    assert PICTURE_NORMALIZER in " ".join(command)
+    assert AUDIO_NORMALIZER in " ".join(command)
+    assert argument_after(command, "-t") == CAPABILITY_SECONDS
+    assert argument_after(command, "-pix_fmt") == TARGET_PIXEL_FORMAT
+    assert "use_metadata_tags" in argument_after(command, "-movflags")
+    assert command[-1] == "check.mp4"
+
+
+def test_a_missing_recording_tool_is_reported_not_raised():
+    def missing(command):
+        raise OSError("no such file")
+
+    capability = probe_recording_tool("ffmpeg", runner=missing)
+    assert capability.ready is False
+    assert "could not be started" in capability.reason
+    assert "ffmpeg" in capability.reason
+
+
+def test_a_tool_that_cannot_name_itself_is_not_ready():
+    runner = FakeRunner(answers={"-version": 1})
+    capability = probe_recording_tool("ffmpeg", runner=runner)
+    assert capability.ready is False
+    assert "did not identify itself" in capability.reason
+
+
+def test_a_broken_tool_is_not_ready_and_the_reason_names_it():
+    runner = FakeRunner(
+        answers={"check.mp4": 1}, output="ffmpeg version 9.0.2 Copyright somebody"
+    )
+    with tempfile.TemporaryDirectory() as folder:
+        capability = probe_recording_tool("ffmpeg", folder, runner)
+    assert capability.ready is False
+    assert "could not write a short test Clip" in capability.reason
+    assert "ffmpeg" in capability.reason
+
+
+def test_the_capability_is_decided_by_a_real_encode_not_a_version_number():
+    """The identity is kept for the report and never compared to anything."""
+    runner = FakeRunner(
+        answers={
+            fragment: 1 for fragment in ("h264_nvenc", "h264_qsv", "h264_amf")
+        },
+        output="ffmpeg version 0.1-not-real Copyright nobody",
+        writes_output=True,
+    )
+    with tempfile.TemporaryDirectory() as folder:
+        capability = probe_recording_tool("ffmpeg", folder, runner)
+    assert capability.ready is True
+    assert capability.identity == "ffmpeg version 0.1-not-real"
+    assert capability.encoder is CPU_ENCODER
+
+
+def test_the_capability_probe_leaves_no_file_behind():
+    runner = FakeRunner(writes_output=True)
+    with tempfile.TemporaryDirectory() as folder:
+        probe_recording_tool("ffmpeg", folder, runner)
+        assert os.listdir(folder) == []
+
+
+# ---------------------------------------------------------------------------
+# Real runs through the real tool
+# ---------------------------------------------------------------------------
+#
+# These are the only tests that start the video tool. Each is kept to a couple
+# of seconds of a small picture so the whole file stays under about five
+# seconds, and each skips rather than fails on a machine without the tool.
+
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+needs_the_real_tools = pytest.mark.skipif(
+    FFMPEG is None or FFPROBE is None,
+    reason="ffmpeg and ffprobe are not on this machine's PATH; skipping the real encode check.",
+)
+
+
+def probe_streams(path):
+    """Return the real probe's stream list and format tags for *path*."""
+    import json
+
+    completed = subprocess.run(
+        [
+            FFPROBE,
+            "-v", "error",
+            "-count_frames",
+            "-show_streams",
+            "-show_format",
+            "-of", "json",
+            path,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return json.loads(completed.stdout)
+
+
+def stream_of(kind, probed):
+    """Return the single stream of *kind* in a probe result."""
+    matches = [
+        stream for stream in probed["streams"] if stream["codec_type"] == kind
+    ]
+    assert len(matches) == 1, f"expected one {kind} stream, got {matches}"
+    return matches[0]
+
+
+def video_md5(path):
+    """Return the decoded-independent MD5 of the picture bit stream."""
+    completed = subprocess.run(
+        [FFMPEG, "-v", "error", "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "md5", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+def audio_md5(path):
+    """Return the MD5 of the sound bit stream."""
+    completed = subprocess.run(
+        [FFMPEG, "-v", "error", "-i", path, "-map", "0:a:0", "-c", "copy", "-f", "md5", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+def make_synthetic_clip(path, size="320x240", rate=25, seconds=2):
+    """Write a tiny Clip with a picture and a sound, in the source's own shape."""
+    subprocess.run(
+        [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "lavfi", "-i", f"testsrc=size={size}:rate={rate}:duration={seconds}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={seconds}",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-c:a", "aac", "-shortest",
+            path,
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+@needs_the_real_tools
+def test_a_clip_of_any_shape_comes_out_as_the_target_format():
+    with tempfile.TemporaryDirectory() as folder:
+        source = os.path.join(folder, "mixed.mp4")
+        normalized = os.path.join(folder, "normalized.mp4")
+        make_synthetic_clip(source, size="320x240", rate=25)
+
+        clip_normalizer.reset_encoder_cache()
+        command = build_normalize_command(source, normalized, MOMENT)
+        completed = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        assert completed.returncode == 0, completed.stderr
+
+        probed = probe_streams(normalized)
+        picture = stream_of("video", probed)
+        sound = stream_of("audio", probed)
+
+        assert picture["codec_name"] == "h264"
+        assert (picture["width"], picture["height"]) == (1280, 720)
+        assert picture["r_frame_rate"] == "30/1"
+        assert picture["pix_fmt"] == "yuv420p"
+        assert sound["codec_name"] == "aac"
+        assert int(sound["sample_rate"]) == 48000
+        assert sound["channels"] == 2
+
+        stamp = clean_creation_time_tag(
+            probed["format"]["tags"]["creation_time"]
+        )
+        assert stamp.startswith("2024-01-05T04:00:00"), stamp
+
+
+@needs_the_real_tools
+def test_two_clips_of_different_shapes_come_out_with_identical_stream_settings():
+    with tempfile.TemporaryDirectory() as folder:
+        first = os.path.join(folder, "a.mp4")
+        second = os.path.join(folder, "b.mp4")
+        out_first = os.path.join(folder, "a_n.mp4")
+        out_second = os.path.join(folder, "b_n.mp4")
+        make_synthetic_clip(first, size="320x240", rate=25)
+        make_synthetic_clip(second, size="640x360", rate=60)
+
+        clip_normalizer.reset_encoder_cache()
+        encoder = choose_encoder(FFMPEG)
+        for source, target in ((first, out_first), (second, out_second)):
+            subprocess.run(
+                build_normalize_command(source, target, MOMENT, encoder=encoder),
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+
+        shapes = []
+        for target in (out_first, out_second):
+            probed = probe_streams(target)
+            picture = stream_of("video", probed)
+            sound = stream_of("audio", probed)
+            shapes.append(
+                (
+                    picture["codec_name"],
+                    picture["profile"],
+                    picture["width"],
+                    picture["height"],
+                    picture["r_frame_rate"],
+                    picture["pix_fmt"],
+                    sound["codec_name"],
+                    sound["sample_rate"],
+                    sound["channels"],
+                    sound["channel_layout"],
+                )
+            )
+        assert shapes[0] == shapes[1]
+
+
+@needs_the_real_tools
+def test_normalized_clips_of_mixed_shapes_merge_into_one_file_of_the_right_length():
+    with tempfile.TemporaryDirectory() as folder:
+        first = os.path.join(folder, "a.mp4")
+        second = os.path.join(folder, "b.mp4")
+        merged = os.path.join(folder, "merged.mp4")
+        make_synthetic_clip(first, size="320x240", rate=25, seconds=1)
+        make_synthetic_clip(second, size="640x360", rate=60, seconds=1)
+
+        clip_normalizer.reset_encoder_cache()
+        encoder = choose_encoder(FFMPEG)
+        subprocess.run(
+            build_merge_command([first, second], merged, MOMENT, encoder=encoder),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        probed = probe_streams(merged)
+        picture = stream_of("video", probed)
+        # Two one-second clips become roughly two seconds and roughly 60 frames.
+        # The point is that no frames vanish at the seam: a demuxer list-merge
+        # of these mismatched Clips would have dropped some silently.
+        assert picture["nb_read_frames"] is not None
+        frames = int(picture["nb_read_frames"])
+        assert 55 <= frames <= 65, frames
+        assert (picture["width"], picture["height"]) == (1280, 720)
+        assert picture["r_frame_rate"] == "30/1"
+        assert 1.5 <= float(probed["format"]["duration"]) <= 2.6
+
+
+@needs_the_real_tools
+def test_the_single_clip_path_leaves_the_picture_untouched_and_re_encodes_the_sound():
+    with tempfile.TemporaryDirectory() as folder:
+        source = os.path.join(folder, "one.mp4")
+        closed = os.path.join(folder, "one_closed.mp4")
+        make_synthetic_clip(source, size="320x240", rate=25)
+
+        before = probe_streams(source)
+        picture_before = stream_of("video", before)
+        picture_md5_before = video_md5(source)
+        sound_md5_before = audio_md5(source)
+
+        subprocess.run(
+            build_single_clip_command(source, closed, MOMENT),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        after = probe_streams(closed)
+        picture_after = stream_of("video", after)
+        sound_after = stream_of("audio", after)
+
+        # The picture is the same picture: same codec, same frame count, and
+        # the very same bytes, so nothing was re-encoded.
+        assert picture_after["codec_name"] == picture_before["codec_name"]
+        assert picture_after["nb_read_frames"] == picture_before["nb_read_frames"]
+        assert video_md5(closed) == picture_md5_before
+
+        # The sound is not the same sound: it was re-encoded and treated.
+        assert audio_md5(closed) != sound_md5_before
+        assert sound_after["codec_name"] == "aac"
+        assert int(sound_after["sample_rate"]) == 48000
+        assert sound_after["channels"] == 2
+
+        stamp = clean_creation_time_tag(after["format"]["tags"]["creation_time"])
+        assert stamp.startswith("2024-01-05T04:00:00"), stamp

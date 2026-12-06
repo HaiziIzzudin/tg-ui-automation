@@ -11,6 +11,8 @@ __pycache__/
 # Logs
 telegram_monitor.log
 record_streams.log
+cleanup.log
+move_old_recordings.log
 
 # Other
 SetResolution.xml
@@ -23,4 +25,5 @@ storyboard_gen.ps1
 .mypy_cache/
 
 # tests
-tests/
+
+venv

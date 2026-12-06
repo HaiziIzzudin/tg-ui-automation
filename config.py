@@ -1,6 +1,7 @@
 import os
 import logging
 import ctypes
+import datetime
 from typing import Tuple, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,12 @@ DEFAULT_TELEGRAM_PATH = os.path.expanduser(
 # whose window carries another name, such as a community fork, sets
 # PRIMARY_WINDOW_TITLE in the settings file.
 DEFAULT_PRIMARY_WINDOW_TITLE = "Telegram"
+
+# Default clock time at which the Daily Cleanup is handed the day that just
+# ended, used under Long-living and when there is no Schedule file. 04:00 sits
+# after an overnight range that ends at 02:00, leaving the last crossing range
+# time to close and any still-growing file time to settle.
+DEFAULT_CLEANUP_TIME = datetime.time(4, 0)
 
 
 def clamp_rotation(value: int) -> int:
@@ -123,6 +130,32 @@ def parse_float(value: str, default: float) -> float:
         return default
 
 
+def parse_clock_time(
+    value: str, default: "datetime.time", setting_name: Optional[str] = None
+) -> "datetime.time":
+    """Parse a clock time written ``HH:MM``, returning default if invalid.
+
+    This is a time of day on the machine's own clock, used for the moment the
+    Daily Cleanup is handed a finished day. A missing, empty, or out-of-range
+    value warns once naming the setting, the bad value, and the default it
+    falls back to. *setting_name*, when given, is the name of the setting being
+    read and is named in the warning.
+    """
+    label = f"{setting_name} value" if setting_name else "clock time"
+    try:
+        hours_text, minutes_text = value.strip().split(":")
+        hours, minutes = int(hours_text), int(minutes_text)
+        if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+            raise ValueError("time out of range")
+        return datetime.time(hours, minutes)
+    except (ValueError, AttributeError) as e:
+        logger.warning(
+            f"Invalid {label} '{value}': {e}. Using default "
+            f"{default.strftime('%H:%M')}."
+        )
+        return default
+
+
 def parse_record_mode(value: str, default: str = "off") -> str:
     """Parse a recording mode, returning default if it is not a known mode."""
     try:
@@ -179,6 +212,19 @@ def parse_primary_window_title(value: Optional[str], default: str) -> str:
     if value is None:
         return default
     return parse_text(value, default, "PRIMARY_WINDOW_TITLE")
+
+
+def parse_folder_prefix(value: Optional[str]) -> str:
+    """Return the Day Folder prefix, where empty is a real answer.
+
+    Every other setting warns when a line someone cleared is empty, because an
+    empty value there is a mistake. This one is different: a cleared line means
+    "no prefix", so the Day Folder is named by its date alone. Nothing warns.
+    An absent line (``None``) is the same answer as an empty one.
+    """
+    if value is None:
+        return ""
+    return value.strip()
 
 
 def parse_log_level(value: str, default: str = "INFO") -> str:
@@ -368,6 +414,9 @@ class Config:
             os.getenv("RECORDINGS_DIR", DEFAULT_RECORDINGS_DIR),
             DEFAULT_RECORDINGS_DIR,
         )
+        # The Day Folder's lead. Empty is a real answer here — it means the
+        # folder is named by its date alone — so this one never warns.
+        self.folder_prefix = parse_folder_prefix(os.getenv("FOLDER_PREFIX"))
         self.record_clip_seconds = parse_int(
             os.getenv("RECORD_CLIP_SECONDS", "7200"),
             7200,
@@ -396,6 +445,14 @@ class Config:
             )
             self.record_disk_warn_gb = 10.0
             self.record_disk_stop_gb = 2.0
+        # The clock time at which the Daily Cleanup is handed the day that just
+        # ended, under Long-living and with no Schedule file. Read once at
+        # startup; editing it mid-run is not picked up.
+        self.cleanup_time = parse_clock_time(
+            os.getenv("CLEANUP_TIME", "04:00"),
+            DEFAULT_CLEANUP_TIME,
+            "CLEANUP_TIME",
+        )
         self.broadcast_enabled = parse_bool(
             os.getenv("BROADCAST_ENABLED", "false"),
             False,
