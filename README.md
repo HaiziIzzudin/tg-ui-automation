@@ -32,6 +32,7 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
    ```bash
    pip install -r requirements.txt
    ```
+   This includes `send2trash`, which the Daily Cleanup uses to send Originals to the recycle bin.
 3. Create a `.env` file in the root directory (copy `example.env` as a starting point):
    ```env
    SECOND_WINDOW_TITLE=YourTargetWindowTitle
@@ -139,17 +140,71 @@ The old `ffmpeg_cmd.ps1` PowerShell script stays in the repository as a manual b
 
 Every recording lands in a **Day Folder** named for its day — `<FOLDER_PREFIX>-<YYYYMMDD>`, or just the date when the prefix is empty. Inside it, the screen recording's files sit at the top level, each listed person's files sit in a folder of their own named after them, and a note called `cleanup-day.txt` records what the cleanup has handled. The day a file belongs to comes from `schedule.json` when the file started inside a Time Range that began the day before: a Clip at 01:30 in a 22:00–06:00 range belongs to yesterday's folder.
 
-The automator hands one finished day to `daily_cleanup.py` and never waits on it (see "Recording" above for when that happens). You can also run it by hand on exactly one Day Folder, which is the recovery after a failed automatic run:
+The automator hands one finished day to `daily_cleanup.py` and never waits on it (see "Recording" above for when that happens). The same program also runs by hand, with no automator, no Schedule and no settings beyond the one below.
 
-```bash
-python daily_cleanup.py "D:\Recordings\Clips-20260105"
+### Running it by hand
+
+**1. Install once.** From the project folder, in PowerShell:
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Ask whether this computer is ready, changing nothing (`--check` is the short form):
+The cleanup needs `send2trash` (it sends Originals to the recycle bin) and `ffmpeg` somewhere on the PATH. If you already ran `pip install -r requirements.txt` for the automator, this is done.
 
-```bash
-python daily_cleanup.py --check-cleanup "D:\Recordings\Clips-20260105"
+**2. Find the Day Folder.** It sits inside your `RECORDINGS_DIR` and is named after the day, for example:
+
 ```
+D:\Videos\Recordings-20261201\
+    Clips-20260105\              <- the Day Folder
+        cleanup-day.txt
+        Anna\
+        Bob\
+        20260105_231500.mp4      <- the screen recording's own files
+```
+
+The name must end in eight digits — the day being cleaned. That name is the only thing you point the program at; it reads everything else from the folder itself.
+
+**3. Ask first, change nothing** (optional but recommended the first time):
+
+```powershell
+.\venv\Scripts\python.exe daily_cleanup.py --check-cleanup "D:\Videos\Recordings-20261201\Clips-20260105"
+```
+
+It reports the recording tool, the recycle helper, and whether the folder accepts a file. Without the folder it still checks the first two. `--check` is the short form. This never changes anything.
+
+**4. Clean the day:**
+
+```powershell
+.\venv\Scripts\python.exe daily_cleanup.py "D:\Videos\Recordings-20261201\Clips-20260105"
+```
+
+Leave it running; a long day takes a while. It prints its progress and ends with a summary. The same summary is kept in `cleanup-day.txt` inside the folder.
+
+If you are not in the project folder, use the full path to the program, or `cd` there first. `python` works too when the virtual environment is active.
+
+**5. Catching up on several days.** The automatic run never sweeps, so after a failure you clean each day yourself. Run the command once per Day Folder, oldest first:
+
+```powershell
+.\venv\Scripts\python.exe daily_cleanup.py "D:\Videos\Recordings-20261201\Clips-20260104"
+.\venv\Scripts\python.exe daily_cleanup.py "D:\Videos\Recordings-20261201\Clips-20260105"
+```
+
+Re-running a day that already finished is safe and cheap: the note says what was already handled, and those files are skipped rather than processed twice.
+
+### What the run tells you
+
+The last line is the pass-or-fail sentence, identical to the one written in the note. The program's own ending code is the machine-readable version:
+
+| Ending code | Meaning |
+| --- | --- |
+| `0` | The day is complete. |
+| `1` | Stopped or refused — nothing more will happen until you run it again. |
+| `2` | Bad input: not a folder, or a folder whose name carries no day. |
+
+In PowerShell you can read it with `$LASTEXITCODE` straight after the command.
+
+A stopped run always says why, and always leaves the note without its complete line. The usual causes are a person still recording past the two-hour wait, not enough disk room, or a file the recording tool cannot open. Fix the cause, then run the same command again.
 
 **What it does to one day.** Every Clip is closed properly. A person with several Clips gets them re-encoded to one fixed format — 1280x720 letterboxed, 30 frames per second, AAC stereo sound — and joined into exactly one file for the day, named like a Clip with the day's first start time. A person with a single Clip keeps its picture untouched and only gets its sound treated, so it takes the same name shape. Each person's folder ends holding that day's file and nothing else.
 
