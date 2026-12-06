@@ -342,9 +342,11 @@ def test_the_encoder_is_looked_up_when_none_is_handed_in():
 
 
 def test_the_merge_can_take_one_labelled_chain_per_input():
-    chain = filter_chain_for_input(2)
+    sound = clip_normalizer.SoundFacts(picture_frames=150, has_usable_sound=True)
+    chain = filter_chain_for_input(2, sound)
     assert chain == (
-        f"[2:v]{PICTURE_NORMALIZER}[v2];[2:a]{AUDIO_NORMALIZER}[a2]"
+        f"[2:v]{PICTURE_NORMALIZER}[v2];"
+        f"[2:a]{AUDIO_NORMALIZER},apad=whole_dur=5.000000[a2]"
     )
 
 
@@ -419,6 +421,150 @@ def test_the_single_clip_stamps_its_own_creation_time():
     command = build_single_clip_command("in.mp4", "out.mp4", MOMENT)
     assert "creation_time=2024-01-05 12:00:00" in command
     assert "-map_metadata" in command
+
+
+# ---------------------------------------------------------------------------
+# Filling a Clip whose sound is missing with silence
+# ---------------------------------------------------------------------------
+
+def test_a_usable_sound_is_padded_to_the_pictures_own_length():
+    # The target is frames ÷ 30, never the container's declared duration: the
+    # declared duration is a little longer, and padding to it changed a healthy
+    # merge's bytes (measured).
+    sound = clip_normalizer.SoundFacts(picture_frames=150, has_usable_sound=True)
+    chain = filter_chain_for_input(0, sound)
+    assert "apad=whole_dur=5.000000" in chain
+    assert chain.endswith("[a0]")
+    assert AUDIO_NORMALIZER in chain
+
+
+def test_a_sound_that_is_not_usable_gets_no_stream_chain_and_a_sized_silent_input():
+    silent = clip_normalizer.SoundFacts(picture_frames=90, has_usable_sound=False)
+    chain = filter_chain_for_input(1, silent, silent_input=2)
+    # No [1:a] at all: the Clip's own broken track must never be read.
+    assert "[1:a]" not in chain
+    assert "[2:a]" + AUDIO_NORMALIZER + "[a1]" == chain.split(";")[1]
+
+    arguments = clip_normalizer.silent_sound_input(silent)
+    assert arguments[:2] == ["-f", "lavfi"]
+    assert arguments[2] == "-i"
+    # Sized to 90 frames at 30 fps, at the target rate, already stereo.
+    assert arguments[3] == "anullsrc=r=48000:cl=stereo:d=3.000000"
+
+
+def test_the_merge_of_a_silent_clip_splices_in_its_silence_and_keeps_the_concat():
+    sounds = [
+        clip_normalizer.SoundFacts(picture_frames=300, has_usable_sound=True),
+        clip_normalizer.SoundFacts(picture_frames=150, has_usable_sound=False),
+        clip_normalizer.SoundFacts(picture_frames=300, has_usable_sound=True),
+    ]
+    command = build_merge_command(
+        ["a.mp4", "b.mp4", "c.mp4"],
+        "out.mp4",
+        MOMENT,
+        encoder=CPU_ENCODER,
+        sounds=sounds,
+    )
+    graph = argument_after(command, "-filter_complex")
+    inputs = [
+        command[position + 1]
+        for position, argument in enumerate(command)
+        if argument == "-i"
+    ]
+
+    # The silent source is a fourth input appended after the three Clips, sized
+    # to the silent Clip's own picture.
+    assert inputs[:3] == ["a.mp4", "b.mp4", "c.mp4"]
+    assert inputs[3] == "anullsrc=r=48000:cl=stereo:d=5.000000"
+    # The silent Clip's own sound is never read; its silence is.
+    assert "[1:a]" not in graph
+    assert "[3:a]" + AUDIO_NORMALIZER + "[a1]" in graph
+    # Both healthy Clips are padded to their own picture lengths.
+    assert "[0:a]" + AUDIO_NORMALIZER + ",apad=whole_dur=10.000000[a0]" in graph
+    assert "[2:a]" + AUDIO_NORMALIZER + ",apad=whole_dur=10.000000[a2]" in graph
+    # The join itself is unchanged, and still the filter, never the list. The
+    # only ``-f`` in the command belongs to the synthetic silent source.
+    assert "[v0][v1][v2]concat=n=3:v=1:a=0[v]" in graph
+    assert "[a0][a1][a2]concat=n=3:v=0:a=1[a]" in graph
+    assert "concat" not in argument_after(command, "-i")
+    assert command.count("-f") == 1
+    assert argument_after(command, "-f") == "lavfi"
+
+
+def test_a_healthy_merge_is_exactly_todays_command():
+    """The fill must not change a day whose every Clip has sound."""
+    sounds = [
+        clip_normalizer.SoundFacts(picture_frames=150, has_usable_sound=True),
+        clip_normalizer.SoundFacts(picture_frames=300, has_usable_sound=True),
+    ]
+    filled = build_merge_command(
+        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER, sounds=sounds
+    )
+    # apad on a sound that is already long enough does nothing, so the graph
+    # differs only by the padding clause; nothing else moves.
+    graph = argument_after(filled, "-filter_complex")
+    assert "anullsrc" not in " ".join(filled)
+    assert "[v0][v1]concat=n=2:v=1:a=0[v]" in graph
+    assert "[a0][a1]concat=n=2:v=0:a=1[a]" in graph
+    assert graph.count("apad=whole_dur=") == 2
+
+
+def test_a_merge_without_sound_facts_is_todays_graph_untouched():
+    """A caller that knows nothing about sound gets the old command exactly."""
+    command = build_merge_command(
+        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+    )
+    graph = argument_after(command, "-filter_complex")
+    assert "apad" not in graph
+    assert "anullsrc" not in graph
+
+
+def test_a_merge_with_the_wrong_number_of_sound_facts_is_refused_plainly():
+    with pytest.raises(ValueError):
+        build_merge_command(
+            ["a.mp4", "b.mp4"],
+            "out.mp4",
+            MOMENT,
+            encoder=CPU_ENCODER,
+            sounds=[
+                clip_normalizer.SoundFacts(picture_frames=150, has_usable_sound=True)
+            ],
+        )
+
+
+def test_the_single_clip_close_pads_a_usable_sound_to_the_picture():
+    sound = clip_normalizer.SoundFacts(picture_frames=150, has_usable_sound=True)
+    command = build_single_clip_command("in.mp4", "out.mp4", MOMENT, sound=sound)
+    assert argument_after(command, "-map") == "0:v:0"
+    assert command.count("0:a:0") == 1
+    assert argument_after(command, "-af") == (
+        AUDIO_NORMALIZER + ",apad=whole_dur=5.000000"
+    )
+    assert command.count("-i") == 1
+
+
+def test_the_single_clip_close_fills_a_missing_sound_with_silence():
+    sound = clip_normalizer.SoundFacts(picture_frames=90, has_usable_sound=False)
+    command = build_single_clip_command("in.mp4", "out.mp4", MOMENT, sound=sound)
+    inputs = [
+        command[position + 1]
+        for position, argument in enumerate(command)
+        if argument == "-i"
+    ]
+    # The Original, then a silent source sized to its own picture.
+    assert inputs == ["in.mp4", "anullsrc=r=48000:cl=stereo:d=3.000000"]
+    # The picture is still copied, and the sound comes from the silent input.
+    assert argument_after(command, "-c:v") == "copy"
+    assert "0:a:0" not in command
+    assert "1:a:0" in command
+    assert argument_after(command, "-af") == AUDIO_NORMALIZER
+
+
+def test_a_single_clip_close_without_sound_facts_is_todays_command_untouched():
+    command = build_single_clip_command("in.mp4", "out.mp4", MOMENT)
+    assert argument_after(command, "-af") == AUDIO_NORMALIZER
+    assert command.count("-i") == 1
+    assert "anullsrc" not in " ".join(command)
 
 
 # ---------------------------------------------------------------------------

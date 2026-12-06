@@ -49,6 +49,12 @@ enough room the whole day is left alone; when the disk fills mid-run the run
 stops at once, removes only its own half-written output, and keeps everything
 else. Both levels are settings, injected like every other boundary.
 
+One person's failure never halts the day. A person whose step fails is reported,
+left exactly as found, and given no done mark; the run moves on to the next
+person and the day stays unfinished. Only the disk running out still stops the
+whole run, because that is the one thing writing more would make worse. A later
+run retries the failed people and skips the ones already finished.
+
 The boundaries are injected: running the recording tool, probing it, reading
 free space, recycling, the clock, and sleeping. Tests pass fakes, so no test
 starts a process or touches a recycle bin by accident.
@@ -61,10 +67,14 @@ people, the four counts, the reason behind every skip, every file still on disk
 and why, whether the day completed, the empty-the-recycle-bin reminder when space
 was tight, one count line for the screen Clips and then silence about them, and
 the accepted limit of every recording: a Clip always ends where the recorder
-died, and nothing after that moment exists. The hand run prints those same
-sentences, so the console and the folder teach one wording. The log beside the
-program is the third surface, and it holds the step-by-step trail for diagnosis;
-the note is the record of truth because it survives the log rotating away.
+died, and nothing after that moment exists. When people were left unfinished, the
+block names each of them with the reason its step gave. A failed step is always
+said the same way: one plain sentence a person can act on, then the recording
+tool's own status and words as a labelled detail, because the status alone tells
+a human nothing. The hand run prints those same sentences, so the console and the
+folder teach one wording. The log beside the program is the third surface, and it
+holds the step-by-step trail for diagnosis; the note is the record of truth
+because it survives the log rotating away.
 
 A run that changed nothing writes no block, so a refusal leaves the folder
 exactly as it was. A run that changed something and then stopped writes its
@@ -149,12 +159,18 @@ EXIT_COMPLETE = 0
 EXIT_STOPPED = 1
 EXIT_BAD_INPUT = 2
 
+# How the note names a Clip whose sound was missing and was filled with silence.
+# One plain sentence, in the same voice as the other per-file details, and built
+# from the Clip's own decode: nothing about the finished file is inferred.
+SILENCE_FILL_NOTE = "no sound was recorded, so its sound was replaced by silence"
+
 # The note's record kinds, exactly as the shared design names them.
 NOTE_FIXED = "FIXED"
 NOTE_MERGED = "MERGED"
 NOTE_RECYCLED = "RECYCLED"
 NOTE_SKIPPED = "SKIPPED"
 NOTE_UNREADABLE = "UNREADABLE"
+NOTE_SILENCE = "SILENCE"
 NOTE_SUMMARY = "SUMMARY"
 NOTE_COMPLETE = "COMPLETE"
 
@@ -164,6 +180,7 @@ NOTE_KINDS = (
     NOTE_RECYCLED,
     NOTE_SKIPPED,
     NOTE_UNREADABLE,
+    NOTE_SILENCE,
     NOTE_SUMMARY,
     NOTE_COMPLETE,
 )
@@ -347,6 +364,136 @@ ACCEPTED_LIMIT = (
 # same thing and a person learns one wording.
 NOT_COMPLETE_ACTION = "Run the cleanup by hand once the cause is fixed"
 
+# A failed step is always said in two parts: one plain sentence a person can act
+# on, then the tool's own words as a labelled detail. The label is spelled out so
+# a human reading the note knows the number after it is a diagnostic and not
+# something to act on.
+DETAIL_LABEL = "detail"
+
+# How much of the tool's own output the note keeps. The note is a one-line-per-
+# record table read by a human, so a wall of tool noise is cut short; the whole
+# output still goes to the log, which is the surface built for diagnosis. The
+# head of the output is kept because that is where the tool states its reason.
+DETAIL_LIMIT = 300
+
+# The tool's own words when every Clip in a merge handed the sound encoder zero
+# frames. Ticket 01 proved this exact text covers both shapes of a broken sound:
+# a track recorded empty, and a Clip cut off before its sound arrived.
+EMPTY_SOUND_SIGNS = (
+    "could not open encoder before eof",
+    "received no packets",
+)
+
+# The words a drive that runs out of room produces. Injected on purpose: the same
+# failure on any machine reads the same in the report.
+DISK_FULL_SIGNS = ("no space left on device",)
+
+# The exit status Windows shows for -22 ("Invalid argument") as an unsigned
+# number. It means the tool refused a value in the command, not that the machine
+# is broken.
+INVALID_ARGUMENT_STATUS = 4294967274
+
+
+@dataclass(frozen=True)
+class Failure:
+    """One failed step: what happened in plain words, and how to look it up.
+
+    ``plain`` is the one sentence a human reads first. ``detail`` is the tool's
+    own status and words, kept apart so no surface can print it as the headline
+    again. Splitting the two here is what lets every report show the same
+    sentence without each one re-deciding where the raw number goes.
+
+    ``names_expected`` is True when ``detail`` already states what the Clips add
+    up to. A length check does; a tool refusal does not. The merge report uses it
+    to avoid saying the same numbers a second time in one sentence.
+    """
+
+    plain: str
+    detail: str = ""
+    names_expected: bool = False
+
+
+def _one_line(text: str) -> str:
+    """Return *text* on one line, cut to the length the note can hold.
+
+    A note record is one line, so the tool's own multi-line noise is flattened
+    and shortened. Flattening also keeps the note parseable, because its parser
+    reads the two spaces after the path as the start of the detail. The log still
+    holds the whole output, which is why shortening here loses no diagnosis.
+    """
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= DETAIL_LIMIT:
+        return collapsed
+    return collapsed[:DETAIL_LIMIT].rstrip() + " ..."
+
+
+def say_plainly(plain: str, detail: str) -> str:
+    """Return one sentence that leads with *plain* and ends with *detail*.
+
+    The detail sits inside a labelled bracket at the end, so a human reads the
+    cause first and the diagnostic second, and never the other way round.
+    """
+    if not detail:
+        return plain
+    return f"{plain} ({DETAIL_LABEL}: {detail})"
+
+
+def say_plainly_flat(plain: str, detail: str) -> str:
+    """Return *plain* and *detail* joined, with no bracket of its own.
+
+    The note's own table already brackets a record's detail when the summary
+    quotes it, so a second pair of brackets there would only nest. The label
+    still marks where the diagnosis starts.
+    """
+    if not detail:
+        return plain
+    return f"{plain} - {DETAIL_LABEL}: {detail}"
+
+
+def describe_tool_failure(
+    return_code: int, output: str, doing: str = ""
+) -> Failure:
+    """Return a failed command said plainly, with its raw words kept as detail.
+
+    ``plain`` is only the *cause*: what went wrong, never a status. The caller
+    puts the action in front of it ("merging the day failed: ...") because only
+    the caller knows which file or group was being written. *doing* narrows that
+    further (a group of a long day); it rides in the detail, where a fixer needs
+    it and a reader is not stopped by it.
+
+    The empty-sound failure is named outright. It is the one the recorded A_Life
+    failure showed, and it is worded for both shapes the evidence found: a sound
+    track that was recorded empty, and a Clip cut off before its sound arrived.
+    Every other failure still gets a plain cause, so an unrecognised problem is
+    never lost and never becomes the headline.
+    """
+    lowered = output.casefold()
+    if any(sign in lowered for sign in DISK_FULL_SIGNS):
+        # The drive is checked first: it is the one cause that also stops the
+        # whole run, so a reader must never be sent chasing the sound instead.
+        plain = "the drive ran out of room while writing"
+    elif any(sign in lowered for sign in EMPTY_SOUND_SIGNS):
+        plain = (
+            "the sound track held no sound frames at all, either because it was "
+            "recorded empty or because the Clip was cut off before its sound "
+            "arrived"
+        )
+    elif return_code in (INVALID_ARGUMENT_STATUS, -22):
+        plain = "the recording tool refused the command as invalid"
+    elif return_code == 0:
+        plain = "the recording tool wrote no file"
+    else:
+        plain = "the recording tool stopped with an error"
+
+    parts: List[str] = []
+    if doing:
+        parts.append(f"while {doing}")
+    parts.append(f"status {return_code}")
+    words = _one_line(output)
+    if words:
+        parts.append(f'the tool said "{words}"')
+    return Failure(plain=plain, detail="; ".join(parts))
+
 
 @dataclass(frozen=True)
 class DiskRule:
@@ -444,20 +591,86 @@ def _gigabytes(number: int) -> str:
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class DecodedFacts:
-    """What a full decode of one file proved: how many frames, how long.
+class SoundReading:
+    """What a sound-only decode proved: did it end clean, and how much came out.
 
-    Both numbers come from decoding to the null sink, never from the declared
-    container duration. The declared duration is exactly what a broken join
-    gets wrong while still reporting success.
+    Two plain facts, both measured, and both needed because each answers a
+    question the other cannot:
+
+    * ``decodes`` — the decode reached its end without the tool reporting an
+      error. A sound whose bytes are garbage decodes to a plausible length and
+      THEN fails, so a length alone would call it healthy.
+    * ``seconds`` — how much sound came out. A track recorded empty, and a Clip
+      cut off before its sound arrived, both decode perfectly cleanly to nothing.
+
+    The three shapes a Clip's sound can be in follow from the pair:
+
+    * **usable** — clean and some sound came out. It is kept, and only padded to
+      the picture's length when it stopped early.
+    * **needs silence** — nothing came out at all, whether or not the decode
+      complained. There is no sound to lose, so a synthetic silent source of the
+      right length is honest.
+    * **broken** — sound came out and then the decode failed. That is corrupt
+      bytes, and it is NOT a silence-fill case: the Clip is reported like a
+      broken picture instead. Filling it would bury a clear per-file report
+      inside a puzzling merge failure.
+    """
+
+    decodes: bool
+    seconds: float
+
+    @property
+    def usable(self) -> bool:
+        """True when real sound came out and the decode ended cleanly."""
+        return self.decodes and self.seconds > 0.0
+
+    @property
+    def broken(self) -> bool:
+        """True when sound came out but the decode then failed: corrupt bytes."""
+        return not self.decodes and self.seconds > 0.0
+
+    @property
+    def needs_silence(self) -> bool:
+        """True when no sound came out at all, so silence is the honest fill."""
+        return not self.usable and not self.broken
+
+
+@dataclass(frozen=True)
+class DecodedFacts:
+    """What one Clip's own decodes proved: picture frames, length, and sound.
+
+    ``frame_count`` and ``seconds`` come from decoding the picture to the null
+    sink, never from the declared container duration. The declared duration is
+    exactly what a broken join gets right while still playing wrongly.
+
+    ``has_usable_sound`` and ``sound_decode_failed`` come from a second, separate
+    decode of the first sound stream. They are two plain yes/no answers, kept
+    apart because the three shapes they describe are reported differently: a
+    usable sound is kept, a silent one is filled with silence, and a corrupt one
+    is a broken Clip. Both default to "healthy", so a caller that only ever asked
+    about the picture (and every existing test) keeps an answer that is true.
     """
 
     frame_count: int
     seconds: float
+    has_usable_sound: bool = True
+    sound_decode_failed: bool = False
+
+    @property
+    def sound_needs_fill(self) -> bool:
+        """True when this Clip's sound is absent or empty, so silence fills it."""
+        return not self.has_usable_sound and not self.sound_decode_failed
+
+    def sound_facts(self) -> clip_normalizer.SoundFacts:
+        """Return the two facts the video builders need for this Clip."""
+        return clip_normalizer.SoundFacts(
+            picture_frames=self.frame_count,
+            has_usable_sound=self.has_usable_sound,
+        )
 
 
 def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
-    """Return the command that decodes *path* and reports what it found.
+    """Return the command that decodes *path*'s picture and reports what it found.
 
     ``-progress pipe:1`` is what makes the answer machine-readable: it prints
     ``frame=`` and ``out_time_us=`` lines regardless of the log level, so the
@@ -478,12 +691,42 @@ def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
+def build_sound_facts_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that decodes *path*'s first sound stream, alone.
+
+    This is deliberately a second, separate decode rather than a second stream
+    on the picture command. One process answering two questions is exactly what
+    let a good picture hide a dead sound, so the two measurements must not share
+    a report.
+
+    ``-vn`` drops the picture so its length can never answer for the sound's.
+    The trailing ``?`` on the map is not optional: a Clip with no sound stream at
+    all must be answered ("nothing came out") rather than refused by the option
+    parser, and that Clip is mergeable once silence is filled in for it.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-nostats",
+        "-progress", "pipe:1",
+        "-i", path,
+        "-map", "0:a:0?",
+        "-vn",
+        "-f", "null",
+        "-",
+    ]
+
+
 def parse_decoded_facts(output: str) -> Optional[DecodedFacts]:
     """Return the frame count and length buried in a progress report.
 
     The last frame count wins, because the progress lines repeat. A report with
     no frame count at all means the decode produced nothing usable, which the
-    caller treats as a failure rather than as an empty success.
+    caller treats as a failure rather than as an empty success. The two sound
+    facts are left at their healthy defaults: this parse reads one report, and
+    the sound's report is a different process on purpose.
     """
     frames: Optional[int] = None
     microseconds: Optional[int] = None
@@ -502,6 +745,32 @@ def parse_decoded_facts(output: str) -> Optional[DecodedFacts]:
         return None
     seconds = (microseconds or 0) / 1_000_000
     return DecodedFacts(frame_count=frames, seconds=seconds)
+
+
+def parse_sound_reading(output: str, return_code: int) -> SoundReading:
+    """Return what a sound-only decode proved, from its report and its status.
+
+    A report with no numeric time means nothing came out: a track recorded empty
+    and a Clip cut off before its sound arrived both print ``out_time_us=N/A``.
+    That is read as exactly zero seconds, which is the fact that says "fill this
+    with silence".
+
+    The status is what separates "nothing there" from "corrupt". A stream with
+    garbage bytes still decodes most of its packets, so its report carries a
+    plausible length and only the status says the decode failed. Both facts
+    together give :class:`SoundReading` its three shapes.
+    """
+    microseconds: Optional[int] = None
+    for line in output.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        if key.strip() == "out_time_us" and value.strip().isdigit():
+            microseconds = int(value.strip())
+    return SoundReading(
+        decodes=return_code == 0,
+        seconds=(microseconds or 0) / 1_000_000,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -821,6 +1090,11 @@ class DaySummary:
     ``stopped`` is why the run gave up when the day did not complete. It is kept
     apart from ``skips`` because a refused day can skip no file at all yet still
     need its reason stated: "not enough disk room" is about the run, not a file.
+
+    ``unfinished`` names every person whose step failed, one sentence each, with
+    the reason the step gave. The run carries on past a failed person, so this is
+    where a human reads who was left and why; those people are not done marks, so
+    the next run retries them.
     """
 
     day: Optional[datetime.date]
@@ -836,6 +1110,7 @@ class DaySummary:
     left_behind: Tuple[str, ...] = ()
     people_finished: Optional[int] = None
     stopped: str = ""
+    unfinished: Tuple[str, ...] = ()
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -878,6 +1153,8 @@ class DaySummary:
         ]
         for item in self.left_behind:
             lines.append(f"Left behind:    {item}")
+        for item in self.unfinished:
+            lines.append(f"Unfinished:     {item}")
         lines.append(self.complete_line())
         if self.reminder:
             lines.append(self.reminder)
@@ -1307,6 +1584,11 @@ class DayCleanup:
         self._sweep_leftovers()
         self._log_day_start(layout)
 
+        # Every person whose step failed in this run. The run keeps going, so
+        # this fills as the loop moves on; the day ends unfinished when it is not
+        # empty. A failed person is never a done mark, so a later run retries them.
+        left: List[PersonResult] = []
+
         for person in layout.people:
             clip_paths = [clip.path for clip in layout.clips.get(person, ())]
             pending_paths = [
@@ -1328,27 +1610,36 @@ class DayCleanup:
                     reason=f"not enough room for {person}'s day",
                     messages=(gate_problem,),
                     problem=f"not enough disk room for {person}'s day",
+                    unfinished=self._unfinished_lines(left),
                 )
             result = self.finish_person(person, clip_paths)
             if not result.handled:
-                # A write that failed while the drive was filling is the one
-                # mid-run case the report must name. The person's step already
-                # removed only its own half-written output and kept every
-                # Original and every scratch piece.
+                # One person's failure no longer halts the day: the step kept
+                # every Original and every scratch piece and wrote no done mark,
+                # so the next run retries that person. This run reports the
+                # reason and moves on to the next person.
                 disk_problem = self._disk_below_floor_problem(
                     f"while finishing {person}'s day"
                 )
-                reason = f"{person} was not finished"
-                messages = [f"{person}: {result.reason}"]
                 if disk_problem is not None:
-                    messages.append(disk_problem)
-                    reason = f"{person} was not finished because the disk filled"
-                return self._stopped(
-                    layout,
-                    reason=reason,
-                    messages=tuple(messages),
-                    problem=f"{person}: {result.reason}",
+                    # The drive is the one condition that still halts the whole
+                    # run: writing anything more would deepen the hole.
+                    left.append(result)
+                    return self._stopped(
+                        layout,
+                        reason=f"{person} was not finished because the disk filled",
+                        messages=(f"{person}: {result.reason}", disk_problem),
+                        problem=(
+                            f"{person} was not finished because the disk filled"
+                        ),
+                        unfinished=self._unfinished_lines(left),
+                    )
+                left.append(result)
+                logger.error(
+                    f"{person}: the day was left unfinished; the run carries on "
+                    f"with the next person. {result.reason}"
                 )
+                continue
             # A step that finished can still have eaten more than the gate
             # budgeted. The day's end state keeps the recycled Originals in the
             # bin, so free space really can slide. If it slid below the floor and
@@ -1364,7 +1655,20 @@ class DayCleanup:
                     layout,
                     reason="the disk filled after a person's day was finished",
                     messages=(below_floor,),
+                    unfinished=self._unfinished_lines(left),
                 )
+
+        if left:
+            # Every person was given their turn, so the day is still unfinished
+            # but nothing halted it: the report names each person left behind and
+            # the reason their step gave.
+            reason = self._unfinished_reason(left)
+            return self._stopped(
+                layout,
+                reason=reason,
+                messages=self._unfinished_lines(left),
+                unfinished=self._unfinished_lines(left),
+            )
 
         summary = self._summarise(layout, complete=True)
         self._write_summary_block(summary)
@@ -1551,6 +1855,12 @@ class DayCleanup:
         Original, and only then is the Original recycled and the real name
         given. If anything fails, only the half-written output is removed; the
         Original is never at risk.
+
+        The Clip's own decode decides the sound branch. A Clip with no usable
+        sound is closed with silence of its picture's length and named in the
+        note, because otherwise the sound encoder would be handed nothing. A
+        Clip whose sound will not decode is a broken Clip and is reported, not
+        filled: corrupt sound cannot be repaired by the graph.
         """
         clip = parse_clip_name(os.path.basename(clip_path))
         if clip is None:
@@ -1565,13 +1875,9 @@ class DayCleanup:
         temporary_path = os.path.join(folder, TEMP_PREFIX + os.path.basename(final_path))
         relative_source = self._relative(clip_path)
 
-        command = clip_normalizer.build_single_clip_command(
-            clip_path, temporary_path, clip_moment(clip), self._tool_path
-        )
-        outcome = self._run(command)
-        if outcome.return_code != 0 or not self._has_content(temporary_path):
-            self._remove_quietly(temporary_path)
-            reason = f"closing failed with status {outcome.return_code}"
+        facts = self._clip_facts(clip_path)
+        if facts is None or facts.frame_count <= 0:
+            reason = "the recording tool could not open it, so it was left untouched"
             self._note.append_once(
                 NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=reason)
             )
@@ -1579,7 +1885,39 @@ class DayCleanup:
                 person_name, f"{relative_source}: {reason}; the Original was kept"
             )
 
-        problem = self._verify_against_original(clip_path, temporary_path)
+        if facts.sound_decode_failed:
+            reason = (
+                "its sound could not be decoded, so it was left untouched"
+            )
+            self._note.append_once(
+                NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=reason)
+            )
+            return PersonResult.failed(
+                person_name, f"{relative_source}: {reason}; the Original was kept"
+            )
+
+        command = clip_normalizer.build_single_clip_command(
+            clip_path,
+            temporary_path,
+            clip_moment(clip),
+            self._tool_path,
+            sound=facts.sound_facts(),
+        )
+        outcome = self._run(command)
+        if outcome.return_code != 0 or not self._has_content(temporary_path):
+            self._remove_quietly(temporary_path)
+            failure = describe_tool_failure(outcome.return_code, outcome.output)
+            reason = say_plainly(
+                f"closing the Clip failed: {failure.plain}", failure.detail
+            )
+            self._note.append_once(
+                NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=reason)
+            )
+            return PersonResult.failed(
+                person_name, f"{relative_source}: {reason}; the Original was kept"
+            )
+
+        problem = self._verify_against_original(clip_path, temporary_path, facts)
         if problem is not None:
             self._remove_quietly(temporary_path)
             self._note.append_once(
@@ -1637,6 +1975,14 @@ class DayCleanup:
                 detail="single-clip",
             )
         )
+        if facts.sound_needs_fill:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SILENCE,
+                    path=relative_source,
+                    detail=SILENCE_FILL_NOTE,
+                )
+            )
         self._note.append(NoteRecord(NOTE_RECYCLED, path=relative_source))
         logger.info(
             f"{person_name}: one Clip closed and sound treated; the Original is "
@@ -1644,15 +1990,26 @@ class DayCleanup:
         )
         return PersonResult(person=person_name)
 
-    def _verify_against_original(self, source_path: str, output_path: str) -> Optional[str]:
+    def _verify_against_original(
+        self,
+        source_path: str,
+        output_path: str,
+        before: Optional[DecodedFacts] = None,
+    ) -> Optional[str]:
         """Return a plain sentence when *output_path* is not a good copy.
 
         The picture is copied, so the frame count must match exactly and the
         decoded length must be within a second. Both numbers come from a full
         decode, never from the declared duration: a declared duration is exactly
         what a bad file reports correctly while playing wrongly.
+
+        *before* is the Original's own decoded facts when the caller already read
+        them, so a Clip is not decoded twice for the one question. It carries the
+        sound facts too, but those are not compared: the point of the fill is
+        that the output's sound differs from an Original that had none.
         """
-        before = self._decoded_facts(source_path)
+        if before is None:
+            before = self._decoded_facts(source_path)
         if before is None:
             return "the Original could not be decoded before the fix"
         after = self._decoded_facts(output_path)
@@ -1673,11 +2030,44 @@ class DayCleanup:
         return None
 
     def _decoded_facts(self, path: str) -> Optional[DecodedFacts]:
-        """Decode *path* to the null sink and return what the decode proved."""
+        """Decode *path*'s picture to the null sink and return what it proved.
+
+        This answers the picture question only, and is what the output checks
+        use: a merged or fixed file is judged by its picture's frames and length.
+        Reading a Clip's sound is a separate question with its own decode, so the
+        two can never answer for each other.
+        """
         outcome = self._run(build_decoded_facts_command(self._tool_path, path))
         if outcome.return_code != 0:
             return None
         return parse_decoded_facts(outcome.output)
+
+    def _clip_facts(self, path: str) -> Optional[DecodedFacts]:
+        """Decode one Clip's picture and its first sound stream, and return both.
+
+        Two processes on purpose. The picture decode gives the frame count and
+        length the merge is checked against; the sound decode alone answers
+        whether there is any sound to keep. One process reading both streams is
+        what let a fine picture pass for a Clip whose sound was dead, so the two
+        measurements are kept apart.
+
+        ``None`` means the picture could not be decoded at all, which is the
+        picture-broken Clip. A sound that will not decode is not ``None``: it is
+        a fact recorded in the answer, because a broken sound is reported, not
+        guessed at.
+        """
+        picture = self._decoded_facts(path)
+        if picture is None:
+            return None
+
+        outcome = self._run(build_sound_facts_command(self._tool_path, path))
+        reading = parse_sound_reading(outcome.output, outcome.return_code)
+        return DecodedFacts(
+            frame_count=picture.frame_count,
+            seconds=picture.seconds,
+            has_usable_sound=reading.usable,
+            sound_decode_failed=reading.broken,
+        )
 
     # ------------------------------------------------------------------
     # The several-Clip day: normalize, group, join
@@ -1709,8 +2099,10 @@ class DayCleanup:
                 person_name,
                 prepared,
                 "",
-                ", ".join(unusable)
-                + " could not be read as a Clip, so the day was left untouched",
+                Failure(
+                    plain=", ".join(unusable)
+                    + " could not be read as a Clip, so the day was left untouched"
+                ),
             )
         if not prepared:
             # Nothing readable is left, so there is nothing to merge. The Clips
@@ -1753,14 +2145,25 @@ class DayCleanup:
                 )
         except clip_normalizer.NoEncoderAvailable as error:
             self._remove_quietly(temporary_path)
-            return self._fail_merge(person_name, prepared, final_path, str(error))
+            return self._fail_merge(
+                person_name,
+                prepared,
+                final_path,
+                Failure(
+                    plain="no video encoder on this machine could do the job",
+                    detail=_one_line(str(error)),
+                ),
+            )
         except OSError as error:
             self._remove_quietly(temporary_path)
             return self._fail_merge(
                 person_name,
                 prepared,
                 final_path,
-                f"the recording tool could not be run ({error})",
+                Failure(
+                    plain="the recording tool could not be started",
+                    detail=_one_line(str(error)),
+                ),
             )
 
         # The day-file name may already belong to one of these Originals (the
@@ -1782,9 +2185,12 @@ class DayCleanup:
                 person_name,
                 prepared,
                 final_path,
-                "the Original holding the day's name could not be recycled ("
-                + ", ".join(collided_away)
-                + ")",
+                Failure(
+                    plain="the Original holding the day's name could not be "
+                    "moved to the recycle bin, so the day's file could not take "
+                    "its name",
+                    detail=", ".join(collided_away),
+                ),
                 expected,
             )
 
@@ -1799,7 +2205,10 @@ class DayCleanup:
                 person_name,
                 prepared,
                 final_path,
-                f"the day's file could not be given its name ({error})",
+                Failure(
+                    plain="the day's file could not be given its real name",
+                    detail=_one_line(str(error)),
+                ),
                 expected,
             )
 
@@ -1813,6 +2222,15 @@ class DayCleanup:
 
         for relative in recycled:
             self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+        for clip in prepared:
+            if clip.facts.sound_needs_fill:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_SILENCE,
+                        path=self._relative(clip.path),
+                        detail=SILENCE_FILL_NOTE,
+                    )
+                )
         self._note.append(
             NoteRecord(
                 NOTE_MERGED,
@@ -1841,13 +2259,20 @@ class DayCleanup:
     def _readable_clips(
         self, clip_paths: Sequence[str]
     ) -> Tuple[List["PreparedClip"], List[str]]:
-        """Decode every Clip once, and report the names that cannot be used.
+        """Decode every Clip's picture and sound, and report the names that cannot be used.
 
         A name that fits no Clip shape is never guessed at, and a Clip the
         recording tool cannot open cannot be merged. Both are reported as
         retryable facts and left on disk: the note line is not a done mark, so a
         later hand run tries them again. Decoding here also gives the expected
         length and frame count of the merge without probing any file twice.
+
+        A Clip whose sound bytes are corrupt joins that list, and is NOT filled
+        with silence. The graph cannot repair corrupt sound: padding such a
+        stream was measured to kill the whole merge, so filling it would turn a
+        clear per-file report into a puzzling day-wide failure. A Clip whose
+        sound is simply absent or empty is different, and stays mergeable: it is
+        recorded with no usable sound and the builder fills it.
         """
         prepared: List[PreparedClip] = []
         unusable: List[str] = []
@@ -1868,7 +2293,7 @@ class DayCleanup:
                 unusable.append(relative)
                 continue
 
-            facts = self._decoded_facts(path)
+            facts = self._clip_facts(path)
             if facts is None or facts.frame_count <= 0:
                 self._note.append_once(
                     NoteRecord(
@@ -1886,6 +2311,24 @@ class DayCleanup:
                 unusable.append(relative)
                 continue
 
+            if facts.sound_decode_failed:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_UNREADABLE,
+                        path=relative,
+                        detail=(
+                            "its sound could not be decoded, so it was left "
+                            "untouched"
+                        ),
+                    )
+                )
+                logger.warning(
+                    f"'{relative}' has sound that will not decode; it was left "
+                    f"untouched."
+                )
+                unusable.append(relative)
+                continue
+
             prepared.append(PreparedClip(path=path, name=name, facts=facts))
 
         prepared.sort(key=lambda clip: clip_moment(clip.name))
@@ -1898,7 +2341,7 @@ class DayCleanup:
         creation_moment: datetime.datetime,
         encoder,
         scratch: List[str],
-    ) -> Optional[str]:
+    ) -> Optional[Failure]:
         """Write the day's merged picture to *temporary_path*, or say why not.
 
         One group is written straight to the temporary output with the
@@ -1950,9 +2393,10 @@ class DayCleanup:
         )
         outcome = self._run(command)
         if outcome.return_code != 0 or not self._has_content(temporary_path):
-            return (
-                f"joining {len(group_paths)} groups failed with status "
-                f"{outcome.return_code}: {outcome.output.strip()}"
+            return describe_tool_failure(
+                outcome.return_code,
+                outcome.output,
+                doing=f"joining the {len(group_paths)} groups into the day's file",
             )
         return None
 
@@ -1963,11 +2407,15 @@ class DayCleanup:
         creation_moment: datetime.datetime,
         encoder,
         label: str,
-    ) -> Optional[str]:
+    ) -> Optional[Failure]:
         """Encode one group of Clips to the one target format, or say why not.
 
         This is always the filter-level concat, never the demuxer list-merge, so
         a group of differently shaped Clips is safe by construction.
+
+        Each Clip's own decode is handed in with it, so the builder never has to
+        probe anything: it is told the picture frame count the sound is matched
+        to, and whether that Clip's sound is usable at all.
         """
         command = clip_normalizer.build_merge_command(
             [clip.path for clip in group],
@@ -1975,12 +2423,16 @@ class DayCleanup:
             creation_moment,
             encoder=encoder,
             tool_path=self._tool_path,
+            sounds=[clip.facts.sound_facts() for clip in group],
         )
         outcome = self._run(command)
         if outcome.return_code != 0 or not self._has_content(output_path):
-            return (
-                f"merging {label} failed with status {outcome.return_code}: "
-                f"{outcome.output.strip()}"
+            return describe_tool_failure(
+                outcome.return_code,
+                outcome.output,
+                # "the day" is already named by the sentence that wraps this
+                # cause, so repeating it as a detail would only add noise.
+                doing="" if label == "the day" else f"merging {label}",
             )
         return None
 
@@ -2044,8 +2496,8 @@ class DayCleanup:
 
     def _verify_merge(
         self, output_path: str, expected: DecodedFacts
-    ) -> Optional[str]:
-        """Return a plain sentence naming the gap when the output is not good.
+    ) -> Optional[Failure]:
+        """Return why the output is not good, in plain words, or None.
 
         The decoded length must land within one second of the pieces' sum, and
         the frame count must land within a few frames of the same total at the
@@ -2053,24 +2505,46 @@ class DayCleanup:
         one frame rate rounds each Clip's length to whole frames; the failure
         this check catches is much larger, because an unsafe join was measured to
         lose twenty-four frames while still reporting success.
+
+        The plain sentence says a length or a frame count came out wrong, never a
+        status: this check has no tool status to show, so its detail carries the
+        numbers a fixer compares.
         """
         actual = self._decoded_facts(output_path)
         if actual is None:
-            return (
-                f"the merged file could not be decoded; the Clips add up to "
-                f"{expected.seconds:.2f} seconds and {expected.frame_count} frames"
+            return Failure(
+                plain="the merged file could not be read back to check its length",
+                detail=(
+                    f"the Clips add up to {expected.seconds:.2f} seconds and "
+                    f"{expected.frame_count} frames"
+                ),
+                names_expected=True,
             )
 
         if abs(actual.seconds - expected.seconds) > DURATION_TOLERANCE_SECONDS:
-            return (
-                f"the merged file is {actual.seconds:.2f} seconds long where the "
-                f"Clips add up to {expected.seconds:.2f}"
+            return Failure(
+                plain=(
+                    "the merged file came out the wrong length, so it is not a "
+                    "complete copy of the day"
+                ),
+                detail=(
+                    f"the merged file is {actual.seconds:.2f} seconds long where "
+                    f"the Clips add up to {expected.seconds:.2f}"
+                ),
+                names_expected=True,
             )
 
         if abs(actual.frame_count - expected.frame_count) > MERGE_FRAME_TOLERANCE:
-            return (
-                f"the merged file has {actual.frame_count} frames where the "
-                f"Clips add up to {expected.frame_count}"
+            return Failure(
+                plain=(
+                    "the merged file lost pictures, so it is not a complete copy "
+                    "of the day"
+                ),
+                detail=(
+                    f"the merged file has {actual.frame_count} frames where the "
+                    f"Clips add up to {expected.frame_count}"
+                ),
+                names_expected=True,
             )
         return None
 
@@ -2105,35 +2579,47 @@ class DayCleanup:
         person_name: str,
         clips: Sequence["PreparedClip"],
         final_path: str,
-        problem: str,
+        problem: Failure,
         expected: Optional[DecodedFacts] = None,
     ) -> PersonResult:
         """Report a failed merge and leave every Original and scratch piece.
 
+        The sentence leads with what went wrong in plain words, because that is
+        what a human acts on. The expected length and the tool's own status and
+        words follow inside a labelled detail, so the diagnosis is never lost and
+        never becomes the headline.
+
         The note line is retryable, because a failed merge is exactly the state a
-        hand run must recover. The returned reason names the person, the day's
-        file, the length the Clips should have added up to, and the actual
-        problem, which is what a human needs to act.
+        hand run must recover. The note gets the plain sentence too, so a human
+        who opens the folder reads the same wording as the console.
         """
         where = os.path.basename(final_path) if final_path else "the day's file"
+        parts = [problem.detail] if problem.detail else []
+        if expected is not None and not problem.names_expected:
+            parts.append(
+                f"the Clips add up to {expected.seconds:.2f} seconds and "
+                f"{expected.frame_count} frames"
+            )
+        detail = "; ".join(parts)
+        plain = f"merging {where} failed: {problem.plain}"
+        sentence = say_plainly(plain, detail)
+        message = (
+            f"{sentence}. The {len(clips)} Original(s) and the scratch pieces "
+            f"were kept, and nothing was retried automatically"
+        )
         if final_path:
+            # The note's own line already names the file, so its detail does not
+            # repeat the name: it says the cause, then the diagnosis. The summary
+            # wraps this detail in brackets of its own, which is why it uses the
+            # flat form and never doubles them.
             self._note.append_once(
                 NoteRecord(
-                    NOTE_SKIPPED, path=self._relative(final_path), detail=problem
+                    NOTE_SKIPPED,
+                    path=self._relative(final_path),
+                    detail=say_plainly_flat(problem.plain, detail),
                 )
             )
-        expected_text = (
-            f" (expected {expected.seconds:.2f} seconds and "
-            f"{expected.frame_count} frames)"
-            if expected is not None
-            else ""
-        )
-        message = (
-            f"{person_name}: merging {where} failed{expected_text}: {problem}. "
-            f"The {len(clips)} Original(s) and the scratch pieces were kept, and "
-            f"nothing was retried automatically"
-        )
-        logger.error(message)
+        logger.error(f"{person_name}: {message}")
         return PersonResult.failed(person_name, message)
 
     def _remove_scratch(self, scratch: Sequence[str]) -> None:
@@ -2345,7 +2831,11 @@ class DayCleanup:
     # ------------------------------------------------------------------
 
     def _summarise(
-        self, layout: DayLayout, complete: bool, problem: str = ""
+        self,
+        layout: DayLayout,
+        complete: bool,
+        problem: str = "",
+        unfinished: Sequence[str] = (),
     ) -> DaySummary:
         """Return the day's numbers and the reasons behind them, from the note.
 
@@ -2358,7 +2848,8 @@ class DayCleanup:
 
         *problem* is the run's own stopping reason, kept apart from the skip list
         because it is about the run rather than about one file: a day refused for
-        disk room skips nothing, yet still has to say why it stopped.
+        disk room skips nothing, yet still has to say why it stopped. *unfinished*
+        names each person whose step failed and is passed through unchanged.
         """
         note = self._note
         skips = list(self._skip_details(note))
@@ -2378,6 +2869,7 @@ class DayCleanup:
             left_behind=self._left_behind(layout),
             people_finished=self._people_finished(layout),
             stopped="" if complete else problem,
+            unfinished=tuple(unfinished),
         )
 
     def _skip_details(self, note: Optional[DayNote]) -> List[str]:
@@ -2476,12 +2968,34 @@ class DayCleanup:
         ]
         self._note.set_summary(records)
 
+    def _unfinished_lines(self, left: Sequence[PersonResult]) -> Tuple[str, ...]:
+        """Return one sentence per person this run left unfinished, with its reason.
+
+        The sentence leads with the person's name and then quotes the step's own
+        reason, so a human can act on it without reading the log. Nothing is
+        summarised: the reason a step gave is the thing a person needs.
+        """
+        return tuple(f"{result.person}: {result.reason}" for result in left)
+
+    def _unfinished_reason(self, left: Sequence[PersonResult]) -> str:
+        """Return the run's one-line reason for stopping with people left over.
+
+        A day stopped by a failure is not a refusal: every person got their turn
+        and only these could not be finished. One person is named outright,
+        because a single name is the most useful thing a human can read; several
+        are counted, and the list below the line carries their names and reasons.
+        """
+        if len(left) == 1:
+            return f"{left[0].person} was left unfinished"
+        return f"{len(left)} people were left unfinished"
+
     def _stopped(
         self,
         layout: DayLayout,
         reason: str,
         messages: Sequence[str],
         problem: str = "",
+        unfinished: Sequence[str] = (),
     ) -> DayResult:
         """Return a stopped run's result, and report in the note when work was done.
 
@@ -2490,8 +3004,16 @@ class DayCleanup:
         something writes its summary block too, with the pass-or-fail line saying
         the day is unfinished: that block, sitting in the folder without a
         ``COMPLETE`` line, is the one in-folder hint a human will trip over.
+
+        *unfinished* carries the sentence for every person whose step failed, so
+        the summary block names them beside the files left behind.
         """
-        summary = self._summarise(layout, complete=False, problem=problem or reason)
+        summary = self._summarise(
+            layout,
+            complete=False,
+            problem=problem or reason,
+            unfinished=unfinished,
+        )
         if self._note is not None and self._note.record_count > self._note_start_count:
             self._write_summary_block(summary)
         return DayResult(

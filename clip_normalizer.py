@@ -359,20 +359,94 @@ def clean_creation_time_tag(value: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# What one Clip's own decode proved about its sound
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SoundFacts:
+    """What one Clip's own decode proved, in the two facts the builders need.
+
+    ``picture_frames`` is the number of picture frames its decode produced. The
+    sound's target length is that count divided by the frame rate, never the
+    container's declared duration: the declared duration is a little longer than
+    the picture, and padding to it changed the bytes of a healthy merge
+    (measured).
+
+    ``has_usable_sound`` is one yes/no the caller decides from its own decode:
+    the sound decoded to the end without an error, and it produced more than
+    zero seconds. Both halves are needed. Sound whose bytes are garbage decodes
+    to a plausible length and then fails, and padding such a stream is what
+    kills a whole merge, so the caller must never answer yes for it.
+    """
+
+    picture_frames: int
+    has_usable_sound: bool
+
+    @property
+    def picture_seconds(self) -> float:
+        """Return the picture's own length: its frame count at the target rate."""
+        return self.picture_frames / TARGET_FRAME_RATE
+
+
+def sound_chain(sound: SoundFacts) -> str:
+    """Return the sound filter chain for a Clip whose sound is usable.
+
+    ``apad=whole_dur=<picture seconds>`` means "make this sound stream at least
+    this long". On a sound that is already long enough it does nothing at all —
+    a healthy merge came out byte-for-byte identical with it (measured) — and on
+    a sound that stopped early it appends exactly the missing time. So one chain
+    covers both a good sound and a short one.
+
+    The padding comes AFTER the project's own normalizer, so the loudness
+    treatment only ever sees sound that was really recorded. There is
+    deliberately no ``atrim``: a healthy Clip's sound runs slightly past its
+    picture (the encoder pads its last frame), so trimming would change every
+    healthy merge, while padding never shortens anything.
+    """
+    return f"{AUDIO_NORMALIZER},apad=whole_dur={sound.picture_seconds:.6f}"
+
+
+def silent_sound_input(sound: SoundFacts) -> List[str]:
+    """Return the synthetic input that stands in for a Clip with no usable sound.
+
+    The length lives in the source string itself, so it cannot drift away from
+    the graph that refers to it. The target rate and the stereo layout are named
+    here, so the synthetic stream already matches what the merge expects.
+    """
+    return [
+        "-f", "lavfi",
+        "-i", (
+            f"anullsrc=r={TARGET_AUDIO_SAMPLE_RATE}"
+            f":cl=stereo:d={sound.picture_seconds:.6f}"
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Command builders
 # ---------------------------------------------------------------------------
 
-def filter_chain_for_input(index: int) -> str:
-    """Return the normalizer chains for input *index*, already labelled.
+def filter_chain_for_input(
+    index: int, sound: SoundFacts, silent_input: Optional[int] = None
+) -> str:
+    """Return the normalizer chains for one merge input, already labelled.
 
     The merge builds one graph out of many inputs, so each input's picture and
     sound need their own labels. Keeping the shape here means a merge cannot
     quietly use a different chain than a single Clip does.
+
+    *silent_input* is the ffmpeg input number of the synthetic silent source
+    that replaces this Clip's sound, or ``None`` when the Clip keeps its own.
+    The silent source is already exactly the picture's length, so it needs no
+    ``apad``; it does go through the same sound chain, because the concat below
+    mixes real and synthetic sound into one stream and both must arrive in the
+    same shape by construction rather than by coincidence.
     """
-    return (
-        f"[{index}:v]{PICTURE_NORMALIZER}[v{index}];"
-        f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
-    )
+    if silent_input is None:
+        audio = f"[{index}:a]{sound_chain(sound)}[a{index}]"
+    else:
+        audio = f"[{silent_input}:a]{AUDIO_NORMALIZER}[a{index}]"
+    return f"[{index}:v]{PICTURE_NORMALIZER}[v{index}];{audio}"
 
 
 def build_normalize_command(
@@ -422,6 +496,7 @@ def build_single_clip_command(
     output_path: str,
     creation_time: datetime.datetime,
     tool_path: str = DEFAULT_VIDEO_TOOL,
+    sound: Optional[SoundFacts] = None,
 ) -> List[str]:
     """Return the command that closes one Clip and treats only its sound.
 
@@ -435,25 +510,63 @@ def build_single_clip_command(
     stream inside a Clip can never change the result. ``faststart`` moves the
     index to the front of this finished file; it is not used on scratch files
     that are about to be concatenated, because it costs a second write.
+
+    *sound* carries what this Clip's own decode proved. When it is omitted the
+    command is exactly what it always was. When it is given:
+
+    - a usable sound keeps ``0:a:0`` and gains a length-matched ``apad``, which
+      is a byte-for-byte no-op on a healthy Clip (measured);
+    - a sound that is not usable cannot be mapped at all, so a synthetic silent
+      input sized to the picture is added and its sound is mapped instead. Both
+      streams are named by position, so nothing is taken on trust.
     """
     moment = format_creation_time(creation_time)
-    return [
+    common = [
         tool_path,
         "-hide_banner",
         "-nostdin",
         "-v", "error",
         "-y",
         "-i", source_path,
-        "-map", "0:v:0",
-        "-map", "0:a:0",
+    ]
+    tail = [
         "-c:v", "copy",
-        "-af", AUDIO_NORMALIZER,
         "-c:a", TARGET_AUDIO_CODEC,
         "-b:a", TARGET_AUDIO_BITRATE,
         "-map_metadata", "0",
         "-movflags", FINISHED_METADATA_FLAGS,
         "-metadata", f"creation_time={moment}",
         output_path,
+    ]
+
+    if sound is None:
+        return [
+            *common,
+            "-map", "0:v:0",
+            "-map", "0:a:0",
+            "-c:v", "copy",
+            "-af", AUDIO_NORMALIZER,
+            *tail[2:],
+        ]
+
+    if sound.has_usable_sound:
+        return [
+            *common,
+            "-map", "0:v:0",
+            "-map", "0:a:0",
+            "-c:v", "copy",
+            "-af", sound_chain(sound),
+            *tail[2:],
+        ]
+
+    return [
+        *common,
+        *silent_sound_input(sound),
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-af", AUDIO_NORMALIZER,
+        *tail[2:],
     ]
 
 
@@ -464,6 +577,7 @@ def build_merge_command(
     encoder: Optional[Encoder] = None,
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
+    sounds: Optional[Sequence[SoundFacts]] = None,
 ) -> List[str]:
     """Return the command that joins several Clips into one Merged Clip.
 
@@ -473,6 +587,15 @@ def build_merge_command(
     normalizer, so the inputs match by construction, and the join re-encodes the
     result once. A person's day therefore ends with exactly one file.
 
+    *sounds* carries what each Clip's own decode proved, in the same order as
+    *source_paths*. A Clip with usable sound keeps today's sound chain plus a
+    length-matched ``apad``, which is a true no-op on sound that is already long
+    enough. A Clip with no usable sound contributes a synthetic silent input of
+    its own picture's length instead of its broken track, so the sound encoder
+    always receives frames. When *sounds* is omitted the builder cannot know
+    either fact, so it builds exactly today's graph; the caller that wants the
+    fill must pass the facts in.
+
     The creation time is the first Clip's own, stamped explicitly with the same
     ``use_metadata_tags`` flag the rest of the pipeline uses. Global metadata is
     not copied from the first input on purpose: it would carry the doubled
@@ -481,23 +604,46 @@ def build_merge_command(
     """
     if not source_paths:
         raise ValueError("a merge needs at least one Clip")
+    if sounds is not None and len(sounds) != len(source_paths):
+        raise ValueError("one sound fact is needed for each Clip")
 
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
 
     inputs: List[str] = []
-    chains: List[str] = []
-    for index, path in enumerate(source_paths):
+    for path in source_paths:
         inputs.extend(["-i", path])
-        chains.append(filter_chain_for_input(index))
+
+    chains: List[str] = []
+    # Silent sources are appended after the Clips, so a Clip's picture index and
+    # its silence index are different numbers. Each one is computed here rather
+    # than guessed later.
+    next_input = len(source_paths)
+    for index, path in enumerate(source_paths):
+        if sounds is None:
+            # No facts were handed in, so this is today's graph exactly.
+            chains.append(
+                f"[{index}:v]{PICTURE_NORMALIZER}[v{index}];"
+                f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
+            )
+            continue
+
+        sound = sounds[index]
+        if sound.has_usable_sound:
+            chains.append(filter_chain_for_input(index, sound))
+            continue
+
+        inputs.extend(silent_sound_input(sound))
+        chains.append(filter_chain_for_input(index, sound, silent_input=next_input))
+        next_input += 1
 
     pictures = "".join(f"[v{index}]" for index in range(len(source_paths)))
-    sounds = "".join(f"[a{index}]" for index in range(len(source_paths)))
+    sound_labels = "".join(f"[a{index}]" for index in range(len(source_paths)))
     chains.append(
         f"{pictures}concat=n={len(source_paths)}:v=1:a=0[v]"
     )
     chains.append(
-        f"{sounds}concat=n={len(source_paths)}:v=0:a=1[a]"
+        f"{sound_labels}concat=n={len(source_paths)}:v=0:a=1[a]"
     )
 
     return [

@@ -434,7 +434,13 @@ class TestAPartialRecycle:
         ]
         assert len(recycled) == 1
         assert "Alif_260105_230000.mp4" in recycled[0]
-        assert "could not be recycled" in result.summary.stopped
+        # The person's step failed, so the day is unfinished and the summary names
+        # the reason its step gave. A person's failure no longer halts the day,
+        # so the stop line itself stays short and the reason is listed.
+        assert "Alif was left unfinished" == result.summary.stopped
+        assert any(
+            "could not be recycled" in line for line in result.summary.unfinished
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -644,6 +650,8 @@ class TestEndState:
         assert "Alif" in result.reason
         assert "Alif_20260105_230000.mp4" in result.messages[0]
         assert "encoder failed" in result.messages[0]
+        # The step's own words also travel in the summary's unfinished list.
+        assert any("encoder failed" in line for line in result.summary.unfinished)
 
     def test_a_failed_merge_is_reported_once_and_is_not_a_done_mark(
         self, day_folder, person, tool, bin_box, clock

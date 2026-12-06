@@ -75,32 +75,31 @@ class FakeClock:
 class FakeRecordingTool:
     """Stands in for the recording tool: records commands, writes fake files.
 
-    ``media`` maps a path to the ``(frames, seconds)`` the decode check will
+    ``media`` maps a path to the ``(frames, seconds)`` the picture decode will
     report for it. Writing a Clip's fixed copy copies those facts, exactly as a
     real remux carries the picture across. A merge or a group join adds the
     facts of the Clips that went into it, which is what a real uniform join
     does.
+
+    ``sounds`` maps a path to what its SOUND decode answers, as
+    ``(return_code, microseconds)``. A Clip with no entry answers like a healthy
+    one: the decode succeeds and yields its own length. The three broken shapes
+    are spelled by :data:`SOUND_EMPTY`, :data:`SOUND_ABSENT` and
+    :data:`SOUND_CORRUPT`, and each is the exact report the real tool was
+    measured to print.
     """
 
     def __init__(self):
         self.commands = []
         self.media = {}
+        self.sounds = {}
 
     def __call__(self, command):
         command = list(command)
         self.commands.append(command)
 
         if "-progress" in command:
-            source = command[command.index("-i") + 1]
-            facts = self.media.get(source)
-            if facts is None:
-                return clip_normalizer.CommandOutcome(1, "cannot open the input")
-            frames, seconds = facts
-            return clip_normalizer.CommandOutcome(
-                0,
-                f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
-                f"progress=end\n",
-            )
+            return self._decode(command)
 
         # The encoder trial encodes a few frames to the null sink and writes no
         # file. Only its exit status is an answer.
@@ -131,13 +130,66 @@ class FakeRecordingTool:
         self.media[output] = (frames, seconds)
         return clip_normalizer.CommandOutcome(0, "")
 
+    def _decode(self, command):
+        """Answer a decode, telling the picture's question from the sound's.
+
+        The sound decode is the one carrying ``-vn``; the picture decode is the
+        one that asks for frames. They are separate processes on purpose, so the
+        fake keeps them separate too.
+        """
+        source = command[command.index("-i") + 1]
+        if "-vn" in command:
+            return self._sound_answer(source)
+
+        facts = self.media.get(source)
+        if facts is None:
+            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+        frames, seconds = facts
+        return clip_normalizer.CommandOutcome(
+            0,
+            f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
+            f"progress=end\n",
+        )
+
+    def _sound_answer(self, source):
+        """Return the sound decode's answer for *source*.
+
+        An unrecorded shape answers healthy, which is what a Clip written by the
+        ordinary helper is: its sound runs its own length and decodes cleanly.
+        """
+        if source in self.sounds:
+            return_code, microseconds = self.sounds[source]
+        else:
+            facts = self.media.get(source)
+            if facts is None:
+                return clip_normalizer.CommandOutcome(1, "cannot open the input")
+            return_code, microseconds = 0, int(facts[1] * 1_000_000)
+
+        if microseconds is None:
+            time_line = "out_time_us=N/A\n"
+            extra = "" if return_code == 0 else "Output file does not contain any stream\n"
+        else:
+            time_line = f"out_time_us={microseconds}\n"
+            extra = ""
+        return clip_normalizer.CommandOutcome(
+            return_code,
+            f"{extra}{time_line}"
+            f"out_time_ms=N/A\nprogress=end\n",
+        )
+
     def _sources_of(self, command):
-        """Return the inputs a command reads, following a concat list if any."""
+        """Return the inputs a command reads, following a concat list if any.
+
+        A synthetic silent source (``anullsrc``) is not a file and carries no
+        picture, so it is dropped here: it can neither be opened nor add frames,
+        exactly as a real silent stream adds no picture to the output.
+        """
         inputs = [
             command[position + 1]
             for position, argument in enumerate(command)
             if argument == "-i"
         ]
+        inputs = [path for path in inputs if not path.startswith("anullsrc=")]
         if not inputs:
             return None
         if "concat" in command:
@@ -181,7 +233,6 @@ class FakeRecordingTool:
 
 class FakeBin:
     """A recycle bin that is really just a folder beside the day."""
-
     def __init__(self):
         self.recycled = []
 
@@ -385,6 +436,32 @@ def snapshot(folder):
             path = os.path.join(root, name)
             found[os.path.relpath(path, str(folder))] = os.path.getsize(path)
     return found
+
+
+# The three broken sound shapes, as the real tool's own sound-decode answer.
+# Each was measured; the comment says which message the pair stands for.
+#
+# The decode succeeds and prints no time at all: a track recorded empty, and a
+# Clip cut off before its sound arrived, both read exactly like this.
+SOUND_EMPTY = (0, None)
+# The map matches no stream at all, so the option parser refuses before any
+# decoding happens. A Clip with no sound stream is still mergeable.
+SOUND_ABSENT = (-22, None)
+# The bytes are garbage: the decode runs most of the way and prints a plausible
+# length, then fails. This is the shape padding kills the whole merge with.
+SOUND_CORRUPT = (69, 5_080_000)
+
+
+def write_silent_clip(folder, name, tool=None, frames=150, seconds=5.0):
+    """Write a Clip whose picture is fine and whose sound produced nothing.
+
+    This is the exact A_Life shape: the file declares a sound track, and behind
+    that label there is no sound at all.
+    """
+    path = write_clip(folder, name, tool, frames=frames, seconds=seconds)
+    if tool is not None:
+        tool.sounds[str(path)] = SOUND_EMPTY
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -761,7 +838,11 @@ class TestSingleClipDay:
         command = closing[0]
         assert command[command.index("-c:v") + 1] == "copy"
         assert "-af" in command
-        assert clip_normalizer.AUDIO_NORMALIZER in command
+        # A healthy Clip keeps its own sound, which is padded to the picture's
+        # own length: a true no-op on sound that is already long enough.
+        assert command[command.index("-af") + 1] == (
+            clip_normalizer.AUDIO_NORMALIZER + ",apad=whole_dur=10.000000"
+        )
 
     def test_the_output_is_written_under_a_temporary_name_and_verified(
         self, day_folder, tool, bin_folder, clock
@@ -776,8 +857,9 @@ class TestSingleClipDay:
         closing = tool.single_clip_commands()[0]
         output = closing[-1]
         assert os.path.basename(output).startswith(TEMP_PREFIX)
-        # The decode check read both the Original and the fixed copy.
-        assert len(tool.commands) == 3
+        # The check read the Original's picture and sound, then the fixed copy's
+        # picture: four commands, two of them the Clip's own two decodes.
+        assert len(tool.commands) == 4
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock
@@ -1207,6 +1289,387 @@ class TestScreenClipsAndSummary:
 
         assert result.exit_code == EXIT_COMPLETE
         assert person.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# Reading the sound as well as the picture
+# ---------------------------------------------------------------------------
+
+class TestSoundFacts:
+    """The readiness check records whether a Clip's sound can be kept."""
+
+    def test_a_clip_with_sound_is_usable_and_needs_no_fill(self):
+        reading = cleanup_engine.SoundReading(decodes=True, seconds=5.08)
+        assert reading.usable is True
+        assert reading.broken is False
+        assert reading.needs_silence is False
+
+    def test_a_track_that_decodes_to_nothing_needs_silence(self):
+        reading = cleanup_engine.SoundReading(decodes=True, seconds=0.0)
+        assert reading.usable is False
+        assert reading.broken is False
+        assert reading.needs_silence is True
+
+    def test_a_clip_with_no_sound_stream_at_all_needs_silence(self):
+        # The real tool refuses the option parser here (status -22) and prints
+        # no time, which is the same "nothing came out" answer.
+        reading = cleanup_engine.SoundReading(decodes=False, seconds=0.0)
+        assert reading.usable is False
+        assert reading.broken is False
+        assert reading.needs_silence is True
+
+    def test_garbage_sound_is_broken_not_a_fill_case(self):
+        # The decode printed a plausible length and then failed. This is the
+        # shape padding kills the whole merge with, so it must never be filled.
+        reading = cleanup_engine.SoundReading(decodes=False, seconds=5.08)
+        assert reading.usable is False
+        assert reading.broken is True
+        assert reading.needs_silence is False
+
+    def test_the_sound_decode_report_is_read_from_its_time_line(self):
+        report = "bitrate=N/A\nout_time_us=5080000\nout_time=N/A\nprogress=end\n"
+        assert cleanup_engine.parse_sound_reading(report, 0) == (
+            cleanup_engine.SoundReading(decodes=True, seconds=5.08)
+        )
+
+    def test_a_report_with_no_numeric_time_is_zero_seconds(self):
+        report = "out_time_us=N/A\nout_time_ms=N/A\nprogress=end\n"
+        assert cleanup_engine.parse_sound_reading(report, 0) == (
+            cleanup_engine.SoundReading(decodes=True, seconds=0.0)
+        )
+
+    def test_the_sound_decode_is_its_own_process_on_the_first_sound_stream(self):
+        command = cleanup_engine.build_sound_facts_command("ffmpeg", "a.mp4")
+        assert "-vn" in command
+        assert "0:a:0?" in command
+        # The picture is never mapped, so its frames cannot answer for the sound.
+        assert "0:v:0" not in command
+        assert "-progress" in command
+        assert command[-1] == "-"
+
+    def test_the_picture_decode_still_asks_only_for_the_picture(self):
+        command = cleanup_engine.build_decoded_facts_command("ffmpeg", "a.mp4")
+        assert "0:v:0" in command
+        assert "0:a:0" not in command
+
+    def test_a_clip_with_sound_records_that_its_sound_is_usable(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        facts = engine._clip_facts(str(person / "Alif_260105_230000.mp4"))
+
+        assert facts.frame_count == 300
+        assert facts.has_usable_sound is True
+        assert facts.sound_decode_failed is False
+        assert facts.sound_needs_fill is False
+
+    def test_a_clip_with_empty_sound_records_that_it_needs_a_fill(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_silent_clip(person, "Alif_260105_230000.mp4", tool)
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        facts = engine._clip_facts(str(source))
+
+        assert facts.frame_count == 150
+        assert facts.has_usable_sound is False
+        assert facts.sound_decode_failed is False
+        assert facts.sound_needs_fill is True
+
+    def test_a_clip_with_corrupt_sound_records_a_failed_decode(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_230000.mp4", tool)
+        tool.sounds[str(source)] = SOUND_CORRUPT
+
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        facts = engine._clip_facts(str(source))
+
+        assert facts.has_usable_sound is False
+        assert facts.sound_decode_failed is True
+        # A corrupt sound is reported, never filled.
+        assert facts.sound_needs_fill is False
+
+
+# ---------------------------------------------------------------------------
+# Filling silence into a day
+# ---------------------------------------------------------------------------
+
+class TestSilenceFill:
+    """A Clip with no sound still ends its person's day in one Merged Clip."""
+
+    def test_a_silent_clip_does_not_stop_the_merge(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        silent = write_silent_clip(person, "Alif_260105_233000.mp4", tool)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert not silent.exists()
+        assert sorted(path.name for path in person.iterdir()) == [
+            "Alif_20260105_230000.mp4"
+        ]
+        assert result.summary.merged == 1
+
+    def test_the_merge_splices_in_a_sized_silence_for_the_silent_clip(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_silent_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0
+        )
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        command = tool.merge_commands()[0]
+        graph = command[command.index("-filter_complex") + 1]
+        inputs = [
+            command[position + 1]
+            for position, argument in enumerate(command)
+            if argument == "-i"
+        ]
+        # The silent Clip's own sound is never read; a fresh silent source sized
+        # to its 150 frames (5 seconds) stands in for it.
+        assert "[1:a]" not in graph
+        assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=5.000000"
+        assert "[2:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a1]" in graph
+        # The healthy Clip keeps its own sound, padded to its own picture.
+        assert ",apad=whole_dur=10.000000[a0]" in graph
+
+    def test_the_note_names_the_silent_clip_and_says_what_was_done(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_silent_clip(person, "Alif_260105_233000.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        silence = [
+            line for line in note_lines(day_folder) if line.startswith("SILENCE")
+        ]
+        assert len(silence) == 1
+        assert "Alif/Alif_260105_233000.mp4" in silence[0]
+        assert cleanup_engine.SILENCE_FILL_NOTE in silence[0]
+
+    def test_a_day_where_every_clip_is_silent_still_finishes(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # This is the recorded A_Life shape: every Clip handed the sound encoder
+        # nothing. Each Clip's silence now supplies frames, so the day completes.
+        person = day_folder / "A_Life"
+        person.mkdir()
+        write_silent_clip(
+            person, "A_Life_260105_230000.mp4", tool, frames=300, seconds=10.0
+        )
+        write_silent_clip(
+            person, "A_Life_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert result.summary.merged == 1
+        silence = [
+            line for line in note_lines(day_folder) if line.startswith("SILENCE")
+        ]
+        assert len(silence) == 2
+
+    def test_a_healthy_day_names_no_silence_fill_at_all(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+        write_clip(person, "Alif_260105_233000.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert not any(
+            line.startswith("SILENCE") for line in note_lines(day_folder)
+        )
+
+    def test_a_corrupt_sound_is_reported_and_left_untouched_not_filled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # Padding corrupt sound was measured to kill the whole merge, so this
+        # Clip must never reach the graph. The person is reported and their
+        # Originals stay exactly as they were.
+        person = day_folder / "Alif"
+        person.mkdir()
+        good = write_clip(person, "Alif_260105_230000.mp4", tool)
+        corrupt = write_clip(person, "Alif_260105_233000.mp4", tool)
+        tool.sounds[str(corrupt)] = SOUND_CORRUPT
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert good.is_file() and corrupt.is_file()
+        assert tool.merge_commands() == []
+        assert bin_folder.exists()
+        assert not any(Path(bin_folder).iterdir())
+        unreadable = [
+            line for line in note_lines(day_folder) if line.startswith("UNREADABLE")
+        ]
+        assert any("Alif_260105_233000.mp4" in line for line in unreadable)
+        assert any("sound could not be decoded" in line for line in unreadable)
+        # The corrupt Clip is not counted as a silence fill.
+        assert not any(
+            line.startswith("SILENCE") for line in note_lines(day_folder)
+        )
+
+    def test_a_clip_that_will_not_open_is_still_broken_not_filled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # No sound stream at all is a fill case; no picture at all is still a
+        # broken Clip, exactly as before.
+        person = day_folder / "Alif"
+        person.mkdir()
+        broken = write_clip(person, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert broken.is_file()
+        assert not any(
+            line.startswith("SILENCE") for line in note_lines(day_folder)
+        )
+
+
+class TestSilenceFillOnAOneClipDay:
+    """A single-Clip day fills its missing sound the same way."""
+
+    def test_a_silent_one_clip_day_ends_with_a_complete_file(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_silent_clip(person, "Alif_260105_231500.mp4", tool)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert not source.exists()
+        assert sorted(path.name for path in person.iterdir()) == [
+            "Alif_20260105_231500.mp4"
+        ]
+        assert result.summary.fixed == 1
+
+    def test_the_close_adds_a_sized_silence_and_maps_it(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_silent_clip(
+            person, "Alif_260105_231500.mp4", tool, frames=150, seconds=5.0
+        )
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        command = tool.single_clip_commands()[0]
+        inputs = [
+            command[position + 1]
+            for position, argument in enumerate(command)
+            if argument == "-i"
+        ]
+        assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=5.000000"
+        assert command[command.index("-c:v") + 1] == "copy"
+        assert "1:a:0" in command
+        assert command[command.index("-af") + 1] == clip_normalizer.AUDIO_NORMALIZER
+
+    def test_the_note_names_the_one_clip_whose_sound_was_filled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_silent_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        silence = [
+            line for line in note_lines(day_folder) if line.startswith("SILENCE")
+        ]
+        assert len(silence) == 1
+        assert "Alif/Alif_260105_231500.mp4" in silence[0]
+        assert cleanup_engine.SILENCE_FILL_NOTE in silence[0]
+
+    def test_a_healthy_one_clip_day_names_no_silence_fill(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert not any(
+            line.startswith("SILENCE") for line in note_lines(day_folder)
+        )
+
+    def test_a_corrupt_sound_on_a_one_clip_day_is_left_untouched(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+        tool.sounds[str(source)] = SOUND_CORRUPT
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert source.is_file()
+        assert tool.single_clip_commands() == []
+        assert any(
+            line.startswith("UNREADABLE") and "sound could not be decoded" in line
+            for line in note_lines(day_folder)
+        )
+
+    def test_the_silence_line_survives_a_reread_of_the_note(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A resumed run re-reads the note and must recognise its own line, so
+        # the new kind has to round-trip through the note's parser unchanged.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_silent_clip(person, "Alif_260105_231500.mp4", tool)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        note = DayNote.load(str(day_folder))
+        silence = note.records(cleanup_engine.NOTE_SILENCE)
+        assert len(silence) == 1
+        assert silence[0].path == "Alif/Alif_260105_231500.mp4"
+        assert silence[0].detail == cleanup_engine.SILENCE_FILL_NOTE
+
+    def test_a_silence_line_is_a_report_and_not_a_done_mark(self, tmp_path):
+        # A silence line names a file that still needs a later run's attention if
+        # anything else failed, so it must never count as "this file is done".
+        note = DayNote(str(tmp_path / DAY_NOTE_NAME))
+        note.append(
+            NoteRecord(
+                cleanup_engine.NOTE_SILENCE,
+                path="Alif/Alif_260105_231500.mp4",
+                detail=cleanup_engine.SILENCE_FILL_NOTE,
+            )
+        )
+        assert note.handled_paths() == set()
 
 
 # ---------------------------------------------------------------------------
@@ -1940,10 +2403,12 @@ class TestDiskPressureDuringRun:
         assert source.is_file()
         assert not list(person.glob(TEMP_PREFIX + "*"))
         assert not (person / "Alif_20260105_231500.mp4").exists()
-        # The report names the person and the step it died at.
+        # The report names the person and the step it died at, in plain words:
+        # the drive, not a raw status, is what a human reads first.
         joined = " ".join(result.messages)
         assert "Alif" in joined
-        assert "closing failed" in joined
+        assert "closing the Clip failed" in joined
+        assert "the drive ran out of room while writing" in joined
         assert "disk filled while finishing Alif's day" in joined
 
     def test_a_mid_run_fill_during_a_merge_keeps_every_original(
@@ -2232,6 +2697,326 @@ class TestDiskPressureDuringRun:
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE
+
+
+# ---------------------------------------------------------------------------
+# Carrying on past a failed person
+# ---------------------------------------------------------------------------
+
+class TestKeepGoingPastAFailedPerson:
+    """One person's failure is reported and skipped; the rest of the day goes on."""
+
+    def _failed_person(self, day_folder, tool):
+        """Make a person whose step cannot finish, with one good and one bad Clip."""
+        person = day_folder / "A_Life"
+        person.mkdir()
+        good = write_clip(person, "A_Life_260105_230000.mp4", tool)
+        broken = write_clip(person, "A_Life_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        return person, good, broken
+
+    def _good_person(self, day_folder, tool, name, clock_part):
+        person = day_folder / name
+        person.mkdir()
+        write_clip(person, f"{name}_260105_{clock_part}.mp4", tool)
+        return person
+
+    def test_a_failed_person_does_not_stop_the_people_after_it(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        failed, good, broken = self._failed_person(day_folder, tool)
+        bilal = self._good_person(day_folder, tool, "Bilal", "231500")
+        carol = self._good_person(day_folder, tool, "Carol", "232000")
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        # Both later people really finished, even though the first one failed.
+        assert (bilal / "Bilal_20260105_231500.mp4").is_file()
+        assert (carol / "Carol_20260105_232000.mp4").is_file()
+        # The failed person is left exactly as found: both Originals are still
+        # there and no half-written piece was left behind.
+        assert good.is_file() and broken.is_file()
+        assert not list(failed.glob(TEMP_PREFIX + "*"))
+        assert result.exit_code == EXIT_STOPPED
+
+    def test_the_unfinished_day_names_the_failed_person_and_its_reason(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        self._failed_person(day_folder, tool)
+        self._good_person(day_folder, tool, "Bilal", "231500")
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert result.summary.complete is False
+        assert len(result.summary.unfinished) == 1
+        sentence = result.summary.unfinished[0]
+        assert sentence.startswith("A_Life:")
+        assert "could not be read as a Clip" in sentence
+        # The note keeps the same sentence, and says the day is not complete.
+        block = " ".join(summary_block(day_folder))
+        assert "Unfinished:     A_Life:" in block
+        assert "Day complete:   NO" in block
+        assert "A_Life was left unfinished" in block
+        assert "complete=no" in summary_payloads(day_folder)[0]
+        assert not any(
+            line.startswith("COMPLETE") for line in note_lines(day_folder)
+        )
+
+    def test_a_rerun_skips_the_finished_people_and_retries_the_failed_one(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        self._failed_person(day_folder, tool)
+        bilal = self._good_person(day_folder, tool, "Bilal", "231500")
+
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.exit_code == EXIT_STOPPED
+
+        # A later Clip arrives for a third person. The re-run must get past the
+        # failed A_Life again to reach it, which is the whole point: it moves
+        # forward rather than stalling on the same person.
+        carol = self._good_person(day_folder, tool, "Carol", "235500")
+
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        # Bilal is not redone: his day was a done mark from the first run.
+        note = cleanup_engine.DayNote.load(str(day_folder))
+        assert note.count(cleanup_engine.NOTE_FIXED) == 2
+        assert (bilal / "Bilal_20260105_231500.mp4").is_file()
+        assert (carol / "Carol_20260105_235500.mp4").is_file()
+        # The failed person was retried and is still named, not silently dropped.
+        assert second.exit_code == EXIT_STOPPED
+        assert len(second.summary.unfinished) == 1
+        assert second.summary.unfinished[0].startswith("A_Life:")
+
+    def test_a_drive_that_fills_below_its_floor_still_halts_the_run(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A person's step fails because the drive filled. That is the one
+        # condition that still stops the whole run, so the next person is never
+        # touched even though every other failure would have been skipped.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        alif_clip = write_clip(alif, "Alif_260105_231500.mp4", tool)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        bilal_clip = write_clip(bilal, "Bilal_260105_231500.mp4", tool)
+
+        drive = FakeDrive(10 ** 13)
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_space=drive,
+            runner=tool_failing_close_when_full(
+                tool, drive, free_when_full=5, only_for=str(alif)
+            ),
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert alif_clip.is_file() and bilal_clip.is_file()
+        assert not list(bilal.glob(TEMP_PREFIX + "*"))
+        assert any("disk filled" in message for message in result.messages)
+        assert any("Alif" in message for message in result.summary.unfinished)
+
+
+# ---------------------------------------------------------------------------
+# Saying a failure in plain words
+# ---------------------------------------------------------------------------
+
+class TestPlainFailureWording:
+    """A failed merge says what went wrong first, and keeps the raw words after.
+
+    The raw exit status is never the headline: a human cannot act on a number.
+    The status and the tool's own words stay in the same sentence, clearly
+    marked as the detail, because they are what a fixer needs.
+    """
+
+    # The words the recording tool really prints when every Clip's sound
+    # decodes to nothing. These are copied from the recorded A_Life failure.
+    EMPTY_SOUND_NOISE = (
+        "[aost#0:1/aac @ 0000021d1a0a8d80] [enc:aac @ 0000021d1a37ce80] "
+        "Could not open encoder before EOF\n"
+        "[out#0/mp4 @ 0000021d1a0b0d80] Nothing was written into output file, "
+        "because at least one of its streams received no packets."
+    )
+
+    def _failing_merge(self, tool, status, words):
+        """Wrap the fake tool so the filter-level merge fails with *words*."""
+        original = tool.__call__
+
+        def run(command):
+            if "-filter_complex" in command and "concat=n=" in " ".join(command):
+                Path(command[-1]).write_bytes(b"half written")
+                return clip_normalizer.CommandOutcome(status, words)
+            return original(command)
+
+        return run
+
+    def test_an_empty_sound_merge_leads_with_the_sound_in_plain_words(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "A_Life"
+        person.mkdir()
+        write_clip(person, "A_Life_260105_230000.mp4", tool)
+        write_clip(person, "A_Life_260105_233000.mp4", tool)
+
+        result = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=self._failing_merge(
+                tool, 4294967274, self.EMPTY_SOUND_NOISE
+            ),
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        line = result.summary.unfinished[0]
+        # Skip the person's name, then read what the human is told.
+        body = line.split(": ", 1)[1]
+        sentence, _, detail = body.partition("(detail:")
+        assert sentence.startswith("merging ")
+        # Plain words, and correct for an empty track and for a cut-off Clip.
+        assert "the sound track held no sound frames at all" in sentence
+        assert "either because it was recorded empty" in sentence
+        assert "or because the Clip was cut off" in sentence
+        # The raw status is nowhere in the headline, so it can never be the first
+        # thing a human reads; the sentence leads with what the cleanup was doing.
+        assert "4294967274" not in sentence
+        assert "status" not in sentence.casefold()
+        assert not body.startswith("4294967274")
+        # The raw status and the tool's words are kept, marked as the detail.
+        assert "status 4294967274" in detail
+        assert "Could not open encoder before EOF" in detail
+
+        # The note itself keeps the same sentence it printed, and the note's own
+        # line for the skipped day file also leads with the plain words.
+        block = " ".join(summary_block(day_folder))
+        assert "Unfinished:     A_Life: merging" in block
+        skipped = [
+            line for line in note_lines(day_folder)
+            if line.startswith("SKIPPED")
+        ]
+        assert len(skipped) == 1
+        assert " - detail: status 4294967274" in skipped[0]
+        assert "the sound track held no sound frames at all" in skipped[0]
+
+    def test_an_unrecognised_failure_still_leads_plainly_and_keeps_its_words(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "A_Life"
+        person.mkdir()
+        write_clip(person, "A_Life_260105_230000.mp4", tool)
+        write_clip(person, "A_Life_260105_233000.mp4", tool)
+
+        result = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=self._failing_merge(tool, 1, "something new went wrong"),
+        ).run()
+
+        body = result.summary.unfinished[0].split(": ", 1)[1]
+        sentence, _, detail = body.partition("(detail:")
+        assert "the recording tool stopped with an error" in sentence
+        assert "status" not in sentence.casefold()
+        # Nothing the cleanup does not recognise is thrown away: the status and
+        # the tool's own words both survive as the detail.
+        assert "status 1" in detail
+        assert "something new went wrong" in detail
+
+    def test_a_merge_that_comes_out_the_wrong_length_says_so_in_plain_words(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "A_Life"
+        person.mkdir()
+        write_clip(person, "A_Life_260105_230000.mp4", tool)
+        write_clip(person, "A_Life_260105_233000.mp4", tool)
+        original = tool.__call__
+
+        def shorten(command):
+            outcome = original(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.media[command[-1]] = (300, 10.0)
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=shorten
+        ).run()
+
+        body = result.summary.unfinished[0].split(": ", 1)[1]
+        sentence, _, detail = body.partition("(detail:")
+        assert sentence.startswith(
+            "merging A_Life_20260105_230000.mp4 failed: the merged file came out "
+            "the wrong length"
+        )
+        # The numbers a fixer compares are still there, in the detail.
+        assert "the merged file is 10.00 seconds long" in detail
+        assert "the Clips add up to 20.00" in detail
+
+    def test_a_failed_close_also_leads_with_plain_words(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The single-Clip path shares the same failure wording, so a one-Clip day
+        # teaches the same sentence as a merge and never shows a bare status.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool)
+
+        def failing_close(command):
+            if "-progress" not in command:
+                return clip_normalizer.CommandOutcome(1, "encoder failed")
+            return tool(command)
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=failing_close
+        ).run()
+
+        sentence = result.summary.unfinished[0]
+        assert "closing the Clip failed: the recording tool stopped with an error" in sentence
+        assert "status 1" in sentence
+        assert "encoder failed" in sentence
+
+    def test_a_wall_of_tool_noise_cannot_break_the_days_note(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A real tool prints many lines. The note is one line per record, so a
+        # multi-line, very long message must be flattened and shortened and still
+        # read back as the same detail; otherwise the note would fail to load and
+        # no later run could resume.
+        person = day_folder / "A_Life"
+        person.mkdir()
+        write_clip(person, "A_Life_260105_230000.mp4", tool)
+        write_clip(person, "A_Life_260105_233000.mp4", tool)
+        noise = "\n".join(
+            f"[aost#0:1/aac @ 0x1] line {index} Could not open encoder before EOF"
+            for index in range(60)
+        )
+
+        make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=self._failing_merge(tool, 4294967274, noise),
+        ).run()
+
+        # Loading the note parses every line, so this proves the detail survived
+        # as one line without a second double space that would split it.
+        note = cleanup_engine.DayNote.load(str(day_folder))
+        skipped = note.records(cleanup_engine.NOTE_SKIPPED)
+        assert len(skipped) == 1
+        assert "the sound track held no sound frames at all" in skipped[0].detail
+        assert "status 4294967274" in skipped[0].detail
+        assert "\n" not in skipped[0].detail
+        assert "  " not in skipped[0].detail
+        # The wall of noise was cut short, not copied whole into the note.
+        assert " ..." in skipped[0].detail
+        assert len(skipped[0].detail) < 700
 
 
 # ---------------------------------------------------------------------------
