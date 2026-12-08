@@ -423,10 +423,11 @@ def resize_primary_window(window) -> bool:
     Scale Factor is read fresh here. May raise; the caller treats that as a
     failed step.
 
-    The window is raised by the shared helper in its quiet form, so a refused
-    front is one plain note from the helper and the size is still set. Only a
-    window that cannot be put on screen at all fails the step, and it fails
-    after the size is set, as it did before.
+    The window is raised by the shared helper, which follows the raise mode
+    (quiet by default, so no focus is asked for). A refused front is one plain
+    note from the helper and the size is still set. Only a window that cannot be
+    put on screen at all fails the step, and it fails after the size is set, as
+    it did before.
     """
     config.refresh_scale_factor()
     scale = config.scale_factor
