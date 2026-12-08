@@ -1,4 +1,4 @@
-"""Tests for the one quiet way every part of the program raises Telegram.
+﻿"""Tests for the one quiet way every part of the program raises Telegram.
 
 Windows refuses to give the front to a program the person is not looking at, and
 that refusal is normal, not a fault: a mouse click lands on whatever window is
@@ -18,121 +18,39 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent))
 
 import window_raise
 from window_raise import RaiseResult, raise_window
+from window_fakes import (
+    STRANGER_HANDLE,
+    TELEGRAM_HANDLE,
+    FakeWindow,
+    FakeWindowLayer,
+)
 
 REFUSED = "Windows would not switch focus; carrying on."
-CHECK_FAILED = "Could not check whether the click target is covered; clicking anyway."
-
-# The handle the fake window carries, so the layer can answer "this window is on
-# top at that pixel" without guessing.
-TELEGRAM_HANDLE = 4242
-STRANGER_HANDLE = 999
 
 
-# ---------------------------------------------------------------------------
-# Fakes: a window and the layer that answers for Windows
-# ---------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def quiet_raise_mode(monkeypatch):
+    """The machine's own setting never reaches these tests.
 
-class FakeWindow:
-    """A window as the program sees it: a title, a handle, and nothing else."""
-
-    def __init__(self, title="Telegram", handle=TELEGRAM_HANDLE):
-        self.title = title
-        self._hWnd = handle
-
-
-class FakeWindowLayer:
-    """The Windows seam, answered by hand.
-
-    *minimized* and *on_screen* are the window's state, *showable* says whether
-    the show request brings a hidden window back, *refuses_front* makes the
-    foreground request fail the way Windows does, *switches* says whether that
-    request really brings the window forward, and *in_front* is what the fresh
-    foreground check answers.
-
-    *coverer* is the handle of the window lying over the click pixel - None when
-    nothing covers it - and *topmost_lifts* says whether the topmost raise really
-    puts Telegram above it, as it does on a real desktop.
+    The raise mode is read through one hook, so a test decides it by replacing
+    the hook's answer instead of writing the environment.
     """
+    monkeypatch.setattr(window_raise, "settings_reader", lambda: "quiet")
 
-    def __init__(
-        self,
-        *,
-        minimized=False,
-        on_screen=True,
-        showable=True,
-        refuses_front=False,
-        front_error="Windows would not switch focus.",
-        switches=True,
-        in_front=False,
-        coverer=None,
-        topmost_lifts=True,
-    ):
-        self.minimized = minimized
-        self.on_screen = on_screen
-        self.showable = showable
-        self.refuses_front = refuses_front
-        self.front_error = front_error
-        self.switches = switches
-        self.in_front = in_front
-        self.coverer = coverer
-        self.topmost_lifts = topmost_lifts
-        self.topmost = False
-        self.actions = []
-        self.waits = []
 
-    def is_minimized(self, window):
-        return self.minimized
+def use_raise_mode(monkeypatch, mode):
+    """Answer the raise mode with *mode*, whatever the machine's file says."""
+    monkeypatch.setattr(window_raise, "settings_reader", lambda: mode)
 
-    def restore(self, window):
-        self.actions.append("restore")
-        self.minimized = False
-        self.on_screen = True
 
-    def is_on_screen(self, window):
-        return self.on_screen
-
-    def show(self, window):
-        self.actions.append("show")
-        if self.showable:
-            self.on_screen = True
-
-    def request_front(self, window):
-        self.actions.append("request_front")
-        if self.refuses_front:
-            raise OSError(self.front_error)
-        if self.switches:
-            self.in_front = True
-
-    def is_in_front(self, window):
-        return self.in_front
-
-    def window_at_point(self, x, y):
-        """Which window is on top at that pixel: the coverer, or nobody."""
-        return None if self.topmost else self.coverer
-
-    def raise_topmost(self, window):
-        """Put the window above the rest. It needs no front, so it always works."""
-        self.actions.append("raise_topmost")
-        if self.topmost_lifts:
-            self.topmost = True
-
-    def undo_topmost(self, window):
-        self.actions.append("undo_topmost")
-        self.topmost = False
-
-    def press_alt(self):
-        self.actions.append("press_alt")
-
-    def press_ctrl(self):
-        self.actions.append("press_ctrl")
-
-    def wait(self, seconds):
-        self.waits.append(seconds)
-        self.actions.append("wait")
-
+# ---------------------------------------------------------------------------
+# Fakes: a window and the layer that answers for Windows, shared with the
+# click runner's tests so the two cannot ask different fakes.
+# ---------------------------------------------------------------------------
 
 def _warnings(caplog):
     return [
@@ -310,7 +228,7 @@ class TestTheRaiseMode:
     """
 
     def test_the_default_mode_sends_no_keys_and_asks_for_no_front(self, monkeypatch):
-        monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
+        use_raise_mode(monkeypatch, "quiet")
         layer = FakeWindowLayer(on_screen=True)
 
         result = raise_window(FakeWindow(), layer=layer)
@@ -319,7 +237,7 @@ class TestTheRaiseMode:
         assert layer.actions == []
 
     def test_quiet_sends_no_keys_and_asks_for_no_front(self, monkeypatch, caplog):
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "quiet")
+        use_raise_mode(monkeypatch, "quiet")
         layer = FakeWindowLayer(on_screen=True, in_front=True)
 
         with caplog.at_level(logging.INFO):
@@ -330,7 +248,7 @@ class TestTheRaiseMode:
         assert _warnings(caplog) == []
 
     def test_force_taps_alt_then_asks_and_taps_ctrl(self, monkeypatch):
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        use_raise_mode(monkeypatch, "force")
         layer = FakeWindowLayer(on_screen=True, in_front=True)
 
         raise_window(FakeWindow(), layer=layer)
@@ -338,7 +256,7 @@ class TestTheRaiseMode:
         assert layer.actions == ["press_alt", "request_front", "press_ctrl", "wait"]
 
     def test_force_reports_the_focus_the_check_found(self, monkeypatch, caplog):
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        use_raise_mode(monkeypatch, "force")
         layer = FakeWindowLayer(on_screen=True, in_front=True)
 
         with caplog.at_level(logging.INFO):
@@ -352,7 +270,7 @@ class TestTheRaiseMode:
     ):
         # The request returns without a word and nothing came forward: the fresh
         # check, not the call's own report, is what the result says.
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        use_raise_mode(monkeypatch, "force")
         layer = FakeWindowLayer(
             on_screen=True, refuses_front=False, switches=False, in_front=False
         )
@@ -366,7 +284,7 @@ class TestTheRaiseMode:
     def test_a_refused_force_notes_it_exactly_once_and_raises_nothing(
         self, monkeypatch, caplog
     ):
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        use_raise_mode(monkeypatch, "force")
         layer = FakeWindowLayer(on_screen=True, refuses_front=True, in_front=False)
 
         with caplog.at_level(logging.INFO):
@@ -382,7 +300,7 @@ class TestTheRaiseMode:
     def test_an_explicit_no_focus_overrides_the_force_setting(
         self, monkeypatch, caplog
     ):
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        use_raise_mode(monkeypatch, "force")
         layer = FakeWindowLayer(on_screen=True, in_front=True)
 
         with caplog.at_level(logging.INFO):
@@ -395,7 +313,7 @@ class TestTheRaiseMode:
     def test_an_explicit_focus_overrides_the_quiet_setting(self, monkeypatch):
         # Tickets 01, 02 and 04 ask for the front explicitly; the setting may not
         # take that away, and it adds no keys of its own.
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "quiet")
+        use_raise_mode(monkeypatch, "quiet")
         layer = FakeWindowLayer(on_screen=True, in_front=True)
 
         result = raise_window(FakeWindow(), want_focus=True, layer=layer)
@@ -406,7 +324,7 @@ class TestTheRaiseMode:
     def test_under_force_an_explicitly_wanted_front_is_forced_too(self, monkeypatch):
         # The mode decides how the front is asked for, so a caller that wants it
         # under force gets the taps as well; that is the whole point of the mode.
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        use_raise_mode(monkeypatch, "force")
         layer = FakeWindowLayer(on_screen=True, in_front=True)
 
         raise_window(FakeWindow(), want_focus=True, layer=layer)
@@ -416,7 +334,7 @@ class TestTheRaiseMode:
     def test_a_force_attempt_that_cannot_show_the_window_touches_no_front(
         self, monkeypatch
     ):
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        use_raise_mode(monkeypatch, "force")
         layer = FakeWindowLayer(on_screen=False, showable=False)
 
         assert raise_window(FakeWindow(), layer=layer).focused is False
@@ -446,29 +364,28 @@ class TestTheShape:
         with pytest.raises(dataclasses.FrozenInstanceError):
             result.focused = True
 
-    def test_with_no_occlusion_check_nothing_is_claimed_to_cover_the_window(self):
+    def test_nothing_is_claimed_to_cover_a_plain_raise(self):
+        # The helper does not carry the click pixels, so it claims nothing about
+        # them: each pixel is asked about right before its own click.
         layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
 
-        assert raise_window(FakeWindow(), layer=layer).uncovered is True
+        result = raise_window(FakeWindow(), layer=layer)
 
-    def test_click_points_are_only_checked_when_they_are_passed(self):
-        # No points means no question to ask: the old behaviour, untouched.
-        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
-
-        assert raise_window(FakeWindow(), click_points=None, layer=layer).uncovered is True
+        assert result.uncovered is True
         assert layer.actions == []
 
 
 # ---------------------------------------------------------------------------
-# The occlusion guard: which window is on top at the click pixel
+# The occlusion guard: inside the window, and on top there
 # ---------------------------------------------------------------------------
 
 class TestThePointGuard:
     """A click may only land on Telegram; a coverer is lifted out of the way.
 
-    The question "which window is on top at that pixel" and the answer "put
-    Telegram above the rest without giving it the front" are layer questions,
-    like every other Windows call here, and they need no focus at all.
+    The questions "is that pixel inside the window at all", "which window is on
+    top at that pixel", and the answer "put Telegram above the rest without
+    giving it the front" are layer questions, like every other Windows call
+    here, and they need no focus at all.
     """
 
     def test_nothing_covering_is_reported_clear_and_raises_nothing(self):
@@ -479,6 +396,7 @@ class TestThePointGuard:
         # The harmless check leaves the stacking alone: nobody is put on top.
         assert layer.actions == []
         assert layer.topmost is False
+
     def test_a_coverer_that_the_topmost_raise_lifts_lets_the_click_through(self):
         layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
 
@@ -496,6 +414,57 @@ class TestThePointGuard:
 
         # One raise attempt is all a covered target gets.
         assert layer.actions == ["raise_topmost"]
+
+    def test_a_pixel_outside_the_window_is_never_clicked(self):
+        # A pixel beside the window is not a click on Telegram either, and no
+        # lift can help it: the rectangle decides first.
+        layer = FakeWindowLayer(on_screen=True, coverer=None, rect=(0, 0, 400, 400))
+
+        assert window_raise.ensure_point_uncovered(FakeWindow(), 900, 60, layer=layer) is False
+
+        # Nothing was covering it, so nobody is put on top.
+        assert layer.actions == []
+
+    def test_a_rectangle_that_cannot_be_read_is_not_a_click_that_lands(self):
+        # Nobody can prove the pixel is inside the window, so it is not clicked.
+        class RectlessLayer(FakeWindowLayer):
+            def window_rect(self, window):
+                return None
+
+        layer = RectlessLayer(on_screen=True, coverer=None)
+
+        assert window_raise.ensure_point_uncovered(FakeWindow(), 50, 60, layer=layer) is False
+
+    def test_a_pixel_beside_the_window_is_not_lifted_about(self):
+        # "Outside the rectangle" and "covered" are different real failures, but
+        # neither is a click that lands on Telegram, and neither is lifted about.
+        layer = FakeWindowLayer(
+            on_screen=True, coverer=STRANGER_HANDLE, rect=(0, 0, 400, 400)
+        )
+
+        assert window_raise.ensure_point_uncovered(FakeWindow(), 900, 60, layer=layer) is False
+
+        assert layer.actions == []
+
+    def test_the_rectangle_is_asked_about_before_anything_is_lifted(self):
+        asked = []
+        lifted = []
+
+        class RecordingLayer(FakeWindowLayer):
+            def window_rect(self, window):
+                asked.append("rect")
+                return (0, 0, 400, 400)
+
+            def raise_topmost(self, window):
+                lifted.append("raise")
+                super().raise_topmost(window)
+
+        layer = RecordingLayer(on_screen=True, coverer=STRANGER_HANDLE)
+
+        window_raise.ensure_point_uncovered(FakeWindow(), 900, 60, layer=layer)
+
+        assert asked == ["rect"]
+        assert lifted == []
 
     def test_uncovering_needs_no_focus(self):
         # The whole design: a topmost window sits above the rest whatever holds
@@ -523,24 +492,22 @@ class TestThePointGuard:
 
         assert asked == [(1500, 900)]
 
-    def test_a_broken_point_check_warns_once_and_lets_the_click_through(
-        self, caplog
-    ):
-        # A check that cannot answer is not proof of a coverer, so the click
-        # goes ahead: the guard must not invent a failure.
+    def test_a_check_that_cannot_answer_reports_the_target_covered(self, caplog):
+        # A question nobody can answer is not proof that the click lands, so it
+        # is a real failure for that target rather than a blind click.
         class BrokenLayer(FakeWindowLayer):
             def window_at_point(self, x, y):
                 raise OSError("The window at that pixel could not be read.")
 
         layer = BrokenLayer(on_screen=True)
 
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.DEBUG):
             result = window_raise.ensure_point_uncovered(
                 FakeWindow(), 50, 60, layer=layer
             )
 
-        assert result is True
-        assert _warnings(caplog) == [CHECK_FAILED]
+        assert result is False
+        assert "The click target could not be checked" in caplog.text
 
 
 class TestTheTopmostUndo:
@@ -554,93 +521,91 @@ class TestTheTopmostUndo:
 
         assert layer.actions == ["raise_topmost", "undo_topmost"]
         assert layer.topmost is False
+
     def test_the_undo_is_harmless_when_nothing_was_lifted(self):
         layer = FakeWindowLayer(on_screen=True)
 
         window_raise.undo_topmost(FakeWindow(), layer=layer)
 
-        assert layer.actions == ["undo_topmost"]
+        assert layer.actions == []
         assert layer.topmost is False
+
+    def test_a_pin_the_person_set_is_never_taken_away(self):
+        # The person pinned Telegram above the rest themselves. A sequence that
+        # lifted nothing must leave that alone.
+        layer = FakeWindowLayer(on_screen=True, coverer=None, topmost=True)
+
+        window_raise.undo_topmost(FakeWindow(), layer=layer)
+
+        assert layer.topmost is True
+        assert layer.actions == []
+
     def test_a_broken_undo_raises_nothing(self):
         class BrokenLayer(FakeWindowLayer):
             def undo_topmost(self, window):
                 raise OSError("The window could not be put back.")
 
-        layer = BrokenLayer(on_screen=True)
+        layer = BrokenLayer(on_screen=True, coverer=STRANGER_HANDLE)
+        # Lifted first, so the undo really is attempted.
+        window_raise.ensure_point_uncovered(FakeWindow(), 50, 60, layer=layer)
 
         # Nothing may escape the end of a sequence.
         assert window_raise.undo_topmost(FakeWindow(), layer=layer) is None
 
 
-class TestTheRaiseReportsTheClickPoints:
-    """The appended keyword: silent when unused, the truth when used."""
+class TestTheSettingIsReadFromOnePlace:
+    """The raise mode comes from the parsed setting, never a second raw read.
 
-    def test_points_nothing_covers_are_reported_uncovered(self):
-        layer = FakeWindowLayer(on_screen=True, coverer=None)
+    ``config`` parses the line, warns about a bad word, and hands the finished
+    mode over; the helper only asks through its one hook. A machine's own file
+    therefore cannot leak into a test, and no line is parsed twice.
+    """
 
-        result = raise_window(
-            FakeWindow(), click_points=[(50, 60), (70, 80)], layer=layer
-        )
+    def test_a_quiet_setting_asks_for_no_front(self, monkeypatch):
+        use_raise_mode(monkeypatch, "quiet")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
 
-        assert result.uncovered is True
+        result = raise_window(FakeWindow(), layer=layer)
+
+        assert result.focused is False
         assert layer.actions == []
 
-    def test_points_a_topmost_raise_uncovered_are_reported_uncovered(self):
-        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
+    def test_a_force_setting_asks_for_the_front(self, monkeypatch):
+        use_raise_mode(monkeypatch, "force")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
 
-        result = raise_window(FakeWindow(), click_points=[(50, 60)], layer=layer)
+        result = raise_window(FakeWindow(), layer=layer)
 
-        assert result.visible is True
-        assert result.uncovered is True
-        assert layer.actions == ["raise_topmost"]
+        assert result.focused is True
+        assert layer.actions == ["press_alt", "request_front", "press_ctrl", "wait"]
 
-    def test_a_point_that_stays_covered_is_reported_not_uncovered(self):
-        layer = FakeWindowLayer(
-            on_screen=True, coverer=STRANGER_HANDLE, topmost_lifts=False
-        )
+    def test_the_bare_hook_reads_the_parsed_setting(self, monkeypatch):
+        # The default hook asks ``config`` for the setting it already parsed; it
+        # never reads the raw line a second time. A stand-in settings object
+        # proves which source is asked, without this machine's own file.
+        import config as project_config
 
-        result = raise_window(FakeWindow(), click_points=[(50, 60)], layer=layer)
+        class StubSettings:
+            window_raise_mode = "force"
 
-        assert result.visible is True
-        assert result.uncovered is False
+        monkeypatch.setattr(project_config, "Config", StubSettings)
+        monkeypatch.setattr(window_raise, "_settings", StubSettings())
 
-    def test_every_point_must_be_clear(self):
-        # One covered target is enough to make the answer no; the side-effect
-        # questions are asked per point, in order.
-        asked = []
+        assert window_raise._settings_raise_mode() == "force"
 
-        class FirstClear(FakeWindowLayer):
-            def window_at_point(self, x, y):
-                asked.append((x, y))
-                return STRANGER_HANDLE if x > 900 else None
+    def test_an_unreadable_setting_stays_quiet(self, monkeypatch, caplog):
+        # A settings read that cannot answer never steals the front.
+        def broken():
+            raise OSError("The settings could not be read.")
 
-        layer = FirstClear(on_screen=True)
+        monkeypatch.setattr(window_raise, "settings_reader", broken)
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
 
-        result = raise_window(
-            FakeWindow(), click_points=[(50, 60), (1000, 60)], layer=layer
-        )
+        with caplog.at_level(logging.DEBUG):
+            result = raise_window(FakeWindow(), layer=layer)
 
-        assert result.uncovered is False
-        assert asked == [(50, 60), (1000, 60), (1000, 60)]
-
-    def test_an_empty_list_of_points_is_nothing_to_check(self):
-        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
-
-        assert raise_window(FakeWindow(), click_points=[], layer=layer).uncovered is True
+        assert result.focused is False
         assert layer.actions == []
-
-    def test_a_window_that_cannot_be_shown_has_no_points_checked(self):
-        # Clicking into a window nobody can see lands on whatever is under that
-        # pixel, so the points are not worth asking about.
-        layer = FakeWindowLayer(on_screen=False, showable=False, coverer=STRANGER_HANDLE)
-
-        result = raise_window(FakeWindow(), click_points=[(50, 60)], layer=layer)
-
-        assert result.visible is False
-        assert result.uncovered is False
-        # The show attempt is the ordinary one; no topmost state is set to hide a
-        # window nobody can see.
-        assert "raise_topmost" not in layer.actions
 
 
 class TestTheDefaultSeam:
@@ -727,6 +692,23 @@ class TestTheRealLayer:
         # The tray path holds a handle, not a window object, and hands it over.
         assert window_raise._handle_of(4242) == 4242
 
+    def test_nothing_is_remembered_until_the_layer_lifts_something(self):
+        # Only a stacking the layer set itself is ever put back, so a fresh
+        # layer's undo is silent.
+        layer = window_raise.WindowsLayer()
+        layer._lifted.discard(4242)
+
+        layer.undo_topmost(4242)
+
+        assert layer._lifted == set()
+
+    def test_a_window_with_no_handle_is_never_claimed_above_the_rest(self):
+        # Without a handle there is nothing to ask Windows about, and a guess
+        # would be worse than "not ours".
+        layer = window_raise.WindowsLayer()
+
+        assert layer.is_topmost(FakeWindow(handle=None)) is False
+
 
 class TestABareHandleIsAccepted:
     """The tray path knows a window handle; the helper takes one as a window."""
@@ -781,3 +763,4 @@ class TestFaultsDoNotRaise:
             isMinimized = True
 
         assert raise_window(Unshowable()).visible is False
+
