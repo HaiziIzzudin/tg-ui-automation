@@ -93,6 +93,12 @@ class FakeWindowLayer:
     def is_in_front(self, window):
         return self.in_front
 
+    def press_alt(self):
+        self.actions.append("press_alt")
+
+    def press_ctrl(self):
+        self.actions.append("press_ctrl")
+
     def wait(self, seconds):
         self.waits.append(seconds)
         self.actions.append("wait")
@@ -262,6 +268,139 @@ class TestTheFrontIsOptional:
 # ---------------------------------------------------------------------------
 # The written shape, and the seam the rest of the program uses
 # ---------------------------------------------------------------------------
+
+class TestTheRaiseMode:
+    """One setting picks between a quiet click and pulling Telegram to the front.
+
+    ``force`` is the optional answer: the tool taps Alt first, so that it counts
+    as the last input event and Windows lets it take the front, and taps Ctrl
+    afterwards to close any menu bar that bare Alt opened in the focused app.
+    ``quiet`` sends no keys at all. Nothing here touches the real keyboard: the
+    taps are layer questions like every other Windows call.
+    """
+
+    def test_the_default_mode_sends_no_keys_and_asks_for_no_front(self, monkeypatch):
+        monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
+        layer = FakeWindowLayer(on_screen=True)
+
+        result = raise_window(FakeWindow(), layer=layer)
+
+        assert result.focused is False
+        assert layer.actions == []
+
+    def test_quiet_sends_no_keys_and_asks_for_no_front(self, monkeypatch, caplog):
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "quiet")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
+
+        with caplog.at_level(logging.INFO):
+            result = raise_window(FakeWindow(), layer=layer)
+
+        assert result.focused is False
+        assert layer.actions == []
+        assert _warnings(caplog) == []
+
+    def test_force_taps_alt_then_asks_and_taps_ctrl(self, monkeypatch):
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
+
+        raise_window(FakeWindow(), layer=layer)
+
+        assert layer.actions == ["press_alt", "request_front", "press_ctrl", "wait"]
+
+    def test_force_reports_the_focus_the_check_found(self, monkeypatch, caplog):
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
+
+        with caplog.at_level(logging.INFO):
+            result = raise_window(FakeWindow(), layer=layer)
+
+        assert result.focused is True
+        assert _warnings(caplog) == []
+
+    def test_force_is_not_fooled_by_a_request_that_reported_success(
+        self, monkeypatch, caplog
+    ):
+        # The request returns without a word and nothing came forward: the fresh
+        # check, not the call's own report, is what the result says.
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = FakeWindowLayer(
+            on_screen=True, refuses_front=False, switches=False, in_front=False
+        )
+
+        with caplog.at_level(logging.INFO):
+            result = raise_window(FakeWindow(), layer=layer)
+
+        assert result.focused is False
+        assert _warnings(caplog) == [REFUSED]
+
+    def test_a_refused_force_notes_it_exactly_once_and_raises_nothing(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = FakeWindowLayer(on_screen=True, refuses_front=True, in_front=False)
+
+        with caplog.at_level(logging.INFO):
+            result = raise_window(FakeWindow(), layer=layer)
+
+        assert result.visible is True
+        assert result.focused is False
+        # Once for the whole attempt: the Alt tap and the ordinary request are
+        # one try, not two failures.
+        assert _warnings(caplog) == [REFUSED]
+        assert "press_ctrl" in layer.actions
+
+    def test_an_explicit_no_focus_overrides_the_force_setting(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
+
+        with caplog.at_level(logging.INFO):
+            result = raise_window(FakeWindow(), want_focus=False, layer=layer)
+
+        assert result.focused is False
+        assert layer.actions == []
+        assert _warnings(caplog) == []
+
+    def test_an_explicit_focus_overrides_the_quiet_setting(self, monkeypatch):
+        # Tickets 01, 02 and 04 ask for the front explicitly; the setting may not
+        # take that away, and it adds no keys of its own.
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "quiet")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
+
+        result = raise_window(FakeWindow(), want_focus=True, layer=layer)
+
+        assert result.focused is True
+        assert layer.actions == ["request_front", "wait"]
+
+    def test_under_force_an_explicitly_wanted_front_is_forced_too(self, monkeypatch):
+        # The mode decides how the front is asked for, so a caller that wants it
+        # under force gets the taps as well; that is the whole point of the mode.
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
+
+        raise_window(FakeWindow(), want_focus=True, layer=layer)
+
+        assert layer.actions == ["press_alt", "request_front", "press_ctrl", "wait"]
+
+    def test_a_force_attempt_that_cannot_show_the_window_touches_no_front(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = FakeWindowLayer(on_screen=False, showable=False)
+
+        assert raise_window(FakeWindow(), layer=layer).focused is False
+        assert "press_alt" not in layer.actions
+        assert "request_front" not in layer.actions
+
+    def test_the_real_layer_can_tap_the_keys(self):
+        # The taps are layer questions, so a test never presses a real key; only
+        # the ability is checked here, not the pressing.
+        layer = window_raise.WindowsLayer()
+
+        assert callable(layer.press_alt)
+        assert callable(layer.press_ctrl)
+
 
 class TestTheShape:
     """Three fixed fields, so the tickets after this one build on solid ground."""
