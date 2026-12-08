@@ -23,6 +23,12 @@ import window_raise
 from window_raise import RaiseResult, raise_window
 
 REFUSED = "Windows would not switch focus; carrying on."
+CHECK_FAILED = "Could not check whether the click target is covered; clicking anyway."
+
+# The handle the fake window carries, so the layer can answer "this window is on
+# top at that pixel" without guessing.
+TELEGRAM_HANDLE = 4242
+STRANGER_HANDLE = 999
 
 
 # ---------------------------------------------------------------------------
@@ -30,10 +36,11 @@ REFUSED = "Windows would not switch focus; carrying on."
 # ---------------------------------------------------------------------------
 
 class FakeWindow:
-    """A window as the program sees it: a title, and nothing else it must ask."""
+    """A window as the program sees it: a title, a handle, and nothing else."""
 
-    def __init__(self, title="Telegram"):
+    def __init__(self, title="Telegram", handle=TELEGRAM_HANDLE):
         self.title = title
+        self._hWnd = handle
 
 
 class FakeWindowLayer:
@@ -44,6 +51,10 @@ class FakeWindowLayer:
     foreground request fail the way Windows does, *switches* says whether that
     request really brings the window forward, and *in_front* is what the fresh
     foreground check answers.
+
+    *coverer* is the handle of the window lying over the click pixel - None when
+    nothing covers it - and *topmost_lifts* says whether the topmost raise really
+    puts Telegram above it, as it does on a real desktop.
     """
 
     def __init__(
@@ -56,6 +67,8 @@ class FakeWindowLayer:
         front_error="Windows would not switch focus.",
         switches=True,
         in_front=False,
+        coverer=None,
+        topmost_lifts=True,
     ):
         self.minimized = minimized
         self.on_screen = on_screen
@@ -64,6 +77,9 @@ class FakeWindowLayer:
         self.front_error = front_error
         self.switches = switches
         self.in_front = in_front
+        self.coverer = coverer
+        self.topmost_lifts = topmost_lifts
+        self.topmost = False
         self.actions = []
         self.waits = []
 
@@ -92,6 +108,20 @@ class FakeWindowLayer:
 
     def is_in_front(self, window):
         return self.in_front
+
+    def window_at_point(self, x, y):
+        """Which window is on top at that pixel: the coverer, or nobody."""
+        return None if self.topmost else self.coverer
+
+    def raise_topmost(self, window):
+        """Put the window above the rest. It needs no front, so it always works."""
+        self.actions.append("raise_topmost")
+        if self.topmost_lifts:
+            self.topmost = True
+
+    def undo_topmost(self, window):
+        self.actions.append("undo_topmost")
+        self.topmost = False
 
     def press_alt(self):
         self.actions.append("press_alt")
@@ -417,9 +447,200 @@ class TestTheShape:
             result.focused = True
 
     def test_with_no_occlusion_check_nothing_is_claimed_to_cover_the_window(self):
-        layer = FakeWindowLayer(on_screen=True)
+        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
 
         assert raise_window(FakeWindow(), layer=layer).uncovered is True
+
+    def test_click_points_are_only_checked_when_they_are_passed(self):
+        # No points means no question to ask: the old behaviour, untouched.
+        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
+
+        assert raise_window(FakeWindow(), click_points=None, layer=layer).uncovered is True
+        assert layer.actions == []
+
+
+# ---------------------------------------------------------------------------
+# The occlusion guard: which window is on top at the click pixel
+# ---------------------------------------------------------------------------
+
+class TestThePointGuard:
+    """A click may only land on Telegram; a coverer is lifted out of the way.
+
+    The question "which window is on top at that pixel" and the answer "put
+    Telegram above the rest without giving it the front" are layer questions,
+    like every other Windows call here, and they need no focus at all.
+    """
+
+    def test_nothing_covering_is_reported_clear_and_raises_nothing(self):
+        layer = FakeWindowLayer(on_screen=True, coverer=None)
+
+        assert window_raise.ensure_point_uncovered(FakeWindow(), 50, 60, layer=layer) is True
+
+        # The harmless check leaves the stacking alone: nobody is put on top.
+        assert layer.actions == []
+        assert layer.topmost is False
+    def test_a_coverer_that_the_topmost_raise_lifts_lets_the_click_through(self):
+        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
+
+        assert window_raise.ensure_point_uncovered(FakeWindow(), 50, 60, layer=layer) is True
+
+        assert layer.actions == ["raise_topmost"]
+        assert layer.topmost is True
+
+    def test_a_coverer_that_stays_on_top_is_reported_covered(self):
+        layer = FakeWindowLayer(
+            on_screen=True, coverer=STRANGER_HANDLE, topmost_lifts=False
+        )
+
+        assert window_raise.ensure_point_uncovered(FakeWindow(), 50, 60, layer=layer) is False
+
+        # One raise attempt is all a covered target gets.
+        assert layer.actions == ["raise_topmost"]
+
+    def test_uncovering_needs_no_focus(self):
+        # The whole design: a topmost window sits above the rest whatever holds
+        # the front, so a refused focus changes nothing here.
+        layer = FakeWindowLayer(
+            on_screen=True, coverer=STRANGER_HANDLE, refuses_front=True, in_front=False
+        )
+
+        assert window_raise.ensure_point_uncovered(FakeWindow(), 50, 60, layer=layer) is True
+
+        assert "request_front" not in layer.actions
+        assert layer.actions == ["raise_topmost"]
+
+    def test_the_pixel_is_the_pixel_that_is_asked_about(self):
+        asked = []
+
+        class RecordingLayer(FakeWindowLayer):
+            def window_at_point(self, x, y):
+                asked.append((x, y))
+                return None
+
+        layer = RecordingLayer(on_screen=True)
+
+        window_raise.ensure_point_uncovered(FakeWindow(), 1500, 900, layer=layer)
+
+        assert asked == [(1500, 900)]
+
+    def test_a_broken_point_check_warns_once_and_lets_the_click_through(
+        self, caplog
+    ):
+        # A check that cannot answer is not proof of a coverer, so the click
+        # goes ahead: the guard must not invent a failure.
+        class BrokenLayer(FakeWindowLayer):
+            def window_at_point(self, x, y):
+                raise OSError("The window at that pixel could not be read.")
+
+        layer = BrokenLayer(on_screen=True)
+
+        with caplog.at_level(logging.INFO):
+            result = window_raise.ensure_point_uncovered(
+                FakeWindow(), 50, 60, layer=layer
+            )
+
+        assert result is True
+        assert _warnings(caplog) == [CHECK_FAILED]
+
+
+class TestTheTopmostUndo:
+    """Whatever the sequence did to the stacking is undone when it ends."""
+
+    def test_the_undo_takes_the_window_back_out_of_the_top_layer(self):
+        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
+        window_raise.ensure_point_uncovered(FakeWindow(), 50, 60, layer=layer)
+
+        window_raise.undo_topmost(FakeWindow(), layer=layer)
+
+        assert layer.actions == ["raise_topmost", "undo_topmost"]
+        assert layer.topmost is False
+    def test_the_undo_is_harmless_when_nothing_was_lifted(self):
+        layer = FakeWindowLayer(on_screen=True)
+
+        window_raise.undo_topmost(FakeWindow(), layer=layer)
+
+        assert layer.actions == ["undo_topmost"]
+        assert layer.topmost is False
+    def test_a_broken_undo_raises_nothing(self):
+        class BrokenLayer(FakeWindowLayer):
+            def undo_topmost(self, window):
+                raise OSError("The window could not be put back.")
+
+        layer = BrokenLayer(on_screen=True)
+
+        # Nothing may escape the end of a sequence.
+        assert window_raise.undo_topmost(FakeWindow(), layer=layer) is None
+
+
+class TestTheRaiseReportsTheClickPoints:
+    """The appended keyword: silent when unused, the truth when used."""
+
+    def test_points_nothing_covers_are_reported_uncovered(self):
+        layer = FakeWindowLayer(on_screen=True, coverer=None)
+
+        result = raise_window(
+            FakeWindow(), click_points=[(50, 60), (70, 80)], layer=layer
+        )
+
+        assert result.uncovered is True
+        assert layer.actions == []
+
+    def test_points_a_topmost_raise_uncovered_are_reported_uncovered(self):
+        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
+
+        result = raise_window(FakeWindow(), click_points=[(50, 60)], layer=layer)
+
+        assert result.visible is True
+        assert result.uncovered is True
+        assert layer.actions == ["raise_topmost"]
+
+    def test_a_point_that_stays_covered_is_reported_not_uncovered(self):
+        layer = FakeWindowLayer(
+            on_screen=True, coverer=STRANGER_HANDLE, topmost_lifts=False
+        )
+
+        result = raise_window(FakeWindow(), click_points=[(50, 60)], layer=layer)
+
+        assert result.visible is True
+        assert result.uncovered is False
+
+    def test_every_point_must_be_clear(self):
+        # One covered target is enough to make the answer no; the side-effect
+        # questions are asked per point, in order.
+        asked = []
+
+        class FirstClear(FakeWindowLayer):
+            def window_at_point(self, x, y):
+                asked.append((x, y))
+                return STRANGER_HANDLE if x > 900 else None
+
+        layer = FirstClear(on_screen=True)
+
+        result = raise_window(
+            FakeWindow(), click_points=[(50, 60), (1000, 60)], layer=layer
+        )
+
+        assert result.uncovered is False
+        assert asked == [(50, 60), (1000, 60), (1000, 60)]
+
+    def test_an_empty_list_of_points_is_nothing_to_check(self):
+        layer = FakeWindowLayer(on_screen=True, coverer=STRANGER_HANDLE)
+
+        assert raise_window(FakeWindow(), click_points=[], layer=layer).uncovered is True
+        assert layer.actions == []
+
+    def test_a_window_that_cannot_be_shown_has_no_points_checked(self):
+        # Clicking into a window nobody can see lands on whatever is under that
+        # pixel, so the points are not worth asking about.
+        layer = FakeWindowLayer(on_screen=False, showable=False, coverer=STRANGER_HANDLE)
+
+        result = raise_window(FakeWindow(), click_points=[(50, 60)], layer=layer)
+
+        assert result.visible is False
+        assert result.uncovered is False
+        # The show attempt is the ordinary one; no topmost state is set to hide a
+        # window nobody can see.
+        assert "raise_topmost" not in layer.actions
 
 
 class TestTheDefaultSeam:

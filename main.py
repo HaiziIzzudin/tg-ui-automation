@@ -24,7 +24,7 @@ from recorder import (
 from broadcaster import BroadcastSettings, Broadcaster, check_report
 import cleanup_trigger
 import day_folders
-from window_raise import raise_window
+from window_raise import raise_window, ensure_point_uncovered, undo_topmost
 
 # Load environment variables from .env file
 load_dotenv()
@@ -560,6 +560,13 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
     on whatever window is topmost under the cursor, so only two things stop it:
     the window cannot be found at all, or it is not on screen and cannot be
     shown.
+
+    A physical click also lands on whatever window is on top at that pixel, so
+    every target is guarded right before its click: a point another window
+    covers is uncovered by putting Telegram above the rest - which needs no front
+    - and asked about again. A target that stays covered is the third real
+    failure. Whatever the run achieves with the stacking is undone on every way
+    out, so the window the third click opens is never trapped behind Telegram.
     """
     target_win, _came_back = ensure_primary_window()
     
@@ -588,6 +595,7 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
         win_x, win_y = target_win.topleft
         logger.info(f"Telegram Window position: ({win_x}, {win_y})")
         
+        missed_a_target = False
         for idx, (offset_x, offset_y) in enumerate(config.click_points):
             if dry_run and idx >= DRY_RUN_CLICKS:
                 logger.info(
@@ -602,11 +610,24 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
                 f"Click target ({offset_x}, {offset_y}) * scale {scale} -> "
                 f"real pixel ({real_x}, {real_y})"
             )
-            
+
+            # The coverer can arrive mid-sequence - the third click opens the
+            # second window - so each pixel is asked about on its own turn
+            # rather than once up front.
+            if not ensure_point_uncovered(target_win, real_x, real_y):
+                missed_a_target = True
+                break
+
             pyautogui.moveTo(real_x, real_y, duration=0.2)
             pyautogui.click()
             time.sleep(config.click_delay_seconds)
-        
+
+        if missed_a_target:
+            logger.error(
+                "A click target is covered by another window and could not be uncovered."
+            )
+            return False
+
         return True
     except Exception as e:
         # The retry/recovery around a failed step reads the plain sentence; the
@@ -614,6 +635,10 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
         logger.debug(f"The click sequence stopped with: {e}")
         logger.error("The click sequence hit an unexpected problem.")
         return False
+    finally:
+        # Every way out of the sequence, success or failure: the stacking is put
+        # back, so the second window is never trapped behind Telegram.
+        undo_topmost(target_win)
 
 def setup_second_window() -> bool:
     """Find, resize, and move the secondary target window."""
