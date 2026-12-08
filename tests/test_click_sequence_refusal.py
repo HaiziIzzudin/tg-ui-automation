@@ -124,6 +124,8 @@ def automator(monkeypatch):
 
     def build(*, layer=None, window=None, click_points=None, click_delay=0.5):
         window = window if window is not None else FakeTelegramWindow()
+        # The quiet run in every test here, whatever the machine's settings say.
+        monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
         config = MagicMock()
         config.primary_window_title = "Telegram"
         config.scale_factor = 1.0
