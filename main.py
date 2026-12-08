@@ -46,9 +46,6 @@ ACTION_DELAY = 0.5          # Seconds to wait between window actions (resize/act
 # automator puts the window back to it after every launch or tray restore.
 TELEGRAM_SIZE = (800, 600)
 
-# ShowWindow flags, used to pull a window back out of the tray.
-SW_RESTORE = 9
-
 # In a dry run, only this many clicks of the Click Sequence are performed for
 # real; the rest (starting with the third click, the one that opens the Target
 # Window) are skipped.
@@ -315,10 +312,6 @@ _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
 _GW_OWNER = 4
 
-# SetWindowPos flags: show the window without moving or resizing it. Used only
-# when the app cancels the ordinary show request.
-_SWP_SHOW_WITHOUT_MOVING = 0x0001 | 0x0002 | 0x0040
-
 
 def find_hidden_primary_window():
     """Return the window handle of a hidden Primary Window, or None.
@@ -366,25 +359,20 @@ def find_hidden_primary_window():
 
 
 def show_window_from_tray(hwnd) -> bool:
-    """Show and raise a window the tray hid; True when it is now on screen."""
-    user32 = ctypes.windll.user32
-    try:
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        if not user32.IsWindowVisible(hwnd):
-            # Some apps cancel the ordinary show request; setting the style
-            # directly brings the window back without asking the app.
-            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_SHOW_WITHOUT_MOVING)
-    except Exception as error:
-        logger.debug(f"Could not bring the hidden window on screen: {error}")
+    """Show a window the tray hid; True when it is now on screen.
+
+    The showing itself belongs to the shared helper: it brings a hidden window
+    back without moving or resizing it, and the answer is the helper's own -
+    on screen, or not. The old foreground fight is gone from here: a background
+    program is not given the front, and asking a second time was no escape
+    hatch. Whether the helper asks for the front at all is the raise-mode
+    setting's business, and whatever it makes of the front is a note, never a
+    failed bring-back.
+    """
+    if not raise_window(hwnd).visible:
+        logger.error("The Telegram window is not on screen and could not be shown.")
         return False
-    try:
-        if not user32.SetForegroundWindow(hwnd):
-            # Windows refuses the foreground request from a program the user
-            # is not looking at; this older call still raises the window.
-            user32.SwitchToThisWindow(hwnd, True)
-    except Exception as error:
-        logger.debug(f"The window is showing but could not be raised: {error}")
-    return bool(user32.IsWindowVisible(hwnd))
+    return True
 
 
 def ensure_primary_window():
@@ -427,7 +415,7 @@ def ensure_primary_window():
 
 
 def resize_primary_window(window) -> bool:
-    """Put the Primary Window at its fixed working size, then raise it.
+    """Put the Primary Window at its fixed working size, then keep it visible.
 
     The size comes from ``TELEGRAM_SIZE`` and is not a setting: the Click
     Targets are measured against exactly this window, so every launch and every
@@ -435,6 +423,12 @@ def resize_primary_window(window) -> bool:
     already on screen — :func:`ensure_primary_window` guarantees that. The
     Scale Factor is read fresh here. May raise; the caller treats that as a
     failed step.
+
+    The window is raised by the shared helper, which follows the raise mode
+    (quiet by default, so no focus is asked for). A refused front is one plain
+    note from the helper and the size is still set. Only a window that cannot be
+    put on screen at all fails the step, and it fails after the size is set, as
+    it did before.
     """
     config.refresh_scale_factor()
     scale = config.scale_factor
@@ -445,8 +439,11 @@ def resize_primary_window(window) -> bool:
         f"@ scale {scale} -> real {real_w}x{real_h}..."
     )
     window.resizeTo(real_w, real_h)
-    window.activate()  # Bring to front
+    visible = raise_window(window).visible
     time.sleep(ACTION_DELAY)
+    if not visible:
+        logger.error("The Telegram window is not on screen and could not be shown.")
+        return False
     return True
 
 

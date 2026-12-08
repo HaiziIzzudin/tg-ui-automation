@@ -5,7 +5,7 @@ The automator only ever knew a hard-coded window title, `Telegram`, and only loo
 We decided three things:
 
 1. **The title is a setting.** `PRIMARY_WINDOW_TITLE` names the first Telegram window, defaulting to `Telegram`. The match is exact, deliberately: the window search also returns any window that merely mentions the title, and taking one of those would click into a stranger's window.
-2. **A hidden window is brought back.** A minimized window is restored the ordinary way. A window hidden by the tray is found in the Windows window list (which, unlike the normal search, includes hidden windows), skipping tool windows and owned windows so a helper window is never mistaken for the app. It is shown with `SW_RESTORE` and raised. This runs on launch, in every monitor cycle while the process is running, and before a click retry.
+2. **A hidden window is brought back.** A minimized window is restored the ordinary way. A window hidden by the tray is found in the Windows window list (which, unlike the normal search, includes hidden windows), skipping tool windows and owned windows so a helper window is never mistaken for the app. It is put back on screen by the one shared raise helper (`window_raise.raise_window`), without moving or resizing it; whether that helper also asks for the front is the raise-mode setting's business, not this path's. This runs on launch, in every monitor cycle while the process is running, and before a click retry.
 3. **The fixed working size follows every return.** The first window is put at 800x600 (100%-scale pixels, times the Scale Factor) after each launch and after each bring-back, because the Click Targets are measured against exactly that size. The size stays a constant, not a setting. A window already on screen is left alone, so the automator never fights a user who resized it between cycles.
 
 ## Considered Options
@@ -22,4 +22,4 @@ We decided three things:
 - The process check and the window check are now separate questions: a running process with no on-screen window is not treated as healthy.
 - A window that is truly gone (not hidden, not minimized) keeps the old path: Click Retry, then Recovery.
 - Each cycle gains one cheap window-list question while Telegram is running; the log stays quiet unless the window actually had to be brought back.
-- Windows can refuse the foreground request from a background program; the older `SwitchToThisWindow` call is the fallback, and the log speaks only when a bring-back happened.
+- The window never fights Windows for the foreground: a background program is not given one, and a mouse click needs no front. `SwitchToThisWindow` proved to be no escape hatch, so it is gone; a window that cannot be put on screen at all is one plain sentence and a failed step.

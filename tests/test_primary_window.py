@@ -9,9 +9,12 @@ Three rules are covered:
 * a window that was just brought back is put at the fixed 800x600 working size
   the Click Targets are measured against.
 
-The real Telegram is never touched: the visible window search is a mock and the
-Windows window list is a small stand-in for this slice of user32.
+The real Telegram is never touched: the visible window search is a mock, the
+Windows window list is a small stand-in for this slice of user32, and the show
+and raise requests go through the shared window layer, replaced by a fake that
+answers "hidden", "refused", and "shown" by hand.
 """
+import logging
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -21,7 +24,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
+import window_raise
 from config import Config, DEFAULT_PRIMARY_WINDOW_TITLE
+
+UNSHOWABLE = "The Telegram window is not on screen and could not be shown."
 
 
 # ---------------------------------------------------------------------------
@@ -41,12 +47,10 @@ class WindowRecord:
 
 
 class FakeUser32:
-    """Enough of user32 for the hidden-window search and the restore."""
+    """Enough of user32 for the hidden-window search."""
 
     def __init__(self, *records):
         self.records = list(records)
-        self.shown = []
-        self.raised = []
 
     def _record(self, hwnd):
         return next(record for record in self.records if record.hwnd == hwnd)
@@ -72,22 +76,57 @@ class FakeUser32:
             callback(record.hwnd, parameter)
         return 1
 
-    def ShowWindow(self, hwnd, flag):
-        self.shown.append((hwnd, flag))
-        if not self._record(hwnd).refuses_show:
-            self._record(hwnd).visible = True
-        return 1
 
-    def SetWindowPos(self, hwnd, insert_after, x, y, width, height, flags):
-        self._record(hwnd).visible = True
-        return 1
+class FakeTrayLayer:
+    """The window layer, answered by hand.
 
-    def SetForegroundWindow(self, hwnd):
-        self.raised.append(hwnd)
-        return 1
+    *on_screen* is the window's state, *showable* says whether the show request
+    brings a hidden window back, and *refuses_front* makes the foreground request
+    fail the way Windows does.
+    """
 
-    def SwitchToThisWindow(self, hwnd, alternate):
-        self.raised.append(hwnd)
+    def __init__(self, *, on_screen=True, showable=True, refuses_front=False):
+        self.on_screen = on_screen
+        self.showable = showable
+        self.refuses_front = refuses_front
+        self.actions = []
+
+    def is_minimized(self, window):
+        return False
+
+    def restore(self, window):
+        self.actions.append("restore")
+
+    def is_on_screen(self, window):
+        return self.on_screen
+
+    def show(self, window):
+        self.actions.append("show")
+        if self.showable:
+            self.on_screen = True
+
+    def request_front(self, window):
+        self.actions.append("request_front")
+        if self.refuses_front:
+            raise OSError("Error code from Windows: 0 - a cheerful lie")
+
+    def is_in_front(self, window):
+        return False
+
+    def press_alt(self):
+        self.actions.append("press_alt")
+
+    def press_ctrl(self):
+        self.actions.append("press_ctrl")
+
+    def wait(self, seconds):
+        self.actions.append("wait")
+
+
+@pytest.fixture(autouse=True)
+def quiet_window_raise(monkeypatch):
+    """Clear the raise-mode setting, so the machine's own choice cannot leak in."""
+    monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
 
 
 @pytest.fixture
@@ -100,12 +139,31 @@ def fake_user32(monkeypatch):
     return install
 
 
+@pytest.fixture
+def fake_layer(monkeypatch):
+    """Replace the shared window layer, so no Windows call is ever made."""
+    def install(**state):
+        layer = FakeTrayLayer(**state)
+        monkeypatch.setattr(window_raise, "DEFAULT_LAYER", layer)
+        return layer
+    return install
+
+
 def use_title(monkeypatch, title):
     """Make the automator look for *title*, and return the settings stand-in."""
     settings = MagicMock()
     settings.primary_window_title = title
     monkeypatch.setattr(main, "config", settings)
     return settings
+
+
+def _lines_at_or_above(caplog, level):
+    """The lines a run printed at *level* or louder, oldest first."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= level
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -212,24 +270,58 @@ class TestTheHiddenSearch:
 
         assert main.find_hidden_primary_window() is None
 
-    def test_showing_restores_and_raises_the_window(self, fake_user32):
-        fake = fake_user32(WindowRecord(7, "Telegram", visible=False))
+    def test_showing_puts_a_hidden_window_back_on_screen(self, fake_layer):
+        layer = fake_layer(on_screen=False, showable=True)
 
         assert main.show_window_from_tray(7) is True
-        assert fake.shown == [(7, main.SW_RESTORE)]
-        assert fake.raised == [7]
+        assert layer.actions == ["show"]
+        assert layer.on_screen is True
 
-    def test_a_window_that_refuses_the_show_request_is_still_shown(
-        self, fake_user32
+    def test_a_window_that_refuses_the_show_request_is_reported_not_on_screen(
+        self, fake_layer, caplog
     ):
-        # Some apps cancel the ordinary show request; the direct style change
-        # brings the window back anyway.
-        fake = fake_user32(
-            WindowRecord(9, "Telegram", visible=False, refuses_show=True)
-        )
+        # Some apps cancel the ordinary show request; the layer has already done
+        # what it can, and what cannot be shown is the one plain sentence.
+        layer = fake_layer(on_screen=False, showable=False)
 
-        assert main.show_window_from_tray(9) is True
-        assert fake.records[0].visible is True
+        with caplog.at_level(logging.DEBUG):
+            assert main.show_window_from_tray(9) is False
+
+        assert layer.on_screen is False
+        assert _lines_at_or_above(caplog, logging.ERROR) == [UNSHOWABLE]
+        assert "Windows" not in caplog.text
+
+    def test_a_window_already_on_screen_is_not_disturbed(self, fake_layer):
+        layer = fake_layer(on_screen=True)
+
+        assert main.show_window_from_tray(11) is True
+        assert layer.actions == []
+
+    def test_the_tray_path_just_puts_the_window_back(self, fake_layer):
+        # Quiet by default: the helper makes the window visible and never pulls
+        # it over whatever the person is doing.
+        layer = fake_layer(on_screen=False)
+
+        assert main.show_window_from_tray(13) is True
+
+        assert layer.actions == ["show"]
+
+    def test_a_refused_front_never_stops_the_tray_return(
+        self, fake_layer, monkeypatch, caplog
+    ):
+        # A refusal is the ordinary answer from Windows to a background program,
+        # so it is the helper's one plain note: the window is on screen and the
+        # answer is still True.
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = fake_layer(on_screen=False, refuses_front=True)
+
+        with caplog.at_level(logging.INFO):
+            assert main.show_window_from_tray(17) is True
+
+        assert layer.on_screen is True
+        assert _lines_at_or_above(caplog, logging.WARNING) == [
+            "Windows would not switch focus; carrying on."
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -242,10 +334,11 @@ class TestBringingItBack:
     @patch("main.time")
     @patch("main.gw")
     def test_a_tray_window_comes_back_and_is_returned(
-        self, mock_gw, mock_time, fake_user32, monkeypatch
+        self, mock_gw, mock_time, fake_user32, fake_layer, monkeypatch
     ):
         use_title(monkeypatch, "Telegram")
-        fake = fake_user32(WindowRecord(5, "Telegram", visible=False))
+        fake_user32(WindowRecord(5, "Telegram", visible=False))
+        layer = fake_layer(on_screen=False, showable=True)
         shown_window = MagicMock()
         shown_window.title = "Telegram"
         shown_window.isMinimized = False
@@ -255,7 +348,7 @@ class TestBringingItBack:
 
         assert window is shown_window
         assert brought_back is True
-        assert fake.shown == [(5, main.SW_RESTORE)]
+        assert layer.actions == ["show"]
 
     @patch("main.time")
     @patch("main.gw")
@@ -311,14 +404,81 @@ class TestTheFixedSize:
     """The working size is 800x600 and follows the Scale Factor."""
 
     @patch("main.time")
-    def test_the_size_is_800_by_600_at_100_percent(self, mock_time):
+    def test_a_stand_in_window_is_judged_by_what_it_says_not_by_Windows(
+        self, mock_time
+    ):
+        # The real layer is left in place here. A window object with no real
+        # handle must be judged by its own state, never handed to a Windows call.
+        settings = MagicMock()
+        settings.scale_factor = 1.0
+        window = MagicMock()
+        window.isMinimized = False
+        with patch.object(main, "config", settings):
+            assert main.resize_primary_window(window) is True
+
+        window.resizeTo.assert_called_once_with(800, 600)
+
+    @patch("main.time")
+    def test_the_size_is_800_by_600_at_100_percent(self, mock_time, fake_layer):
+        layer = fake_layer(on_screen=True)
         settings = MagicMock()
         settings.scale_factor = 1.0
         window = MagicMock()
         with patch.object(main, "config", settings):
-            main.resize_primary_window(window)
+            assert main.resize_primary_window(window) is True
 
         window.resizeTo.assert_called_once_with(800, 600)
+        assert layer.actions == []
+
+    @patch("main.time")
+    def test_the_size_follows_the_scale_factor(self, mock_time, fake_layer):
+        fake_layer(on_screen=True)
+        settings = MagicMock()
+        settings.scale_factor = 1.5
+        window = MagicMock()
+        with patch.object(main, "config", settings):
+            main.resize_primary_window(window)
+
+        window.resizeTo.assert_called_once_with(1200, 900)
+
+    @patch("main.time")
+    def test_a_refused_front_never_stops_the_resize(
+        self, mock_time, fake_layer, monkeypatch, caplog
+    ):
+        # The resize maths is the job; the front is optional. Even with "force"
+        # chosen and Windows refusing, the window is still sized and the step
+        # still succeeds - the refusal is the helper's plain note.
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        layer = fake_layer(on_screen=True, refuses_front=True)
+        settings = MagicMock()
+        settings.scale_factor = 1.0
+        window = MagicMock()
+        with caplog.at_level(logging.INFO):
+            with patch.object(main, "config", settings):
+                assert main.resize_primary_window(window) is True
+
+        window.resizeTo.assert_called_once_with(800, 600)
+        assert "request_front" in layer.actions
+        assert _lines_at_or_above(caplog, logging.WARNING) == [
+            "Windows would not switch focus; carrying on."
+        ]
+
+    @patch("main.time")
+    def test_a_window_that_cannot_be_shown_fails_the_step(
+        self, mock_time, fake_layer, caplog
+    ):
+        # Today's answer for a window nobody can see is a failed step, in the
+        # same plain sentence the click runner uses - never a silent success.
+        fake_layer(on_screen=False, showable=False)
+        settings = MagicMock()
+        settings.scale_factor = 1.0
+        window = MagicMock()
+        with patch.object(main, "config", settings):
+            with caplog.at_level(logging.DEBUG):
+                assert main.resize_primary_window(window) is False
+
+        assert _lines_at_or_above(caplog, logging.WARNING) == [UNSHOWABLE]
+        assert "Windows" not in caplog.text
 
     @patch("main.time")
     def test_a_window_brought_back_is_resized_by_the_cycle(self, mock_time):
