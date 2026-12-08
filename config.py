@@ -10,6 +10,11 @@ _VALID_ROTATIONS = (0, 90, 180, 270)
 
 _VALID_RECORD_MODES = ("off", "long-living", "follow-schedule")
 
+# How the shared raise helper treats the front: quietly, or pulling Telegram
+# forward over whatever the person is doing. Quiet is the default because a
+# mouse click lands on the topmost window and needs no front at all.
+_VALID_RAISE_MODES = ("quiet", "force")
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
@@ -167,6 +172,28 @@ def parse_record_mode(value: str, default: str = "off") -> str:
         accepted = ", ".join(f"'{m}'" for m in _VALID_RECORD_MODES)
         logger.warning(
             f"Invalid recording mode '{value}': accepted values are {accepted}. "
+            f"Using default {default}."
+        )
+        return default
+    return mode
+
+
+def parse_raise_mode(value: str, default: str = "quiet") -> str:
+    """Parse the raise mode, returning default if it is not a known mode.
+
+    ``quiet`` clicks without ever asking for the front; ``force`` pulls the
+    window over whatever the person is doing first. An unknown word warns once
+    naming the bad value and the accepted words, then falls back to *default*.
+    """
+    try:
+        mode = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(f"Invalid raise mode '{value}': {e}. Using default {default}.")
+        return default
+    if mode not in _VALID_RAISE_MODES:
+        accepted = ", ".join(f"'{m}'" for m in _VALID_RAISE_MODES)
+        logger.warning(
+            f"Invalid raise mode '{value}': accepted values are {accepted}. "
             f"Using default {default}."
         )
         return default
@@ -403,6 +430,10 @@ class Config:
         self.recording_mode = parse_record_mode(
             os.getenv("RECORD_MODE", "off"),
             "off",
+        )
+        self.window_raise_mode = parse_raise_mode(
+            os.getenv("WINDOW_RAISE_MODE", "quiet"),
+            "quiet",
         )
         self.record_stream_url = os.getenv("RECORD_STREAM_URL", "").strip()
         self.record_list_enabled = parse_bool(
