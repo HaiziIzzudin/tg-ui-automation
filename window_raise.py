@@ -70,10 +70,16 @@ def _handle_of(window):
     A window from the window library carries its own handle, and a bare handle is
     accepted too, because the tray path knows one and hands it over. The handle
     is whatever the Windows calls accept, so it is passed on untouched.
+
+    Anything that is not a real handle counts as no handle at all: a stand-in
+    window in a test answers every attribute with another stand-in, and handing
+    that to a Windows call would be worse than judging the window by what it
+    says about itself.
     """
     if isinstance(window, int):
         return window
-    return getattr(window, "_hWnd", None)
+    handle = getattr(window, "_hWnd", None)
+    return handle if isinstance(handle, int) else None
 
 
 class WindowsLayer:
