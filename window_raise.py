@@ -79,14 +79,11 @@ class RaiseResult:
 def _handle_of(window):
     """Return the Windows handle behind *window*, or None.
 
-    A window from the window library carries its own handle, and a bare handle is
-    accepted too, because the tray path knows one and hands it over. The handle
-    is whatever the Windows calls accept, so it is passed on untouched.
-
-    Anything that is not a real handle counts as no handle at all: a stand-in
-    window in a test answers every attribute with another stand-in, and handing
-    that to a Windows call would be worse than judging the window by what it
-    says about itself.
+    A window from the window library carries its own handle as an integer, and a
+    bare integer handle is accepted too, because the tray path knows one and
+    hands it over. Anything else is not a handle: passing it to the Windows calls
+    would be a guess at best, so the callers fall back to what the window says
+    about itself.
     """
     if isinstance(window, int):
         return window

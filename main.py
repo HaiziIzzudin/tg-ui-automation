@@ -551,6 +551,13 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
 
     The window may have been minimized to the tray, which hides it; it is
     brought back on screen first so the clicks land inside it.
+
+    Raising the window is quiet and optional: Windows refuses the front to a
+    program the person is not looking at, and that refusal is normal, so it is
+    the shared helper's plain note and never the end of the run. A click lands
+    on whatever window is topmost under the cursor, so only two things stop it:
+    the window cannot be found at all, or it is not on screen and cannot be
+    shown.
     """
     target_win, _came_back = ensure_primary_window()
     
@@ -568,7 +575,12 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
         scale = config.scale_factor
         logger.info(f"Click Sequence Scale Factor: {scale}")
         
-        target_win.activate()
+        if not raise_window(target_win).visible:
+            # Hidden or minimized and the show attempt did not bring it back;
+            # clicking into a window nobody can see would land on whatever is
+            # under that pixel instead.
+            logger.error("The Telegram window is not on screen and could not be shown.")
+            return False
         time.sleep(ACTION_DELAY)
         
         win_x, win_y = target_win.topleft
@@ -595,7 +607,10 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
         
         return True
     except Exception as e:
-        logger.error(f"Error during click sequence: {e}")
+        # The retry/recovery around a failed step reads the plain sentence; the
+        # library's own words are kept for whoever debugs this run.
+        logger.debug(f"The click sequence stopped with: {e}")
+        logger.error("The click sequence hit an unexpected problem.")
         return False
 
 def setup_second_window() -> bool:
