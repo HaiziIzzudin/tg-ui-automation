@@ -11,7 +11,8 @@ Three rules are covered:
 
 The real Telegram is never touched: the visible window search is a mock, the
 Windows window list is a small stand-in for this slice of user32, and the show
-and raise requests go through the shared window layer, replaced by a fake.
+and raise requests go through the shared window layer, replaced by a fake that
+answers "hidden", "refused", and "shown" by hand.
 """
 import logging
 import sys
@@ -81,8 +82,7 @@ class FakeTrayLayer:
 
     *on_screen* is the window's state, *showable* says whether the show request
     brings a hidden window back, and *refuses_front* makes the foreground request
-    fail the way Windows does - the tray path must never ask for the front, so a
-    test can install a refusing layer and watch nothing come of it.
+    fail the way Windows does.
     """
 
     def __init__(self, *, on_screen=True, showable=True, refuses_front=False):
@@ -113,8 +113,20 @@ class FakeTrayLayer:
     def is_in_front(self, window):
         return False
 
+    def press_alt(self):
+        self.actions.append("press_alt")
+
+    def press_ctrl(self):
+        self.actions.append("press_ctrl")
+
     def wait(self, seconds):
         self.actions.append("wait")
+
+
+@pytest.fixture(autouse=True)
+def quiet_window_raise(monkeypatch):
+    """Clear the raise-mode setting, so the machine's own choice cannot leak in."""
+    monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
 
 
 @pytest.fixture
@@ -285,16 +297,31 @@ class TestTheHiddenSearch:
         assert main.show_window_from_tray(11) is True
         assert layer.actions == []
 
-    def test_the_tray_path_never_asks_for_the_front(self, fake_layer, caplog):
-        # The front is not needed to click, so this path keeps quiet: a layer
-        # that would refuse the request is never asked at all.
+    def test_the_tray_path_just_puts_the_window_back(self, fake_layer):
+        # Quiet by default: the helper makes the window visible and never pulls
+        # it over whatever the person is doing.
+        layer = fake_layer(on_screen=False)
+
+        assert main.show_window_from_tray(13) is True
+
+        assert layer.actions == ["show"]
+
+    def test_a_refused_front_never_stops_the_tray_return(
+        self, fake_layer, monkeypatch, caplog
+    ):
+        # A refusal is the ordinary answer from Windows to a background program,
+        # so it is the helper's one plain note: the window is on screen and the
+        # answer is still True.
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
         layer = fake_layer(on_screen=False, refuses_front=True)
 
         with caplog.at_level(logging.INFO):
-            assert main.show_window_from_tray(13) is True
+            assert main.show_window_from_tray(17) is True
 
-        assert "request_front" not in layer.actions
-        assert _lines_at_or_above(caplog, logging.WARNING) == []
+        assert layer.on_screen is True
+        assert _lines_at_or_above(caplog, logging.WARNING) == [
+            "Windows would not switch focus; carrying on."
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -415,9 +442,13 @@ class TestTheFixedSize:
         window.resizeTo.assert_called_once_with(1200, 900)
 
     @patch("main.time")
-    def test_a_refused_front_never_stops_the_resize(self, mock_time, fake_layer, caplog):
-        # The resize maths is the job; the front is optional, so a layer that
-        # refuses everything still leaves a sized window and success.
+    def test_a_refused_front_never_stops_the_resize(
+        self, mock_time, fake_layer, monkeypatch, caplog
+    ):
+        # The resize maths is the job; the front is optional. Even with "force"
+        # chosen and Windows refusing, the window is still sized and the step
+        # still succeeds - the refusal is the helper's plain note.
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
         layer = fake_layer(on_screen=True, refuses_front=True)
         settings = MagicMock()
         settings.scale_factor = 1.0
@@ -427,8 +458,10 @@ class TestTheFixedSize:
                 assert main.resize_primary_window(window) is True
 
         window.resizeTo.assert_called_once_with(800, 600)
-        assert "request_front" not in layer.actions
-        assert _lines_at_or_above(caplog, logging.WARNING) == []
+        assert "request_front" in layer.actions
+        assert _lines_at_or_above(caplog, logging.WARNING) == [
+            "Windows would not switch focus; carrying on."
+        ]
 
     @patch("main.time")
     def test_a_window_that_cannot_be_shown_fails_the_step(

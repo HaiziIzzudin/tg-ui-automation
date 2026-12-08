@@ -362,9 +362,11 @@ def show_window_from_tray(hwnd) -> bool:
     """Show a window the tray hid; True when it is now on screen.
 
     The showing itself belongs to the shared helper: it brings a hidden window
-    back without moving or resizing it, and it does not fight Windows for the
-    front - a background program is not given one, and a click needs no front.
-    The answer is the helper's own: on screen, or not.
+    back without moving or resizing it, and the answer is the helper's own -
+    on screen, or not. The foreground fight is gone from here: a background
+    program is not given the front, and ``SwitchToThisWindow`` merely asked the
+    same question again, so it was no escape hatch. Whatever the helper makes
+    of the front is a note, never a failed bring-back.
     """
     if not raise_window(hwnd).visible:
         logger.error("The Telegram window is not on screen and could not be shown.")
