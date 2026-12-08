@@ -5,6 +5,7 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
 ## Features
 - **Auto-Launch**: Automatically starts Telegram if it's not running.
 - **Window Management**: Resizes Telegram to its fixed 800x600 working size and performs a click sequence at specific relative coordinates.
+- **Quiet Clicks**: The click sequence leaves whichever window you are using in front. Windows refusing to switch focus is a plain note, not a failure, and a Click Target that another window covers is uncovered before its click (see "The click and the window" below).
 - **Tray Recovery**: If Telegram is minimized to the tray (its window hidden), it is brought back on screen and sized again, so the clicks keep landing inside it.
 - **Fork-Friendly Title**: The first Telegram window is found by the title in `.env`, so a community fork whose window carries another name works the same way.
 - **Secondary Window Control**: Targets a second window (variable title) to move and resize it, or maximize it.
@@ -355,10 +356,33 @@ All settings are optional and fall back to sensible defaults (see `example.env`)
 | `SECOND_WINDOW_RETRY_LIMIT` | `3` | Click retry attempts before recovery kicks in. |
 | `CLICK_RETRY_INTERVAL` | `3.0` | Seconds between click retry attempts. |
 | `CLICK_DELAY_SECONDS` | `0.5` | Seconds to wait after each click of the click sequence before the next one. Fractions allowed; raise it when a slow machine misses the next click. The other pauses around the window work keep their own fixed timing. |
+| `WINDOW_RAISE_MODE` | `quiet` | How the window is raised before the clicks. `quiet` leaves whatever you are doing in front and clicks the window anyway; `force` pulls Telegram over your work first. Anything else warns once and falls back to `quiet`. See "The click and the window" above. |
 
 The twelve recording settings are listed in "Recording" above, the nine List Recording settings in "List Recording" above, and the five broadcasting settings in "Broadcasting" above.
 
 **If the Telegram program is missing.** When the file `TELEGRAM_PATH` names is not there — or when the default location is empty too — the automator keeps running and says so once, but it does no window work at all: no launching Telegram, no Click Sequence or Click Retry, no resizing, restoring, or activating its window, no Target Window work, and no Recovery. The screen fix and broadcasting carry on, the automator's own recording and the List Recorder are untouched, and the check repeats every few seconds, so putting the file back resumes everything by itself. The log speaks once when the file goes missing and once when it comes back.
+
+## The click and the window
+
+A physical mouse click lands on whatever window is on top at that pixel. It does not need the window to have focus. That single fact decides how the automator treats the Telegram window before it clicks.
+
+**It does not take the front by default.** `WINDOW_RAISE_MODE=quiet` (the default) makes the Click Sequence put the window on screen and leave it there: the window is restored if minimized, shown if hidden, and clicked. Whatever you are working in keeps the front the whole time. The only things that stop a click are real ones: the window cannot be found, it is not on screen and cannot be shown, or a Click Target stays covered by another window.
+
+**A refusal is information, never a failure.** Windows refuses to hand the front to a program nobody is looking at — that is the foreground lock, and a background automator meets it constantly. Under `force`, when the front request is refused anyway, the automator writes `Windows would not switch focus; carrying on.` and keeps clicking. That line is normal and harmless. Under the default `quiet` the front is never asked for, so the line cannot appear at all.
+
+**`WINDOW_RAISE_MODE=force` is the other choice.** It pulls Telegram in front of whatever you are doing first, so the window pops over your work and — when Windows allows the switch — ends up focused. Pick it only if a specific control turns out to need the keyboard while it is clicked; leave the default until then. (Whether any Telegram control really needs focus is still open.)
+
+**A covered Click Target is uncovered, not skipped.** Right before each click the automator asks Windows which window sits on that pixel. If it is Telegram, the click goes ahead. If another window is over it, Telegram is briefly put above every ordinary window (which needs no focus at all), the pixel is asked about again, and the click goes ahead. A target that stays covered is one of the real failures, and it is reported in plain words. Whatever the sequence did to the window stacking is undone on the way out, so the Target Window the third click opens is never left trapped behind Telegram.
+
+### Before a background run
+
+These are environment cases, not bugs. In any of them the clicks are silently dropped no matter what the tool does about focus, and Windows reports nothing:
+
+- Telegram runs **as administrator** while the automator does not (or the reverse). Windows blocks input from the lower-privilege program to the higher one without an error. Start both the same way.
+- The screen is **locked**.
+- The remote-desktop session is **minimized or disconnected**.
+
+Whether a run can really click is only provable on the real machine; a manual checklist kept with this change's ticket folder walks through it step by step.
 
 ## About pixel targeting
 Every size and coordinate in `.env` (`CLICK_POINTS`, `SECOND_WINDOW_SIZE`, `SECOND_WINDOW_POS`, and the built-in Telegram window size) is measured in **100% scaling pixels**.
@@ -387,3 +411,7 @@ Microsoft Windows with a 1080p (100% scaling) monitor as primary monitor.
 - **Coordinates**: Click coordinates are measured at 100% scaling; the script compensates for other scaling factors automatically. See "About pixel targeting" above.
 - **Window Titles**: The first Telegram window is found by the exact title in `PRIMARY_WINDOW_TITLE` (default `Telegram`). The secondary window title in `SECOND_WINDOW_TITLE` must be exactly as it appears in the taskbar.
 - **Resolution/Rotation keep changing**: Check `SCREEN_RESOLUTION` and `SCREEN_ROTATION` in `.env`; the script enforces these values every cycle and logs mismatches to `telegram_monitor.log`.
+- **`Windows would not switch focus; carrying on.`**: normal and harmless. It appears under `WINDOW_RAISE_MODE=force`, when the force attempt itself was refused: the window did not come forward, so the click sequence carries on anyway. Nothing is broken and nothing needs doing. Under the default `quiet` the front is never asked for, so the line cannot appear at all.
+- **The old "fake error" (`0 - The operation completed successfully` in your older logs)**: it is gone, and it never meant a failed click. It was the window helper reporting "the front was refused": Windows leaves no error number when it declines to switch focus, so the library printed the empty slot, which Windows words as "the operation completed successfully". The run used to give up on that; now the refusal is one plain note and the clicks carry on. Nothing to fix.
+- **Clicks land on the wrong thing**: Telegram is covered at the click pixel. Something sits over it, so the click reaches that instead. The automator uncovers what it can by briefly putting Telegram above the other windows, and it says so when a target stays covered (`A click target is covered by another window and could not be uncovered.`). Close or move whatever is over the window, and check the run preconditions above: an elevated Telegram, a locked screen, or a disconnected remote-desktop session drops clicks silently, with nothing in the log at all.
+- **The window cannot be seen, or the click sequence stops with an unexpected problem**: `The Telegram window is not on screen and could not be shown.` means the window was hidden or minimized and showing it did not work; `The click sequence hit an unexpected problem.` is the catch-all, and the exact cause sits in the debug line above it. Both are real failures, and the usual retry or recovery handles them.
