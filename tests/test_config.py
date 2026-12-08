@@ -1,6 +1,7 @@
 import os
 import sys
 import datetime
+import logging
 import pytest
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from config import (
     parse_float,
     parse_maximized,
     parse_record_mode,
+    parse_raise_mode,
     parse_text,
     parse_log_level,
     parse_recordings_dir,
@@ -149,6 +151,7 @@ class TestConfig:
         monkeypatch.delenv("CLICK_RETRY_INTERVAL", raising=False)
         monkeypatch.delenv("CLICK_DELAY_SECONDS", raising=False)
         monkeypatch.delenv("RECORD_MODE", raising=False)
+        monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
         monkeypatch.delenv("RECORD_STREAM_URL", raising=False)
         monkeypatch.delenv("RECORDINGS_DIR", raising=False)
         monkeypatch.delenv("FOLDER_PREFIX", raising=False)
@@ -183,6 +186,7 @@ class TestConfig:
         assert config.record_disk_stop_gb == 2
         assert config.cleanup_time == datetime.time(4, 0)
         assert config.log_level == "INFO"
+        assert config.window_raise_mode == "quiet"
         monkeypatch.setenv("SECOND_WINDOW_TITLE", "MyWindow")
         monkeypatch.setenv("SCREEN_RESOLUTION", "1080x1920")
         monkeypatch.setenv("SCREEN_ROTATION", "90")
@@ -203,6 +207,7 @@ class TestConfig:
         monkeypatch.setenv("RECORD_DISK_WARN_GB", "20")
         monkeypatch.setenv("RECORD_DISK_STOP_GB", "5")
         monkeypatch.setenv("LOG_LEVEL", "debug")
+        monkeypatch.setenv("WINDOW_RAISE_MODE", " Force ")
 
         config = Config()
         assert config.second_window_title == "MyWindow"
@@ -225,6 +230,7 @@ class TestConfig:
         assert config.record_disk_warn_gb == 20
         assert config.record_disk_stop_gb == 5
         assert config.log_level == "DEBUG"
+        assert config.window_raise_mode == "force"
 
     def test_malformed_values_fallback(self, monkeypatch):
         monkeypatch.setenv("SCREEN_RESOLUTION", "invalid")
@@ -237,6 +243,7 @@ class TestConfig:
         monkeypatch.setenv("CLICK_RETRY_INTERVAL", "abc")
         monkeypatch.setenv("CLICK_DELAY_SECONDS", "abc")
         monkeypatch.setenv("RECORD_MODE", "sometimes")
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "shout")
         monkeypatch.setenv("RECORDINGS_DIR", "   ")
         monkeypatch.setenv("FOLDER_PREFIX", "   ")
         monkeypatch.setenv("RECORD_CLIP_SECONDS", "abc")
@@ -257,6 +264,7 @@ class TestConfig:
         assert config.click_retry_interval == 3.0  # default
         assert config.click_delay_seconds == 0.5  # default
         assert config.recording_mode == "off"  # default
+        assert config.window_raise_mode == "quiet"  # default
         assert config.recordings_dir == DEFAULT_RECORDINGS_DIR  # default
         assert config.folder_prefix == ""  # no prefix is a real answer
         assert config.record_clip_seconds == 7200  # default
@@ -445,6 +453,47 @@ class TestRecordMode:
     def test_mode_from_config_is_normalised(self, monkeypatch):
         monkeypatch.setenv("RECORD_MODE", "  Follow-Schedule ")
         assert Config().recording_mode == "follow-schedule"
+
+
+class TestRaiseMode:
+    """One setting picks between a quiet click and pulling Telegram to the front."""
+
+    def test_quiet_is_the_default_when_the_line_is_missing(self, monkeypatch):
+        monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
+
+        assert Config().window_raise_mode == "quiet"
+
+    def test_accepts_known_modes(self):
+        assert parse_raise_mode("quiet", "quiet") == "quiet"
+        assert parse_raise_mode("force", "quiet") == "force"
+
+    def test_case_and_whitespace_insensitive(self):
+        assert parse_raise_mode("  QUIET  ", "quiet") == "quiet"
+        assert parse_raise_mode("Force", "quiet") == "force"
+        assert parse_raise_mode("\tFORCE\n", "quiet") == "force"
+
+    def test_unknown_mode_warns_once_naming_both_words(self, caplog):
+        with caplog.at_level("WARNING"):
+            assert parse_raise_mode("shout", "quiet") == "quiet"
+
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert "shout" in warnings[0]
+        assert "'quiet'" in warnings[0]
+        assert "'force'" in warnings[0]
+        assert "quiet" in warnings[0].split("Using default")[1]
+
+    def test_empty_mode_returns_default(self, caplog):
+        with caplog.at_level("WARNING"):
+            assert parse_raise_mode("", "quiet") == "quiet"
+            assert parse_raise_mode("   ", "quiet") == "quiet"
+
+    def test_the_setting_is_normalised(self, monkeypatch):
+        monkeypatch.setenv("WINDOW_RAISE_MODE", "  Force ")
+        assert Config().window_raise_mode == "force"
 
 
 class TestParseText:
