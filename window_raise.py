@@ -26,6 +26,12 @@ A layer answers these questions, and nothing else:
 * ``show(window)`` - bring a hidden window back, without moving or resizing it;
 * ``request_front(window)`` - ask Windows for the front; it may refuse;
 * ``is_in_front(window)`` - a fresh look at which window holds the front;
+* ``window_at_point(x, y)`` - which window lies on top at that pixel, as a
+  handle, or None when nothing is there;
+* ``raise_topmost(window)`` / ``undo_topmost(window)`` - put the window above
+  every ordinary window for a while, and put it back. This needs no front at
+  all: a topmost window sits above the rest whatever holds the front, which is
+  what makes the occlusion guard work where the front request is refused;
 * ``press_alt()`` / ``press_ctrl()`` - one synthetic key tap each, used only by
   the force mode: the bare Alt makes this program the last input event, which is
   what lets Windows hand it the front, and the Ctrl closes the menu bar that
@@ -40,6 +46,7 @@ import ctypes
 import logging
 import os
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Optional
 
@@ -49,6 +56,19 @@ logger = logging.getLogger(__name__)
 # window without moving, resizing, or activating it.
 SW_RESTORE = 9
 _SWP_SHOW_WITHOUT_MOVING = 0x0001 | 0x0002 | 0x0040
+
+# The top of the ordinary stacking order and the way back out of it. A window
+# put here sits above every normal window, focused or not, so a click lands on
+# it without this program ever needing the front.
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+# Keep the window exactly where it is while the stacking changes: no move, no
+# resize, and no activation, so nobody is interrupted.
+_SWP_KEEP_PLACE = 0x0001 | 0x0002 | 0x0010
+
+# GetAncestor: a click pixel lands on the innermost control, and the window a
+# person means is the top-level one it belongs to.
+_GA_ROOT = 2
 
 # The two virtual keys the force path taps. A bare Alt press makes this program
 # count as the last input event, which is what lets Windows hand it the front;
@@ -68,7 +88,7 @@ class RaiseResult:
 
     ``visible`` is "on screen at all", ``focused`` is "the foreground check says
     it is in front", and ``uncovered`` is "nothing is known to cover the click
-    pixels" - there is no occlusion check yet, so it starts out true.
+    pixels" - true unless the caller passed the pixels to check.
     """
 
     visible: bool
@@ -149,6 +169,49 @@ class WindowsLayer:
             return False
         return ctypes.windll.user32.GetForegroundWindow() == handle
 
+    def window_at_point(self, x, y) -> Optional[int]:
+        """Which top-level window lies on top at that pixel, as a handle.
+
+        The answer is None when nothing is there - the desktop itself. The
+        innermost control the pixel lands on is walked up to its top-level
+        window, because a button and the window around it are the same answer to
+        the question "is this Telegram".
+        """
+        user32 = ctypes.windll.user32
+        # A handle is pointer-sized and ctypes would otherwise read it as a
+        # signed 32-bit number, which cuts a real handle in half.
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        found = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        if not found:
+            return None
+        root = user32.GetAncestor(found, _GA_ROOT) or found
+        return int(root)
+
+    def raise_topmost(self, window) -> None:
+        """Put the window above every ordinary window, keeping its place.
+
+        No activation, so nothing is pulled over the person's work: a topmost
+        window wins the pixel whatever holds the front.
+        """
+        handle = _handle_of(window)
+        if handle is None:
+            return
+        ctypes.windll.user32.SetWindowPos(
+            handle, HWND_TOPMOST, 0, 0, 0, 0, _SWP_KEEP_PLACE
+        )
+
+    def undo_topmost(self, window) -> None:
+        """Take the window back out of the top layer, keeping its place."""
+        handle = _handle_of(window)
+        if handle is None:
+            return
+        ctypes.windll.user32.SetWindowPos(
+            handle, HWND_NOTOPMOST, 0, 0, 0, 0, _SWP_KEEP_PLACE
+        )
+
     def wait(self, seconds: float) -> None:
         time.sleep(seconds)
 
@@ -184,6 +247,7 @@ def raise_window(
     *,
     want_focus: Optional[bool] = None,
     layer: Optional[object] = None,
+    click_points=None,
 ) -> RaiseResult:
     """Put *window* on screen, and optionally ask for the front.
 
@@ -193,6 +257,12 @@ def raise_window(
 
     The window is restored when minimized and shown when hidden, and the result
     reports whether it ended up on screen.
+
+    ``click_points`` is the caller's list of real pixel positions it is about to
+    click. Left out, nothing is checked and ``uncovered`` stays true, which is
+    the plain raise every other call site wants. Passed, each point is checked
+    and any coverer is lifted out of the way, so the result says the truth about
+    whether a click there would really land on this window.
 
     A refused front is not a failure: it is the ordinary answer from Windows to a
     program nobody is looking at, so it is one plain note and a ``focused`` of
@@ -211,7 +281,73 @@ def raise_window(
     if want_focus and visible:
         focused = _ask_for_the_front(window, layer, forced)
 
-    return RaiseResult(visible=visible, focused=focused, uncovered=True)
+    uncovered = True
+    if click_points:
+        # A window nobody can see cannot have its pixels clicked: whatever lies
+        # under them is the coverer. Otherwise the helper uncovers what it can
+        # and reports the rest honestly, for the caller to act on.
+        uncovered = visible and all(
+            ensure_point_uncovered(window, x, y, layer=layer)
+            for x, y in click_points
+        )
+
+    return RaiseResult(visible=visible, focused=focused, uncovered=uncovered)
+
+
+def ensure_point_uncovered(window, x, y, *, layer: Optional[object] = None) -> bool:
+    """Answer whether a click at that pixel would land on *window*.
+
+    When another window is on top there, this window is put above the rest - a
+    topmost raise, which needs no front, so a refused focus changes nothing -
+    and the pixel is asked about again. The answer is the second look, never the
+    raise's own report.
+
+    A check that cannot answer is not proof of a coverer, so it is one plain
+    note and a yes; the guard must never invent a failure of its own.
+    """
+    layer = layer if layer is not None else DEFAULT_LAYER
+    try:
+        if _is_window_at(window, x, y, layer):
+            return True
+        layer.raise_topmost(window)
+        return _is_window_at(window, x, y, layer)
+    except Exception as error:
+        logger.debug(f"The click target could not be checked: {error}")
+        logger.warning(
+            "Could not check whether the click target is covered; clicking anyway."
+        )
+        return True
+
+
+def undo_topmost(window, *, layer: Optional[object] = None) -> None:
+    """Take *window* back out of the top layer, whatever the sequence achieved.
+
+    This runs at the end of every sequence, so the second window the clicks open
+    is never left trapped behind a lifted Telegram. It touches no focus and never
+    raises: putting the stacking back is housekeeping.
+    """
+    layer = layer if layer is not None else DEFAULT_LAYER
+    try:
+        layer.undo_topmost(window)
+    except Exception as error:
+        logger.debug(f"The window could not be put back in the stack: {error}")
+
+
+def _is_window_at(window, x, y, layer) -> bool:
+    """Answer whether the window on top at that pixel is *window* itself.
+
+    Without a handle there is nothing to compare the answer against, and a guess
+    would be worse than the honest "nothing is known to cover it": an unknown
+    window is never reported as covered.
+    """
+    handle = _handle_of(window)
+    if handle is None:
+        return True
+    top = layer.window_at_point(x, y)
+    if top is None:
+        # Nothing there at all: this window is what a click would reach.
+        return True
+    return top == handle
 
 
 def _ask_for_the_front(window, layer, forced: bool) -> bool:
