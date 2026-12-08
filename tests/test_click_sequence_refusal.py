@@ -8,13 +8,15 @@ without clicking. A mouse click lands on whatever window is topmost under the
 cursor, so the front is not needed at all.
 
 The click runner therefore asks the shared raise helper to put the window on
-screen quietly, and only two things stop the clicks: the window cannot be found
-at all, or it is not on screen and cannot be shown. Everything else is a plain
-note, and an unexpected problem is one plain sentence.
+screen, and only real things stop the clicks: the window cannot be found at all,
+it is not on screen and cannot be shown, or a Click Target cannot be shown to be
+on top of Telegram. Everything else is a plain note, and an unexpected problem is
+one plain sentence.
 
 No test touches a real window, the Windows calls, or the mouse: the helper takes
-its window layer as an argument and the tests hand in a fake, exactly as the
-helper's own tests do.
+its window layer as an argument and the tests replace the module-level layer,
+exactly as the helper's own tests do. The fakes themselves are shared with those
+tests, so the two files cannot disagree about what a window or a layer is.
 """
 import logging
 import sys
@@ -25,9 +27,11 @@ from unittest.mock import MagicMock, call
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent))
 
 import main
 import window_raise
+from window_fakes import FakeWindow, FakeWindowLayer
 
 # The exact sentences this ticket promises.
 NOT_ON_SCREEN = "The Telegram window is not on screen and could not be shown."
@@ -40,109 +44,19 @@ COVERED = "A click target is covered by another window and could not be uncovere
 A_LYING_MESSAGE = "Error code from Windows: 0 - the request was cheerful"
 
 
-# ---------------------------------------------------------------------------
-# Fakes: a window, the layer that answers for Windows, and the wiring
-# ---------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def quiet_raise_mode(monkeypatch):
+    """The machine's own setting never reaches these tests.
 
-class FakeTelegramWindow:
-    """A window as the click runner sees it: a title, a corner, and its state."""
-
-    def __init__(self, x=100, y=200, title="Telegram", minimized=False, handle=4242):
-        self.title = title
-        self.topleft = (x, y)
-        self.isMinimized = minimized
-        self._hWnd = handle
-        self.activations = 0
-
-    def activate(self):
-        # The real layer's front request lands here; the click runner must not
-        # call it directly any more.
-        self.activations += 1
-
-
-class FakeWindowLayer:
-    """The Windows seam, answered by hand.
-
-    *minimized* and *on_screen* are the window's state, *showable* says whether
-    the show request brings a hidden window back, *refuses_front* makes the
-    foreground request fail the way Windows does, and *in_front* is what the
-    fresh foreground check answers.
-
-    *coverers* answers "which window is on top at that pixel": a mapping from
-    pixel to the window lying over it, missing meaning nothing covers it.
-    *topmost_lifts* says whether the topmost raise really puts Telegram above
-    the coverer, as it does on a real desktop.
+    The mode is read through one hook, so a test answers it here instead of
+    writing the environment, and the helper's tap path stays off by default.
     """
+    monkeypatch.setattr(window_raise, "settings_reader", lambda: "quiet")
 
-    def __init__(
-        self,
-        *,
-        minimized=False,
-        on_screen=True,
-        showable=True,
-        refuses_front=False,
-        front_error=A_LYING_MESSAGE,
-        switches=True,
-        in_front=False,
-        coverers=None,
-        topmost_lifts=True,
-    ):
-        self.minimized = minimized
-        self.on_screen = on_screen
-        self.showable = showable
-        self.refuses_front = refuses_front
-        self.front_error = front_error
-        self.switches = switches
-        self.in_front = in_front
-        self.coverers = dict(coverers or {})
-        self.topmost_lifts = topmost_lifts
-        self.topmost = False
-        self.actions = []
-        self.waits = []
 
-    def is_minimized(self, window):
-        return self.minimized
-
-    def restore(self, window):
-        self.actions.append("restore")
-        self.minimized = False
-        self.on_screen = True
-
-    def is_on_screen(self, window):
-        return self.on_screen
-
-    def show(self, window):
-        self.actions.append("show")
-        if self.showable:
-            self.on_screen = True
-
-    def request_front(self, window):
-        self.actions.append("request_front")
-        if self.refuses_front:
-            raise OSError(self.front_error)
-        if self.switches:
-            self.in_front = True
-
-    def is_in_front(self, window):
-        return self.in_front
-
-    def window_at_point(self, x, y):
-        """Which window is on top at that pixel; nothing once Telegram is lifted."""
-        if self.topmost:
-            return None
-        return self.coverers.get((x, y))
-
-    def raise_topmost(self, window):
-        self.actions.append("raise_topmost")
-        if self.topmost_lifts:
-            self.topmost = True
-
-    def undo_topmost(self, window):
-        self.actions.append("undo_topmost")
-        self.topmost = False
-
-    def wait(self, seconds):
-        self.waits.append(seconds)
+def use_raise_mode(monkeypatch, mode):
+    """Answer the raise mode with *mode*, whatever the machine's file says."""
+    monkeypatch.setattr(window_raise, "settings_reader", lambda: mode)
 
 
 @pytest.fixture
@@ -150,9 +64,7 @@ def automator(monkeypatch):
     """Wire the click runner to a fake window, a fake layer, and no real clock."""
 
     def build(*, layer=None, window=None, click_points=None, click_delay=0.5):
-        window = window if window is not None else FakeTelegramWindow()
-        # The quiet run in every test here, whatever the machine's settings say.
-        monkeypatch.delenv("WINDOW_RAISE_MODE", raising=False)
+        window = window if window is not None else FakeWindow(topleft=(100, 200))
         config = MagicMock()
         config.primary_window_title = "Telegram"
         config.scale_factor = 1.0
@@ -169,8 +81,8 @@ def automator(monkeypatch):
         monkeypatch.setattr(main, "gw", windows)
         monkeypatch.setattr(main, "pyautogui", MagicMock())
         monkeypatch.setattr(main, "time", MagicMock())
-        if layer is not None:
-            monkeypatch.setattr(window_raise, "DEFAULT_LAYER", layer)
+        layer = layer if layer is not None else FakeWindowLayer()
+        monkeypatch.setattr(window_raise, "DEFAULT_LAYER", layer)
         return SimpleNamespace(
             window=window, config=config, layer=layer, mouse=main.pyautogui
         )
@@ -235,15 +147,11 @@ class TestARefusedFrontDoesNotAbort:
     def test_a_refused_front_while_focus_is_asked_for_still_clicks(
         self, automator, monkeypatch
     ):
-        # The force-to-front variant arrives behind a setting later; a refusal
-        # there must be just as harmless, and every click must still happen.
+        # The force-to-front variant is a setting; a refusal there must be just
+        # as harmless, and every click must still happen.
         layer = FakeWindowLayer(on_screen=True, refuses_front=True, in_front=False)
         wiring = automator(layer=layer)
-        monkeypatch.setattr(
-            main,
-            "raise_window",
-            lambda window: window_raise.raise_window(window, want_focus=True),
-        )
+        use_raise_mode(monkeypatch, "force")
 
         result = main.perform_click_sequence()
 
@@ -251,7 +159,7 @@ class TestARefusedFrontDoesNotAbort:
         assert "request_front" in layer.actions
         assert wiring.mouse.click.call_count == 3
 
-    def test_a_lying_request_message_decides_nothing(self, automator, caplog):
+    def test_a_lying_request_message_decides_nothing(self, automator, monkeypatch, caplog):
         # The helper reports what it achieved, and the click runner reads that
         # outcome only. A seam whose front request throws a cheerful-looking
         # problem, while its fresh foreground check says the window is in front,
@@ -263,6 +171,7 @@ class TestARefusedFrontDoesNotAbort:
             in_front=True,
         )
         wiring = automator(layer=layer)
+        use_raise_mode(monkeypatch, "force")
 
         with caplog.at_level(logging.DEBUG):
             result = main.perform_click_sequence()
@@ -272,36 +181,19 @@ class TestARefusedFrontDoesNotAbort:
         assert _errors(caplog) == []
         assert [line for line in _debug_messages(caplog) if "focus" in line.lower()] == []
 
-    def test_a_result_without_focus_still_clicks(self, automator, monkeypatch):
-        # Whether focus was won or lost is the helper's business and never the
-        # click runner's: the same run happens either way.
-        automator(layer=FakeWindowLayer())
-        monkeypatch.setattr(
-            main,
-            "raise_window",
-            lambda window: window_raise.RaiseResult(
-                visible=True, focused=False, uncovered=True
-            ),
-        )
-
-        result = main.perform_click_sequence()
-
-        assert result is True
-        assert main.pyautogui.click.call_count == 3
-
     def test_the_window_is_asked_for_quietly_before_reading_its_corner(
         self, automator
     ):
         # Position reads work without the front, so the raise comes first and
         # the clicks still land relative to the window's own corner.
         layer = FakeWindowLayer(on_screen=False)
-        wiring = automator(layer=layer, window=FakeTelegramWindow(x=50, y=30))
+        wiring = automator(layer=layer, window=FakeWindow(topleft=(50, 30)))
 
         main.perform_click_sequence()
 
-        # The show request brings it back; the topmost state is put back at the
-        # end of every sequence, even one that lifted nothing.
-        assert layer.actions == ["show", "undo_topmost"]
+        # The show request brings it back; nothing covered a pixel, so nothing
+        # was lifted and the undo has nothing of its own to put back.
+        assert layer.actions == ["show"]
         assert wiring.mouse.moveTo.call_args_list == [
             call(50 + 44, 30 + 240, duration=0.2),
             call(50 + 207, 30 + 119, duration=0.2),
@@ -352,7 +244,7 @@ class TestACoveredTargetIsUncovered:
         # Scale is applied before the question is asked, so a covered target at
         # 150% scaling is the real pixel the mouse goes to.
         layer = FakeWindowLayer(coverers={(50 + 300, 30 + 180): 999})
-        wiring = automator(layer=layer, window=FakeTelegramWindow(x=50, y=30))
+        wiring = automator(layer=layer, window=FakeWindow(topleft=(50, 30)))
         wiring.config.scale_factor = 1.5
         wiring.config.refresh_scale_factor.return_value = 1.5
         wiring.config.click_points = [(200, 120)]
@@ -362,6 +254,36 @@ class TestACoveredTargetIsUncovered:
         assert result is True
         assert layer.actions.count("raise_topmost") == 1
         assert wiring.mouse.moveTo.call_args_list == [call(50 + 300, 30 + 180, duration=0.2)]
+
+    def test_a_pixel_outside_the_window_stops_the_run(self, automator, caplog):
+        # A click outside the window's own rectangle would land beside Telegram,
+        # so it is the plain covered sentence rather than a blind click.
+        layer = FakeWindowLayer(rect=(400, 0, 2000, 2000))
+        wiring = automator(layer=layer, window=FakeWindow(topleft=(0, 0)))
+
+        with caplog.at_level(logging.INFO):
+            result = main.perform_click_sequence()
+
+        assert result is False
+        assert _errors(caplog) == [COVERED]
+        # The first target is already outside the window, so nothing was clicked.
+        assert wiring.mouse.click.call_count == 0
+
+    def test_a_check_that_cannot_answer_stops_the_run(self, automator, caplog):
+        # The invented "carry on anyway" policy is gone: a question nobody can
+        # answer is not proof that the click lands, so it is the covered failure.
+        class BrokenLayer(FakeWindowLayer):
+            def window_at_point(self, x, y):
+                raise OSError("The window at that pixel could not be read.")
+
+        wiring = automator(layer=BrokenLayer())
+
+        with caplog.at_level(logging.INFO):
+            result = main.perform_click_sequence()
+
+        assert result is False
+        assert _errors(caplog) == [COVERED]
+        assert wiring.mouse.click.call_count == 0
 
     def test_a_refused_front_still_uncoveres_the_target(self, automator, caplog):
         # The topmost raise needs no focus, which is exactly why it works where
@@ -387,8 +309,8 @@ class TestACoveredTargetIsUncovered:
             coverers={(100 + 44, 200 + 240): 999}, refuses_front=True, in_front=False
         )
         wiring = automator(layer=layer)
-        # After the fixture, which clears the machine's own choice.
-        monkeypatch.setenv("WINDOW_RAISE_MODE", "force")
+        # After the fixture, which answers the machine's own choice as quiet.
+        use_raise_mode(monkeypatch, "force")
 
         with caplog.at_level(logging.INFO):
             result = main.perform_click_sequence()
@@ -397,6 +319,18 @@ class TestACoveredTargetIsUncovered:
         assert "request_front" in layer.actions
         assert "raise_topmost" in layer.actions
         assert wiring.mouse.click.call_count == 3
+
+    def test_force_pulls_the_window_forward_once_per_run(self, automator, monkeypatch):
+        # The resize step and the click loop used to each raise under force, so
+        # the keys were tapped twice. One run pulls Telegram forward once.
+        layer = FakeWindowLayer(on_screen=True, in_front=True)
+        automator(layer=layer)
+        use_raise_mode(monkeypatch, "force")
+
+        main.perform_click_sequence()
+
+        assert layer.actions.count("press_alt") == 1
+        assert layer.actions.count("request_front") == 1
 
     def test_nothing_covering_sets_no_topmost_state(self, automator):
         # The harmless check: Telegram is on top, so nobody is lifted and the
@@ -519,6 +453,53 @@ class TestTheTopmostStateIsAlwaysCleared:
         assert layer.actions.count("undo_topmost") == 1
 
 
+class TestAPersonWhoPinnedTheWindowThemselves:
+    """A Telegram the person keeps always-on-top is their choice, not ours.
+
+    The undo only puts back a stacking this run set. A run that lifted nothing
+    must leave the person's own pin exactly as it is - including one that never
+    needed to lift, because the covered pixel happened to be clear.
+    """
+
+    def test_a_run_that_lifted_nothing_leaves_the_pin_alone(self, automator):
+        layer = FakeWindowLayer(on_screen=True, topmost=True)
+        wiring = automator(layer=layer)
+
+        result = main.perform_click_sequence()
+
+        assert result is True
+        assert wiring.mouse.click.call_count == 3
+        assert layer.topmost is True
+        assert "undo_topmost" not in layer.actions
+
+    def test_a_run_that_lifted_puts_its_own_lift_back(self, automator):
+        # The coverer is lifted over, and the undo takes the lift out again -
+        # the person's own pin below it is not what the undo is about.
+        layer = FakeWindowLayer(coverers={(100 + 44, 200 + 240): 999})
+        automator(layer=layer)
+
+        result = main.perform_click_sequence()
+
+        assert result is True
+        assert layer.topmost is False
+        assert layer.actions.count("undo_topmost") == 1
+
+    def test_a_pinned_window_that_covers_a_target_keeps_its_pin(self, automator):
+        # Here the person's pin is real, and a coverer still wins the pixel. The
+        # pin was already in place, so the lift is not this program's to undo,
+        # and the person's choice survives the run.
+        layer = FakeWindowLayer(
+            coverers={(100 + 44, 200 + 240): 999}, topmost=True
+        )
+        automator(layer=layer)
+
+        result = main.perform_click_sequence()
+
+        assert result is True
+        assert layer.topmost is True
+        assert "undo_topmost" not in layer.actions
+
+
 # ---------------------------------------------------------------------------
 # The real failures
 # ---------------------------------------------------------------------------
@@ -573,6 +554,47 @@ class TestTheWindowIsMissing:
         assert _errors(caplog) == []
         assert wiring.mouse.click.call_count == 0
         assert layer.actions == []
+
+
+class TestTheResizeStepStopsTheClickRun:
+    """A window that cannot be put on screen fails the whole Telegram step.
+
+    ``perform_telegram_actions`` sizes the window first and only then clicks. A
+    resize step that cannot make the window visible is the spec's real failure,
+    and the clicks would land beside it, so they are never attempted - the
+    resizer's plain sentence is the whole report.
+    """
+
+    def test_an_unshowable_window_is_not_clicked(self, automator, caplog):
+        layer = FakeWindowLayer(on_screen=False, showable=False)
+        automator(layer=layer)
+
+        with caplog.at_level(logging.DEBUG):
+            result = main.perform_telegram_actions()
+
+        assert result is False
+        assert _errors(caplog) == [NOT_ON_SCREEN]
+        assert main.pyautogui.click.call_count == 0
+
+    def test_the_plain_sentence_is_said_once(self, automator, caplog):
+        # The resizer says it; the cycle around the step does not repeat it.
+        layer = FakeWindowLayer(on_screen=False, showable=False)
+        automator(layer=layer)
+
+        with caplog.at_level(logging.DEBUG):
+            main.perform_telegram_actions()
+
+        assert _errors(caplog).count(NOT_ON_SCREEN) == 1
+
+    def test_a_visible_window_is_sized_and_then_clicked(self, automator):
+        layer = FakeWindowLayer(on_screen=True)
+        wiring = automator(layer=layer)
+
+        result = main.perform_telegram_actions()
+
+        assert result is True
+        assert wiring.window.sizes == [(800, 600)]
+        assert wiring.mouse.click.call_count == 3
 
 
 # ---------------------------------------------------------------------------

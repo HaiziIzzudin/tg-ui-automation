@@ -61,19 +61,19 @@ The default way the automator raises the Primary Window: put it on screen if it 
 _Avoid_: Silent click, passive raise
 
 **Force To Front**:
-The other raise mode, chosen by one setting: Telegram is pulled over whatever the person is doing before the clicks, so the window pops in front and — when Windows allows the switch — ends focused. Needed only for a control that really wants the keyboard.
+The other raise mode, chosen by one setting: Telegram is pulled over whatever the person is doing once per click run — not once per step — so the window pops in front and, when Windows allows the switch, ends focused. Needed only for a control that really wants the keyboard.
 _Avoid_: Aggressive mode, focus stealing
 
 **Occlusion Guard**:
-The automator's question about one Click Target, asked right before its click: which window sits on that pixel. When the answer is not the Primary Window, the guard lifts the window above every ordinary window — which needs no front — and asks again.
+The automator's two questions about one Click Target, asked right before its click: does that pixel lie inside the Primary Window's own rectangle at all, and which window sits on that pixel. A pixel beside the window is just as unreachable as one a window covers. When the answer is another window, the guard lifts the Primary Window above every ordinary window — which needs no front — and asks again.
 _Avoid_: Focus check, hit test
 
 **Covered Click Target**:
-A Click Target with another window on top of it, so a click there would reach that window instead. Uncovered and clicked when the guard can lift Telegram above the coverer, and a real failure — in plain words — when it stays covered.
+A Click Target that cannot be shown to be on top of the Primary Window: another window sits over it, the pixel lies outside the window's rectangle, or the question itself cannot be answered. Uncovered and clicked when the guard can lift Telegram above the coverer, and a real failure — in plain words — in every other case.
 _Avoid_: Blocked click, missed click
 
 **Raise Result**:
-What one raise of the Primary Window really achieved: on screen, in front, and not known to cover the Click Targets. A refused front is a false in it, never a failure.
+What one raise of the Primary Window really achieved: on screen and, when the force mode asked for it, in front. A refused front is a false in it, never a failure. It claims nothing about the Click Targets: each one is asked about on its own turn, right before its click.
 _Avoid_: Raise status, return value
 
 **Rotation**:
