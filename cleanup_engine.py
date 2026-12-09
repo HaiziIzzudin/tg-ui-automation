@@ -625,12 +625,19 @@ class DiskGate:
     the question was asked, and ``floor`` is the level free space would have to
     stay at or above. Every figure is reported whether the answer is yes or no,
     because a tight drive is exactly when a human needs the numbers.
+
+    ``reserve`` is the **repair reserve**: the real bytes of the Clips that will
+    get a second copy, which the ladder adds to the peak once its read-only
+    survey has named them. It is zero for the whole-day check and for every
+    person who has not been surveyed, and that is also the figure the sentence
+    leaves unsaid — a day with nothing damaged reads exactly as it always did.
     """
 
     free: int
     needed: int
     floor: int
     clip_bytes: int = 0
+    reserve: int = 0
 
     @property
     def enough(self) -> bool:
@@ -643,12 +650,20 @@ class DiskGate:
         The wording carries every number a human needs to act — the peak room,
         the real Clip bytes behind it, the floor kept clear for recording, and
         the free space actually found — and it says plainly that nothing was
-        touched. The empty-the-recycle-bin reminder is the summary's line, so it
-        is not repeated here.
+        touched. The repair reserve grows the peak, so it is named between the
+        Clips and the floor; a reserve of zero is not mentioned at all, because
+        nothing needs a second copy. The empty-the-recycle-bin reminder is the
+        summary's line, so it is not repeated here.
         """
+        reserve = (
+            f", plus {_gigabytes(self.reserve)} GB for the damaged Clips that "
+            f"need a second copy"
+            if self.reserve > 0
+            else ""
+        )
         return (
             f"{subject} needs {_gigabytes(self.needed)} GB free at peak (twice "
-            f"its {_gigabytes(self.clip_bytes)} GB of Clips, keeping "
+            f"its {_gigabytes(self.clip_bytes)} GB of Clips{reserve}, keeping "
             f"{_gigabytes(self.floor)} GB clear for recording), but only "
             f"{_gigabytes(self.free)} GB is free. Nothing was touched."
         )
@@ -1337,15 +1352,25 @@ class PersonResult:
     finish: their files are untouched and the day stays incomplete. The counts
     in the summary are read back from the day note, not accumulated here, so
     the note stays the one record of truth.
+
+    ``refuses_run`` says why the person was left: a refusal for disk room is the
+    one ending that stops the whole run, because the drive has just been measured
+    short and writing anyone else's file into it is exactly what must not happen.
+    A step that merely failed keeps the run going.
     """
 
     person: str
     handled: bool = True
     reason: str = ""
+    refuses_run: bool = False
 
     @classmethod
-    def failed(cls, person: str, reason: str) -> "PersonResult":
-        return cls(person=person, handled=False, reason=reason)
+    def failed(
+        cls, person: str, reason: str, *, refuses_run: bool = False
+    ) -> "PersonResult":
+        return cls(
+            person=person, handled=False, reason=reason, refuses_run=refuses_run
+        )
 
 
 @dataclass(frozen=True)
@@ -1927,12 +1952,19 @@ class DayCleanup:
                 ),
             )
 
+        # The ladder's own leftovers are swept before the room is weighed, not
+        # after. A crash mid-ladder can leave copies as large as Clips, and those
+        # copies are not room that exists: left alone, the run would refuse before
+        # ever reaching the sweep and every later run would refuse the same way.
+        # Sweeping first is safe — these files are this program's own scratch,
+        # never a record — and the one-hour age rule still protects a second run
+        # that is working right now.
+        self._sweep_leftovers()
+
         # The whole day is weighed before anything is written, so a day that
         # does not fit is refused outright rather than cleaned person by person.
-        # This sits before the note's reopen and the leftover sweep because a
-        # refusal must leave the folder exactly as it was. It also sits after
-        # the still-growing guard, because a running recorder's real sizes are
-        # not final yet: the sizes here are the finished day's sizes.
+        # It sits after the still-growing guard, because a running recorder's real
+        # sizes are not final yet: the sizes here are the finished day's sizes.
         day_room_problem = self._day_room_problem(layout)
         if day_room_problem is not None:
             return self._stopped(
@@ -1964,7 +1996,6 @@ class DayCleanup:
             )
 
         self._report_strays(layout)
-        self._sweep_leftovers()
         self._log_day_start(layout)
 
         # Every person whose step failed in this run. The run keeps going, so
@@ -1997,6 +2028,23 @@ class DayCleanup:
                 )
             result = self.finish_person(person, clip_paths)
             if not result.handled:
+                if result.refuses_run:
+                    # The person was refused for disk room — the one refusal that
+                    # stops the whole run, because the drive has just been
+                    # measured short and writing anyone else's file into it is
+                    # exactly what must not happen. The person is not named in
+                    # the summary's unfinished list: they were not moved past, so
+                    # their Clips are simply still on disk and the Left behind
+                    # list already names them.
+                    return self._stopped(
+                        layout,
+                        reason=(
+                            f"not enough disk room to repair {person}'s damaged "
+                            f"Clips"
+                        ),
+                        messages=(result.reason,),
+                        unfinished=self._unfinished_lines(left),
+                    )
                 # One person's failure no longer halts the day: the step kept
                 # every Original and every scratch piece and wrote no done mark,
                 # so the next run retries that person. This run reports the
@@ -2096,6 +2144,7 @@ class DayCleanup:
         person_name: str,
         clip_paths: Sequence[str],
         subject: Optional[str],
+        reserve_bytes: int = 0,
     ) -> Optional[str]:
         """Weigh *clip_paths* against the drive and return the refusal, or None.
 
@@ -2103,6 +2152,11 @@ class DayCleanup:
         the per-person check, or "The day" for the whole-day check that runs
         first. The two checks share this one body so they can never disagree
         about how much room is needed or which floor applies.
+
+        *reserve_bytes* is the repair reserve the ladder adds once its read-only
+        survey has named the Clips that will get a second copy. It is zero for
+        the whole-day check and for every person who has not been surveyed, so
+        those two keep today's threshold and today's sentence.
         """
         weights = self._clip_bytes(clip_paths)
         if weights is None:
@@ -2117,9 +2171,10 @@ class DayCleanup:
 
         gate = DiskGate(
             free=available,
-            needed=self._disk_rule.room_needed(weights),
+            needed=self._disk_rule.room_needed(weights) + max(reserve_bytes, 0),
             floor=self._disk_rule.floor_bytes(),
             clip_bytes=weights,
+            reserve=max(reserve_bytes, 0),
         )
         if gate.enough:
             logger.debug(
@@ -2250,7 +2305,12 @@ class DayCleanup:
 
             room_problem = self._repair_room_problem(person_name, survey)
             if room_problem is not None:
-                return PersonResult.failed(person_name, room_problem)
+                # A refusal for the repair reserve keeps everything: the survey
+                # wrote nothing, so every Original is still exactly where it
+                # lies. The run stops here, as a room refusal always does.
+                return PersonResult.failed(
+                    person_name, room_problem, refuses_run=True
+                )
 
             healed = self._from_survey(person_name, survey, scratch)
 
@@ -2403,11 +2463,19 @@ class DayCleanup:
         entry: "ClipSurvey",
         scratch: List[str],
     ) -> HealedClip:
-        """Take one damaged Clip through the rest of the ladder."""
+        """Take one damaged Clip through the rest of the ladder.
+
+        Every file a rung writes is added to *scratch*, and this method also owns
+        the moment each of them goes: a rebuild that turns out to be spent is
+        deleted before the same Clip is cut, and a Clip that ends `LOST` leaves
+        nothing behind at all. The pieces of a Clip that *is* admitted stay,
+        because they are the units the day file will be assembled from.
+        """
         path = entry.path
         name = entry.name
         relative = entry.relative
         readable = entry.readable_seconds
+        before = len(scratch)
 
         # R4: the index rebuild. This is the seam the index-rebuild rung fills:
         # it is asked here, after the tolerant read and before the cut, and it
@@ -2422,6 +2490,11 @@ class DayCleanup:
         if rebuilt is not None:
             return HealedClip(relative=relative, units=(rebuilt,))
 
+        # The rebuild was spent without an answer, so whatever it wrote is a copy
+        # that will not be used: it goes now, before the same Clip is cut. That is
+        # what bounds the reserve at one copy per Clip — never two.
+        self._drop_scratch(scratch, before)
+
         # R2, R3 and R3s: cut, drop the damaged piece, rescue a rotten sound.
         declared = self._attempt(
             f"asking '{relative}' how long it recorded",
@@ -2434,7 +2507,10 @@ class DayCleanup:
 
         if not units:
             # R5: the Clip is dropped, whole and untouched. Nothing of it is in
-            # the day, so it is named and left exactly where it lies.
+            # the day, so it is named and left exactly where it lies — and the
+            # pieces this Clip's cut wrote are deleted at its end, because
+            # nothing from it enters the day file.
+            self._drop_scratch(scratch, before)
             logger.info(
                 f'{person_name}: "{os.path.basename(path)}" could not be '
                 f"salvaged; it is left untouched and the day file does not "
@@ -2651,6 +2727,12 @@ class DayCleanup:
                 None,
             )
             if built is not None:
+                # The built piece substitutes the rotten one, so the rotten piece
+                # goes now rather than at the end of the step: it is a copy
+                # nothing will read again.
+                self._remove_quietly(piece_path)
+                if piece_path in scratch:
+                    scratch.remove(piece_path)
                 return self._piece_unit(origin, built, piece_name), True
 
         logger.info(
@@ -2829,21 +2911,52 @@ class DayCleanup:
     def _repair_room_problem(
         self, person_name: str, survey: Sequence[ClipSurvey]
     ) -> Optional[str]:
-        """The seam for the repair reserve — not part of this release.
+        """Ask for the room the repair needs, once the survey has named it.
 
-        The reserve is asked here, and only here: after the survey has named the
-        damaged Clips and before the first copy of one is written, because that is
-        the last moment a refusal is free of consequences. The rung it will hold
-        adds the real bytes of the Clips that will get a second copy — the ones
-        with ``damaged`` set, read from the files themselves — to the peak the
-        ordinary gate already asks for, and answers with one sentence when the
-        drive cannot afford them.
+        This is the second of the two disk figures of spec 2.8, and the only
+        place the repair reserve is asked about: the survey (R0 on every waiting
+        Clip, R1 on every Clip that failed R0) has written nothing, so a refusal
+        here is free of consequences. D — the real bytes of the Clips that will
+        get a second copy, read from the files themselves — is added to twice the
+        person's waiting Clips.
 
-        It answers ``None`` today, which is the ordinary disk gate's answer for
-        every person who already passed it: this release's cut copies are covered
-        by that gate exactly as the Fixed Copy always was.
+        ``None`` means "there is room", and also "nothing needs a second copy":
+        with D at zero there is no second check, because the ordinary gate
+        already passed this person.
         """
-        return None
+        reserve_bytes = self.repair_reserve_bytes(survey)
+        if not reserve_bytes:
+            return None
+        return self._gate_for(
+            person_name,
+            [entry.path for entry in survey],
+            subject=None,
+            reserve_bytes=reserve_bytes,
+        )
+
+    def repair_reserve_bytes(self, survey: Sequence[ClipSurvey]) -> int:
+        """Return D: the real bytes of the Clips that will get a second copy.
+
+        The survey is what names them — a damaged Clip is one that needs a cut
+        (opens but rotten) or a rebuild (will not open), and either way the
+        ladder writes exactly one copy of it. The figure is read from each file,
+        never guessed from a length or a bitrate, because that is the whole point
+        of the reserve: a Clip's length says nothing about the room its copy
+        takes.
+
+        A size that cannot be read is left out rather than guessed. The ordinary
+        gate has already weighed these same files successfully moments before, so
+        a file that vanished in between is the only way to land here, and asking
+        for nothing extra is then the honest answer.
+        """
+        total = 0
+        for entry in survey:
+            if not entry.damaged:
+                continue
+            size = self._size_of(entry.path)
+            if size is not None:
+                total += size
+        return total
 
     def _note_healing(self, healed: HealedPerson) -> None:
         """Write the note records one healed person's Clips earned.
@@ -3771,6 +3884,19 @@ class DayCleanup:
         """
         for path in scratch:
             self._remove_quietly(path)
+
+    def _drop_scratch(self, scratch: List[str], from_index: int) -> None:
+        """Delete the scratch entries added since *from_index*, and forget them.
+
+        The ladder writes one copy of a Clip at a time, so a spent copy is
+        deleted the moment the next rung starts rather than at the end of the
+        step: that is what keeps a person's peak at one copy of every Clip that
+        got a copy. The list is trimmed with the files, so the step's own final
+        sweep has nothing stale to remove.
+        """
+        spent = scratch[from_index:]
+        del scratch[from_index:]
+        self._remove_scratch(spent)
 
     def _discover(self) -> DayLayout:
         """Read the Day Folder and sort what is inside it into safe groups."""
