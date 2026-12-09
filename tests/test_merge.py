@@ -26,7 +26,6 @@ import cleanup_engine
 import clip_normalizer
 from cleanup_engine import (
     DAY_NOTE_NAME,
-    DURATION_TOLERANCE_SECONDS,
     EXIT_STOPPED,
     EXIT_COMPLETE,
     MERGE_GROUP_MAX_BYTES,
@@ -39,6 +38,10 @@ from cleanup_engine import (
 # 2026-01-05 is a Monday. The Day Folder's date and the Clips' dates match it.
 DAY_FOLDER_NAME = "Clips-20260105"
 
+# One sound (AAC) frame at 48 kHz: 1024 samples, 21.333 ms. A group join ends its
+# sound on the encoder's own boundary, one frame past the last picture.
+SOUND_FRAME_SECONDS = 0.021333
+
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -47,15 +50,21 @@ DAY_FOLDER_NAME = "Clips-20260105"
 class FakeRecordingTool:
     """A recording tool that answers every command the merge builds.
 
-    ``media`` maps a path to ``(frames, seconds)``. A filter merge adds the facts
-    of its inputs, and a demuxer join follows the list it is handed and adds the
-    facts of the files named there, exactly as a real uniform join does. That is
-    what lets a test state a Clip's true length once and watch the check agree.
+    ``media`` maps a path to ``(frames, seconds)``: the pictures the file holds
+    itself, and the end of its picture timeline. ``converted`` maps a path to the
+    pictures the day's own 30-frames-a-second conversion makes of it, which is
+    what the merge really writes. It is set by hand, never computed here.
+
+    A filter merge writes exactly the sum of its inputs' conversion counts, and a
+    demuxer join follows the list it is handed and adds the pictures of the files
+    named there, exactly as a real uniform copy join does.
     """
 
     def __init__(self):
         self.commands = []
         self.media = {}
+        self.converted = {}
+        self.sound_ends = {}
         # The files each demuxer join was given, kept because the list itself is
         # deleted on success and a test must not read a file that should be gone.
         self.joined_inputs = []
@@ -66,6 +75,13 @@ class FakeRecordingTool:
     def shape(self, tool_path, path):
         """Answer the picture's size the way one written frame would."""
         return self.shapes.get(str(path), clip_normalizer.LANDSCAPE)
+
+    def converted_count(self, path):
+        """Return the pictures *path* contributes through the day's conversion."""
+        if str(path) in self.converted:
+            return self.converted[str(path)]
+        facts = self.media.get(str(path))
+        return facts[0] if facts else 0
 
     def __call__(self, command):
         command = list(command)
@@ -81,26 +97,50 @@ class FakeRecordingTool:
         if sources is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
 
-        frames = 0
-        seconds = 0.0
         for source in sources:
-            facts = self.media.get(source)
-            if facts is None:
+            if self.media.get(source) is None:
                 return clip_normalizer.CommandOutcome(1, "cannot open the input")
-            frames += facts[0]
-            seconds += facts[1]
 
         output = command[-1]
+        joined = "-f" in command and command[command.index("-f") + 1] == "concat"
+        if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+            # A remux carries the picture and its timeline across untouched, and
+            # the sound chain cuts the sound at that picture.
+            frames, seconds = self.media[sources[0]]
+            self.sound_ends[output] = seconds
+        elif joined:
+            # The demuxer join copies the groups one after another, each starting
+            # where the previous one ended, and adds one final sound frame.
+            frames = sum(self.media[source][0] for source in sources)
+            seconds = sum(self.media[source][1] for source in sources)
+            self.sound_ends[output] = seconds + SOUND_FRAME_SECONDS
+        else:
+            frames = sum(self.converted_count(source) for source in sources)
+            seconds = frames / clip_normalizer.TARGET_FRAME_RATE
+            self.sound_ends[output] = seconds
         Path(output).write_bytes(self._content_for(command))
         self.media[output] = (frames, seconds)
+        self.converted[output] = frames
         return clip_normalizer.CommandOutcome(0, "")
 
     def _decode(self, command):
         source = command[command.index("-i") + 1]
+        if "-vn" in command:
+            # The sound decode answers where the file's sound ends, which is the
+            # file's own length: the sound is padded up to the pictures and cut
+            # there. A file this fake did not write answers its picture's length.
+            if source in self.sound_ends:
+                return clip_normalizer.CommandOutcome(
+                    0,
+                    f"out_time_us={int(self.sound_ends[source] * 1_000_000)}\n"
+                    f"progress=end\n",
+                )
         facts = self.media.get(source)
         if facts is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
         frames, seconds = facts
+        if "-vf" in command:
+            frames = self.converted_count(source)
         return clip_normalizer.CommandOutcome(
             0,
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\nprogress=end\n",
@@ -258,11 +298,19 @@ def make_engine(day_folder, tool, bin_box, clock, **overrides):
     return DayCleanup(str(day_folder), **options)
 
 
-def write_clip(folder, name, tool, frames=300, seconds=10.0, content=b"clip bytes"):
-    """Write a tiny real file and teach the fake tool its decoded facts."""
+def write_clip(folder, name, tool, frames=300, seconds=10.0, content=b"clip bytes",
+               converted=None):
+    """Write a tiny real file and teach the fake tool its decoded facts.
+
+    *converted* is the number of pictures the day's own 30-frames-a-second
+    conversion makes of this picture. A test states it because the real tool
+    measures it; nothing here computes it.
+    """
     path = Path(folder) / name
     path.write_bytes(content)
     tool.media[str(path)] = (frames, seconds)
+    if converted is not None:
+        tool.converted[str(path)] = converted
     return path
 
 
@@ -456,81 +504,196 @@ class TestAPartialRecycle:
 # ---------------------------------------------------------------------------
 
 class TestTheCheck:
-    """Success is decoded length and frame count, never the declared duration."""
+    """Success is the decoded picture count, never a projection and never a length."""
 
-    def test_a_merged_file_that_loses_frames_is_refused(
+    def test_a_day_file_that_loses_pictures_is_refused(
         self, day_folder, person, tool, bin_box, clock
     ):
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
         write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
         real = tool.__call__
 
-        def lose_frames(command):
+        def lose_pictures(command):
             outcome = real(command)
             if "-filter_complex" in command and outcome.return_code == 0:
-                tool.media[command[-1]] = (450, 20.0)
+                tool.media[command[-1]] = (450, 15.0)
             return outcome
 
-        result = make_engine(day_folder, tool, bin_box, clock, runner=lose_frames).run()
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=lose_pictures
+        ).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert "frames" in result.summary.unfinished[0]
+        assert (
+            "the day file has 450 pictures where the Clips it was built from have 600"
+            in result.summary.unfinished[0]
+        )
         assert bin_box.recycled == []
 
-    def test_a_merged_file_that_is_too_short_is_refused(
+    def test_a_gained_picture_is_refused_the_same_way(
         self, day_folder, person, tool, bin_box, clock
     ):
+        # An exact comparison has no benign direction: one picture too many is the
+        # same failure as one too few.
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
         write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
         real = tool.__call__
 
-        def shorten(command):
+        def gain_a_picture(command):
             outcome = real(command)
             if "-filter_complex" in command and outcome.return_code == 0:
-                tool.media[command[-1]] = (600, 16.0)
+                tool.media[command[-1]] = (601, 601 / 30)
             return outcome
 
-        result = make_engine(day_folder, tool, bin_box, clock, runner=shorten).run()
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=gain_a_picture
+        ).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert "seconds long" in result.summary.unfinished[0]
+        assert (
+            "the day file has 601 pictures where the Clips it was built from have 600"
+            in result.summary.unfinished[0]
+        )
 
-    def test_the_expected_length_is_the_sum_of_the_clips_decoded_lengths(
+    def test_a_day_file_that_ends_after_its_pictures_is_refused(
         self, day_folder, person, tool, bin_box, clock
     ):
-        write_clip(person, "Alif_260105_230000.mp4", tool, frames=90, seconds=3.0)
-        write_clip(person, "Alif_260105_233000.mp4", tool, frames=120, seconds=4.0)
+        # The measured shape of the old join: the pictures add up to twenty
+        # seconds and the file runs on past them, so the day is not the day.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
+        real = tool.__call__
+
+        def stretch(command):
+            outcome = real(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 23.0
+            return outcome
+
+        result = make_engine(day_folder, tool, bin_box, clock, runner=stretch).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert (
+            "the day file is 23.00 seconds long where its pictures are 20.00"
+            in result.summary.unfinished[0]
+        )
+
+    def test_a_day_file_one_sound_frame_past_its_pictures_passes(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # The measured two-group day was 15.021354 seconds long on 15.000 seconds
+        # of pictures: exactly one sound frame, which is the physical bound.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0)
+        real = tool.__call__
+
+        def measured_tail(command):
+            outcome = real(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 15.021354
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=measured_tail
+        ).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+
+    def test_the_claim_is_the_sum_of_the_inputs_counts_through_the_conversion(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # The four-source table from the probe: 300, 295, 305 and 38 pictures
+        # through the conversion is the measured four-Clip merge, 938. The
+        # lengths are deliberately not multiples of a frame, so a projection of
+        # them would be a different number.
+        table = (
+            ("230000", 300, 9.87),
+            ("231000", 295, 9.86),
+            ("232000", 305, 10.14),
+            ("233000", 38, 1.31),
+        )
+        for moment, converted, seconds in table:
+            write_clip(
+                person,
+                f"Alif_260105_{moment}.mp4",
+                tool,
+                frames=converted,
+                seconds=seconds,
+                converted=converted,
+            )
 
         engine = make_engine(day_folder, tool, bin_box, clock)
         prepared, _unusable = engine._readable_clips(
-            [str(person / "Alif_260105_230000.mp4"),
-             str(person / "Alif_260105_233000.mp4")]
-        )
-        assert sum(clip.facts.seconds for clip in prepared) == 7.0
-        assert sum(clip.facts.frame_count for clip in prepared) == 210
-        # The merge's expected frame count is each Clip's length at the target
-        # rate, rounded Clip by Clip, because that is what the frame-rate
-        # conversion does.
-        assert (
-            sum(round(clip.facts.seconds * 30) for clip in prepared) == 210
+            [str(path) for path in sorted(person.iterdir())]
         )
 
-    def test_a_merged_file_within_the_one_second_tolerance_passes(
+        assert sum(clip.facts.picture_count for clip in prepared) == 938
+        # A length-times-thirty projection is deliberately a different figure, so
+        # this cannot pass by restating the implementation.
+        assert sum(round(clip.facts.seconds * 30) for clip in prepared) != 938
+
+        result = engine.run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+
+    def test_a_clip_that_cannot_be_read_never_enters_the_claim(
         self, day_folder, person, tool, bin_box, clock
     ):
+        # Only what was actually joined may be counted. The unreadable Clip is
+        # reported and left where it lies, and its pictures are not part of what
+        # the day is measured against.
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
-        write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
+        broken = write_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0
+        )
+        del tool.media[str(broken)]
+
+        engine = make_engine(day_folder, tool, bin_box, clock)
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert bin_box.recycled == []
+        assert broken.is_file()
+
+        prepared, unusable = engine._readable_clips(
+            [str(path) for path in sorted(person.iterdir())]
+        )
+        assert sum(clip.facts.picture_count for clip in prepared) == 300
+        assert unusable == ["Alif/Alif_260105_233000.mp4"]
+
+    def test_a_day_file_that_holds_937_of_938_pictures_is_refused(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        table = (
+            ("230000", 300, 9.87),
+            ("231000", 295, 9.86),
+            ("232000", 305, 10.14),
+            ("233000", 38, 1.31),
+        )
+        for moment, converted, seconds in table:
+            write_clip(
+                person,
+                f"Alif_260105_{moment}.mp4",
+                tool,
+                frames=converted,
+                seconds=seconds,
+                converted=converted,
+            )
         real = tool.__call__
 
-        def slightly_long(command):
+        def lose_one(command):
             outcome = real(command)
             if "-filter_complex" in command and outcome.return_code == 0:
-                tool.media[command[-1]] = (600, 20.0 + DURATION_TOLERANCE_SECONDS * 0.5)
+                tool.media[command[-1]] = (937, 937 / 30)
             return outcome
 
-        result = make_engine(day_folder, tool, bin_box, clock, runner=slightly_long).run()
+        result = make_engine(day_folder, tool, bin_box, clock, runner=lose_one).run()
 
-        assert result.exit_code == EXIT_COMPLETE
+        assert result.exit_code == EXIT_STOPPED
+        assert (
+            "the day file has 937 pictures where the Clips it was built from have 938"
+            in result.summary.unfinished[0]
+        )
 
 
 class TestTheGroupSizeFollowsTheDisk:
@@ -815,6 +978,141 @@ class TestLongDays:
 
 
 # ---------------------------------------------------------------------------
+# The join places the pictures back to back
+# ---------------------------------------------------------------------------
+
+class TestTheJoinPlacesThePicturesBackToBack:
+    """Every Clip ends where its pictures end, so no group carries a hole."""
+
+    def _two_group_day(self, person, tool):
+        """Write a day that must be written as two groups: 10 s and 5 s of pictures.
+
+        Twenty half-second Clips fill the first group (the cap is twenty Clips),
+        and the five-second Clip opens the second. The measured day is therefore
+        450 pictures over 15.000 seconds of pictures.
+        """
+        for index in range(20):
+            moment = datetime.datetime(2026, 1, 5, 21, 0, 0) + datetime.timedelta(
+                minutes=index
+            )
+            write_clip(
+                person,
+                "Alif_260105_" + moment.strftime("%H%M%S") + ".mp4",
+                tool,
+                frames=15,
+                seconds=0.5,
+            )
+        write_clip(person, "Alif_260105_235500.mp4", tool, frames=150, seconds=5.0)
+        return person / "Alif_20260105_210000.mp4"
+
+    def test_two_groups_of_ten_and_five_seconds_of_pictures_join_into_fifteen(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        final = self._two_group_day(person, tool)
+
+        result = make_engine(day_folder, tool, bin_box, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert final.is_file()
+        assert len(tool.merges()) == 2
+        assert len(tool.joins()) == 1
+        # 450 pictures over 15.000 seconds: the sum of the two groups' pictures,
+        # never the eighteen seconds the old join produced.
+        written = [command[-1] for command in tool.merges()]
+        assert [tool.media[path] for path in written] == [(300, 10.0), (150, 5.0)]
+        joined = tool.joins()[0][-1]
+        assert tool.media[joined] == (450, 15.0)
+
+    def test_a_joined_day_with_an_empty_stretch_is_refused(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # The measured defect, written as a file: 450 pictures in an eighteen
+        # second timeline is a three-second hole, and the day check refuses it.
+        self._two_group_day(person, tool)
+        real = tool.__call__
+
+        def hole_at_the_seam(command):
+            outcome = real(command)
+            joining = (
+                "-f" in command
+                and command[command.index("-f") + 1] == "concat"
+                and outcome.return_code == 0
+            )
+            if joining:
+                tool.media[command[-1]] = (450, 18.0)
+                tool.sound_ends[command[-1]] = 18.021354
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=hole_at_the_seam
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert any(
+            "the day file is 18.02 seconds long where its pictures are 15.00" in line
+            for line in result.summary.unfinished
+        )
+
+    def test_each_clips_sound_is_padded_and_cut_at_its_own_pictures(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # The cut is per Clip, so the two lengths sit in their own chains: one
+        # Clip's overrun can never push the next Clip's sound forward.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0)
+
+        result = make_engine(day_folder, tool, bin_box, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        merge = tool.merges()[0]
+        graph = merge[merge.index("-filter_complex") + 1]
+        assert ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
+        assert ",apad=whole_dur=5.000000,atrim=end=5.000000[a1]" in graph
+        # One pad and one cut per Clip, and never one of each for the group.
+        assert graph.count("apad=whole_dur=") == 2
+        assert graph.count("atrim=end=") == 2
+
+    def test_the_day_note_reports_the_picture_length_not_the_file_length(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # The day file runs 20.021 seconds because the encoder pads its last sound
+        # frame; the day it is, and the day the note reports, is twenty seconds.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
+        real = tool.__call__
+
+        def measured_tail(command):
+            outcome = real(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 20.021354
+            return outcome
+
+        make_engine(day_folder, tool, bin_box, clock, runner=measured_tail).run()
+
+        merged = [
+            line for line in note_lines(day_folder) if line.startswith("MERGED")
+        ]
+        assert len(merged) == 1
+        assert "20.0 seconds" in merged[0]
+        assert "20.02" not in merged[0]
+
+    def test_a_days_single_clip_note_reports_the_picture_length_too(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=255, seconds=10.2)
+
+        make_engine(day_folder, tool, bin_box, clock).run()
+
+        fixed = [
+            line for line in note_lines(day_folder) if line.startswith("FIXED")
+        ]
+        assert len(fixed) == 1
+        # A copied picture keeps its own rate, so ten and a fifth seconds of
+        # pictures, never the 8.5 seconds a count over thirty would name.
+        assert "10.2 seconds" in fixed[0]
+
+
+# ---------------------------------------------------------------------------
 # Repeat safety and a late Clip
 # ---------------------------------------------------------------------------
 
@@ -900,6 +1198,37 @@ def _make_clip(path, size, rate, seconds):
     return completed.returncode == 0
 
 
+def _make_clip_with_long_sound(path, size, rate, picture_seconds, sound_seconds):
+    """Write one real Clip whose sound runs on past its pictures.
+
+    This is the recorder shape the join defect came from: the picture stops when
+    the stream did and the sound track keeps going. The video is written first
+    and then given the longer sound, because one encode stops both streams
+    together.
+    """
+    picture_only = str(path) + ".picture.mp4"
+    wrote_picture = _make_clip(path, size, rate, picture_seconds)
+    if not wrote_picture:
+        return False
+    os.replace(path, picture_only)
+    completed = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-i", picture_only,
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-t", str(sound_seconds),
+            "-c:v", "copy", "-c:a", "aac",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    os.remove(picture_only)
+    return completed.returncode == 0
+
+
 def _decode(path):
     """Decode *path* to the null sink and return its frames and seconds."""
     completed = subprocess.run(
@@ -932,12 +1261,67 @@ def _probe_shape(path):
     return shape
 
 
+def _decoded_with_conversion(path):
+    """Decode *path* through the day's own conversion and return its count."""
+    completed = subprocess.run(
+        cleanup_engine.build_converted_count_command("ffmpeg", str(path)),
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return parse_decoded_facts(completed.stdout)
+
+
+def _sound_end(path):
+    """Decode *path*'s sound alone and return where it ends, in seconds."""
+    completed = subprocess.run(
+        cleanup_engine.build_sound_facts_command("ffmpeg", str(path)),
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return cleanup_engine.parse_sound_reading(
+        completed.stdout, completed.returncode
+    ).seconds
+
+
+def _probe_streams(path):
+    """Return each stream's own duration as the container records it."""
+    completed = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,duration",
+            "-of", "default=noprint_wrappers=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    streams = {}
+    current = None
+    for line in completed.stdout.splitlines():
+        key, _, value = line.partition("=")
+        if key == "codec_type":
+            current = value
+            streams[current] = None
+        elif key == "duration" and current:
+            streams[current] = float(value)
+    return streams
+
+
 @pytest.mark.skipif(
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="no recording tool on this machine",
 )
-def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_length(tmp_path):
-    """Two differently shaped Clips become one 720p, 30 fps file, frames intact."""
+def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_pictures(tmp_path):
+    """Two differently shaped Clips become one 720p, 30 fps file, pictures intact.
+
+    The claim is each Clip's own count through the conversion, added by the same
+    rule for both, and the day file must hold exactly that. The day's file length
+    is its pictures' length plus at most one sound frame, because every Clip's
+    sound was cut at its pictures.
+    """
     day_folder = tmp_path / DAY_FOLDER_NAME
     day_folder.mkdir()
     person = day_folder / "Alif"
@@ -950,9 +1334,9 @@ def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_length(tmp_path):
     if not _make_clip(second, "640x360", 50, 2):
         pytest.skip("the recording tool could not write a synthetic Clip")
 
-    expected_seconds = _decode(first).seconds + _decode(second).seconds
-    expected_frames = round(_decode(first).seconds * 30) + round(
-        _decode(second).seconds * 30
+    expected_pictures = (
+        _decoded_with_conversion(first).frame_count
+        + _decoded_with_conversion(second).frame_count
     )
 
     bin_box = FakeBin(tmp_path / "recycle-bin")
@@ -979,11 +1363,95 @@ def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_length(tmp_path):
     assert (shape["width"], shape["height"]) == ("1280", "720")
     assert shape["r_frame_rate"] == "30/1"
 
-    facts = _decode(final)
-    assert abs(facts.seconds - expected_seconds) <= DURATION_TOLERANCE_SECONDS
-    assert abs(facts.frame_count - expected_frames) <= cleanup_engine.MERGE_FRAME_TOLERANCE
+    # Exact, with no allowance: the join copies pictures, it does not re-time them.
+    assert _decode(final).frame_count == expected_pictures
 
-    assert any(line.startswith("MERGED") for line in note_lines(day_folder))
+    # The measured day length band: the pictures' own length, up to one sound
+    # frame past it for the single group joined here.
+    picture_length = expected_pictures / 30
+    file_length = _sound_end(final)
+    assert picture_length <= file_length
+    assert file_length <= picture_length + SOUND_FRAME_SECONDS + 0.001
+
+    merged = [line for line in note_lines(day_folder) if line.startswith("MERGED")]
+    assert len(merged) == 1
+    assert f"{picture_length:.1f} seconds" in merged[0]
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_a_real_25_fps_clip_counts_306_through_the_conversion(tmp_path):
+    """A 25 fps, 10.2-second Clip is 255 pictures in itself and 306 in a day."""
+    source = tmp_path / "Alif_260105_230000.mp4"
+    clip_normalizer.reset_encoder_cache()
+    if not _make_clip(source, "320x240", 25, 10.2):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+
+    assert _decode(source).frame_count == 255
+    assert _decoded_with_conversion(source).frame_count == 306
+    # The same file measured through the engine's own readings.
+    assert cleanup_engine.parse_decoded_facts(
+        subprocess.run(
+            cleanup_engine.build_converted_count_command("ffmpeg", str(source)),
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+    ).frame_count == 306
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_a_real_day_whose_clip_sound_outruns_its_pictures_has_no_hole(tmp_path):
+    """Ten seconds of pictures with thirteen of sound join five more into fifteen.
+
+    This is the measured defect and its fix, on the real tool. Cut at the
+    pictures, the two groups' pictures land back to back: fifteen seconds and 450
+    pictures, never eighteen seconds. The file is that picture length plus at most
+    one sound frame.
+    """
+    day_folder = tmp_path / DAY_FOLDER_NAME
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    first = person / "Alif_260105_230000.mp4"
+    second = person / "Alif_260105_233000.mp4"
+    clip_normalizer.reset_encoder_cache()
+    if not _make_clip_with_long_sound(first, "320x240", 30, 10, 13):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+    if not _make_clip(second, "320x240", 30, 5):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+
+    expected_pictures = (
+        _decoded_with_conversion(first).frame_count
+        + _decoded_with_conversion(second).frame_count
+    )
+    assert expected_pictures == 450
+
+    result = DayCleanup(
+        str(day_folder),
+        recycle=FakeBin(tmp_path / "recycle-bin"),
+        recycle_probe=lambda: None,
+        growth_check_seconds=0.1,
+        wait_poll_seconds=0.1,
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = person / "Alif_20260105_230000.mp4"
+    assert final.is_file()
+
+    # The picture stream is exactly fifteen seconds of pictures, with no empty
+    # stretch where the sound used to overrun.
+    streams = _probe_streams(final)
+    assert streams["video"] == 15.0
+    assert 15.0 <= streams["audio"] <= 15.0 + SOUND_FRAME_SECONDS + 0.001
+    assert _decode(final).frame_count == 450
 
 
 @pytest.mark.skipif(

@@ -29,13 +29,18 @@ screen Clip or a nameless Clip at the Day Folder's top level.
 
 A person's several Clips become exactly one file for the day. Each Clip is
 re-encoded to the one target format and joined with the filter-level concat, so
-a day whose stream changed mid-day still ends uniform. Clips are batched into
-groups first (at most 4 GiB of input and at most 20 Clips per group), and the
-groups, which now match by construction, are joined with the demuxer list-merge.
-That keeps a very long day from becoming one huge fragile filter graph. The
-day's file is written under the temporary name, decoded and compared with the
-Clips that went in, and only then do the Originals go to the recycle bin and the
-file take its real name.
+a day whose stream changed mid-day still ends uniform. Every Clip's sound is
+padded up to its pictures and cut there, so each Clip ends where its pictures end
+and a Clip's overrun can never stretch the day. Clips are batched into groups
+first (at most 4 GiB of input and at most 20 Clips per group), and the groups,
+which now match by construction, are joined with the demuxer list-merge, each
+starting where the previous one ended. That keeps a very long day from becoming
+one huge fragile filter graph. The day's file is written under the temporary name
+and decoded: its picture count must be exactly the sum of the Clips' own counts
+through the same 30-frames-a-second conversion the day was written with, and its
+length must be its pictures' length plus at most one sound frame per group
+joined. Only then do the Originals go to the recycle bin and the file take its
+real name.
 
 A run is also a disk consumer, never a space-maker. Cleaning a person's day
 writes a new file beside the Clips and sends the Originals to the recycle bin,
@@ -128,9 +133,10 @@ GROWTH_CHECK_SECONDS = 3.0
 # a second cleanup run from deleting a file the first one is still writing.
 STALE_TEMP_SECONDS = 3600.0
 
-# The spec's tolerance for a finished file's decoded length against the Clips
-# that went into it. The frame count is compared separately, because a declared
-# duration is exactly what a broken join reports correctly while playing wrongly.
+# The tolerance for a Fixed Copy's own picture time against its Original's. The
+# same picture through a remux keeps the same timeline, so this only has to
+# absorb the container's own rounding; the picture COUNT is the check that would
+# catch a lost picture, and it is compared exactly for a copied picture.
 DURATION_TOLERANCE_SECONDS = 1.0
 
 # How a long day is split before its pieces are joined. One filter graph over a
@@ -146,13 +152,23 @@ MERGE_GROUP_MAX_CLIPS = 20
 # a tiny amount of free space would otherwise cut every day into single Clips.
 MERGE_GROUP_MIN_BYTES = 512 * 1024 ** 2
 
-# The frame-count tolerance of the merge check. Forcing every input to the one
-# frame rate rounds each Clip's length to whole frames, so the expected total is
-# built Clip by Clip rather than from one grand total. Measured across eighteen
-# randomly mixed inputs, the merge stayed within one frame of that sum. The
-# failure this check exists to catch is a different size of error: the unsafe
-# demuxer join was measured to lose twenty-four frames while still exiting 0.
-MERGE_FRAME_TOLERANCE = 2
+# The picture tolerance for a picture that had to be re-timed. Forcing a variable
+# rate source onto a 30-a-second grid rounds its count by up to a couple of
+# pictures; anything wider than this starts admitting lost pictures as rounding.
+RETIMED_PICTURE_TOLERANCE = 3
+
+# The physical bounds this module's checks rest on, and no longer than they are.
+#
+# One picture frame at the day file's own 30 a second is 33.333 ms, and one sound
+# (AAC) frame at 48 kHz is 1024 samples, which is 21.333 ms. Every Clip's sound is
+# cut at its pictures, so a joined day can only end after its pictures by the
+# encoder's own tail: at most one sound frame per group joined.
+SOUND_FRAME_SECONDS = 1024 / 48000
+
+# Where measurement slop ends and a join fault begins: two sound frames and a
+# little. Between the physical bound and this the file is accepted and the log
+# notes it; above it, the sound was not cut at the pictures.
+SOUND_END_FLAG_SECONDS = 0.050
 
 # Exit codes, the only three this program ever uses.
 EXIT_COMPLETE = 0
@@ -409,9 +425,9 @@ class Failure:
     again. Splitting the two here is what lets every report show the same
     sentence without each one re-deciding where the raw number goes.
 
-    ``names_expected`` is True when ``detail`` already states what the Clips add
-    up to. A length check does; a tool refusal does not. The merge report uses it
-    to avoid saying the same numbers a second time in one sentence.
+    ``names_expected`` is True when ``detail`` already states what the Clips'
+    pictures add up to. A picture check does; a tool refusal does not. The merge
+    report uses it to avoid saying the same numbers a second time in one sentence.
     """
 
     plain: str
@@ -616,8 +632,8 @@ class SoundReading:
 
     The three shapes a Clip's sound can be in follow from those facts:
 
-    * **usable** — clean and some sound came out. It is kept, and only padded to
-      the picture's length when it stopped early.
+    * **usable** — clean and some sound came out. It is kept, padded up to the
+      picture's length when it stopped early and cut at it when it ran past.
     * **needs silence** — nothing was ever there: a clean decode of zero seconds,
       or the no-such-stream refusal. There is no sound to lose, so a synthetic
       silent source of the right length is honest.
@@ -655,11 +671,22 @@ class SoundReading:
 
 @dataclass(frozen=True)
 class DecodedFacts:
-    """What one Clip's own decodes proved: picture frames, length, and sound.
+    """What one Clip's own decodes proved: pictures, their timeline, and sound.
 
     ``frame_count`` and ``seconds`` come from decoding the picture to the null
     sink, never from the declared container duration. The declared duration is
     exactly what a broken join gets right while still playing wrongly.
+    ``frame_count`` is the picture the file holds itself, and ``seconds`` is the
+    end of that picture's timeline (its own length for a single file).
+
+    ``converted_frames`` is the same picture counted through the 30-frames-a-
+    second conversion the day file is written with: the number of pictures the
+    file contributes once it is re-encoded into a day. It is a second measurement,
+    taken by decoding through the very same ``fps`` filter, and it is
+    deliberately not derived from ``seconds``: a 25 fps Clip of 10.2 seconds
+    holds 255 pictures and becomes 306, and multiplying the length by a frame
+    rate is the projection this project retired. ``None`` means the conversion
+    could not be read, and then the file's own count stands in.
 
     ``has_usable_sound`` and ``sound_decode_failed`` come from a second, separate
     decode of the first sound stream. They are two plain yes/no answers, kept
@@ -675,6 +702,7 @@ class DecodedFacts:
 
     frame_count: int
     seconds: float
+    converted_frames: Optional[int] = None
     has_usable_sound: bool = True
     sound_decode_failed: bool = False
     shape: Optional[clip_normalizer.PictureShape] = None
@@ -684,20 +712,44 @@ class DecodedFacts:
         """True when this Clip's sound is absent or empty, so silence fills it."""
         return not self.has_usable_sound and not self.sound_decode_failed
 
-    def sound_facts(self) -> clip_normalizer.SoundFacts:
-        """Return the two facts the video builders need for this Clip.
+    @property
+    def picture_count(self) -> int:
+        """Return the pictures this Clip contributes to a re-encoded day.
 
-        The frame count handed over is the picture's decoded length rounded onto
-        the target rate, not the frame count the source decode reported. The
-        normalizer re-times every Clip, so a 25 fps Clip of ten seconds decodes
-        to 250 frames but is written as 300; padding its sound to 250 would cut
-        the fill 1.67 seconds short. For a Clip already at the target rate the
-        two numbers are identical, which is why a healthy day's commands did not
-        change. The merge's own expected frame count uses the same rounding, so
-        the fill and the check agree.
+        This is the count through the day's own conversion, which is the only
+        number that may be added to a day's claim: it is what the day file will
+        really hold once the conversion has written it.
+        """
+        if self.converted_frames is None:
+            return self.frame_count
+        return self.converted_frames
+
+    @property
+    def picture_length(self) -> float:
+        """Return the length of that picture in the day file: its count ÷ 30."""
+        return self.picture_count / clip_normalizer.TARGET_FRAME_RATE
+
+    def sound_facts(self) -> clip_normalizer.SoundFacts:
+        """Return the sound facts for a picture that is re-encoded into the day.
+
+        The target is this Clip's picture length in the day file — its count
+        through the conversion divided by 30 — because that is the picture the
+        normalizer writes and the sound has to end there.
         """
         return clip_normalizer.SoundFacts(
-            picture_frames=round(self.seconds * clip_normalizer.TARGET_FRAME_RATE),
+            picture_seconds=self.picture_length,
+            has_usable_sound=self.has_usable_sound,
+        )
+
+    def copied_sound_facts(self) -> clip_normalizer.SoundFacts:
+        """Return the sound facts for a picture that is copied, not re-timed.
+
+        A copied picture keeps its own frame rate, so its length is the one the
+        Clip's own decode reported, never its count over 30. That is the same
+        number a viewer sees, and the sound is cut there.
+        """
+        return clip_normalizer.SoundFacts(
+            picture_seconds=self.seconds,
             has_usable_sound=self.has_usable_sound,
         )
 
@@ -719,6 +771,30 @@ def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
         "-progress", "pipe:1",
         "-i", path,
         "-map", "0:v:0",
+        "-f", "null",
+        "-",
+    ]
+
+
+def build_converted_count_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that counts *path*'s pictures through the day's conversion.
+
+    ``fps=30`` is the last filter every re-encoded picture goes through, so this
+    decode asks that very conversion how many pictures it will produce. Counting
+    the Clip's own decode instead answers a different question: a 25 fps Clip of
+    10.2 seconds holds 255 pictures and becomes 306. Asking the conversion is not
+    a convenience, it is the only way to predict what the day file will hold.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-nostats",
+        "-progress", "pipe:1",
+        "-i", path,
+        "-map", "0:v:0",
+        "-vf", f"fps={clip_normalizer.TARGET_FRAME_RATE}",
         "-f", "null",
         "-",
     ]
@@ -1053,10 +1129,10 @@ class ClipFile:
 class PreparedClip:
     """One Clip that was named and decoded, with the facts the merge needs.
 
-    The decoded facts are kept because the merge check needs the sum of the
-    Clips' own lengths and frames. Decoding once, before anything is written,
-    means the check never has to trust a declared duration and never has to read
-    a file twice.
+    The decoded facts are kept because the merge check needs each Clip's own
+    count through the day's conversion, and the sound facts need the picture's
+    length. Decoding before anything is written means the check never has to
+    trust a declared duration, and no file is read twice for one question.
     """
 
     path: str
@@ -1956,12 +2032,22 @@ class DayCleanup:
                 f"{relative_source}: {CORRUPT_SOUND_REASON}; the Original was kept",
             )
 
+        # A wide Clip's picture is copied and keeps its own frame rate, so its
+        # sound is cut at the length its own decode reported. A portrait Clip's
+        # picture is rebuilt through the day's conversion, so its sound is cut at
+        # that picture's length instead.
+        rebuilt_picture = facts.shape is not None and facts.shape.portrait
+        sound_facts = (
+            facts.sound_facts() if rebuilt_picture else facts.copied_sound_facts()
+        )
+        picture_seconds = sound_facts.picture_seconds
+
         command = clip_normalizer.build_single_clip_command(
             clip_path,
             temporary_path,
             clip_moment(clip),
             self._tool_path,
-            sound=facts.sound_facts(),
+            sound=sound_facts,
             shape=facts.shape,
         )
         outcome = self._run(command)
@@ -2039,15 +2125,19 @@ class DayCleanup:
             NoteRecord(
                 NOTE_FIXED,
                 path=self._relative(final_path),
-                detail="single-clip",
+                # A copied picture keeps its own frame rate, so the day's length
+                # is the length its own decode reported — the pictures' length,
+                # never the finished file's, which may carry one extra sound frame.
+                detail=f"single-clip, {picture_seconds:.1f} seconds",
             )
         )
         if facts.sound_needs_fill:
             self._note_silence_fill(clip_path)
         self._note.append(NoteRecord(NOTE_RECYCLED, path=relative_source))
         logger.info(
-            f"{person_name}: one Clip closed and sound treated; the Original is "
-            f"in the recycle bin."
+            f"{person_name}: one Clip closed and sound treated; the day is "
+            f"{picture_seconds:.1f} seconds of pictures, and the Original is in "
+            f"the recycle bin."
         )
         return PersonResult(person=person_name)
 
@@ -2059,16 +2149,21 @@ class DayCleanup:
     ) -> Optional[str]:
         """Return a plain sentence when *output_path* is not a good copy.
 
-        A wide Clip's picture is copied, so the frame count must match exactly and
-        the decoded length must be within a second. Both numbers come from a full
-        decode, never from the declared duration: a declared duration is exactly
-        what a bad file reports correctly while playing wrongly.
+        A wide Clip's picture is copied, so the copy holds exactly the pictures its
+        Original held: both numbers come from a full decode, and the comparison is
+        exact because a copy neither makes nor loses one.
 
         A portrait Clip's picture is rebuilt into the portrait box, so it is
-        re-timed to the target rate and its frame count legitimately changes. For
-        that Clip the length is the check - the same tolerance, because a wrong
-        length is what a lost picture looks like from here - and the frames are
-        expected at the target rate rather than compared with the source's own.
+        re-timed to 30 a second and its own count legitimately changes. That copy
+        is compared with the Original's count through the *same* conversion, which
+        is the number it should become; a re-timed picture gets three pictures of
+        room for the conversion's own rounding. A difference beyond that is a real
+        difference, which is what the sentence reports.
+
+        A copied picture also keeps its own timeline, so its picture time is
+        compared with the Original's as well. Both numbers come from a full decode,
+        never from the declared duration: a declared duration is exactly what a bad
+        file reports correctly while playing wrongly.
 
         *before* is the Original's own decoded facts when the caller already read
         them, so a Clip is not decoded twice for the one question. It carries the
@@ -2084,7 +2179,15 @@ class DayCleanup:
             return "the fixed copy could not be decoded"
 
         reshaped = before.shape is not None and before.shape.portrait
-        if not reshaped and after.frame_count != before.frame_count:
+        if reshaped:
+            if abs(after.frame_count - before.picture_count) > (
+                RETIMED_PICTURE_TOLERANCE
+            ):
+                return (
+                    f"the fixed copy has {after.frame_count} pictures where the "
+                    f"Original becomes {before.picture_count} at 30 frames a second"
+                )
+        elif after.frame_count != before.frame_count:
             return (
                 f"the fixed copy has {after.frame_count} frames where the "
                 f"Original has {before.frame_count}"
@@ -2100,27 +2203,48 @@ class DayCleanup:
     def _decoded_facts(self, path: str) -> Optional[DecodedFacts]:
         """Decode *path*'s picture to the null sink and return what it proved.
 
-        This answers the picture question only, and is what the output checks
-        use: a merged or fixed file is judged by its picture's frames and length.
-        Reading a Clip's sound is a separate question with its own decode, so the
-        two can never answer for each other.
+        This answers the picture question only: how many pictures the file holds
+        itself, and where its picture timeline ends. A day file is judged as it
+        is, so this raw count is exactly the number its check wants.
         """
         outcome = self._run(build_decoded_facts_command(self._tool_path, path))
         if outcome.return_code != 0:
             return None
         return parse_decoded_facts(outcome.output)
 
+    def _converted_frame_count(self, path: str) -> Optional[int]:
+        """Count *path*'s pictures through the day's own conversion, or ``None``.
+
+        This is a separate decode from :meth:`_decoded_facts` on purpose: the
+        two answers are different numbers for any Clip that is not already at 30
+        a second, and only this one may enter a day's claim. A conversion that
+        cannot be read is logged and answered with ``None``, which leaves the
+        Clip's own count standing in rather than stopping the day.
+        """
+        outcome = self._run(build_converted_count_command(self._tool_path, path))
+        if outcome.return_code != 0:
+            logger.debug(
+                f"Could not count '{os.path.basename(path)}' through the day's "
+                f"conversion (status {outcome.return_code}); its own count stands in."
+            )
+            return None
+        converted = parse_decoded_facts(outcome.output)
+        if converted is None:
+            return None
+        return converted.frame_count
+
     def _clip_facts(self, path: str) -> Optional[DecodedFacts]:
         """Decode one Clip's picture and its first sound stream, and return both.
 
-        Two processes on purpose. The picture decode gives the frame count and
-        length the merge is checked against; the sound decode alone answers
-        whether there is any sound to keep. One process reading both streams is
-        what let a fine picture pass for a Clip whose sound was dead, so the two
-        measurements are kept apart.
+        Three processes on purpose. The picture decode gives the frames the file
+        holds and the end of its timeline; a second decode through the day's own
+        ``fps`` filter gives the count it will contribute to the day; and the
+        sound decode alone answers whether there is any sound to keep. One
+        process reading several streams is what let a fine picture pass for a
+        Clip whose sound was dead, so the measurements are kept apart.
 
-        A third reading asks the picture's own size, by writing one real frame and
-        reading it. That answer is what decides whether this Clip is written
+        A fourth reading asks the picture's own size, by writing one real frame
+        and reading it. That answer is what decides whether this Clip is written
         portrait or wide, so it is taken here, with the other facts, and never
         guessed from a file name. A picture whose size cannot be read still counts
         as usable: the frames decoded, so the Clip is mergeable, and the builders
@@ -2135,6 +2259,7 @@ class DayCleanup:
         if picture is None:
             return None
 
+        converted = self._converted_frame_count(path)
         outcome = self._run(build_sound_facts_command(self._tool_path, path))
         reading = parse_sound_reading(outcome.output, outcome.return_code)
         shape = self._read_shape(self._tool_path, path)
@@ -2147,18 +2272,21 @@ class DayCleanup:
             return DecodedFacts(
                 frame_count=picture.frame_count,
                 seconds=picture.seconds,
+                converted_frames=converted,
                 shape=shape,
             )
         if reading.needs_silence:
             return DecodedFacts(
                 frame_count=picture.frame_count,
                 seconds=picture.seconds,
+                converted_frames=converted,
                 has_usable_sound=False,
                 shape=shape,
             )
         return DecodedFacts(
             frame_count=picture.frame_count,
             seconds=picture.seconds,
+            converted_frames=converted,
             has_usable_sound=False,
             sound_decode_failed=True,
             shape=shape,
@@ -2187,6 +2315,10 @@ class DayCleanup:
         the day-file name may already belong to an Original still on disk. A
         failure removes only the half-written output and leaves every Original
         and every scratch piece for a human to inspect.
+
+        The claim it is checked against is the sum of these Clips' own counts
+        through the day's conversion — what was actually joined, never a
+        projection of their lengths, and never a Clip the day does not contain.
         """
         prepared, unusable = self._readable_clips(clip_paths)
         if unusable:
@@ -2212,31 +2344,28 @@ class DayCleanup:
             folder, TEMP_PREFIX + os.path.basename(final_path)
         )
         creation_moment = clip_moment(first.name)
-        expected = DecodedFacts(
-            frame_count=sum(
-                round(clip.facts.seconds * clip_normalizer.TARGET_FRAME_RATE)
-                for clip in prepared
-            ),
-            seconds=sum(clip.facts.seconds for clip in prepared),
-        )
+        expected_pictures = sum(clip.facts.picture_count for clip in prepared)
+        groups = self._clip_groups(prepared)
 
         scratch: List[str] = []
         try:
             encoder = clip_normalizer.choose_encoder(self._tool_path, self._run)
             problem = self._build_merge_output(
-                prepared, temporary_path, creation_moment, encoder, scratch
+                groups, temporary_path, creation_moment, encoder, scratch
             )
             if problem is not None:
                 self._remove_quietly(temporary_path)
                 return self._fail_merge(
-                    person_name, prepared, final_path, problem, expected
+                    person_name, prepared, final_path, problem, expected_pictures
                 )
 
-            problem = self._verify_merge(temporary_path, expected)
+            problem = self._verify_merge(
+                temporary_path, expected_pictures, len(groups)
+            )
             if problem is not None:
                 self._remove_quietly(temporary_path)
                 return self._fail_merge(
-                    person_name, prepared, final_path, problem, expected
+                    person_name, prepared, final_path, problem, expected_pictures
                 )
         except clip_normalizer.NoEncoderAvailable as error:
             self._remove_quietly(temporary_path)
@@ -2286,7 +2415,7 @@ class DayCleanup:
                     "its name",
                     detail=", ".join(collided_away),
                 ),
-                expected,
+                expected_pictures,
             )
 
         try:
@@ -2304,7 +2433,7 @@ class DayCleanup:
                     plain="the day's file could not be given its real name",
                     detail=_one_line(str(error)),
                 ),
-                expected,
+                expected_pictures,
             )
 
         # The verified output now owns its real name, so the remaining Originals
@@ -2320,11 +2449,15 @@ class DayCleanup:
         for clip in prepared:
             if clip.facts.sound_needs_fill:
                 self._note_silence_fill(clip.path)
+        # The length the note reports is the day's picture length, not the file's:
+        # a day file 20.021 seconds long because the encoder padded its last sound
+        # frame is a day of twenty seconds.
+        day_seconds = expected_pictures / clip_normalizer.TARGET_FRAME_RATE
         self._note.append(
             NoteRecord(
                 NOTE_MERGED,
                 path=self._relative(final_path),
-                detail=f"from {len(prepared)} Clips",
+                detail=f"from {len(prepared)} Clips, {day_seconds:.1f} seconds",
             )
         )
         self._remove_scratch(scratch)
@@ -2340,8 +2473,8 @@ class DayCleanup:
 
         logger.info(
             f"{person_name}: {len(prepared)} Clips became one Merged Clip "
-            f"'{os.path.basename(final_path)}'; the Originals are in the recycle "
-            f"bin."
+            f"'{os.path.basename(final_path)}' of {day_seconds:.1f} seconds; the "
+            f"Originals are in the recycle bin."
         )
         return PersonResult(person=person_name)
 
@@ -2353,8 +2486,10 @@ class DayCleanup:
         A name that fits no Clip shape is never guessed at, and a Clip the
         recording tool cannot open cannot be merged. Both are reported as
         retryable facts and left on disk: the note line is not a done mark, so a
-        later hand run tries them again. Decoding here also gives the expected
-        length and frame count of the merge without probing any file twice.
+        later hand run tries them again. Decoding here also measures the pictures
+        each Clip contributes to the day, so the merge's claim is the sum of what
+        was really read — never a projection of a length, and never a Clip the
+        day does not contain.
 
         A Clip whose sound bytes are corrupt joins that list, and is NOT filled
         with silence. The graph cannot repair corrupt sound: padding such a
@@ -2422,7 +2557,7 @@ class DayCleanup:
 
     def _build_merge_output(
         self,
-        clips: Sequence["PreparedClip"],
+        groups: Sequence[Sequence["PreparedClip"]],
         temporary_path: str,
         creation_moment: datetime.datetime,
         encoder,
@@ -2434,11 +2569,14 @@ class DayCleanup:
         filter-level concat, so the picture really is re-encoded once from the
         Clips themselves. A longer day is written group by group instead, and the
         groups are joined with the demuxer list-merge, which is safe only because
-        the same normalizer just made them match. Everything written on the way
-        is added to *scratch*, so a successful run can hard-delete exactly its
-        own leftovers and nothing else.
+        the same normalizer just made them match. The join copies the groups one
+        after another, each starting where the previous one ends; every Clip's
+        sound was cut at its own pictures, so a group ends exactly on its last
+        picture and the joined day carries no empty stretch.
+
+        Everything written on the way is added to *scratch*, so a successful run
+        can hard-delete exactly its own leftovers and nothing else.
         """
-        groups = self._clip_groups(clips)
         folder = os.path.dirname(temporary_path)
         base = os.path.basename(temporary_path)
 
@@ -2500,8 +2638,10 @@ class DayCleanup:
         a group of differently shaped Clips is safe by construction.
 
         Each Clip's own decode is handed in with it, so the builder never has to
-        probe anything: it is told the picture frame count the sound is matched
-        to, and whether that Clip's sound is usable at all.
+        probe anything: it is told the length of the picture that Clip becomes in
+        the day, and whether that Clip's sound is usable at all. That length is
+        the conversion's own count over 30, so the sound is cut exactly where the
+        written picture ends.
         """
         command = clip_normalizer.build_merge_command(
             [clip.path for clip in group],
@@ -2582,58 +2722,100 @@ class DayCleanup:
         return min(MERGE_GROUP_MAX_BYTES, allowed)
 
     def _verify_merge(
-        self, output_path: str, expected: DecodedFacts
+        self, output_path: str, expected_pictures: int, groups: int
     ) -> Optional[Failure]:
         """Return why the output is not good, in plain words, or None.
 
-        The decoded length must land within one second of the pieces' sum, and
-        the frame count must land within a few frames of the same total at the
-        target rate. The few-frame allowance exists because forcing every Clip to
-        one frame rate rounds each Clip's length to whole frames; the failure
-        this check catches is much larger, because an unsafe join was measured to
-        lose twenty-four frames while still reporting success.
+        Two numbers decide, and both are measured by decoding.
 
-        The plain sentence says a length or a frame count came out wrong, never a
-        status: this check has no tool status to show, so its detail carries the
-        numbers a fixer compares.
+        The picture count is compared with the Clips' own counts through the same
+        conversion, exactly: the join copies contents instead of encoding them
+        again, so a difference of one picture is one picture really lost or
+        gained, never rounding. There is no allowance, because there is no benign
+        direction.
+
+        The length is not measured against the Clips any more. Every Clip's sound
+        is cut at its pictures, so a day's length *is* its pictures' length; what
+        the file may add is the encoder's own tail, at most one sound frame per
+        group joined. That figure is derived from the picture count that was just
+        checked, so the two can never disagree.
+
+        The plain sentence says what came out wrong, never a status: this check
+        has no tool status to show, so its detail carries the numbers a fixer
+        compares.
         """
         actual = self._decoded_facts(output_path)
         if actual is None:
             return Failure(
-                plain="the merged file could not be read back to check its length",
+                plain="the day file could not be read back to check its pictures",
                 detail=(
-                    f"the Clips add up to {expected.seconds:.2f} seconds and "
-                    f"{expected.frame_count} frames"
+                    f"the Clips it was built from have {expected_pictures} pictures"
                 ),
                 names_expected=True,
             )
 
-        if abs(actual.seconds - expected.seconds) > DURATION_TOLERANCE_SECONDS:
+        if actual.frame_count != expected_pictures:
             return Failure(
                 plain=(
-                    "the merged file came out the wrong length, so it is not a "
+                    "the day file does not hold the pictures its Clips did, so it "
+                    "is not a complete copy of the day"
+                ),
+                detail=(
+                    f"the day file has {actual.frame_count} pictures where the "
+                    f"Clips it was built from have {expected_pictures}"
+                ),
+                names_expected=True,
+            )
+
+        file_length = self._sound_end(output_path)
+        if file_length is None:
+            # No sound came out of the day file, so its pictures alone are its
+            # length and the count has already answered for them.
+            return None
+
+        picture_length = actual.frame_count / clip_normalizer.TARGET_FRAME_RATE
+        allowed = SOUND_FRAME_SECONDS * groups
+        excess = file_length - picture_length
+        if excess > allowed + SOUND_END_FLAG_SECONDS:
+            return Failure(
+                plain=(
+                    "the day file came out the wrong length, so it is not a "
                     "complete copy of the day"
                 ),
                 detail=(
-                    f"the merged file is {actual.seconds:.2f} seconds long where "
-                    f"the Clips add up to {expected.seconds:.2f}"
+                    f"the day file is {file_length:.2f} seconds long where its "
+                    f"pictures are {picture_length:.2f}"
                 ),
                 names_expected=True,
             )
-
-        if abs(actual.frame_count - expected.frame_count) > MERGE_FRAME_TOLERANCE:
-            return Failure(
-                plain=(
-                    "the merged file lost pictures, so it is not a complete copy "
-                    "of the day"
-                ),
-                detail=(
-                    f"the merged file has {actual.frame_count} frames where the "
-                    f"Clips add up to {expected.frame_count}"
-                ),
-                names_expected=True,
+        if excess > allowed:
+            # Accepted, and said once, because a number this close to the
+            # physical bound is worth knowing about and not worth throwing a day
+            # away over.
+            logger.info(
+                f"'{os.path.basename(output_path)}' ends "
+                f"{(excess - allowed) * 1000:.1f} ms past its pictures' length "
+                f"beyond one sound frame per group; within the accepted limit."
             )
         return None
+
+    def _sound_end(self, path: str) -> Optional[float]:
+        """Return where *path*'s sound ends, or ``None`` when it holds none.
+
+        A file's length follows its longest stream, and after the cut the sound is
+        that stream: it is padded up to the pictures and cut there, so it can
+        never end before them. This is therefore the day file's own length, and
+        the number the length check compares with the pictures' length.
+
+        It is deliberately not the picture decode's own progress end time: that
+        figure is the last picture's display end, which is the picture length plus
+        one frame period, and it is not the file's length at all.
+        """
+        outcome = self._run(build_sound_facts_command(self._tool_path, path))
+        reading = parse_sound_reading(outcome.output, outcome.return_code)
+        if reading.seconds <= 0.0:
+            return None
+        return reading.seconds
 
     def _recycle_originals(
         self, clips: Sequence["PreparedClip"]
@@ -2667,14 +2849,14 @@ class DayCleanup:
         clips: Sequence["PreparedClip"],
         final_path: str,
         problem: Failure,
-        expected: Optional[DecodedFacts] = None,
+        expected_pictures: Optional[int] = None,
     ) -> PersonResult:
         """Report a failed merge and leave every Original and scratch piece.
 
         The sentence leads with what went wrong in plain words, because that is
-        what a human acts on. The expected length and the tool's own status and
-        words follow inside a labelled detail, so the diagnosis is never lost and
-        never becomes the headline.
+        what a human acts on. The pictures the Clips should have contributed and
+        the tool's own status and words follow inside a labelled detail, so the
+        diagnosis is never lost and never becomes the headline.
 
         The note line is retryable, because a failed merge is exactly the state a
         hand run must recover. The note gets the plain sentence too, so a human
@@ -2682,10 +2864,9 @@ class DayCleanup:
         """
         where = os.path.basename(final_path) if final_path else "the day's file"
         parts = [problem.detail] if problem.detail else []
-        if expected is not None and not problem.names_expected:
+        if expected_pictures is not None and not problem.names_expected:
             parts.append(
-                f"the Clips add up to {expected.seconds:.2f} seconds and "
-                f"{expected.frame_count} frames"
+                f"the Clips it was built from have {expected_pictures} pictures"
             )
         detail = "; ".join(parts)
         plain = f"merging {where} failed: {problem.plain}"
@@ -2963,8 +3144,8 @@ class DayCleanup:
         """Return one sentence per skipped file, quoted from the note's own line.
 
         A skipped line's own detail is the reason a human needs, so it is quoted
-        rather than summarised: "the merged file is 158.52 seconds long where the
-        Clips add up to 161.07" tells someone what to look at, while "length
+        rather than summarised: "the day file has 1209 pictures where the Clips it
+        was built from have 1202" tells someone what to look at, while "picture
         check failed" does not. The count beside it is the note's count, so the
         two can never disagree.
         """

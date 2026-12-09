@@ -76,18 +76,24 @@ class FakeRecordingTool:
     """Stands in for the recording tool: records commands, writes fake files.
 
     ``media`` maps a path to the ``(frames, seconds)`` the picture decode will
-    report for it. Writing a Clip's fixed copy copies those facts, exactly as a
-    real remux carries the picture across. A merge or a group join adds the
-    times of the Clips that went into it and re-times the total to the target
-    frame rate, exactly as the real normalizer does, so a 25 fps source really
-    comes out as 30 frames per second.
+    report for it: the pictures the file holds itself, and the end of its picture
+    timeline. ``converted`` maps a path to what the day's own 30-frames-a-second
+    conversion makes of that picture — the number the file will contribute to a
+    day. It is set by hand and never computed here, because the conversion is a
+    measurement the real tool makes, and a fake that guessed it would be
+    restating the arithmetic under test.
 
     ``sounds`` maps a path to what its SOUND decode answers, as
     ``(return_code, microseconds)``. A Clip with no entry answers like a healthy
-    one: the decode succeeds and yields its own length. The three broken shapes
-    are spelled by :data:`SOUND_EMPTY`, :data:`SOUND_ABSENT` and
-    :data:`SOUND_CORRUPT`, and each is the exact report the real tool was
-    measured to print.
+    one: the decode succeeds and yields ``sound_ends``, or its own length. The
+    three broken shapes are spelled by :data:`SOUND_EMPTY`,
+    :data:`SOUND_ABSENT` and :data:`SOUND_CORRUPT`, and each is the exact report
+    the real tool was measured to print.
+
+    ``sound_ends`` maps a written file to the length its sound decode reports:
+    the day file's own length. A filter merge ends its sound at its pictures and
+    a group join adds the encoder's final padding, exactly as the measured files
+    did.
 
     ``shapes`` maps a path to the picture size the frame reading answers. A Clip
     with no entry is wide, which is what every Clip was written as before a shape
@@ -97,12 +103,21 @@ class FakeRecordingTool:
     def __init__(self):
         self.commands = []
         self.media = {}
+        self.converted = {}
         self.sounds = {}
+        self.sound_ends = {}
         self.shapes = {}
 
     def shape(self, tool_path, path):
         """Answer the picture's size the way one written frame would."""
         return self.shapes.get(str(path), clip_normalizer.LANDSCAPE)
+
+    def converted_count(self, path):
+        """Return the pictures *path* contributes through the day's conversion."""
+        if str(path) in self.converted:
+            return self.converted[str(path)]
+        facts = self.media.get(str(path))
+        return facts[0] if facts else 0
 
     def __call__(self, command):
         command = list(command)
@@ -120,26 +135,34 @@ class FakeRecordingTool:
         if sources is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
 
-        frames = 0
-        seconds = 0.0
         for source in sources:
-            facts = self.media.get(source)
-            if facts is None:
+            if self.media.get(source) is None:
                 return clip_normalizer.CommandOutcome(1, "cannot open the input")
-            frames += facts[0]
-            seconds += facts[1]
 
         output = command[-1]
         if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+            # A remux carries the picture and its timeline across untouched, and
+            # the sound chain cuts the sound at that picture.
             content = b"fixed copy"
+            frames, seconds = self.media[sources[0]]
+            self.sound_ends[output] = seconds
         elif "-filter_complex" in command:
+            # The filter merge re-times every input through the conversion, so
+            # the file holds exactly the sum of those counts, at 30 a second.
             content = b"merged picture"
-            frames = round(seconds * clip_normalizer.TARGET_FRAME_RATE)
+            frames = sum(self.converted_count(source) for source in sources)
+            seconds = frames / clip_normalizer.TARGET_FRAME_RATE
+            self.sound_ends[output] = seconds
         else:
+            # The demuxer join copies the groups one after another, each starting
+            # where the previous one ended, and adds one final sound frame.
             content = b"joined groups"
-            frames = round(seconds * clip_normalizer.TARGET_FRAME_RATE)
+            frames = sum(self.media[source][0] for source in sources)
+            seconds = sum(self.media[source][1] for source in sources)
+            self.sound_ends[output] = seconds + SOUND_FRAME_SECONDS
         Path(output).write_bytes(content)
         self.media[output] = (frames, seconds)
+        self.converted[output] = frames
         return clip_normalizer.CommandOutcome(0, "")
 
     def _decode(self, command):
@@ -147,7 +170,9 @@ class FakeRecordingTool:
 
         The sound decode is the one carrying ``-vn``; the picture decode is the
         one that asks for frames. They are separate processes on purpose, so the
-        fake keeps them separate too.
+        fake keeps them separate too. A picture decode carrying the day's own
+        ``fps`` filter is the conversion's count, which is a different number
+        from the pictures the source holds.
         """
         source = command[command.index("-i") + 1]
         if "-vn" in command:
@@ -157,6 +182,8 @@ class FakeRecordingTool:
         if facts is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
         frames, seconds = facts
+        if "-vf" in command:
+            frames = self.converted_count(source)
         return clip_normalizer.CommandOutcome(
             0,
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
@@ -168,9 +195,12 @@ class FakeRecordingTool:
 
         An unrecorded shape answers healthy, which is what a Clip written by the
         ordinary helper is: its sound runs its own length and decodes cleanly.
+        A file this fake wrote answers the length its own chain produced.
         """
         if source in self.sounds:
             return_code, microseconds = self.sounds[source]
+        elif source in self.sound_ends:
+            return_code, microseconds = 0, int(self.sound_ends[source] * 1_000_000)
         else:
             facts = self.media.get(source)
             if facts is None:
@@ -410,12 +440,20 @@ def write_clip(
     frames=300,
     seconds=10.0,
     content=b"clip bytes",
+    converted=None,
 ):
-    """Write a tiny real file and, when asked, teach the fake tool its facts."""
+    """Write a tiny real file and, when asked, teach the fake tool its facts.
+
+    *converted* is the number of pictures the day's own 30-frames-a-second
+    conversion makes of this picture. A test states it because the real tool
+    measures it; nothing here computes it.
+    """
     path = Path(folder) / name
     path.write_bytes(content)
     if tool is not None:
         tool.media[str(path)] = (frames, seconds)
+        if converted is not None:
+            tool.converted[str(path)] = converted
     return path
 
 
@@ -477,14 +515,26 @@ SOUND_CORRUPT = (69, 5_080_000)
 # difference, which is what makes the status the deciding fact.
 SOUND_CORRUPT_AT_ONCE = (69, None)
 
+# One sound (AAC) frame at 48 kHz: 1024 samples, 21.333 ms. A group join ends its
+# sound on the encoder's own boundary, one frame past the last picture, which is
+# the tail the measured day file carried.
+SOUND_FRAME_SECONDS = 0.021333
 
-def write_silent_clip(folder, name, tool=None, frames=150, seconds=5.0):
+
+def write_silent_clip(folder, name, tool=None, frames=150, seconds=5.0, converted=None):
     """Write a Clip whose picture is fine and whose sound produced nothing.
 
     This is the exact A_Life shape: the file declares a sound track, and behind
     that label there is no sound at all.
     """
-    path = write_clip(folder, name, tool, frames=frames, seconds=seconds)
+    path = write_clip(
+        folder,
+        name,
+        tool,
+        frames=frames,
+        seconds=seconds,
+        converted=converted,
+    )
     if tool is not None:
         tool.sounds[str(path)] = SOUND_EMPTY
     return path
@@ -871,10 +921,11 @@ class TestSingleClipDay:
         command = closing[0]
         assert command[command.index("-c:v") + 1] == "copy"
         assert "-af" in command
-        # A healthy Clip keeps its own sound, which is padded to the picture's
-        # own length: a true no-op on sound that is already long enough.
+        # A healthy Clip keeps its own sound, which is padded up to the picture's
+        # own length and cut there.
         assert command[command.index("-af") + 1] == (
-            clip_normalizer.AUDIO_NORMALIZER + ",apad=whole_dur=10.000000"
+            clip_normalizer.AUDIO_NORMALIZER
+            + ",apad=whole_dur=10.000000,atrim=end=10.000000"
         )
 
     def test_the_output_is_written_under_a_temporary_name_and_verified(
@@ -890,9 +941,10 @@ class TestSingleClipDay:
         closing = tool.single_clip_commands()[0]
         output = closing[-1]
         assert os.path.basename(output).startswith(TEMP_PREFIX)
-        # The check read the Original's picture and sound, then the fixed copy's
-        # picture: four commands, two of them the Clip's own two decodes.
-        assert len(tool.commands) == 4
+        # The check read the Original's picture, its count through the day's own
+        # conversion and its sound, then the fixed copy's picture: five commands,
+        # three of them the Clip's own three decodes.
+        assert len(tool.commands) == 5
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock
@@ -926,6 +978,11 @@ class TestSingleClipDay:
         assert result.exit_code == EXIT_STOPPED
         assert source.is_file()
         assert note_lines(day_folder)[0].startswith("UNREADABLE")
+        # A copied picture is compared exactly, and the sentence says "frames":
+        # the copy holds the Original's own pictures, so a difference is real.
+        assert "the fixed copy has 250 frames where the Original has 300" in (
+            note_lines(day_folder)[0]
+        )
         assert not list(person.glob(TEMP_PREFIX + "*"))
 
     def test_a_failed_close_removes_only_the_half_written_output(
@@ -1470,20 +1527,67 @@ class TestSoundFacts:
         assert facts.sound_decode_failed is True
         assert facts.sound_needs_fill is False
 
-    def test_the_sound_facts_are_the_pictures_output_frame_count(
+    def test_the_picture_count_is_the_days_own_conversion_never_the_sources_own(self):
+        # A 25 fps Clip of 10.2 seconds holds 255 pictures and becomes 306 when
+        # the day's own conversion writes it. Only the second number may enter
+        # the claim, because that is what the day file really holds.
+        facts = cleanup_engine.DecodedFacts(
+            frame_count=255, seconds=10.2, converted_frames=306
+        )
+
+        assert facts.picture_count == 306
+        assert facts.picture_length == 10.2
+        assert facts.sound_facts().picture_seconds == 10.2
+
+    def test_a_copied_picture_keeps_the_clips_own_length(self):
+        # A copied picture is not re-timed, so its sound is matched to the length
+        # its own decode reported, never to its count over 30.
+        facts = cleanup_engine.DecodedFacts(
+            frame_count=255, seconds=10.24, converted_frames=307
+        )
+
+        assert facts.picture_length == 307 / 30
+        assert facts.copied_sound_facts().picture_seconds == 10.24
+
+    def test_a_clip_whose_conversion_was_not_measured_counts_its_own_pictures(self):
+        facts = cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0)
+
+        assert facts.picture_count == 300
+        assert facts.sound_facts().picture_seconds == 10.0
+
+    def test_the_picture_count_is_asked_through_the_day_files_own_conversion(self):
+        command = cleanup_engine.build_converted_count_command("ffmpeg", "a.mp4")
+
+        assert command[command.index("-map") + 1] == "0:v:0"
+        assert command[command.index("-vf") + 1] == (
+            f"fps={clip_normalizer.TARGET_FRAME_RATE}"
+        )
+        # The picture alone is counted; the sound has its own decode.
+        assert "0:a:0" not in command
+        assert command[-1] == "-"
+
+    def test_a_25_fps_clip_is_counted_through_the_conversion(
         self, day_folder, tool, bin_folder, clock
     ):
-        # The normalizer re-times every Clip, so the pad target has to be the
-        # frame count the output will have, not the count the source decoded to.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person,
+            "Alif_260105_230000.mp4",
+            tool,
+            frames=255,
+            seconds=10.2,
+            converted=306,
+        )
+
         engine = make_engine(day_folder, tool, bin_folder, clock)
+        facts = engine._clip_facts(str(source))
 
-        fast = cleanup_engine.DecodedFacts(frame_count=250, seconds=10.0)
-        assert fast.sound_facts().picture_frames == 300
-        assert fast.sound_facts().picture_seconds == 10.0
-
-        same = cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0)
-        assert same.sound_facts().picture_frames == 300
-        assert same.sound_facts().picture_seconds == 10.0
+        # Both numbers are kept, and each answers its own question: the file
+        # holds 255 pictures, and the day it becomes holds 306.
+        assert facts.frame_count == 255
+        assert facts.picture_count == 306
+        assert facts.picture_length == 10.2
 
 
 # ---------------------------------------------------------------------------
@@ -1577,6 +1681,60 @@ class TestPortraitDays:
         ]
         graph = merging[-1][merging[-1].index("-filter_complex") + 1]
         assert graph.count("scale=720:1280") == 2
+
+    def test_a_rebuilt_portrait_copy_is_checked_against_the_conversions_count(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A 25 fps portrait Clip of ten seconds holds 250 pictures and is written
+        # as 300 through the day's conversion, so its rebuilt copy is compared
+        # with 300: comparing it with the source's own 250 would refuse a good day.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person,
+            "Alif_260105_231500.mp4",
+            tool,
+            frames=250,
+            seconds=10.0,
+            converted=300,
+        )
+        tool.shapes[str(source)] = clip_normalizer.PORTRAIT
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+
+    def test_a_rebuilt_portrait_copy_that_loses_pictures_is_refused(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person,
+            "Alif_260105_231500.mp4",
+            tool,
+            frames=250,
+            seconds=10.0,
+            converted=300,
+        )
+        tool.shapes[str(source)] = clip_normalizer.PORTRAIT
+        original = tool.__call__
+
+        def lose_pictures(command):
+            outcome = original(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.media[command[-1]] = (290, 290 / 30)
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=lose_pictures
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert (
+            "the fixed copy has 290 pictures where the Original becomes 300 at 30 "
+            "frames a second" in result.summary.unfinished[0]
+        )
 
     def test_a_clip_whose_shape_cannot_be_read_still_finishes_wider(
         self, day_folder, tool, bin_folder, clock
@@ -1674,25 +1832,41 @@ class TestSilenceFill:
         assert "[1:a]" not in graph
         assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=5.000000"
         assert "[2:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a1]" in graph
-        # The healthy Clip keeps its own sound, padded to its own picture.
-        assert ",apad=whole_dur=10.000000[a0]" in graph
+        # The healthy Clip keeps its own sound, padded up to its own picture and
+        # cut there.
+        assert (
+            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
+        )
 
     def test_the_merge_fills_a_25_fps_clip_to_its_real_picture_length(
         self, day_folder, tool, bin_folder, clock
     ):
-        # A 25 fps Clip of ten seconds decodes to 250 frames but is written as
-        # 300, so its silence must be ten seconds, not 8.33. Both Clips are ten
-        # seconds of picture and each must get a ten-second pad or fill.
+        # A 25 fps Clip of ten seconds decodes to 250 pictures and becomes 300
+        # through the day's conversion, so its silence must be ten seconds, not
+        # 8.33. Both Clips are ten seconds of picture and each must get a
+        # ten-second pad or fill.
         person = day_folder / "Alif"
         person.mkdir()
-        write_clip(person, "Alif_260105_230000.mp4", tool, frames=250, seconds=10.0)
+        write_clip(
+            person,
+            "Alif_260105_230000.mp4",
+            tool,
+            frames=250,
+            seconds=10.0,
+            converted=300,
+        )
         write_silent_clip(
-            person, "Alif_260105_233000.mp4", tool, frames=250, seconds=10.0
+            person,
+            "Alif_260105_233000.mp4",
+            tool,
+            frames=250,
+            seconds=10.0,
+            converted=300,
         )
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        # The check agrees with the fill: both use the output frame count.
+        # The check agrees with the fill: both use the conversion's own count.
         assert result.exit_code == EXIT_COMPLETE
         command = tool.merge_commands()[0]
         graph = command[command.index("-filter_complex") + 1]
@@ -1701,9 +1875,11 @@ class TestSilenceFill:
             for position, argument in enumerate(command)
             if argument == "-i"
         ]
-        # The healthy 25 fps Clip keeps its sound, padded to the ten seconds the
-        # picture will really last.
-        assert ",apad=whole_dur=10.000000[a0]" in graph
+        # The healthy 25 fps Clip keeps its sound, padded up to the ten seconds
+        # the picture will really last and cut there.
+        assert (
+            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
+        )
         # The silent Clip's fill is ten seconds too, not the source decode's
         # 8.33 seconds.
         assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=10.000000"
@@ -2118,7 +2294,7 @@ class TestTheSummaryBlock:
         block = " ".join(summary_block(day_folder))
         assert "Files skipped:  1" in block
         # The reason is quoted, not summarised: a human sees what to look at.
-        assert "seconds long where the Clips add up to" in block
+        assert "pictures where the Clips it was built from have" in block
         assert "Day complete:   NO" in block
 
     def test_every_file_left_behind_is_named_with_its_reason(
@@ -3295,25 +3471,57 @@ class TestPlainFailureWording:
         write_clip(person, "A_Life_260105_233000.mp4", tool)
         original = tool.__call__
 
-        def shorten(command):
+        def stretch(command):
+            outcome = original(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 23.0
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=stretch
+        ).run()
+
+        body = result.summary.unfinished[0].split(": ", 1)[1]
+        sentence, _, detail = body.partition("(detail:")
+        assert sentence.startswith(
+            "merging A_Life_20260105_230000.mp4 failed: the day file came out the "
+            "wrong length"
+        )
+        # The numbers a fixer compares are still there, in the detail, and the
+        # length is the file's own next to the pictures' length.
+        assert "the day file is 23.00 seconds long" in detail
+        assert "its pictures are 20.00" in detail
+
+    def test_a_merge_that_loses_pictures_says_so_and_names_both_counts(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "A_Life"
+        person.mkdir()
+        write_clip(person, "A_Life_260105_230000.mp4", tool)
+        write_clip(person, "A_Life_260105_233000.mp4", tool)
+        original = tool.__call__
+
+        def lose_pictures(command):
             outcome = original(command)
             if "-filter_complex" in command and outcome.return_code == 0:
                 tool.media[command[-1]] = (300, 10.0)
             return outcome
 
         result = make_engine(
-            day_folder, tool, bin_folder, clock, runner=shorten
+            day_folder, tool, bin_folder, clock, runner=lose_pictures
         ).run()
 
         body = result.summary.unfinished[0].split(": ", 1)[1]
         sentence, _, detail = body.partition("(detail:")
         assert sentence.startswith(
-            "merging A_Life_20260105_230000.mp4 failed: the merged file came out "
-            "the wrong length"
+            "merging A_Life_20260105_230000.mp4 failed: the day file does not hold "
+            "the pictures its Clips did"
         )
-        # The numbers a fixer compares are still there, in the detail.
-        assert "the merged file is 10.00 seconds long" in detail
-        assert "the Clips add up to 20.00" in detail
+        assert "the day file has 300 pictures where the Clips it was built from " \
+               "have 600" in detail
+        # Neither the old framing nor the old allowance survives in the words.
+        assert "frames" not in detail
+        assert "0.5" not in detail
 
     def test_a_failed_close_also_leads_with_plain_words(
         self, day_folder, tool, bin_folder, clock
