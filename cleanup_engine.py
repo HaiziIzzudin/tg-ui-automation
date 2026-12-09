@@ -4303,8 +4303,12 @@ class DayCleanup:
 
         reference = self._rebuild_reference(path, survey)
         if reference is None:
+            # A failed rung, never a verdict on the Clip: the ladder carries on at
+            # R2/R3 on whatever could be read, exactly as it does for a rebuild
+            # that produced nothing usable. Nothing readable means R5's drop, and
+            # that is said by the drop itself.
             logger.info(f"{spoken} {NO_REFERENCE_TAIL}")
-            return HealedClip(relative=relative, cut=True, lost=True)
+            return None
 
         output = os.path.join(
             os.path.dirname(path), f"{TEMP_PREFIX}rebuilt-{basename}"
