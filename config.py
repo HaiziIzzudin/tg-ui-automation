@@ -395,6 +395,17 @@ class Config:
                 0,
             )
         )
+        # The Screen Fix Switch: on by default, because on is what every
+        # existing setup already does. An absent or blank line is the same
+        # answer — on — and says nothing; an unknown word warns once naming the
+        # setting and falls back to on. It is read here, once; editing the line
+        # mid-run changes nothing until a restart. The two numbers above are
+        # read and validated either way: they still describe the screen.
+        self.screen_fix_enabled = parse_bool(
+            (os.getenv("SCREEN_FIX_ENABLED") or "").strip() or "true",
+            True,
+            "SCREEN_FIX_ENABLED",
+        )
         self.click_points = parse_click_points(
             os.getenv("CLICK_POINTS", "44,240;207,119;755,113"),
             [(44, 240), (207, 119), (755, 113)],

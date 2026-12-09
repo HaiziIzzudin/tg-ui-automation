@@ -42,6 +42,9 @@ def _make_config(
     cfg.broadcast_obs_port = 4455
     cfg.broadcast_obs_password = ""
     cfg.broadcast_obs_path = r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"
+    cfg.screen_fix_enabled = True
+    cfg.screen_resolution = (1920, 1080)
+    cfg.screen_rotation = 0
     return cfg
 
 
@@ -159,6 +162,9 @@ class TestLaunchOrder:
             r"Clips folder: D:\Recordings (each Listed Person records into a "
             r"folder of their own inside it)",
             "Recording mode: off.",
+            "Screen Fix switch: on. The screen is enforced at 1920x1080 with "
+            "Rotation 0 deg, and put back the way it was found when this run "
+            "ends.",
             "Broadcast switch: off.",
             "List Recorder switch: off.",
             "Monitor Service stopped by user.",
@@ -196,6 +202,21 @@ class TestLaunchOrder:
             main.main()
 
         assert "List Recorder switch: on." in _main_messages(caplog)
+
+    def test_the_switch_line_sits_between_recording_and_broadcast(self, caplog):
+        mocks, ctx = _patched_launch(["main.py"])
+        with ctx, caplog.at_level(logging.INFO):
+            main.main()
+
+        messages = _main_messages(caplog)
+        recording = messages.index("Recording mode: off.")
+        screen = messages.index(
+            "Screen Fix switch: on. The screen is enforced at 1920x1080 with "
+            "Rotation 0 deg, and put back the way it was found when this run "
+            "ends."
+        )
+        assert recording + 1 == screen
+        assert screen < messages.index("Broadcast switch: off.")
 
     def test_the_switch_line_follows_the_broadcast_line(self, caplog):
         mocks, ctx = _patched_launch(["main.py"])
@@ -242,6 +263,7 @@ class TestCheckObsIsUntouched:
         assert not [m for m in messages if m.startswith("Telegram program: ")]
         assert not [m for m in messages if m.startswith("Clips folder: ")]
         assert not [m for m in messages if m.startswith("List Recorder switch: ")]
+        assert not [m for m in messages if m.startswith("Screen Fix switch: ")]
 
     def test_nothing_of_the_launch_ran(self):
         mocks, ctx = _patched_launch(["main.py", "--check-obs"])
