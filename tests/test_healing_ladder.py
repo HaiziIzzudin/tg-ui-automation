@@ -199,16 +199,18 @@ class TestAHealthyClipCostsNothing:
         self, day_folder, tool, bin_folder, clock
     ):
         # The health read is the Clip's own three decodes and nothing else, which
-        # is exactly what a one-Clip day always paid for: three measurements of
-        # the Clip, then the close and its check. One read is added by promotion:
-        # the same picture check, asked of the file where it now sits.
+        # is what a one-Clip day always paid for. What follows is the close, the
+        # day's own header read for its accounting, and the two proofs of the copy:
+        # the Fixed Copy check before the move and the same check at the top, each
+        # reading the copy's picture, its conversion and its sound. The Original is
+        # never measured twice: the health read's numbers answer for it.
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool)
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert len(tool.commands) == 6
+        assert len(tool.commands) == 11
 
 
 # ---------------------------------------------------------------------------

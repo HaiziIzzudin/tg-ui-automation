@@ -193,10 +193,10 @@ GROWTH_CHECK_SECONDS = 3.0
 # a second cleanup run from deleting a file the first one is still writing.
 STALE_TEMP_SECONDS = 3600.0
 
-# The tolerance for a Fixed Copy's own picture time against its Original's. The
-# same picture through a remux keeps the same timeline, so this only has to
-# absorb the container's own rounding; the picture COUNT is the check that would
-# catch a lost picture, and it is compared exactly for a copied picture.
+# How much longer than its own picture a Clip's header may declare and still be
+# called "the recorder stopped here" rather than a length that drifts: one second,
+# which is the container's own rounding at the tail of a recording. A Fixed Copy's
+# picture time is judged by the checks module's own band, not by this figure.
 DURATION_TOLERANCE_SECONDS = 1.0
 
 # How a long day is split before its pieces are joined. One filter graph over a
@@ -212,10 +212,9 @@ MERGE_GROUP_MAX_CLIPS = 20
 # a tiny amount of free space would otherwise cut every day into single Clips.
 MERGE_GROUP_MIN_BYTES = 512 * 1024 ** 2
 
-# The picture tolerance for a picture that had to be re-timed. Forcing a variable
-# rate source onto a 30-a-second grid rounds its count by up to a couple of
-# pictures; anything wider than this starts admitting lost pictures as rounding.
-RETIMED_PICTURE_TOLERANCE = 3
+# The picture bands live in ``cleanup_checks`` alone (``PICTURE_TOLERANCE`` and
+# ``RETIMED_PICTURE_TOLERANCE``): a count compared with a count is a check, and a
+# check has one owner. Nothing here restates them.
 
 # The physical bounds this module's checks rest on, and no longer than they are.
 #
@@ -2298,6 +2297,12 @@ class DayCleanup:
         # inside one run, so no ladder can restart itself.
         self._people_visited: set = set()
         self._ladder_steps: Dict[str, ClipSteps] = {}
+        # The numbers each file's own decode already reported in this run, keyed
+        # by its absolute path. A settled file does not change, so a question
+        # already answered (the Original beside its Fixed Copy, a Clip's declared
+        # length) is never paid for twice.
+        self._measured_units: Dict[str, object] = {}
+        self._declared_spans: Dict[str, Optional[float]] = {}
         # Files the front guard read twice at the same size in this run. They
         # have already proved they are settled, so the per-person step does not
         # make a finished day wait a second time.
@@ -3829,6 +3834,8 @@ class DayCleanup:
             ),
             None,
         )
+        if measured is not None:
+            self._remember_unit(path, measured)
         if measured is None:
             return None
         if measured.damaged or measured.decode_failures:
@@ -3837,6 +3844,35 @@ class DayCleanup:
             return None
         if measured.sound == cleanup_checks.SOUND_BROKEN:
             return None
+        return measured
+
+    def _remember_unit(self, path: str, measured) -> None:
+        """Keep the numbers *path*'s own decode just reported, for this run."""
+        self._measured_units[os.path.abspath(path).casefold()] = measured
+
+    def _measured_unit(self, path: str):
+        """Return *path*'s measured numbers, decoding it only the first time.
+
+        A settled file does not change inside one run, so the survey's own
+        measurement of a Clip answers every later question about it — including
+        the Fixed Copy check, which compares a copy against exactly those
+        numbers. A file nobody has read yet is read here.
+        """
+        import cleanup_checks
+
+        key = os.path.abspath(path).casefold()
+        found = self._measured_units.get(key)
+        if found is not None:
+            return found
+        measured = self._attempt(
+            f"reading '{self._relative(path)}' before judging the copy",
+            lambda: cleanup_checks.measure_file(
+                self._tool_path, path, self._run
+            ),
+            None,
+        )
+        if measured is not None:
+            self._measured_units[key] = measured
         return measured
 
     def _readable_prefix(self, path: str) -> Optional[float]:
@@ -3853,9 +3889,18 @@ class DayCleanup:
         return facts.seconds
 
     def _declared_span(self, path: str) -> Optional[float]:
-        """Return how long the Clip's own header says it recorded, or ``None``."""
+        """Return how long the Clip's own header says it recorded, or ``None``.
+
+        Read once per file per run: the header of a settled Clip does not change,
+        and the day's own accounting asks every Clip for it.
+        """
+        key = os.path.abspath(path).casefold()
+        if key in self._declared_spans:
+            return self._declared_spans[key]
         outcome = self._run(build_declared_span_command(self._tool_path, path))
-        return parse_declared_span(outcome.output)
+        span = parse_declared_span(outcome.output)
+        self._declared_spans[key] = span
+        return span
 
     def _cut_and_admit(
         self,
@@ -4036,6 +4081,7 @@ class DayCleanup:
         )
         if measured is None:
             return None
+        self._remember_unit(piece_path, measured)
         return cleanup_checks.PieceMeasurement(
             pictures=measured.pictures,
             recording_seconds=measured.recording_seconds,
@@ -4563,6 +4609,11 @@ class DayCleanup:
             sound=sound_facts,
             shape=facts.shape,
         )
+        # The day's own accounting is read once for this person, because both the
+        # build and the proof at the top judge the same file against it. A copied
+        # picture keeps its own timeline, so the time the day keeps is the length
+        # the sound was just cut at, not a count over 30.
+        accounting = self._day_accounting(healed, kept_seconds=picture_seconds)
 
         def build() -> Optional[Failure]:
             """Write the day's file once, under its temporary name, and check it."""
@@ -4574,7 +4625,9 @@ class DayCleanup:
                     plain=f"closing the Clip failed: {failure.plain}",
                     detail=failure.detail,
                 )
-            problem = self._verify_against_original(unit.path, temporary_path, facts)
+            problem = self._verify_against_original(
+                unit.path, temporary_path, facts, accounting
+            )
             if problem is not None:
                 self._remove_quietly(temporary_path)
                 return Failure(plain=problem)
@@ -4609,7 +4662,9 @@ class DayCleanup:
                 f"{'one salvaged piece' if unit.piece else 'single-clip'}, "
                 f"{picture_seconds:.1f} seconds"
             ),
-            lambda path: self._verify_against_original(unit.path, path, facts),
+            lambda path: self._verify_against_original(
+                unit.path, path, facts, accounting
+            ),
             silenced=(
                 [unit.original]
                 if facts.sound_needs_fill and not unit.piece
@@ -4636,59 +4691,297 @@ class DayCleanup:
         source_path: str,
         output_path: str,
         before: Optional[DecodedFacts] = None,
+        accounting: Optional[object] = None,
     ) -> Optional[str]:
-        """Return a plain sentence when *output_path* is not a good copy.
+        """Return a plain sentence when *output_path* is not a good day file.
 
-        A wide Clip's picture is copied, so the copy holds exactly the pictures its
-        Original held: both numbers come from a full decode, and the comparison is
-        exact because a copy neither makes nor loses one.
+        Two checks judge it, and both live in ``cleanup_checks``, so the numbers
+        are compared in one place at the bands the design fixes and no step keeps
+        an allowance of its own:
 
-        A portrait Clip's picture is rebuilt into the portrait box, so it is
-        re-timed to 30 a second and its own count legitimately changes. That copy
-        is compared with the Original's count through the *same* conversion, which
-        is the number it should become; a re-timed picture gets three pictures of
-        room for the conversion's own rounding. A difference beyond that is a real
-        difference, which is what the sentence reports.
+        * the Fixed Copy check (F1-F5), against the Original the copy was
+          written from. A copied picture holds exactly the Original's pictures —
+          a copy neither makes nor loses one — while a picture that was encoded
+          again is compared through the same conversion, with the wider band its
+          own rounding needs. Its picture time is within 0.1 seconds of the
+          Original's, its sound ends with its pictures, and it can be read under
+          the name it now owns.
+        * the day-file check (D1-D7) for what a day file must pass besides that:
+          the same sound rule, and — when every Clip's own declared length could
+          be read — the day's own accounting.
 
-        A copied picture also keeps its own timeline, so its picture time is
-        compared with the Original's as well. Both numbers come from a full decode,
-        never from the declared duration: a declared duration is exactly what a bad
-        file reports correctly while playing wrongly.
+        *before* is the Original's decoded facts when the caller already holds
+        them. Only the picture's shape is read from it, because whether the
+        picture was copied or rebuilt decides which count row applies.
 
-        *before* is the Original's own decoded facts when the caller already read
-        them, so a Clip is not decoded twice for the one question. It carries the
-        sound facts too, but those are not compared: the point of the fill is
-        that the output's sound differs from an Original that had none.
+        The copy is measured under the name it has at this moment, which is the
+        temporary name before the move and the day file's real name after it. The
+        proof at the new home is therefore a proof of the real name, exactly as
+        P3 requires.
         """
-        if before is None:
-            before = self._clip_facts(source_path)
-        if before is None:
-            return "the Original could not be decoded before the fix"
-        after = self._decoded_facts(output_path)
-        if after is None:
-            return "the fixed copy could not be decoded"
+        import cleanup_checks
 
-        reshaped = before.shape is not None and before.shape.portrait
-        if reshaped:
-            if abs(after.frame_count - before.picture_count) > (
-                RETIMED_PICTURE_TOLERANCE
-            ):
-                return (
-                    f"the fixed copy has {after.frame_count} pictures where the "
-                    f"Original becomes {before.picture_count} at 30 frames a second"
-                )
-        elif after.frame_count != before.frame_count:
+        reshaped = (
+            before is not None and before.shape is not None and before.shape.portrait
+        )
+        measured = cleanup_checks.measure_fixed_copy(
+            self._tool_path,
+            output_path,
+            source_path,
+            self._run,
+            day_name=output_path,
+            picture_copied=not reshaped,
+            retimed=reshaped,
+            # The health read already holds the Original's numbers, so a Clip is
+            # never decoded twice for the same question.
+            original=self._measured_unit(source_path),
+        )
+        if measured is None:
+            return "the Original could not be decoded before the fix"
+
+        verdict = cleanup_checks.check_fixed_copy(measured)
+        if not verdict.passed:
+            return self._copy_problem(verdict)
+
+        day = self._day_measurement_from_copy(measured, accounting)
+        day_verdict = cleanup_checks.check_day_file(day)
+        if day_verdict.passed:
+            self._note_accepted_band(day_verdict, output_path)
+            return None
+        problem = self._day_problem(day_verdict)
+        return say_plainly(problem.plain, problem.detail)
+
+    @staticmethod
+    def _copy_problem(verdict) -> str:
+        """Return the one sentence a human reads for a Fixed Copy that failed.
+
+        The check decides *that* the copy failed and which table row refused it;
+        the sentence is built here in the wording the design fixes for a person:
+        the two counts beside each other, the two picture times beside each
+        other, or the check's own sound and name reason, which already stand
+        alone.
+        """
+        row = verdict.failed
+        measured = verdict.measurement
+        copy = measured.copy
+        original = measured.original
+        if row == "F1":
             return (
-                f"the fixed copy has {after.frame_count} frames where the "
-                f"Original has {before.frame_count}"
+                f"the fixed copy has {copy.pictures} frames where the Original "
+                f"has {original.pictures}"
             )
-        difference = abs(after.seconds - before.seconds)
-        if difference > DURATION_TOLERANCE_SECONDS:
+        if row == "F2":
             return (
-                f"the fixed copy is {after.seconds:.2f} seconds long where the "
-                f"Original is {before.seconds:.2f}"
+                f"the fixed copy has {copy.pictures} pictures where the Original "
+                f"becomes {original.pictures} at 30 frames a second"
             )
-        return None
+        if row == "F3":
+            if measured.encoded_again:
+                copy_time = copy.picture_seconds
+                original_time = original.picture_seconds
+            else:
+                copy_time = copy.recording_seconds
+                original_time = original.recording_seconds
+            return (
+                f"the fixed copy is {copy_time:.2f} seconds long where the "
+                f"Original is {original_time:.2f}"
+            )
+        if row == "F4":
+            return (
+                f"the fixed copy's sound does not end with its pictures: "
+                f"{verdict.reason}"
+            )
+        return f"the fixed copy could not be read as a day file: {verdict.reason}"
+
+    def _day_measurement_from_copy(self, measured, accounting) -> object:
+        """Return a copied single-Clip day file's numbers as a day measurement.
+
+        A one-unit day whose picture was copied *is* the file the Fixed Copy
+        check just read, so its day-file rows are judged on those same numbers
+        rather than on a second decode of the same bytes: its picture count is
+        the count that decode made, its sound end is where that decode's sound
+        stopped (or its picture end when it has no sound at all, which is as long
+        as the file can be), and its picture timeline is its own.
+
+        Its claim against the Clips is the Fixed Copy check's own comparison —
+        F1 or F2 — because for one file that *is* the count comparison; the day's
+        piece here carries the count the file really holds, so D2 restates it
+        honestly instead of borrowing an allowance a copied picture does not
+        need.
+        """
+        import cleanup_checks
+
+        copy = measured.copy
+        pictures = copy.own_pictures if copy.own_pictures is not None else copy.pictures
+        file_seconds = (
+            copy.recording_seconds
+            if copy.sound == cleanup_checks.SOUND_ABSENT
+            else copy.sound_seconds
+        )
+        return cleanup_checks.DayMeasurement(
+            pictures=pictures,
+            file_seconds=file_seconds,
+            picture_end_seconds=copy.recording_seconds,
+            pieces=(cleanup_checks.PieceVerdict(pictures=pictures),),
+            groups_joined=1,
+            recorded_seconds=accounting.recorded_seconds if accounting else 0.0,
+            kept_seconds=accounting.kept_seconds if accounting else 0.0,
+            missing_seconds=accounting.missing_seconds if accounting else 0.0,
+            dead_tail_seconds=accounting.dead_tail_seconds if accounting else 0.0,
+            read_name=measured.read_name,
+            final_name=measured.day_name,
+            readable=measured.readable,
+            merged=False,
+        )
+
+    @staticmethod
+    def _day_problem(verdict) -> Failure:
+        """Return the day-file failure a check refused the file with, in words.
+
+        The check decides that the file failed and which table row refused it;
+        the sentence a person reads is built here in the wording the design fixes
+        — the two picture counts beside each other, the two lengths beside each
+        other — and the remaining rows use the check's own reason, which already
+        names the numbers a fixer needs.
+        """
+        row = verdict.failed
+        measured = verdict.measurement
+        if row == "D1":
+            return Failure(
+                plain=(
+                    "the day file was built from a piece that did not pass its "
+                    "own check, so it is not a copy of the day"
+                ),
+                detail=verdict.reason,
+            )
+        if row == "D2":
+            return Failure(
+                plain=(
+                    "the day file does not hold the pictures its Clips did, so it "
+                    "is not a complete copy of the day"
+                ),
+                detail=(
+                    f"the day file has {measured.pictures} pictures where the "
+                    f"Clips it was built from have "
+                    f"{sum(piece.pictures for piece in measured.pieces)}"
+                ),
+                names_expected=True,
+            )
+        if row == "D3":
+            return Failure(
+                plain=(
+                    "the day file came out the wrong length, so it is not a "
+                    "complete copy of the day"
+                ),
+                detail=(
+                    f"the day file is {measured.file_seconds:.2f} seconds long "
+                    f"where its pictures are {measured.picture_seconds:.2f}"
+                ),
+                names_expected=True,
+            )
+        if row == "D4":
+            return Failure(
+                plain=(
+                    "the day file's sound does not end with its pictures, so it "
+                    "is not a complete copy of the day"
+                ),
+                detail=verdict.reason,
+                names_expected=True,
+            )
+        if row == "D5":
+            return Failure(
+                plain="the day file could not be read back to check its pictures",
+                detail=verdict.reason,
+                names_expected=True,
+            )
+        if row == "D6":
+            return Failure(
+                plain=(
+                    "the day file keeps less than half of what the day recorded, "
+                    "so it is not a copy of the day"
+                ),
+                detail=verdict.reason,
+                names_expected=True,
+            )
+        return Failure(
+            plain=(
+                "the day file's own numbers do not add up, so it is not a "
+                "complete copy of the day"
+            ),
+            detail=verdict.reason,
+            names_expected=True,
+        )
+
+    @staticmethod
+    def _note_accepted_band(verdict, path: str) -> None:
+        """Say, once, the sentence a check wants said about an accepted file."""
+        if verdict.note:
+            logger.info(
+                f"'{os.path.basename(path)}' passed with a note - {verdict.note}."
+            )
+
+    def _day_accounting(
+        self, healed: HealedPerson, kept_seconds: Optional[float] = None
+    ) -> Optional[object]:
+        """Return the day's own numbers, or ``None`` when they cannot be known.
+
+        D7 asks one question: what the day keeps, plus what is missing, plus the
+        ends where the recorder stopped, is the day's recorded span, to within
+        one picture frame for each Clip. All three sides are facts this step
+        already holds or can read:
+
+        * what the day keeps is the picture length the day file will have. A
+          merged day writes every unit through the conversion, so its kept time
+          is its picture count over 30; a single-Clip day whose picture is copied
+          keeps that picture's own timeline, and *kept_seconds* carries it;
+        * what is missing is each cut Clip's own missing time — the declared
+          recording no admitted piece holds;
+        * where the recorder stopped is the declared recording of a healthy Clip
+          that runs past its own picture timeline: nothing after that moment was
+          ever written, so it is carried, never counted as missing.
+
+        ``None`` means the question cannot be answered honestly, and then it is
+        not asked: a Clip that ended lost has no readable length at all (a LOST
+        mark adds a count, never seconds), and a Clip whose own header declares
+        no length is never guessed at.
+        """
+        import cleanup_checks
+
+        recorded = 0.0
+        dead_tail = 0.0
+        missing = 0.0
+        for clip in healed.clips:
+            if clip.lost or not clip.units:
+                return None
+            origin = clip.units[0].original
+            declared = self._attempt(
+                f"asking '{clip.relative}' how long it recorded",
+                lambda origin=origin: self._declared_span(origin),
+                None,
+            )
+            if declared is None or declared <= 0.0:
+                return None
+            recorded += declared
+            if clip.cut or clip.rebuilt:
+                missing += max(0.0, clip.missing_seconds)
+                continue
+            timeline = max((unit.facts.seconds for unit in clip.units), default=0.0)
+            if declared > timeline:
+                dead_tail += declared - timeline
+        if recorded <= 0.0:
+            return None
+        if kept_seconds is None:
+            kept_seconds = (
+                sum(unit.facts.picture_count for unit in healed.units)
+                / cleanup_checks.FRAME_RATE
+            )
+        return cleanup_checks.DayAccounting(
+            recorded_seconds=recorded,
+            kept_seconds=kept_seconds,
+            missing_seconds=missing,
+            dead_tail_seconds=dead_tail,
+        )
+
 
     def _decoded_facts(self, path: str) -> Optional[DecodedFacts]:
         """Decode *path*'s picture to the null sink and return what it proved.
@@ -4850,7 +5143,7 @@ class DayCleanup:
                     )
                     if problem is None:
                         problem = self._verify_merge(
-                            temporary_path, expected_pictures, len(groups)
+                            temporary_path, healed, expected_pictures, len(groups)
                         )
                 except clip_normalizer.NoEncoderAvailable as error:
                     problem = Failure(
@@ -4899,7 +5192,7 @@ class DayCleanup:
             NOTE_MERGED,
             f"from {len(units)} {unit_word}, {day_seconds:.1f} seconds",
             lambda path: self._verify_merge(
-                path, expected_pictures, len(groups)
+                path, healed, expected_pictures, len(groups)
             ),
             # A whole Clip with no usable sound is declared by the promotion, as
             # the one-Clip path declares it. A piece's rescue was declared by the
@@ -5085,100 +5378,63 @@ class DayCleanup:
         return min(MERGE_GROUP_MAX_BYTES, allowed)
 
     def _verify_merge(
-        self, output_path: str, expected_pictures: int, groups: int
+        self,
+        output_path: str,
+        healed: HealedPerson,
+        expected_pictures: int,
+        groups: int,
     ) -> Optional[Failure]:
-        """Return why the output is not good, in plain words, or None.
+        """Return why the output is not a good day file, or ``None``.
 
-        Two numbers decide, and both are measured by decoding.
+        The day-file check of ``cleanup_checks`` judges it, so every number is
+        compared in one place at the bands the design fixes, and a step never
+        keeps an allowance of its own:
 
-        The picture count is compared with the Clips' own counts through the same
-        conversion, exactly: the join copies contents instead of encoding them
-        again, so a difference of one picture is one picture really lost or
-        gained, never rounding. There is no allowance, because there is no benign
-        direction.
-
-        The length is not measured against the Clips any more. Every Clip's sound
-        is cut at its pictures, so a day's length *is* its pictures' length; what
-        the file may add is the encoder's own tail, at most one sound frame per
-        group joined. That figure is derived from the picture count that was just
-        checked, so the two can never disagree.
+        * **D1** every piece it was built from passed its own check — the units
+          were each admitted by the ladder, so their verdicts are carried, not
+          re-judged;
+        * **D2** its picture count is exactly the pieces' counts through the day's
+          conversion: the join copies contents instead of encoding them again, so
+          one picture's difference is one picture really lost or gained;
+        * **D3** its picture length is its count over 30, plus at most one sound
+          frame for each group joined; up to 50 ms beyond that is accepted and
+          noted;
+        * **D4** its sound ends with its pictures;
+        * **D5** it can be read under its own name;
+        * **D6** it keeps at least half of the day's recorded span;
+        * **D7** its own numbers add up — what it keeps, plus what is missing,
+          plus the ends where the recorder stopped, is the day's recorded span.
 
         The plain sentence says what came out wrong, never a status: this check
         has no tool status to show, so its detail carries the numbers a fixer
         compares.
         """
-        actual = self._decoded_facts(output_path)
-        if actual is None:
-            return Failure(
-                plain="the day file could not be read back to check its pictures",
-                detail=(
-                    f"the Clips it was built from have {expected_pictures} pictures"
-                ),
-                names_expected=True,
-            )
+        import cleanup_checks
 
-        if actual.frame_count != expected_pictures:
-            return Failure(
-                plain=(
-                    "the day file does not hold the pictures its Clips did, so it "
-                    "is not a complete copy of the day"
-                ),
-                detail=(
-                    f"the day file has {actual.frame_count} pictures where the "
-                    f"Clips it was built from have {expected_pictures}"
-                ),
-                names_expected=True,
-            )
-
-        file_length = self._sound_end(output_path)
-        if file_length is None:
-            # No sound came out of the day file, so its pictures alone are its
-            # length and the count has already answered for them.
+        accounting = self._day_accounting(healed)
+        measured = cleanup_checks.measure_day_file(
+            self._tool_path,
+            output_path,
+            self._run,
+            pieces=[
+                cleanup_checks.PieceVerdict(pictures=unit.facts.picture_count)
+                for unit in healed.units
+            ],
+            groups_joined=groups,
+            recorded_seconds=accounting.recorded_seconds if accounting else 0.0,
+            kept_seconds=accounting.kept_seconds if accounting else 0.0,
+            missing_seconds=accounting.missing_seconds if accounting else 0.0,
+            dead_tail_seconds=(
+                accounting.dead_tail_seconds if accounting else 0.0
+            ),
+            final_name=output_path,
+            merged=True,
+        )
+        verdict = cleanup_checks.check_day_file(measured)
+        if verdict.passed:
+            self._note_accepted_band(verdict, output_path)
             return None
-
-        picture_length = actual.frame_count / clip_normalizer.TARGET_FRAME_RATE
-        allowed = SOUND_FRAME_SECONDS * groups
-        excess = file_length - picture_length
-        if excess > allowed + SOUND_END_FLAG_SECONDS:
-            return Failure(
-                plain=(
-                    "the day file came out the wrong length, so it is not a "
-                    "complete copy of the day"
-                ),
-                detail=(
-                    f"the day file is {file_length:.2f} seconds long where its "
-                    f"pictures are {picture_length:.2f}"
-                ),
-                names_expected=True,
-            )
-        if excess > allowed:
-            # Accepted, and said once, because a number this close to the
-            # physical bound is worth knowing about and not worth throwing a day
-            # away over.
-            logger.info(
-                f"'{os.path.basename(output_path)}' ends "
-                f"{(excess - allowed) * 1000:.1f} ms past its pictures' length "
-                f"beyond one sound frame per group; within the accepted limit."
-            )
-        return None
-
-    def _sound_end(self, path: str) -> Optional[float]:
-        """Return where *path*'s sound ends, or ``None`` when it holds none.
-
-        A file's length follows its longest stream, and after the cut the sound is
-        that stream: it is padded up to the pictures and cut there, so it can
-        never end before them. This is therefore the day file's own length, and
-        the number the length check compares with the pictures' length.
-
-        It is deliberately not the picture decode's own progress end time: that
-        figure is the last picture's display end, which is the picture length plus
-        one frame period, and it is not the file's length at all.
-        """
-        outcome = self._run(build_sound_facts_command(self._tool_path, path))
-        reading = parse_sound_reading(outcome.output, outcome.return_code)
-        if reading.seconds <= 0.0:
-            return None
-        return reading.seconds
+        return self._day_problem(verdict)
 
     def _recycle_originals(
         self, originals: Sequence[str]

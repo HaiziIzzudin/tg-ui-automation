@@ -122,6 +122,8 @@ class FakeRecordingTool:
         if command[-1] == "-":
             # The encoder trial writes no file; only its status is an answer.
             return clip_normalizer.CommandOutcome(0, "")
+        if self._asks_for_the_header(command):
+            return self._header(command)
 
         sources = self._sources_of(command)
         if sources is None:
@@ -175,6 +177,34 @@ class FakeRecordingTool:
         return clip_normalizer.CommandOutcome(
             0,
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\nprogress=end\n",
+        )
+
+    @staticmethod
+    def _asks_for_the_header(command):
+        """True for the header read: one input, no output, nothing written."""
+        return (
+            "-i" in command
+            and "-progress" not in command
+            and "-y" not in command
+            and command[-1] != "-"
+        )
+
+    def _header(self, command):
+        """Answer what the file's own header declares it recorded."""
+        source = command[command.index("-i") + 1]
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return clip_normalizer.CommandOutcome(
+                1, f"{source}: Invalid data found when processing input\n"
+            )
+        hours, rest = divmod(facts[1], 3600.0)
+        minutes, rest = divmod(rest, 60.0)
+        stamp = f"{int(hours):02d}:{int(minutes):02d}:{rest:05.2f}"
+        return clip_normalizer.CommandOutcome(
+            1,
+            f"Input #0, mov, from '{source}':\n"
+            f"  Duration: {stamp}, start: 0.000000, bitrate: 100 kb/s\n"
+            f"At least one output file must be specified\n",
         )
 
     def _sources_of(self, command):
@@ -660,6 +690,80 @@ class TestTheCheck:
         ).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
+
+    def test_a_day_file_whose_sound_ends_before_its_pictures_is_refused(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # D4 has no lower band at all: a file never ends before its pictures.
+        # Twenty milliseconds is inside the length band, so the sound rule is the
+        # one that has to refuse it.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
+        real = tool.__call__
+
+        def trim_the_sound(command):
+            outcome = real(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 19.98
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=trim_the_sound
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert "the day file's sound does not end with its pictures" in (
+            result.summary.unfinished[0]
+        )
+        assert "20.0 ms before its pictures do" in result.summary.unfinished[0]
+
+    def test_a_day_file_thirty_milliseconds_late_is_accepted_and_noted(
+        self, day_folder, person, tool, bin_box, clock, caplog
+    ):
+        # Between one sound frame and 50 ms the file is accepted and the log
+        # notes the number, because that is where measurement slop ends.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
+        real = tool.__call__
+
+        def late_sound(command):
+            outcome = real(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 20.03
+            return outcome
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=late_sound
+        ).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert (day_folder / "Alif_20260105_230000.mp4").is_file()
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert "within the accepted limit of 50.0 ms" in said
+
+    def test_a_day_file_seventy_milliseconds_late_is_refused(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # Past 50 ms the sound was not cut at the pictures: measurement slop
+        # ends there and a join fault begins.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
+        real = tool.__call__
+
+        def over_late_sound(command):
+            outcome = real(command)
+            if "-filter_complex" in command and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 20.07
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=over_late_sound
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert "70.0 ms after its pictures" in result.summary.unfinished[0]
+        assert "past the accepted limit of 50.0 ms" in result.summary.unfinished[0]
 
     def test_the_claim_is_the_sum_of_the_inputs_counts_through_the_conversion(
         self, day_folder, person, tool, bin_box, clock
