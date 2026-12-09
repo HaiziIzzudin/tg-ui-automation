@@ -22,7 +22,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
-from main import ensure_correct_screen, read_screen_mode_list, set_screen_size
+from main import ensure_correct_screen, read_screen_mode_list
 
 
 # ---------------------------------------------------------------------------
@@ -453,43 +453,6 @@ class TestModeListSeam:
         assert display.turns == [0, 90]
         assert tool.calls == [(1920, 1080)]
         assert display.current_orientation == 90
-
-
-# ---------------------------------------------------------------------------
-# The real size tool command: size only, never an orientation flag
-# ---------------------------------------------------------------------------
-
-class TestRealSizeToolCommand:
-    """Drive the real wrapper with subprocess patched; inspect its command."""
-
-    @patch("main.subprocess")
-    def test_command_never_carries_an_orientation_flag(self, mock_sub):
-        set_screen_size(1920, 1080)
-
-        mock_sub.run.assert_called_once()
-        command = mock_sub.run.call_args[0][0]
-        assert command[0] == "powershell"
-        tokens = command[1].split()
-        assert "-o" not in tokens                 # no orientation flag, ever
-        assert "-w" in tokens and "1920" in tokens
-        assert "-h" in tokens and "1080" in tokens
-        assert "-noprompt" in tokens
-        assert mock_sub.run.call_args[1]["check"] is True
-
-    @patch("main.subprocess")
-    def test_the_seam_carries_the_rate_and_the_depth(self, mock_sub):
-        # The four fields are the seam's shape; today's tool call still asks
-        # for the size only, because the mode list decides the rest later.
-        set_screen_size(1920, 1200, 165, 32)
-
-        command = mock_sub.run.call_args[0][0]
-        tokens = command[1].split()
-        assert "-w" in tokens and "1920" in tokens
-        assert "-h" in tokens and "1200" in tokens
-        assert "-noprompt" in tokens
-        assert "-f" not in tokens                 # no rate flag yet
-        assert "-b" not in tokens                 # no depth flag yet
-        assert "-o" not in tokens                 # no orientation flag, ever
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import datetime
@@ -12,6 +13,7 @@ import psutil
 import ctypes
 import rotatescreen
 from dotenv import load_dotenv
+from dataclasses import dataclass
 from config import Config
 from schedule import SCHEDULE_FILENAME, ScheduleError, load_schedule
 import recorder
@@ -888,24 +890,174 @@ def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_
         )
 
 
+# ---------------------------------------------------------------------------
+# The size move's decision core: the list, the choice, the verdict, the call
+# ---------------------------------------------------------------------------
+# Four plain pieces, each with no cycle around it: the tool's printed mode list
+# becomes rows, a row is chosen from the configured size, the tool's answer is
+# judged by its words, and one call becomes an argument list. None of them
+# raises; an unreadable list or an unrecognised answer is a value.
+
+# The three verdicts on the size tool's answer. Only its words say success —
+# it exits 0 whether it worked or not.
+SCREEN_MODE_ACCEPTED = "accepted"
+SCREEN_MODE_REFUSED = "refused"
+SCREEN_MODE_UNREADABLE = "unreadable"
+
+_SCREEN_MODE_ACCEPTED_PREFIX = "Switched Display Mode"
+_SCREEN_MODE_REFUSALS = (
+    "Couldn't find a matching Display Mode.",
+    "Unable to set Display Mode",
+)
+
+# Console colour and other ANSI escape sequences, as the tool emits them. They
+# are stripped before any matching, so colouring can never change a verdict.
+_CONSOLE_ESCAPE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+
+# One printed mode row: "1920 x 1200, 165hz, 32bit", optionally followed by a
+# rotation marker (", Rotate90") and the current-mode mark ("*"). Spacing is
+# tolerant; anything that is not this shape is simply not a row.
+_SCREEN_MODE_ROW = re.compile(
+    r"(?P<width>\d+)\s*[x×]\s*(?P<height>\d+)"
+    r"\s*,?\s*(?P<refresh_rate>\d+)\s*hz"
+    r"\s*,?\s*(?P<bit_depth>\d+)\s*bit"
+    r"(?P<rest>[^\n]*)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ScreenMode:
+    """One display mode as the size tool printed it.
+
+    ``rotated`` says the row carries a rotation marker (``Rotate90`` and
+    friends), so it is not a horizontal mode; ``current`` says the tool marked
+    it as the mode the display holds now.
+    """
+
+    width: int
+    height: int
+    refresh_rate: int
+    bit_depth: int
+    rotated: bool = False
+    current: bool = False
+
+
+def _strip_console_escapes(text) -> str:
+    """Remove console colour and other escape sequences from ``text``."""
+    return _CONSOLE_ESCAPE.sub("", text or "")
+
+
+def parse_screen_modes(text):
+    """Read the size tool's full printed mode list into ``ScreenMode`` rows.
+
+    One row per printed mode; monitor headers, the marked rows the tool prints
+    in other sections, and any other prose are skipped. Never raises: a list
+    that carries no mode row at all returns an empty list.
+    """
+    modes = []
+    for line in _strip_console_escapes(text).splitlines():
+        match = _SCREEN_MODE_ROW.search(line)
+        if match is None:
+            continue
+        rest = match.group("rest")
+        modes.append(
+            ScreenMode(
+                width=int(match.group("width")),
+                height=int(match.group("height")),
+                refresh_rate=int(match.group("refresh_rate")),
+                bit_depth=int(match.group("bit_depth")),
+                rotated="rotate" in rest.casefold(),
+                current="*" in rest,
+            )
+        )
+    return modes
+
+
+def choose_screen_mode(modes, width, height):
+    """Pick the one mode the size move should ask for, or ``None``.
+
+    Only rows with the configured width and height and no rotation marker take
+    part. 32-bit rows win over other depths (the highest depth wins when no
+    row is 32-bit), and among equals the highest refresh rate wins.
+    """
+    candidates = [
+        mode
+        for mode in modes
+        if mode.width == width and mode.height == height and not mode.rotated
+    ]
+    if not candidates:
+        return None
+
+    deepest_pool = [mode for mode in candidates if mode.bit_depth == 32] or candidates
+    best_depth = max(mode.bit_depth for mode in deepest_pool)
+    deepest = [mode for mode in deepest_pool if mode.bit_depth == best_depth]
+    best_rate = max(mode.refresh_rate for mode in deepest)
+    return next(mode for mode in deepest if mode.refresh_rate == best_rate)
+
+
+def judge_screen_mode_answer(text):
+    """Judge the size tool's answer text as accepted, refused or unreadable.
+
+    Escape sequences are stripped before matching. Accepted is a line starting
+    ``Switched Display Mode``; refused is ``Couldn't find a matching Display
+    Mode.`` or ``Unable to set Display Mode``; anything else — including empty
+    output — is unreadable, which is a warning, never a success. Never raises.
+    """
+    plain = _strip_console_escapes(text)
+
+    for line in plain.splitlines():
+        if line.strip().startswith(_SCREEN_MODE_ACCEPTED_PREFIX):
+            return SCREEN_MODE_ACCEPTED
+
+    folded = plain.casefold().replace("\u2019", "'")
+    for sentence in _SCREEN_MODE_REFUSALS:
+        if sentence.casefold() in folded:
+            return SCREEN_MODE_REFUSED
+
+    return SCREEN_MODE_UNREADABLE
+
+
+def screen_mode_command(program, width, height, refresh_rate=None, bit_depth=None):
+    """Build the argument list for one size call, without running anything.
+
+    The program is called directly: ``SET -w <width> -h <height>``, then
+    ``-f <rate>`` and ``-b <depth>`` when a mode has been chosen, then
+    ``-noprompt``. Never an orientation flag.
+    """
+    command = [program, "SET", "-w", str(width), "-h", str(height)]
+    if refresh_rate is not None:
+        command += ["-f", str(refresh_rate)]
+    if bit_depth is not None:
+        command += ["-b", str(bit_depth)]
+    command.append("-noprompt")
+    return command
+
+
 def set_screen_size(width, height, refresh_rate=None, bit_depth=None):
-    """Set the primary screen's size through the bundled resolution tool.
+    """Ask the bundled resolution tool for exactly one mode; return its words.
 
-    Runs SetResolution.exe exactly as before: no prompt, and size only —
-    never an orientation flag (the tool's orientation option is broken
-    upstream; Rotation is handled separately through the rotation library).
-    May raise on failure; the caller treats that as a failed attempt.
+    The program is called directly — never through a shell — with the size
+    call's own arguments: ``SET -w <width> -h <height>``, the chosen refresh
+    rate and bit depth when they are known, and ``-noprompt``. Never an
+    orientation flag: the tool's orientation option is broken upstream, and
+    Rotation is handled separately through the rotation library.
 
-    The seam carries four fields — width, height, refresh rate, bit depth —
-    because the tool is asked for exactly one mode once the mode list has been
-    read. Today nothing reads that list yet, so the two latter fields are
-    accepted and not used, and the command line is the same one as before.
+    The tool's output is captured as text and its exit code read; the two come
+    back together as ``(text, exit_code)``. The exit status is never enforced —
+    the tool exits 0 whether it succeeded or failed, so only its words say
+    which, and a non-zero code means the program itself crashed. Reading is the
+    caller's business; this function never raises on a non-zero code.
     """
     exe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SetResolution.exe")
-    subprocess.run(
-        ['powershell', f'& "{exe_path}" SET -w {width} -h {height} -noprompt'],
-        check=True,
+    completed = subprocess.run(
+        screen_mode_command(exe_path, width, height, refresh_rate, bit_depth),
+        capture_output=True,
+        text=True,
     )
+    return completed.stdout, completed.returncode
 
 
 def read_screen_mode_list():
