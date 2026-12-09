@@ -28,6 +28,9 @@ def _make_config():
     cfg.broadcast_obs_port = 4455
     cfg.broadcast_obs_password = ""
     cfg.broadcast_obs_path = r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"
+    cfg.screen_fix_enabled = True
+    cfg.screen_resolution = (1920, 1080)
+    cfg.screen_rotation = 0
     return cfg
 
 

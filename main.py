@@ -1383,13 +1383,87 @@ def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_
 # The automator enforces one Rotation and one Resolution on this screen, and the
 # user's own screen settings are the ones they chose before starting it. So the
 # screen is read once, at launch, before the screen fix can change anything, and
-# put back on the way out (Ctrl+C, or a rehearsal finishing). Nothing here ever
-# raises: a screen that cannot be read or set is logged and left alone.
+# put back on the way out (Ctrl+C, or a rehearsal finishing). With the Screen
+# Fix Switch off none of that happens: one read-only startup reading says
+# whether the screen already matches, and nothing is changed or put back.
+# Nothing here ever raises: a screen that cannot be read or set is logged and
+# left alone.
 
 # The screen as it was at launch: ``(rotation, width, height)``, with the width
 # and height exactly as the OS reported them at that Rotation. ``None`` until the
 # one reading at startup, and it stays ``None`` when that reading fails.
 _screen_at_launch = None
+
+
+def log_screen_fix_startup() -> None:
+    """Say which way the Screen Fix Switch points, once, at startup.
+
+    One line takes the place of the old Launch Arrangement line: right after
+    the Recording Mode line and before the Broadcast line, so a rehearsal reads
+    the same switches as a real run. ``--check-obs`` exits before it.
+
+    On: the line names ``SCREEN_RESOLUTION`` and ``SCREEN_ROTATION``, and the
+    launch reading follows through :func:`remember_screen_state` — unchanged,
+    so what the run found can be put back when it ends.
+
+    Off: the line says the screen is left alone, and the one startup reading
+    below says whether this screen already matches the settings. Nothing is
+    remembered, so nothing is put back.
+    """
+    if config.screen_fix_enabled:
+        width, height = config.screen_resolution
+        logger.info(
+            f"Screen Fix switch: on. The screen is enforced at {width}x{height} "
+            f"with Rotation {config.screen_rotation} deg, and put back the way "
+            f"it was found when this run ends."
+        )
+        remember_screen_state()
+        return
+
+    logger.info(
+        "Screen Fix switch: off. The screen is left exactly as it is: nothing "
+        "is adjusted, and nothing is put back when this run ends."
+    )
+    report_unmanaged_screen()
+
+
+def report_unmanaged_screen(display=None, read_size=None) -> None:
+    """Read the screen once and name a mismatch with the settings, or nothing.
+
+    The only screen access an off run has: one read, at startup, compared with
+    ``SCREEN_RESOLUTION`` and ``SCREEN_ROTATION`` exactly as the Screen Fix
+    compares them — width and height swapped when the configured Rotation is 90
+    or 270, because that is how Windows reports the rotated pair.
+
+    A screen that already matches says nothing: its switch line was the whole
+    report. A screen that differs gets one line naming both pairs, once per
+    run. A reading that fails prints nothing at all — the spec's promise, so
+    this branch is deliberately silent rather than a warning.
+    """
+    try:
+        if display is None:
+            display = rotatescreen.get_primary_display()
+        rotation = display.current_orientation
+        read = read_size or read_screen_size
+        width, height = read()
+    except Exception:
+        return
+
+    settings_width, settings_height = config.screen_resolution
+    if config.screen_rotation in (90, 270):
+        expected = (settings_height, settings_width)
+    else:
+        expected = (settings_width, settings_height)
+
+    if (width, height) == expected and rotation == config.screen_rotation:
+        return
+
+    logger.info(
+        f"Screen Fix switch: off. This screen is {width}x{height} at Rotation "
+        f"{rotation} deg; the settings say {settings_width}x{settings_height} "
+        f"at Rotation {config.screen_rotation} deg. The screen is left as it "
+        f"is."
+    )
 
 
 def remember_screen_state(display=None) -> None:
@@ -1401,6 +1475,15 @@ def remember_screen_state(display=None) -> None:
     no-op, so a second launch never overwrites the original. Never raises.
     """
     global _screen_at_launch
+
+    if not config.screen_fix_enabled:
+        # Nothing is remembered while the switch is off, so nothing can be put
+        # back on the way out — the restore would undo a Rotation the user set
+        # during the run.
+        logger.debug(
+            "The Screen Fix switch is off; the screen at launch is not read."
+        )
+        return
 
     if _screen_at_launch is not None:
         return
@@ -1427,8 +1510,11 @@ def remember_screen_state(display=None) -> None:
 def restore_screen_state(display=None, set_size=None, read_size=None, read_mode_list=None) -> None:
     """Put the screen back the way it was at launch. Never raises.
 
-    Does nothing when the launch reading never happened, and nothing when the
-    screen already matches it (no flicker at all). Otherwise the size goes back
+    Does nothing while the Screen Fix Switch is off — the run never touched the
+    screen, so putting the launch arrangement back would undo a Rotation the
+    user set during the run. Does nothing when the launch reading never
+    happened, and nothing when the screen already matches it (no flicker at
+    all). Otherwise the size goes back
     first and the Rotation last, for the reason recorded in ADR-0003: the size
     tool refuses to apply a size on a sideways screen, so the screen is turned
     to Rotation 0, the launch size is set there, and the launch Rotation is
@@ -1445,6 +1531,13 @@ def restore_screen_state(display=None, set_size=None, read_size=None, read_mode_
     270, so it is swapped for the size move exactly as the fix swaps the
     configured pair. Every move keeps the fix's two-attempt, read-back rule.
     """
+    if not config.screen_fix_enabled:
+        # The whole point of the switch: a screen the automator never managed
+        # is never touched on the way out, so a Rotation the user set during
+        # the run survives.
+        logger.debug("The Screen Fix switch is off; the screen is left as it is.")
+        return
+
     if _screen_at_launch is None:
         logger.debug("No screen state was read at launch, so nothing is restored.")
         return
@@ -2716,12 +2809,12 @@ def run_monitor_cycle(schedule, moment=None, dry_run=False):
     ``None`` the current time is read here; the schedule checker itself never
     reads the clock.
 
-    In a dry run (``dry_run=True``) the cycle runs the screen fix, closes a
-    running Primary Window for a fresh start (returning ``None`` so the next
-    cycle relaunches it), and on a fresh start runs the setup up to the second
-    click only. A finished rehearsal returns ``"rehearsed"``; a closed
-    schedule gate returns ``"blocked"``. Normal operation always returns
-    ``None``.
+    In a dry run (``dry_run=True``) the cycle runs the screen fix (unless the
+    Screen Fix Switch is off), closes a running Primary Window for a fresh start
+    (returning ``None`` so the next cycle relaunches it), and on a fresh start
+    runs the setup up to the second click only. A finished rehearsal returns
+    ``"rehearsed"``; a closed schedule gate returns ``"blocked"``. Normal
+    operation always returns ``None``.
     """
     global _last_scale_factor
 
@@ -2782,15 +2875,18 @@ def run_monitor_cycle(schedule, moment=None, dry_run=False):
         logger.info(f"Scale Factor: {config.scale_factor}")
         _last_scale_factor = config.scale_factor
 
-    # Fix the screen (Rotation and Resolution) before any window work.
-    ensure_correct_screen(
-        config.screen_resolution,
-        config.screen_rotation,
-        rotatescreen.get_primary_display(),
-        set_screen_size,
-        read_screen_size,
-        read_screen_mode_list,
-    )
+    # Fix the screen (Rotation and Resolution) before any window work. With the
+    # Screen Fix switch off the screen is an Unmanaged Screen: it is not read,
+    # not warned about, not turned, and no size tool runs.
+    if config.screen_fix_enabled:
+        ensure_correct_screen(
+            config.screen_resolution,
+            config.screen_rotation,
+            rotatescreen.get_primary_display(),
+            set_screen_size,
+            read_screen_size,
+            read_screen_mode_list,
+        )
 
     # The stream is checked after the screen fix and before any Telegram work:
     # the resolution may have changed in this very cycle, and a live picture
@@ -2892,11 +2988,12 @@ def run_monitor_cycle(schedule, moment=None, dry_run=False):
 def run_dry_run(schedule):
     """Run the rehearsal until it is done, then stop with a summary.
 
-    One rehearsal per run: the screen fix runs for real, Telegram is closed
-    first when already running, then launched and resized, and the first two
-    clicks are performed for real. The third click (the one that opens the
-    Target Window) and every second-window action are skipped. Outside the
-    allowed hours nothing is rehearsed. Telegram is left running.
+    One rehearsal per run: the screen fix runs for real (unless the Screen Fix
+    Switch is off), Telegram is closed first when already running, then launched
+    and resized, and the first two clicks are performed for real. The third
+    click (the one that opens the Target Window) and every second-window action
+    are skipped. Outside the allowed hours nothing is rehearsed. Telegram is
+    left running.
     """
     logger.info(
         "Dry run: real actions until the second click; the third click and all "
@@ -2941,9 +3038,11 @@ def main():
     log_startup_locations()
     log_recording_startup()
 
-    # The user's own screen settings are read here, before the first monitor
-    # cycle and its screen fix, so the way out can put them back exactly.
-    remember_screen_state()
+    # One line about the Screen Fix Switch, in place of the old Launch
+    # Arrangement line. With the switch on it also reads the user's own screen
+    # settings here, before the first monitor cycle and its screen fix, so the
+    # way out can put them back exactly; with it off that reading never happens.
+    log_screen_fix_startup()
 
     # Broadcasting announces the Broadcast Switch and opens OBS; the List
     # Recorder Switch line follows it, and both sit before the rehearsal branch
@@ -2959,8 +3058,10 @@ def main():
             logger.info("Dry run stopped by user.")
         finally:
             # A rehearsal runs the screen fix for real too, so the screen goes
-            # back the way it was found on the way out.
-            restore_screen_state()
+            # back the way it was found on the way out — unless the Screen Fix
+            # switch is off, when the run never touched the screen at all.
+            if config.screen_fix_enabled:
+                restore_screen_state()
         return
 
     while True:
@@ -2978,14 +3079,16 @@ def main():
             # need up to ten seconds, then the automator's own recording, then
             # the cleanup, then the stream and OBS. The screen goes back in
             # every case, even when a second Ctrl+C cuts the shutdown short:
-            # the user asked for their machine back.
+            # the user asked for their machine back. With the Screen Fix switch
+            # off the screen was never touched, so it is not put back either.
             try:
                 stop_list_recorder()
                 stop_recording()
                 stop_cleanup()
                 stop_broadcast()
             finally:
-                restore_screen_state()
+                if config.screen_fix_enabled:
+                    restore_screen_state()
             break
         except Exception as e:
             logger.error(f"Unexpected error in main loop: {e}")
