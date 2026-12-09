@@ -320,6 +320,33 @@ def run_command(command: Sequence[str]) -> CommandOutcome:
     )
 
 
+def has_content(path: str) -> bool:
+    """Return True when *path* exists and holds at least one byte.
+
+    One owner for the question every step that writes a file asks before it
+    trusts what came out: an empty file is never a result, and a program that
+    failed after creating its output leaves exactly that.
+    """
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def remove_quietly(path: str) -> None:
+    """Remove *path* if it is there, and never raise for a file already gone.
+
+    The same rule for every file this program deletes: its own scratch is gone
+    either way, and a delete that cannot be taken is a fact to log rather than an
+    exception raised out of a step that is already ending.
+    """
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError as error:
+        logger.debug(f"Could not remove '{path}': {error}")
+
+
 # ---------------------------------------------------------------------------
 # Choosing the encoder by trial
 # ---------------------------------------------------------------------------

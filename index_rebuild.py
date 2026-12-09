@@ -244,7 +244,7 @@ def check_test_pair(
         )
     finally:
         for path in made:
-            _remove_quietly(path)
+            clip_normalizer.remove_quietly(path)
         if makes_its_own_folder:
             shutil.rmtree(folder, ignore_errors=True)
 
@@ -259,14 +259,6 @@ def _copy_into(folder: str, name: str) -> str:
     destination = os.path.join(folder, name)
     shutil.copyfile(source, destination)
     return destination
-
-
-def _remove_quietly(path: str) -> None:
-    """Remove *path* if it is there, and never raise for a file already gone."""
-    try:
-        os.remove(path)
-    except OSError:
-        pass
 
 
 def _rebuild(
@@ -340,15 +332,9 @@ def rebuild(
         # or an operator who moved the folder. That is a machine fault, and it is
         # told apart from "it ran and produced nothing" on purpose.
         return RebuildAttempt(started=False, wrote=False)
-    return RebuildAttempt(started=True, wrote=_has_content(output_path))
-
-
-def _has_content(path: str) -> bool:
-    """Return True when *path* exists and holds at least one byte."""
-    try:
-        return os.path.isfile(path) and os.path.getsize(path) > 0
-    except OSError:
-        return False
+    return RebuildAttempt(
+        started=True, wrote=clip_normalizer.has_content(output_path)
+    )
 
 
 def _is_bare_name(path: str) -> bool:

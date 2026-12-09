@@ -6211,16 +6211,9 @@ class DayCleanup:
     @staticmethod
     def _has_content(path: str) -> bool:
         """Return True when *path* exists and holds at least one byte."""
-        try:
-            return os.path.isfile(path) and os.path.getsize(path) > 0
-        except OSError:
-            return False
+        return clip_normalizer.has_content(path)
 
     @staticmethod
     def _remove_quietly(path: str) -> None:
         """Remove *path* if it is there; a missing file is not an error."""
-        try:
-            if os.path.isfile(path):
-                os.remove(path)
-        except OSError as error:
-            logger.debug(f"Could not remove '{path}': {error}")
+        clip_normalizer.remove_quietly(path)
