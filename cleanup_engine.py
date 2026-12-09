@@ -42,6 +42,21 @@ length must be its pictures' length plus at most one sound frame per group
 joined. Only then do the Originals go to the recycle bin and the file take its
 real name.
 
+A damaged Clip is healed, never refused, and only inside a Person Folder. Each
+waiting Clip gets one ordinary health read with the damage detector armed; a
+healthy Clip stops there and costs nothing extra. A damaged one is read again
+with the error-skipping flags (which says whether it opens at all), then cut into
+self-indexed pieces that are each judged on their own; a piece with a clean
+picture and rotten sound enters with silence built at its own length, a piece
+that fails its check twice is dropped whole and its seconds become Missing Time,
+and a Clip nothing can be read from is dropped whole and left exactly where it
+lies. The day's path then follows the number of admitted units, never the number
+of Original Clips: one unit takes the one-Clip path, two or more the merge path,
+and none gives up without writing a day file. Every rung may run once per Clip,
+every fault is a fact to log rather than a crash, and the ladder's own scratch
+carries the temporary prefix and is deleted when the step ends whatever the
+ending.
+
 A run is also a disk consumer, never a space-maker. Cleaning a person's day
 writes a new file beside the Clips and sends the Originals to the recycle bin,
 which keeps occupying the drive until a human empties it. So the engine checks
@@ -90,8 +105,10 @@ add a non-Clip name to the folder the merge reads.
 """
 
 import datetime
+import glob
 import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -186,6 +203,14 @@ SILENCE_FILL_NOTE = "no sound was recorded, so its sound was replaced by silence
 # thing, so the sentence is written once.
 CORRUPT_SOUND_REASON = "its sound could not be decoded, so it was left untouched"
 
+# How the note declares the sound a damaged Clip's day carries in place of sound
+# that would not decode. This is the sound rescue's own record: the silence is
+# built at the picture's own length and the rotten bytes are never read, which is
+# why the sentence says where the sound came from rather than what was done to it.
+BUILT_SILENCE_NOTE = (
+    "its sound would not decode, so the day file carries built silence in its place"
+)
+
 # The note's record kinds, exactly as the shared design names them.
 NOTE_FIXED = "FIXED"
 NOTE_MERGED = "MERGED"
@@ -196,6 +221,15 @@ NOTE_SILENCE = "SILENCE"
 NOTE_SUMMARY = "SUMMARY"
 NOTE_COMPLETE = "COMPLETE"
 
+# The three kinds a healed Clip is marked with. They are written in this release
+# and read back by it, because a kind the note reader does not know makes the
+# whole note unreadable by design. REBUILT is the index-rebuild rung's mark: this
+# release reads it from the start, so a note a later release writes is never
+# refused by this one.
+NOTE_REBUILT = "REBUILT"
+NOTE_SALVAGED = "SALVAGED"
+NOTE_LOST = "LOST"
+
 NOTE_KINDS = (
     NOTE_FIXED,
     NOTE_MERGED,
@@ -205,6 +239,9 @@ NOTE_KINDS = (
     NOTE_SILENCE,
     NOTE_SUMMARY,
     NOTE_COMPLETE,
+    NOTE_REBUILT,
+    NOTE_SALVAGED,
+    NOTE_LOST,
 )
 
 # The record kinds that mean "this file is finished, do not touch it again".
@@ -214,7 +251,21 @@ NOTE_KINDS = (
 # exactly as it was, so a later run must be free to try again (a hand run is the
 # only recovery there is). Those lines are written once, so retrying does not
 # grow the note.
-_DONE_KINDS = (NOTE_FIXED, NOTE_MERGED, NOTE_RECYCLED)
+#
+# The three healing marks are done marks too, and for the same reason: a Clip the
+# ladder has finished with is never healed again, whatever its outcome. SALVAGED
+# and REBUILT name a Clip whose parts are in the day; LOST names a Clip nothing
+# could be read from, which is left exactly where it lies. A healing mark is only
+# written once the day file has taken its real name, so a day that gave up writes
+# none and a later run is still free to try again.
+_DONE_KINDS = (
+    NOTE_FIXED,
+    NOTE_MERGED,
+    NOTE_RECYCLED,
+    NOTE_REBUILT,
+    NOTE_SALVAGED,
+    NOTE_LOST,
+)
 
 # The width of the record kind column, so the note reads as a table.
 _KIND_WIDTH = 10
@@ -608,6 +659,39 @@ def _gigabytes(number: int) -> str:
     return f"{number / 1024 ** 3:.1f}"
 
 
+# The two sentences a healed Clip is marked with, in the note's own table and in
+# the words a person reads everywhere else. Neither names a flag, a path or a
+# number a decoder printed: a person reading the note learns what their day holds
+# and what it does not.
+SALVAGED_REASON = "only the readable parts could be kept; {spoken} of it is missing"
+# A Clip that had to be cut but lost nothing: every piece was clean, and a piece
+# the cut threw away held no picture at all. Saying "0 s is missing" would read
+# like an unfinished sentence, and "nothing is missing" is the plain truth.
+SALVAGED_WHOLE_REASON = "only the readable parts could be kept; no part of it is missing"
+LOST_REASON = (
+    "nothing in it could be read, so it was left untouched and the day file does "
+    "not contain it"
+)
+
+
+def spoken_seconds(seconds: float) -> str:
+    """Return *seconds* the way a person says it: ``0.8 s`` or ``1 m 12 s``.
+
+    Missing Time is reported in this shape everywhere, so the note, the log and
+    the console cannot drift apart. A figure under a minute keeps its fraction
+    and loses the lost digits; a longer one is split, because "72 s" is a number
+    a person has to convert while "1 m 12 s" is one they can read.
+    """
+    rounded = max(0.0, round(seconds, 1))
+    if rounded < 60.0:
+        return f"{rounded:g} s"
+    whole = int(rounded // 60)
+    rest = round(rounded - whole * 60, 1)
+    if rest == 0.0:
+        return f"{whole} m"
+    return f"{whole} m {rest:g} s"
+
+
 # ---------------------------------------------------------------------------
 # Reading what the recording tool actually produced
 # ---------------------------------------------------------------------------
@@ -890,6 +974,79 @@ def parse_sound_reading(output: str, return_code: int) -> SoundReading:
     )
 
 
+def build_tolerant_read_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that reads a damaged Clip as far as it will go.
+
+    The error-skipping flags are the whole difference from the ordinary read: a
+    packet the demuxer dislikes is discarded instead of ending the job, and the
+    decoder is told to ignore the errors it meets. So the tool keeps reading the
+    file the recorder really wrote, and the two damage diseases become one plain
+    pair of answers:
+
+    * it printed a picture count — the Clip opens, and the end of that timeline
+      is the readable prefix, the stretch a cut may work inside;
+    * it printed no picture count at all — the Clip does not open, and there is
+      nothing to cut.
+
+    Nothing is written and nothing is judged here: the answer is one number, and
+    the caller decides what to do with it.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-nostats",
+        "-progress", "pipe:1",
+        "-err_detect", "ignore_err",
+        "-fflags", "+discardcorrupt",
+        "-i", path,
+        "-map", "0:v:0",
+        "-f", "null",
+        "-",
+    ]
+
+
+def build_declared_span_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that asks the container how long it says it is.
+
+    A damaged Clip still carries its own statement of how much it recorded: the
+    index the recorder wrote declares the length of the whole recording, even
+    where the bytes behind part of it are rotten. That declaration is the only
+    honest figure for the day's Missing Time, because the readable stretch ends
+    where the rot starts and says nothing about what came after it.
+
+    The tool is asked for its input facts and no output, so nothing is decoded
+    and nothing is written: it prints the file's header lines and stops. Its exit
+    status is 1 for exactly that reason, which is why the status is never read
+    here and the words are.
+    """
+    return [tool_path, "-hide_banner", "-nostdin", "-i", path]
+
+
+# The one line of that header that matters: ``Duration: 00:05:00.00, start: ...``,
+# three fields, the last one carrying a fraction.
+_DECLARED_SPAN_PATTERN = re.compile(
+    r"Duration:\s*(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)"
+)
+
+
+def parse_declared_span(output: str) -> Optional[float]:
+    """Return the length a file's own header declares, or ``None``.
+
+    ``None`` covers both shapes that have no usable declaration: a file the tool
+    could not open at all, and a header that says ``Duration: N/A`` (which a
+    recording whose index was never written does say). Nothing is guessed in
+    either case, because a guessed span would be invented Missing Time.
+    """
+    matched = _DECLARED_SPAN_PATTERN.search(output)
+    if matched is None:
+        return None
+    hours, minutes, seconds = matched.groups()
+    span = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return span if span > 0.0 else None
+
+
 # ---------------------------------------------------------------------------
 # The day note
 # ---------------------------------------------------------------------------
@@ -1127,9 +1284,16 @@ class ClipFile:
 
 @dataclass(frozen=True)
 class PreparedClip:
-    """One Clip that was named and decoded, with the facts the merge needs.
+    """One unit a day may be built from, with the facts the merge needs.
 
-    The decoded facts are kept because the merge check needs each Clip's own
+    A unit is one whole Clip, or one piece cut out of a damaged Clip. ``path`` is
+    the file the day is built from, which is the Clip itself for a healthy unit
+    and a scratch piece for a salvaged one; ``origin`` is always the Original Clip
+    the unit descends from, because that is the only file a later step may
+    recycle and the only path a person's note may name. ``piece`` says which of
+    the two shapes this unit is, so a step never has to compare paths to know.
+
+    The decoded facts are kept because the merge check needs each unit's own
     count through the day's conversion, and the sound facts need the picture's
     length. Decoding before anything is written means the check never has to
     trust a declared duration, and no file is read twice for one question.
@@ -1138,6 +1302,13 @@ class PreparedClip:
     path: str
     name: ClipName
     facts: DecodedFacts
+    origin: str = ""
+    piece: bool = False
+
+    @property
+    def original(self) -> str:
+        """Return the Original Clip this unit came from, or its own path."""
+        return self.origin or self.path
 
 
 @dataclass(frozen=True)
@@ -1175,6 +1346,90 @@ class PersonResult:
     @classmethod
     def failed(cls, person: str, reason: str) -> "PersonResult":
         return cls(person=person, handled=False, reason=reason)
+
+
+@dataclass(frozen=True)
+class ClipSurvey:
+    """What the ladder's read-only opening found for one Clip.
+
+    ``healthy`` is R0's measurement when the Clip decoded cleanly, and ``None``
+    when it did not. ``readable_seconds`` is R1's answer for a Clip that failed
+    R0 — where its readable picture stops — and is ``None`` when it does not open
+    at all. Both rungs write nothing, so the whole survey can be taken before any
+    copy exists; that is what lets the room a damaged Clip needs be measured from
+    the Clip itself, and a refusal at that point cost nothing.
+
+    ``path``, ``relative`` and ``name`` travel with the answers so the half of
+    the ladder that writes never has to look a Clip up a second time.
+    """
+
+    path: str
+    relative: str
+    name: ClipName
+    healthy: Optional[object] = None
+    readable_seconds: Optional[float] = None
+
+    @property
+    def damaged(self) -> bool:
+        """True when this Clip has to be healed rather than used as it is."""
+        return self.healthy is None
+
+
+@dataclass(frozen=True)
+class HealedClip:
+    """What the ladder made of one Original Clip, and what the note must say.
+
+    ``units`` is what the Clip contributes to the day: the whole Clip when it was
+    healthy, one or more pieces when it had to be cut, and nothing when every
+    piece failed. ``missing_seconds`` is the part of the Clip's own declared
+    recording that no admitted piece holds. ``cut`` says the Clip was taken
+    through the ladder at all, ``lost`` says nothing of it could enter the day,
+    and ``silence_built`` says the sound rescue had to build silence for one of
+    its pieces.
+
+    Nothing is written to the note from here: a record describes a Clip, and only
+    a day that really passes may mark it done.
+    """
+
+    relative: str
+    units: Tuple[PreparedClip, ...] = ()
+    missing_seconds: float = 0.0
+    cut: bool = False
+    lost: bool = False
+    silence_built: bool = False
+
+
+@dataclass(frozen=True)
+class HealedPerson:
+    """Every unit one person's Clips yielded, in recording order, and the record.
+
+    The day's path is decided from :attr:`units` alone — one unit takes the
+    one-Clip path, two or more take the merge path, none gives up — because that
+    is the number of things the day file can really be built from. The Clips
+    behind the units are named once each in :attr:`clips`, so the note can mark
+    them without the builder having to remember which piece came from where.
+    """
+
+    units: Tuple[PreparedClip, ...] = ()
+    clips: Tuple[HealedClip, ...] = ()
+
+    @property
+    def originals(self) -> Tuple[str, ...]:
+        """Return the Original Clips whose parts are in the day, in order.
+
+        A Clip that ended lost is deliberately absent: nothing of it is in the
+        day, so it must stay exactly where it lies.
+        """
+        found: List[str] = []
+        for unit in self.units:
+            if unit.original not in found:
+                found.append(unit.original)
+        return tuple(found)
+
+    @property
+    def missing_seconds(self) -> float:
+        """Return the Missing Time this person's healing leaves, in seconds."""
+        return sum(clip.missing_seconds for clip in self.clips)
 
 
 @dataclass(frozen=True)
@@ -1940,17 +2195,28 @@ class DayCleanup:
         )
 
     def finish_person(self, person_name: str, clip_paths: Sequence[str]) -> PersonResult:
-        """Finish one person's day: handle their Clips and write their lines.
+        """Finish one person's day: heal their Clips and build the day from them.
 
-        This is the function the merge ticket filled in. Its body decides what a
-        person's day becomes, while everything around it — the note, the done
-        marks, the still-growing wait, the summary, the exit codes — stays as it
-        was.
+        This is where the whole ladder lives for one person. Its order is fixed
+        and every step is one small method, so a fault is a logged fact and never
+        a crash:
 
-        One Clip is closed and made the day's file; several are normalized and
-        joined into exactly one file. Either way the person's folder ends holding
-        one file per handled day, and a failed step removes nothing but its own
-        half-written output.
+        1. a Clip that is still growing is waited for, and a Clip that never
+           settles is never healed at all;
+        2. the survey takes the ladder's two read-only rungs — R0 on every waiting
+           Clip, R1 on every Clip that failed R0 (:meth:`_heal_units`);
+        3. the room the repair needs is asked about, once the survey has named the
+           damaged Clips (:meth:`_repair_room_problem`), so a refusal here costs
+           nothing;
+        4. the rungs that write turn the surveyed Clips into units
+           (:meth:`_from_survey`);
+        5. the day's path follows the number of admitted units, never the number
+           of Original Clips: one unit takes the one-Clip path, two or more take
+           the merge path, none gives up without writing a day file.
+
+        The ladder's own scratch is hard-deleted on the way out whatever the
+        ending — a day file, a give-up, a failed step — because it was never a
+        record of anything.
         """
         pending = [path for path in clip_paths if not self._is_handled(path)]
 
@@ -1975,41 +2241,682 @@ class DayCleanup:
                     f"({listing}); the Clip was not touched",
                 )
 
-        if len(pending) > 1:
-            return self._finish_several_clips(person_name, pending)
+        scratch: List[str] = []
+        try:
+            # The survey is the ladder's read-only opening: R0 on every waiting
+            # Clip, R1 on every Clip that failed R0. Nothing is written, so the
+            # room a repair needs can be asked about before the first copy exists.
+            survey = self._heal_units(person_name, pending)
 
-        return self._finish_single_clip(person_name, pending[0])
+            room_problem = self._repair_room_problem(person_name, survey)
+            if room_problem is not None:
+                return PersonResult.failed(person_name, room_problem)
 
-    def _finish_single_clip(self, person_name: str, clip_path: str) -> PersonResult:
-        """Close one Clip, treat its sound, and make it the person's day file.
+            healed = self._from_survey(person_name, survey, scratch)
 
-        The picture is copied untouched: there is nothing to reconcile with on a
-        one-Clip day, so re-encoding it would only lose quality. The output is
-        written under the temporary name, decoded and compared with its
-        Original, and only then is the Original recycled and the real name
-        given. If anything fails, only the half-written output is removed; the
-        Original is never at risk.
+            if not healed.units:
+                reason = (
+                    f"nothing in {person_name}'s Clips could be read, so the day "
+                    f"was left unfinished"
+                )
+                logger.error(f"{person_name}: {reason}.")
+                return PersonResult.failed(person_name, reason)
 
-        The Clip's own decode decides the sound branch. A Clip with no usable
-        sound is closed with silence of its picture's length and named in the
-        note, because otherwise the sound encoder would be handed nothing. A
-        Clip whose sound will not decode is a broken Clip and is reported, not
-        filled: corrupt sound cannot be repaired by the graph.
+            if len(healed.units) == 1:
+                return self._finish_single_unit(
+                    person_name, healed, healed.units[0]
+                )
+            return self._finish_several_units(person_name, healed)
+        finally:
+            # The ladder's pieces and re-encodes are scratch: whatever the ending,
+            # none of them is left behind, and no Original was ever one of them.
+            self._remove_scratch(scratch)
+
+    # ------------------------------------------------------------------
+    # The healing ladder: survey, cut, drop, sound rescue
+    # ------------------------------------------------------------------
+    # A damaged Clip is healed, never refused. The rungs run in one fixed order
+    # and each is attempted at most once per Clip:
+    #
+    #   R0  the ordinary health read (the survey's first half, writes nothing)
+    #   R1  the tolerant read, which tells the two damage diseases apart (also
+    #       read-only, so the whole survey is done before the first copy exists)
+    #   R4  the index rebuild — the seam below, filled by its own ticket
+    #   R2  the cut into self-indexed pieces, each checked on its own
+    #   R3  the damaged piece dropped whole, its length becoming Missing Time
+    #   R3s the sound rescue: a clean picture with rotten sound enters in silence
+    #   R5  the Clip dropped, left where it lies and named in the day note
+    #
+    # So the work is two steps: :meth:`_heal_units` is the survey (R0 and R1, no
+    # writes, and the moment the repair reserve is asked about), and
+    # :meth:`_from_survey` walks the rungs that copy. R0 for a healthy Clip is the
+    # whole cost: one measurement per question, no copy, no cut, and the day is
+    # built exactly as it always was.
+
+    def _heal_units(
+        self, person_name: str, clip_paths: Sequence[str]
+    ) -> List["ClipSurvey"]:
+        """Read every waiting Clip the way the survey does, and write nothing.
+
+        This is the ladder's read-only opening: R0 on every waiting Clip, and R1
+        on every Clip that failed it. Neither rung writes a file, so the whole
+        survey can be taken before anything is copied — which is exactly what
+        makes the room the repair needs measurable before the first copy exists,
+        and what lets a refusal at that point be free of consequences.
+
+        A Clip whose name fits no Clip shape is reported and left alone, the same
+        way the folder reader already treats a stray. It is never a unit.
         """
-        clip = parse_clip_name(os.path.basename(clip_path))
-        if clip is None:
-            return PersonResult.failed(
-                person_name,
-                f"'{os.path.basename(clip_path)}' is not a Clip name, so it was "
-                f"left untouched",
+        survey: List[ClipSurvey] = []
+        for path in clip_paths:
+            relative = self._relative(path)
+            name = parse_clip_name(os.path.basename(path))
+            if name is None:
+                # Only reachable if a caller hands over a file the folder reader
+                # would have reported as a stray; it is never guessed at.
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_UNREADABLE,
+                        path=relative,
+                        detail="the name fits no Clip shape, so it was left untouched",
+                    )
+                )
+                continue
+            survey.append(
+                self._survey_clip(person_name, path, name, relative)
+            )
+        return survey
+
+    def _survey_clip(
+        self, person_name: str, path: str, name: ClipName, relative: str
+    ) -> "ClipSurvey":
+        """Take R0, then R1 only when R0 failed, and hold both answers."""
+        healthy = self._health_read(path)
+        if healthy is not None:
+            return ClipSurvey(
+                path=path, relative=relative, name=name, healthy=healthy
             )
 
-        folder = os.path.dirname(clip_path)
+        logger.info(
+            f'{person_name}: "{os.path.basename(path)}" is damaged, so it is '
+            f"healed rather than refused."
+        )
+
+        # R1: the tolerant read. Its answer is the only thing that tells "opens
+        # but rotten" from "does not open at all", and it is also the stretch a
+        # cut may work inside.
+        readable = self._attempt(
+            f"reading '{relative}' as far as it goes",
+            lambda: self._readable_prefix(path),
+            None,
+        )
+        if readable is None:
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" does not open at all, '
+                f"so nothing in it can be read."
+            )
+        else:
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" opens and can be read '
+                f"for {spoken_seconds(readable)} of it; the rest is damaged."
+            )
+        return ClipSurvey(
+            path=path, relative=relative, name=name, readable_seconds=readable
+        )
+
+    def _from_survey(
+        self,
+        person_name: str,
+        survey: Sequence["ClipSurvey"],
+        scratch: List[str],
+    ) -> HealedPerson:
+        """Take every surveyed Clip through the rungs that write, and admit units.
+
+        This is the half of the ladder that copies: R4's rebuild (the seam), R2's
+        cut, R3's drop, R3s's sound rescue and R5's drop. It is a separate step
+        from the survey only because the survey must be finished, and the room it
+        implies asked about, before the first copy of a damaged Clip is written.
+
+        The units come back in recording order, because that is the order the day
+        is built in and a person's Clips are not necessarily in it.
+        """
+        clips: List[HealedClip] = []
+        for entry in survey:
+            if entry.healthy is not None:
+                # R0 is the whole cost of a healthy Clip: it never enters the ladder.
+                unit = PreparedClip(
+                    path=entry.path,
+                    name=entry.name,
+                    facts=self._facts_from_measurement(entry.path, entry.healthy),
+                )
+                clips.append(HealedClip(relative=entry.relative, units=(unit,)))
+                continue
+            clips.append(self._heal_clip(person_name, entry, scratch))
+
+        units = [unit for clip in clips for unit in clip.units]
+        units.sort(key=lambda unit: clip_moment(unit.name))
+        return HealedPerson(units=tuple(units), clips=tuple(clips))
+
+    def _heal_clip(
+        self,
+        person_name: str,
+        entry: "ClipSurvey",
+        scratch: List[str],
+    ) -> HealedClip:
+        """Take one damaged Clip through the rest of the ladder."""
+        path = entry.path
+        name = entry.name
+        relative = entry.relative
+        readable = entry.readable_seconds
+
+        # R4: the index rebuild. This is the seam the index-rebuild rung fills:
+        # it is asked here, after the tolerant read and before the cut, and it
+        # answers with a whole unit when a rebuild was admitted.
+        rebuilt = self._attempt(
+            f"rebuilding the picture index of '{relative}'",
+            lambda: self._index_rebuild_rung(
+                person_name, path, name, relative, readable, scratch
+            ),
+            None,
+        )
+        if rebuilt is not None:
+            return HealedClip(relative=relative, units=(rebuilt,))
+
+        # R2, R3 and R3s: cut, drop the damaged piece, rescue a rotten sound.
+        declared = self._attempt(
+            f"asking '{relative}' how long it recorded",
+            lambda: self._declared_span(path),
+            None,
+        )
+        units, kept_seconds, silence_built = self._cut_and_admit(
+            person_name, path, name, relative, readable, scratch
+        )
+
+        if not units:
+            # R5: the Clip is dropped, whole and untouched. Nothing of it is in
+            # the day, so it is named and left exactly where it lies.
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" could not be '
+                f"salvaged; it is left untouched and the day file does not "
+                f"contain it."
+            )
+            return HealedClip(relative=relative, cut=True, lost=True)
+
+        # Missing Time is what the container declared as recorded, less what the
+        # admitted pieces really hold. A Clip whose header declares nothing has
+        # no honest figure beyond its pieces, so nothing is invented.
+        missing = 0.0
+        if declared is not None:
+            missing = max(0.0, declared - kept_seconds)
+        logger.info(
+            f'{person_name}: {len(units)} piece(s) of '
+            f'"{os.path.basename(path)}" are kept; '
+            f"{spoken_seconds(missing)} is missing."
+        )
+        return HealedClip(
+            relative=relative,
+            units=tuple(units),
+            missing_seconds=missing,
+            cut=True,
+            silence_built=silence_built,
+        )
+
+    def _health_read(self, path: str):
+        """Return what R0 measured for a healthy Clip, or ``None`` when damaged.
+
+        The health read is the ordinary decode, with the damage detector armed:
+        every picture the decoder could produce, and its own status saying
+        whether any of them could not be read. A Clip is damaged when that
+        detection fires, when no picture came out at all, or when its sound bytes
+        are garbage.
+
+        The agreement rows (a picture count against its own recording time) are
+        deliberately **not** applied here. Those families — a picture laid on a
+        different frame grid, a length that drifts by a fraction of a second —
+        were never damage, and sending them through a cut would re-encode good
+        pictures for nothing. They are judged where they always were: against the
+        day file the Clip becomes.
+        """
+        import cleanup_checks
+
+        measured = self._attempt(
+            f"reading '{self._relative(path)}' to see whether it is whole",
+            lambda: cleanup_checks.measure_file(
+                self._tool_path, path, self._run
+            ),
+            None,
+        )
+        if measured is None:
+            return None
+        if measured.damaged or measured.decode_failures:
+            return None
+        if measured.pictures <= 0:
+            return None
+        if measured.sound == cleanup_checks.SOUND_BROKEN:
+            return None
+        return measured
+
+    def _readable_prefix(self, path: str) -> Optional[float]:
+        """Return where a damaged Clip's readable picture stops, or ``None``.
+
+        ``None`` is the "does not open at all" disease: the tolerant read printed
+        no picture count, so there is no stretch to cut and nothing to salvage
+        without an index rebuild.
+        """
+        outcome = self._run(build_tolerant_read_command(self._tool_path, path))
+        facts = parse_decoded_facts(outcome.output)
+        if facts is None or facts.frame_count <= 0:
+            return None
+        return facts.seconds
+
+    def _declared_span(self, path: str) -> Optional[float]:
+        """Return how long the Clip's own header says it recorded, or ``None``."""
+        outcome = self._run(build_declared_span_command(self._tool_path, path))
+        return parse_declared_span(outcome.output)
+
+    def _cut_and_admit(
+        self,
+        person_name: str,
+        path: str,
+        name: ClipName,
+        relative: str,
+        readable_seconds: Optional[float],
+        scratch: List[str],
+    ) -> Tuple[List[PreparedClip], float, bool]:
+        """Cut a damaged Clip into pieces and admit the ones that are clean.
+
+        Returns the admitted units, the picture time they keep, and whether the
+        sound rescue had to build silence for any of them. A Clip that does not
+        open yields nothing here: there is no stretch to cut, so the ladder's
+        next rung is the drop.
+        """
+        if readable_seconds is None or readable_seconds <= 0.0:
+            return [], 0.0, False
+
+        pattern = os.path.join(
+            os.path.dirname(path),
+            f"{TEMP_PREFIX}piece-%03d-{os.path.basename(path)}",
+        )
+        cut = self._attempt(
+            f"cutting '{relative}' into pieces",
+            lambda: self._cut_pieces(path, pattern),
+            [],
+        )
+        if not cut:
+            logger.warning(
+                f'{person_name}: "{os.path.basename(path)}" could not be cut, so '
+                f"no part of it can enter the day."
+            )
+            return [], 0.0, False
+
+        scratch.extend(cut)
+        units: List[PreparedClip] = []
+        kept_seconds = 0.0
+        silence_built = False
+        dropped = 0
+
+        for index, piece_path in enumerate(cut):
+            piece_name = self._shifted_name(name, index)
+            admitted = self._attempt(
+                f"checking a piece of '{relative}'",
+                lambda piece_path=piece_path, piece_name=piece_name: (
+                    self._admit_piece(path, piece_path, piece_name, scratch)
+                ),
+                None,
+            )
+            if admitted is None:
+                dropped += 1
+                continue
+            unit, built = admitted
+            units.append(unit)
+            kept_seconds += unit.facts.picture_length
+            silence_built = silence_built or built
+
+        logger.info(
+            f'{person_name}: "{os.path.basename(path)}" was cut into '
+            f"{len(cut)} piece(s); {len(units)} are clean and {dropped} were "
+            f"dropped."
+        )
+        if silence_built:
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" has damaged sound; '
+                f"the day file has silence where its sound was."
+            )
+        return units, kept_seconds, silence_built
+
+    def _cut_pieces(self, path: str, pattern: str) -> List[str]:
+        """Copy *path* into self-indexed pieces and return the files it wrote.
+
+        Any file already matching this Clip's own piece pattern is removed first.
+        That can only ever be this program's own scratch — the name carries its
+        temporary prefix — and it can only be there because a run died mid-cut. A
+        stale piece has a number the new cut may not reach, so leaving it would let
+        a stretch of an older cut into the day; sweeping it is the same rule the
+        Fixed Copy has always followed.
+        """
+        for stale in glob.glob(pattern.replace("%03d", "*")):
+            self._remove_quietly(stale)
+        outcome = self._run(
+            clip_normalizer.build_piece_cut_command(
+                self._tool_path, path, pattern
+            )
+        )
+        written = [
+            piece
+            for piece in sorted(glob.glob(pattern.replace("%03d", "*")))
+            if self._has_content(piece)
+        ]
+        if outcome.return_code != 0 and not written:
+            logger.warning(
+                f"The cut of '{os.path.basename(path)}' wrote nothing: "
+                f"{_one_line(outcome.output)}"
+            )
+        return written
+
+    def _admit_piece(
+        self,
+        origin: str,
+        piece_path: str,
+        piece_name: ClipName,
+        scratch: List[str],
+    ) -> Optional[Tuple[PreparedClip, bool]]:
+        """Judge one piece, rescue its sound if that is all that is wrong.
+
+        Returns the unit and whether silence had to be built for it, or ``None``
+        when the piece does not enter the day. A piece is judged against itself
+        and measured twice on a failure, so one bad reading cannot drop a good
+        piece and two failures cannot let a bad one in.
+
+        *origin* is the Original Clip the piece was cut from. It travels with the
+        unit because it is the only file a later step may recycle and the only
+        path a person's note may name — a scratch piece is neither.
+        """
+        import cleanup_checks
+
+        verdict = cleanup_checks.measure_twice(
+            lambda: self._piece_numbers(piece_path),
+            cleanup_checks.check_salvaged_piece,
+        )
+        if verdict.passed:
+            return self._piece_unit(origin, piece_path, piece_name), False
+
+        if self._sound_is_the_only_fault(verdict):
+            # R3s: the picture is clean and only the sound is rotten, so the
+            # piece enters with silence built at its own picture length.
+            built = self._attempt(
+                f"building silence into '{os.path.basename(piece_path)}'",
+                lambda: self._silence_rescued_piece(
+                    piece_path, scratch
+                ),
+                None,
+            )
+            if built is not None:
+                return self._piece_unit(origin, built, piece_name), True
+
+        logger.info(
+            f"'{os.path.basename(piece_path)}' did not pass its check "
+            f"({verdict.failed}: {verdict.reason}); it is dropped whole."
+        )
+        return None
+
+    def _piece_numbers(self, piece_path: str):
+        """Return one piece's measured numbers, in the check's own vocabulary.
+
+        ``kept_seconds`` is the span the cut really kept, which is the piece's own
+        picture timeline: a piece begins where its pictures begin, so that is the
+        only reading of its span that is not a guess. A damage report is one
+        picture that could not be read, which is exactly what the decode rule
+        counts, so it travels as one.
+        """
+        import cleanup_checks
+
+        measured = cleanup_checks.measure_file(
+            self._tool_path, piece_path, self._run
+        )
+        if measured is None:
+            return None
+        return cleanup_checks.PieceMeasurement(
+            pictures=measured.pictures,
+            recording_seconds=measured.recording_seconds,
+            kept_seconds=measured.recording_seconds,
+            sound_seconds=measured.sound_seconds,
+            sound=measured.sound,
+            decode_failures=1 if measured.damaged else 0,
+        )
+
+    @staticmethod
+    def _sound_is_the_only_fault(verdict) -> bool:
+        """True when a piece decodes cleanly and only its sound is rotten."""
+        import cleanup_checks
+
+        measurement = getattr(verdict, "measurement", None)
+        return (
+            getattr(verdict, "failures", ()) == ("S5",)
+            and measurement is not None
+            and getattr(measurement, "sound", "") == cleanup_checks.SOUND_BROKEN
+            and getattr(measurement, "pictures", 0) > 0
+        )
+
+    def _silence_rescued_piece(
+        self, piece_path: str, scratch: List[str]
+    ) -> Optional[str]:
+        """Build one piece's silence and prove the built piece is clean.
+
+        The silence is built at the piece's own measured picture length and the
+        picture is copied, so nothing is padded over the rotten bytes. The built
+        file joins the scratch list before it is checked, because whatever
+        happens to it next it is still the ladder's own copy.
+        """
+        import cleanup_checks
+
+        numbers = self._piece_numbers(piece_path)
+        if numbers is None or numbers.pictures <= 0:
+            return None
+
+        folder = os.path.dirname(piece_path)
+        base = os.path.basename(piece_path)
+        if base.startswith(TEMP_PREFIX):
+            base = base[len(TEMP_PREFIX):]
+        built_path = os.path.join(folder, f"{TEMP_PREFIX}silent-{base}")
+        outcome = self._run(
+            clip_normalizer.build_silent_piece_command(
+                self._tool_path,
+                piece_path,
+                built_path,
+                numbers.recording_seconds,
+            )
+        )
+        if outcome.return_code != 0 or not self._has_content(built_path):
+            self._remove_quietly(built_path)
+            logger.warning(
+                f"The sound rescue of '{os.path.basename(piece_path)}' wrote "
+                f"nothing: {_one_line(outcome.output)}"
+            )
+            return None
+
+        scratch.append(built_path)
+        verdict = cleanup_checks.measure_twice(
+            lambda: self._piece_numbers(built_path),
+            cleanup_checks.check_salvaged_piece,
+        )
+        if not verdict.passed:
+            logger.warning(
+                f"The silence built into '{os.path.basename(piece_path)}' did not "
+                f"pass its check either ({verdict.failed}: {verdict.reason})."
+            )
+            return None
+        return built_path
+
+    def _piece_unit(
+        self, origin: str, piece_path: str, piece_name: ClipName
+    ) -> PreparedClip:
+        """Return the unit one admitted piece contributes to the day."""
+        import cleanup_checks
+
+        measured = cleanup_checks.measure_file(
+            self._tool_path, piece_path, self._run
+        )
+        if measured is not None:
+            facts = self._facts_from_measurement(piece_path, measured)
+        else:
+            # The check just measured it, so this only happens if the file
+            # vanished between two reads. A unit with no picture is never invented:
+            # its empty facts make the day's own build refuse it.
+            facts = DecodedFacts(frame_count=0, seconds=0.0)
+        return PreparedClip(
+            path=piece_path, name=piece_name, facts=facts, origin=origin, piece=True
+        )
+
+    def _facts_from_measurement(self, path: str, measured) -> DecodedFacts:
+        """Turn one measurement into the facts the day's builders already read."""
+        import cleanup_checks
+
+        own = measured.own_pictures
+        shape = self._attempt(
+            f"reading the picture's shape of '{os.path.basename(path)}'",
+            lambda: self._read_shape(self._tool_path, path),
+            None,
+        )
+        return DecodedFacts(
+            frame_count=own if own is not None else measured.pictures,
+            seconds=measured.recording_seconds,
+            converted_frames=measured.pictures,
+            has_usable_sound=(
+                measured.sound != cleanup_checks.SOUND_BROKEN
+                and measured.sound != cleanup_checks.SOUND_ABSENT
+            ),
+            sound_decode_failed=measured.sound == cleanup_checks.SOUND_BROKEN,
+            shape=shape,
+        )
+
+    @staticmethod
+    def _shifted_name(name: ClipName, index: int) -> ClipName:
+        """Return the Clip's name moved on by *index* pieces, for ordering only.
+
+        A piece's own start cannot be measured without its siblings, so the cut's
+        own order stands in: the first piece starts with the Clip and each later
+        one follows a piece-length behind. Only the order of the units and the day
+        file's clock read this, and the note never quotes it.
+        """
+        moment = clip_moment(name) + datetime.timedelta(
+            seconds=index * clip_normalizer.PIECE_SECONDS
+        )
+        return ClipName(person=name.person, date=moment.date(), time=moment.time())
+
+    def _index_rebuild_rung(
+        self,
+        person_name: str,
+        path: str,
+        name: ClipName,
+        relative: str,
+        readable_seconds: Optional[float],
+        scratch: List[str],
+    ) -> Optional[PreparedClip]:
+        """The seam for R4, the picture-index rebuild — not part of this release.
+
+        It sits exactly where the ladder needs it: after the tolerant read has
+        told the two damage diseases apart and before the Clip is cut into
+        pieces. The rung it will hold rebuilds a missing index against a healthy
+        Clip of the same recording, verifies the result by decoding, and answers
+        with the whole Clip as one unit — or with nothing, and then the ladder
+        carries on to the cut.
+
+        It answers ``None`` today, which is the honest answer for a ladder with no
+        rebuild to offer: the Clip is cut, and whatever can be read of it is kept.
+        """
+        return None
+
+    def _repair_room_problem(
+        self, person_name: str, survey: Sequence[ClipSurvey]
+    ) -> Optional[str]:
+        """The seam for the repair reserve — not part of this release.
+
+        The reserve is asked here, and only here: after the survey has named the
+        damaged Clips and before the first copy of one is written, because that is
+        the last moment a refusal is free of consequences. The rung it will hold
+        adds the real bytes of the Clips that will get a second copy — the ones
+        with ``damaged`` set, read from the files themselves — to the peak the
+        ordinary gate already asks for, and answers with one sentence when the
+        drive cannot afford them.
+
+        It answers ``None`` today, which is the ordinary disk gate's answer for
+        every person who already passed it: this release's cut copies are covered
+        by that gate exactly as the Fixed Copy always was.
+        """
+        return None
+
+    def _note_healing(self, healed: HealedPerson) -> None:
+        """Write the note records one healed person's Clips earned.
+
+        Called only once the day file has taken its real name, so a day that gave
+        up marks nothing and a later run is still free to heal those Clips. The
+        records are the note's own table, in the wording the design pins: a
+        salvaged Clip names its Missing Time, a lost Clip says plainly that the
+        day does not contain it, and built silence is declared beside them.
+        """
+        for clip in healed.clips:
+            if clip.lost:
+                self._note.append_once(
+                    NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
+                )
+                continue
+            if clip.cut:
+                detail = (
+                    SALVAGED_REASON.format(
+                        spoken=spoken_seconds(clip.missing_seconds)
+                    )
+                    if clip.missing_seconds > 0.0
+                    else SALVAGED_WHOLE_REASON
+                )
+                self._note.append_once(
+                    NoteRecord(NOTE_SALVAGED, path=clip.relative, detail=detail)
+                )
+            if clip.silence_built:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_SILENCE,
+                        path=clip.relative,
+                        detail=BUILT_SILENCE_NOTE,
+                    )
+                )
+
+    @staticmethod
+    def _attempt(what: str, action: Callable, fallback):
+        """Run one rung, logging a fault instead of raising it.
+
+        A rung failing is a fact to log and move past: only the disk running out
+        stops a run. So every step of the ladder goes through here, and the
+        ladder's own answer for a step that could not be taken is the answer that
+        moves it on.
+        """
+        try:
+            return action()
+        except Exception as error:  # a broken tool is a fact, never a crash
+            logger.warning(f"{what} failed ({error}); the ladder moves on.")
+            return fallback
+
+    def _finish_single_unit(
+        self, person_name: str, healed: HealedPerson, unit: PreparedClip
+    ) -> PersonResult:
+        """Close one unit, treat its sound, and make it the person's day file.
+
+        This is the one-Clip path, unchanged in what it does: the picture is
+        copied untouched, the sound is treated, the output is written under the
+        temporary name, checked against the unit it was built from, and only then
+        does the Original go to the bin and the real name get taken.
+
+        What changed is only where the unit comes from. It may be the Clip itself,
+        which is what a healthy Clip is, or one salvaged piece of a damaged Clip,
+        which is the same path on a shorter file — a rebuilt index is a byte-level
+        repair, so the copy path is still safe on it.
+        """
+        clip = unit.name
+        folder = os.path.dirname(unit.path)
         final_path = os.path.join(folder, day_file_name(person_name, clip))
         temporary_path = os.path.join(folder, TEMP_PREFIX + os.path.basename(final_path))
-        relative_source = self._relative(clip_path)
+        relative_source = self._relative(unit.original)
 
-        facts = self._clip_facts(clip_path)
+        facts = unit.facts
         if facts is None or facts.frame_count <= 0:
             reason = "the recording tool could not open it, so it was left untouched"
             self._note.append_once(
@@ -2043,7 +2950,7 @@ class DayCleanup:
         picture_seconds = sound_facts.picture_seconds
 
         command = clip_normalizer.build_single_clip_command(
-            clip_path,
+            unit.path,
             temporary_path,
             clip_moment(clip),
             self._tool_path,
@@ -2064,7 +2971,7 @@ class DayCleanup:
                 person_name, f"{relative_source}: {reason}; the Original was kept"
             )
 
-        problem = self._verify_against_original(clip_path, temporary_path, facts)
+        problem = self._verify_against_original(unit.path, temporary_path, facts)
         if problem is not None:
             self._remove_quietly(temporary_path)
             self._note.append_once(
@@ -2074,7 +2981,7 @@ class DayCleanup:
                 person_name, f"{relative_source}: {problem}; the Original was kept"
             )
 
-        if final_path.casefold() != clip_path.casefold() and os.path.exists(final_path):
+        if final_path.casefold() != unit.path.casefold() and os.path.exists(final_path):
             self._remove_quietly(temporary_path)
             reason = "the day-file name is already taken by a file this run did not write"
             self._note.append_once(
@@ -2085,10 +2992,11 @@ class DayCleanup:
         # The Original is disposed of before the real name is given, because the
         # day-file name can already belong to that very Original (the recorder
         # names a Clip by its own start moment, and the day file takes the first
-        # Clip's moment). Recycling never destroys anything: a failure still
+        # unit's moment). Recycling never destroys anything: a failure still
         # leaves every byte recoverable from the recycle bin.
+        original = unit.original
         try:
-            self._recycle(clip_path)
+            self._recycle(original)
         except Exception as error:
             # The Original is untouched, so nothing is lost. Our own scratch goes
             # away and the folder is exactly as it was before the run. The plain
@@ -2121,6 +3029,10 @@ class DayCleanup:
             )
             return PersonResult.failed(person_name, f"{relative_source}: {reason}")
 
+        # The day file owns its real name, so the healing it needed is now a fact
+        # the note may keep: before this moment a mark would write off a Clip no
+        # day had actually used.
+        self._note_healing(healed)
         self._note.append(
             NoteRecord(
                 NOTE_FIXED,
@@ -2128,18 +3040,41 @@ class DayCleanup:
                 # A copied picture keeps its own frame rate, so the day's length
                 # is the length its own decode reported — the pictures' length,
                 # never the finished file's, which may carry one extra sound frame.
-                detail=f"single-clip, {picture_seconds:.1f} seconds",
+                detail=(
+                    f"{'one salvaged piece' if unit.piece else 'single-clip'}, "
+                    f"{picture_seconds:.1f} seconds"
+                ),
             )
         )
-        if facts.sound_needs_fill:
-            self._note_silence_fill(clip_path)
-        self._note.append(NoteRecord(NOTE_RECYCLED, path=relative_source))
+        if facts.sound_needs_fill and not unit.piece:
+            self._note_silence_fill(original)
+        self._note.append(NoteRecord(NOTE_RECYCLED, path=self._relative(original)))
+        healed_note = ""
+        if healed.missing_seconds > 0.0:
+            healed_note = (
+                f", healed - {spoken_seconds(healed.missing_seconds)} missing"
+            )
+        one_word = "piece" if unit.piece else "Clip"
         logger.info(
-            f"{person_name}: one Clip closed and sound treated; the day is "
-            f"{picture_seconds:.1f} seconds of pictures, and the Original is in "
-            f"the recycle bin."
+            f"{person_name}: one {one_word} closed and sound treated; the day is "
+            f"{picture_seconds:.1f} seconds of pictures"
+            f"{healed_note}, and the Original is in the recycle bin."
         )
         return PersonResult(person=person_name)
+
+    @staticmethod
+    def _units_word(units: Sequence[PreparedClip]) -> str:
+        """Return what to call a day's units: Clips, pieces, or units of both.
+
+        A day of whole Clips is still described as Clips and a day cut out of one
+        damaged Clip as pieces, which are the two words a person already reads. A
+        day that mixes them says "units", because neither of the other two words
+        would be true of every file it holds.
+        """
+        pieces = {unit.piece for unit in units}
+        if len(pieces) > 1:
+            return "units"
+        return "pieces" if True in pieces else "Clips"
 
     def _verify_against_original(
         self,
@@ -2293,59 +3228,55 @@ class DayCleanup:
         )
 
     # ------------------------------------------------------------------
-    # The several-Clip day: normalize, group, join
+    # The several-unit day: normalize, group, join
     # ------------------------------------------------------------------
 
-    def _finish_several_clips(
-        self, person_name: str, clip_paths: Sequence[str]
+    def _finish_several_units(
+        self, person_name: str, healed: HealedPerson
     ) -> PersonResult:
-        """Turn several Clips into exactly one Merged Clip for the day.
+        """Turn two or more units into exactly one Merged Clip for the day.
 
-        The order is what makes this safe and repeatable. Every Clip is named
-        and decoded first, so a name that fits no shape, or a file the recording
-        tool cannot open, is reported and left exactly where it is before
-        anything is written. The Clips are then re-encoded to the one target
+        The units are what the ladder admitted, in recording order: whole Clips
+        when the day was healthy, and the clean pieces of a cut Clip beside them
+        when it was not. One damaged Original that had to be cut therefore
+        becomes a several-piece day by itself, and the day's path never depends on
+        how many Original Clips there were.
+
+        The order is what makes this safe and repeatable. Every unit was named and
+        decoded by the ladder before anything was written, so nothing unreadable
+        can reach the graph. The units are then re-encoded to the one target
         format in groups of bounded size, and the groups, which now match by
         construction, are joined with the demuxer list-merge. That keeps a very
         long day from becoming one huge filter graph and one fragile process.
 
         The result is written under the temporary name throughout and checked
-        against the Clips that went into it. Only after that check passes are the
+        against the units that went into it. Only after that check passes are the
         Originals recycled and the real name given, which is the collision guard:
         the day-file name may already belong to an Original still on disk. A
         failure removes only the half-written output and leaves every Original
         and every scratch piece for a human to inspect.
-
-        The claim it is checked against is the sum of these Clips' own counts
-        through the day's conversion — what was actually joined, never a
-        projection of their lengths, and never a Clip the day does not contain.
         """
-        prepared, unusable = self._readable_clips(clip_paths)
-        if unusable:
-            return self._fail_merge(
+        units = list(healed.units)
+        originals = list(healed.originals)
+        if len(units) < 2:
+            # The caller decides the path by the number of units, so this guard
+            # only exists to keep a one-unit day off the merge path. It reports
+            # rather than claiming a day was handled, because no day was built.
+            return PersonResult.failed(
                 person_name,
-                prepared,
-                "",
-                Failure(
-                    plain=", ".join(unusable)
-                    + " could not be read as a Clip, so the day was left untouched"
-                ),
+                "the day was left unfinished because it holds too few units to "
+                "be built together",
             )
-        if not prepared:
-            # Nothing readable is left, so there is nothing to merge. The Clips
-            # that could not be read were reported above; an empty list here
-            # means the caller handed over no Clips at all.
-            return PersonResult(person=person_name, handled=True)
 
-        first = prepared[0]
+        first = units[0]
         folder = os.path.dirname(first.path)
         final_path = os.path.join(folder, day_file_name(person_name, first.name))
         temporary_path = os.path.join(
             folder, TEMP_PREFIX + os.path.basename(final_path)
         )
         creation_moment = clip_moment(first.name)
-        expected_pictures = sum(clip.facts.picture_count for clip in prepared)
-        groups = self._clip_groups(prepared)
+        expected_pictures = sum(clip.facts.picture_count for clip in units)
+        groups = self._clip_groups(units)
 
         scratch: List[str] = []
         try:
@@ -2356,7 +3287,7 @@ class DayCleanup:
             if problem is not None:
                 self._remove_quietly(temporary_path)
                 return self._fail_merge(
-                    person_name, prepared, final_path, problem, expected_pictures
+                    person_name, len(originals), final_path, problem, expected_pictures
                 )
 
             problem = self._verify_merge(
@@ -2365,13 +3296,13 @@ class DayCleanup:
             if problem is not None:
                 self._remove_quietly(temporary_path)
                 return self._fail_merge(
-                    person_name, prepared, final_path, problem, expected_pictures
+                    person_name, len(originals), final_path, problem, expected_pictures
                 )
         except clip_normalizer.NoEncoderAvailable as error:
             self._remove_quietly(temporary_path)
             return self._fail_merge(
                 person_name,
-                prepared,
+                len(originals),
                 final_path,
                 Failure(
                     plain="no video encoder on this machine could do the job",
@@ -2382,7 +3313,7 @@ class DayCleanup:
             self._remove_quietly(temporary_path)
             return self._fail_merge(
                 person_name,
-                prepared,
+                len(originals),
                 final_path,
                 Failure(
                     plain="the recording tool could not be started",
@@ -2392,12 +3323,12 @@ class DayCleanup:
 
         # The day-file name may already belong to one of these Originals (the
         # recorder names a Clip by its start moment, and the day file takes the
-        # first Clip's moment). Those colliding Originals go to the bin first, so
+        # first unit's moment). Those colliding Originals go to the bin first, so
         # the rename below can never overwrite a record. Nothing else is recycled
         # yet: until the output owns its real name, it is only a temporary file.
         colliding = [
-            clip for clip in prepared
-            if os.path.abspath(clip.path).casefold() == final_path.casefold()
+            original for original in originals
+            if os.path.abspath(original).casefold() == final_path.casefold()
         ]
         recycled, collided_away = self._recycle_originals(colliding)
         if collided_away:
@@ -2407,7 +3338,7 @@ class DayCleanup:
             self._remove_quietly(temporary_path)
             return self._fail_merge(
                 person_name,
-                prepared,
+                len(originals),
                 final_path,
                 Failure(
                     plain="the Original holding the day's name could not be "
@@ -2427,7 +3358,7 @@ class DayCleanup:
             self._remove_quietly(temporary_path)
             return self._fail_merge(
                 person_name,
-                prepared,
+                len(originals),
                 final_path,
                 Failure(
                     plain="the day's file could not be given its real name",
@@ -2440,24 +3371,34 @@ class DayCleanup:
         # can be disposed of. A failure here loses no footage: the day file
         # already holds every frame, and whatever stayed behind is still on disk
         # for a hand run, which adds it as one more file for the day.
-        rest = [clip for clip in prepared if clip not in colliding]
+        rest = [original for original in originals if original not in colliding]
         recycled_more, remaining = self._recycle_originals(rest)
         recycled.extend(recycled_more)
 
+        # The day file owns its real name, so what the ladder made of these Clips
+        # is now a fact the note may keep.
+        self._note_healing(healed)
         for relative in recycled:
             self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-        for clip in prepared:
-            if clip.facts.sound_needs_fill:
-                self._note_silence_fill(clip.path)
+        # A whole Clip with no usable sound is declared here, exactly as the
+        # one-Clip path declares it. A piece's rescue was declared by the ladder
+        # against the Clip it came from, so a scratch path never reaches the note.
+        for clip in units:
+            if clip.facts.sound_needs_fill and not clip.piece:
+                self._note_silence_fill(clip.original)
         # The length the note reports is the day's picture length, not the file's:
         # a day file 20.021 seconds long because the encoder padded its last sound
         # frame is a day of twenty seconds.
         day_seconds = expected_pictures / clip_normalizer.TARGET_FRAME_RATE
+        unit_word = self._units_word(units)
         self._note.append(
             NoteRecord(
                 NOTE_MERGED,
                 path=self._relative(final_path),
-                detail=f"from {len(prepared)} Clips, {day_seconds:.1f} seconds",
+                detail=(
+                    f"from {len(units)} {unit_word}, "
+                    f"{day_seconds:.1f} seconds"
+                ),
             )
         )
         self._remove_scratch(scratch)
@@ -2466,94 +3407,18 @@ class DayCleanup:
             return PersonResult.failed(
                 person_name,
                 f"'{os.path.basename(final_path)}' was written from "
-                f"{len(prepared)} Clips, but {len(remaining)} Original(s) could "
-                f"not be recycled and were kept: {', '.join(remaining)}. Run the "
-                f"cleanup by hand to add them to the day",
+                f"{len(units)} {unit_word}, but "
+                f"{len(remaining)} Original(s) could not be recycled and were "
+                f"kept: {', '.join(remaining)}. Run the cleanup by hand to add "
+                f"them to the day",
             )
 
         logger.info(
-            f"{person_name}: {len(prepared)} Clips became one Merged Clip "
+            f"{person_name}: {len(units)} {unit_word} became one Merged Clip "
             f"'{os.path.basename(final_path)}' of {day_seconds:.1f} seconds; the "
             f"Originals are in the recycle bin."
         )
         return PersonResult(person=person_name)
-
-    def _readable_clips(
-        self, clip_paths: Sequence[str]
-    ) -> Tuple[List["PreparedClip"], List[str]]:
-        """Decode every Clip's picture and sound, and report the names that cannot be used.
-
-        A name that fits no Clip shape is never guessed at, and a Clip the
-        recording tool cannot open cannot be merged. Both are reported as
-        retryable facts and left on disk: the note line is not a done mark, so a
-        later hand run tries them again. Decoding here also measures the pictures
-        each Clip contributes to the day, so the merge's claim is the sum of what
-        was really read — never a projection of a length, and never a Clip the
-        day does not contain.
-
-        A Clip whose sound bytes are corrupt joins that list, and is NOT filled
-        with silence. The graph cannot repair corrupt sound: padding such a
-        stream was measured to kill the whole merge, so filling it would turn a
-        clear per-file report into a puzzling day-wide failure. A Clip whose
-        sound is simply absent or empty is different, and stays mergeable: it is
-        recorded with no usable sound and the builder fills it.
-        """
-        prepared: List[PreparedClip] = []
-        unusable: List[str] = []
-        for path in clip_paths:
-            relative = self._relative(path)
-            name = parse_clip_name(os.path.basename(path))
-            if name is None:
-                self._note.append_once(
-                    NoteRecord(
-                        NOTE_UNREADABLE,
-                        path=relative,
-                        detail="the name fits no Clip shape, so it was left untouched",
-                    )
-                )
-                logger.warning(
-                    f"'{relative}' is not a Clip name; it was left untouched."
-                )
-                unusable.append(relative)
-                continue
-
-            facts = self._clip_facts(path)
-            if facts is None or facts.frame_count <= 0:
-                self._note.append_once(
-                    NoteRecord(
-                        NOTE_UNREADABLE,
-                        path=relative,
-                        detail=(
-                            "the recording tool could not open it, so it was left "
-                            "untouched"
-                        ),
-                    )
-                )
-                logger.warning(
-                    f"'{relative}' could not be opened; it was left untouched."
-                )
-                unusable.append(relative)
-                continue
-
-            if facts.sound_decode_failed:
-                self._note.append_once(
-                    NoteRecord(
-                        NOTE_UNREADABLE,
-                        path=relative,
-                        detail=CORRUPT_SOUND_REASON,
-                    )
-                )
-                logger.warning(
-                    f"'{relative}' has sound that will not decode; it was left "
-                    f"untouched."
-                )
-                unusable.append(relative)
-                continue
-
-            prepared.append(PreparedClip(path=path, name=name, facts=facts))
-
-        prepared.sort(key=lambda clip: clip_moment(clip.name))
-        return prepared, unusable
 
     def _build_merge_output(
         self,
@@ -2818,26 +3683,30 @@ class DayCleanup:
         return reading.seconds
 
     def _recycle_originals(
-        self, clips: Sequence["PreparedClip"]
+        self, originals: Sequence[str]
     ) -> Tuple[List[str], List[str]]:
-        """Recycle every Original, and say which went and which stayed.
+        """Recycle every Original Clip, and say which went and which stayed.
 
-        Recycling is the last irreversible step of a successful merge, so it
-        runs only after the output passed its check. It never hard-deletes and
-        never stops early: one locked file must not keep the others from being
-        disposed of, and the un-recycled file must stay readable for a hand run.
+        The paths handed in are always Original Clips, never the ladder's scratch
+        pieces: a piece is deleted as scratch and is not a record of anything, so
+        it can never appear in the note as recycled.
 
-        The two lists are what the caller needs to tell the truth: every clip
-        that really went to the bin must be recorded as recycled, and every clip
-        that stayed must be named in the report. Reporting "nothing was
-        recycled" when some were would be a lie a later hand run cannot undo.
+        Recycling is the last irreversible step of a successful day, so it runs
+        only after the output passed its check. It never hard-deletes and never
+        stops early: one locked file must not keep the others from being disposed
+        of, and the un-recycled file must stay readable for a hand run.
+
+        The two lists are what the caller needs to tell the truth: every Clip that
+        really went to the bin must be recorded as recycled, and every Clip that
+        stayed must be named in the report. Reporting "nothing was recycled" when
+        some were would be a lie a later hand run cannot undo.
         """
         recycled: List[str] = []
         remaining: List[str] = []
-        for clip in clips:
-            relative = self._relative(clip.path)
+        for original in originals:
+            relative = self._relative(original)
             try:
-                self._recycle(clip.path)
+                self._recycle(original)
                 recycled.append(relative)
             except Exception as error:
                 remaining.append(f"{relative} ({error})")
@@ -2846,7 +3715,7 @@ class DayCleanup:
     def _fail_merge(
         self,
         person_name: str,
-        clips: Sequence["PreparedClip"],
+        originals: int,
         final_path: str,
         problem: Failure,
         expected_pictures: Optional[int] = None,
@@ -2854,9 +3723,13 @@ class DayCleanup:
         """Report a failed merge and leave every Original and scratch piece.
 
         The sentence leads with what went wrong in plain words, because that is
-        what a human acts on. The pictures the Clips should have contributed and
+        what a human acts on. The pictures the units should have contributed and
         the tool's own status and words follow inside a labelled detail, so the
         diagnosis is never lost and never becomes the headline.
+
+        *originals* is how many Original Clips the day was being built from, which
+        is the number a human looks for in the folder; the units behind them may
+        be more, and a scratch piece is never counted as one of them.
 
         The note line is retryable, because a failed merge is exactly the state a
         hand run must recover. The note gets the plain sentence too, so a human
@@ -2872,7 +3745,7 @@ class DayCleanup:
         plain = f"merging {where} failed: {problem.plain}"
         sentence = say_plainly(plain, detail)
         message = (
-            f"{sentence}. The {len(clips)} Original(s) and the scratch pieces "
+            f"{sentence}. The {originals} Original(s) and the scratch pieces "
             f"were kept, and nothing was retried automatically"
         )
         if final_path:

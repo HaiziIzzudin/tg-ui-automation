@@ -107,6 +107,23 @@ class FakeRecordingTool:
         self.sounds = {}
         self.sound_ends = {}
         self.shapes = {}
+        # The damaged shapes the ladder meets. ``damaged_clips`` is a path whose
+        # armed picture decode finishes with the damage detector's status: every
+        # picture it could read came out, and its own status says one could not.
+        # ``prefixes`` is where the tolerant read says the readable picture stops,
+        # which is what the cut works inside. ``declared`` is what the container
+        # says it recorded, which is the only honest figure for Missing Time.
+        self.damaged_clips = set()
+        self.prefixes = {}
+        self.declared = {}
+        # The cut is scripted per Clip: a list of ``(frames, seconds)`` the
+        # segmenter really writes. Without a script the cut is derived from the
+        # readable prefix, in five-second pieces, which is what the segmenter does
+        # on a Clip whose keyframes are close together.
+        self.cut_plan = {}
+        self.cut_damage = {}
+        self.cut_sounds = {}
+        self.cut_sounds_all = {}
 
     def shape(self, tool_path, path):
         """Answer the picture's size the way one written frame would."""
@@ -125,6 +142,16 @@ class FakeRecordingTool:
 
         if "-progress" in command:
             return self._decode(command)
+
+        # Asking a file for its own header: no output, so the tool prints the
+        # facts and stops. The fake answers the declared length it was told.
+        if self._asks_for_the_header(command):
+            return self._header(command)
+
+        # Cutting a damaged Clip into pieces. The pieces are written where the
+        # pattern says, numbered from zero like the real segmenter.
+        if self._cuts_pieces(command):
+            return self._cut(command)
 
         # The encoder trial encodes a few frames to the null sink and writes no
         # file. Only its exit status is an answer.
@@ -165,6 +192,74 @@ class FakeRecordingTool:
         self.converted[output] = frames
         return clip_normalizer.CommandOutcome(0, "")
 
+    @staticmethod
+    def _asks_for_the_header(command):
+        """True for the header read: one input, no output, nothing written."""
+        return (
+            "-i" in command
+            and "-progress" not in command
+            and "-y" not in command
+            and command[-1] != "-"
+        )
+
+    @staticmethod
+    def _cuts_pieces(command):
+        """True for the segmenting cut of a damaged Clip."""
+        return "-f" in command and command[command.index("-f") + 1] == "segment"
+
+    def _header(self, command):
+        """Answer what the file's own header declares it recorded."""
+        source = command[command.index("-i") + 1]
+        seconds = self.declared.get(str(source))
+        if seconds is None:
+            facts = self.media.get(str(source))
+            seconds = facts[1] if facts else None
+        if seconds is None:
+            return clip_normalizer.CommandOutcome(
+                1, f"{source}: Invalid data found when processing input\n"
+            )
+        return clip_normalizer.CommandOutcome(
+            1,
+            f"Input #0, mov, from '{source}':\n"
+            f"  Duration: 00:00:{seconds:05.2f}, start: 0.000000, bitrate: 100 kb/s\n"
+            f"At least one output file must be specified\n",
+        )
+
+    def _cut(self, command):
+        """Write the pieces the segmenter would write, and teach them to the fake."""
+        source = command[command.index("-i") + 1]
+        pattern = command[-1]
+        plan = self.cut_plan.get(str(source))
+        if plan is None:
+            plan = self._default_pieces(str(source))
+        for index, (frames, seconds) in enumerate(plan):
+            piece = pattern % index
+            Path(piece).write_bytes(b"piece")
+            self.media[piece] = (frames, seconds)
+            self.converted[piece] = frames
+            if index in self.cut_damage.get(str(source), ()):
+                self.damaged_clips.add(piece)
+            sound = self.cut_sounds.get((str(source), index))
+            if sound is None:
+                sound = self.cut_sounds_all.get(str(source))
+            if sound is not None:
+                self.sounds[piece] = sound
+        return clip_normalizer.CommandOutcome(0, "")
+
+    def _default_pieces(self, source):
+        """Return the five-second pieces a cut of *source* really produces."""
+        facts = self.media.get(source)
+        prefix = self.prefixes.get(source)
+        if prefix is None:
+            prefix = facts[1] if facts else 0.0
+        pieces = []
+        start = 0.0
+        while start < prefix:
+            seconds = min(clip_normalizer.PIECE_SECONDS, prefix - start)
+            pieces.append((int(round(seconds * clip_normalizer.TARGET_FRAME_RATE)), seconds))
+            start += clip_normalizer.PIECE_SECONDS
+        return pieces
+
     def _decode(self, command):
         """Answer a decode, telling the picture's question from the sound's.
 
@@ -172,11 +267,22 @@ class FakeRecordingTool:
         one that asks for frames. They are separate processes on purpose, so the
         fake keeps them separate too. A picture decode carrying the day's own
         ``fps`` filter is the conversion's count, which is a different number
-        from the pictures the source holds.
+        from the pictures the source holds. A picture decode that skips errors is
+        the tolerant read of a damaged Clip, which answers the readable prefix.
         """
         source = command[command.index("-i") + 1]
         if "-vn" in command:
             return self._sound_answer(source)
+
+        if "-err_detect" in command:
+            prefix = self.prefixes.get(str(source))
+            facts = self.media.get(str(source))
+            if facts is None:
+                return clip_normalizer.CommandOutcome(1, "moov atom not found")
+            if prefix is None:
+                prefix = facts[1]
+            frames = int(round(prefix * clip_normalizer.TARGET_FRAME_RATE))
+            return self._picture_answer(frames, prefix)
 
         facts = self.media.get(source)
         if facts is None:
@@ -184,8 +290,14 @@ class FakeRecordingTool:
         frames, seconds = facts
         if "-vf" in command:
             frames = self.converted_count(source)
+        status = 69 if str(source) in self.damaged_clips else 0
+        return self._picture_answer(frames, seconds, status)
+
+    @staticmethod
+    def _picture_answer(frames, seconds, status=0):
+        """Return one picture decode's report, in the shape the tool prints."""
         return clip_normalizer.CommandOutcome(
-            0,
+            status,
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
             f"progress=end\n",
         )
@@ -1938,61 +2050,60 @@ class TestSilenceFill:
             line.startswith("SILENCE") for line in note_lines(day_folder)
         )
 
-    def test_a_corrupt_sound_is_reported_and_left_untouched_not_filled(
+    def test_a_corrupt_sound_is_rescued_with_built_silence_not_padded(
         self, day_folder, tool, bin_folder, clock
     ):
-        # Padding corrupt sound was measured to kill the whole merge, so this
-        # Clip must never reach the graph. The person is reported and their
-        # Originals stay exactly as they were.
+        # Padding corrupt sound was measured to kill a whole merge, so the rotten
+        # bytes are never read: the Clip is cut, and each piece enters with
+        # silence built at its own picture length. The note says so, and the day
+        # is built instead of being left.
         person = day_folder / "Alif"
         person.mkdir()
         good = write_clip(person, "Alif_260105_230000.mp4", tool)
         corrupt = write_clip(person, "Alif_260105_233000.mp4", tool)
         tool.sounds[str(corrupt)] = SOUND_CORRUPT
+        tool.cut_sounds_all[str(corrupt)] = SOUND_CORRUPT
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
-        assert good.is_file() and corrupt.is_file()
-        assert tool.merge_commands() == []
-        assert bin_folder.exists()
-        assert not any(Path(bin_folder).iterdir())
-        unreadable = [
-            line for line in note_lines(day_folder) if line.startswith("UNREADABLE")
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not good.exists() and not corrupt.exists()
+        assert tool.merge_commands() != []
+        silence = [
+            line for line in note_lines(day_folder) if line.startswith("SILENCE")
         ]
-        assert any("Alif_260105_233000.mp4" in line for line in unreadable)
-        assert any("sound could not be decoded" in line for line in unreadable)
-        # The corrupt Clip is not counted as a silence fill.
+        assert any("Alif_260105_233000.mp4" in line for line in silence)
+        assert any(cleanup_engine.BUILT_SILENCE_NOTE in line for line in silence)
+        # The plain "no sound was recorded" fill is a different fact and is not
+        # what happened here.
         assert not any(
-            line.startswith("SILENCE") for line in note_lines(day_folder)
+            cleanup_engine.SILENCE_FILL_NOTE in line for line in silence
         )
 
-    def test_garbage_that_dies_before_any_time_is_reported_not_filled(
+    def test_garbage_that_dies_before_any_time_is_still_damaged_sound(
         self, day_folder, tool, bin_folder, clock
     ):
         # The report looks like an empty track, but the decode failed over bytes
-        # that exist. Filling it was measured to kill the whole merge, so the
-        # person must be reported and left untouched instead.
+        # that exist. That is damaged sound, not "nothing was recorded", so it is
+        # rescued with built silence rather than filled as if it were empty.
         person = day_folder / "Alif"
         person.mkdir()
         good = write_clip(person, "Alif_260105_230000.mp4", tool)
         corrupt = write_clip(person, "Alif_260105_233000.mp4", tool)
         tool.sounds[str(corrupt)] = SOUND_CORRUPT_AT_ONCE
+        tool.cut_sounds_all[str(corrupt)] = SOUND_CORRUPT_AT_ONCE
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
-        assert good.is_file() and corrupt.is_file()
-        assert tool.merge_commands() == []
-        assert not any(
-            line.startswith("SILENCE") for line in note_lines(day_folder)
-        )
-        unreadable = [
-            line for line in note_lines(day_folder) if line.startswith("UNREADABLE")
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not corrupt.exists()
+        silence = [
+            line for line in note_lines(day_folder) if line.startswith("SILENCE")
         ]
-        assert any("Alif_260105_233000.mp4" in line for line in unreadable)
-        assert len(result.summary.unfinished) == 1
-        assert result.summary.unfinished[0].startswith("Alif:")
+        assert any(cleanup_engine.BUILT_SILENCE_NOTE in line for line in silence)
+        assert not any(
+            cleanup_engine.SILENCE_FILL_NOTE in line for line in silence
+        )
 
     def test_a_clip_with_no_sound_stream_at_all_is_still_filled(
         self, day_folder, tool, bin_folder, clock
@@ -2015,11 +2126,12 @@ class TestSilenceFill:
         assert len(silence) == 1
         assert "Alif_260105_233000.mp4" in silence[0]
 
-    def test_a_clip_that_will_not_open_is_still_broken_not_filled(
+    def test_a_clip_that_will_not_open_is_dropped_whole_not_filled(
         self, day_folder, tool, bin_folder, clock
     ):
-        # No sound stream at all is a fill case; no picture at all is still a
-        # broken Clip, exactly as before.
+        # No sound stream at all is a fill case; no picture at all is the one
+        # disease nothing can be read from, so the Clip is dropped whole, left
+        # exactly where it lies, and named in the note.
         person = day_folder / "Alif"
         person.mkdir()
         broken = write_clip(person, "Alif_260105_233000.mp4", tool)
@@ -2028,10 +2140,14 @@ class TestSilenceFill:
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert broken.is_file()
         assert not any(
             line.startswith("SILENCE") for line in note_lines(day_folder)
+        )
+        assert any(
+            line.startswith("LOST") and "Alif_260105_233000.mp4" in line
+            for line in note_lines(day_folder)
         )
 
 
@@ -2127,21 +2243,23 @@ class TestSilenceFillOnAOneClipDay:
             line.startswith("SILENCE") for line in note_lines(day_folder)
         )
 
-    def test_a_corrupt_sound_on_a_one_clip_day_is_left_untouched(
+    def test_a_corrupt_sound_on_a_one_clip_day_is_healed_with_silence(
         self, day_folder, tool, bin_folder, clock
     ):
+        # The one Clip's picture is clean, so its pieces enter with built silence
+        # and the person's day is built rather than left unfinished.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, "Alif_260105_231500.mp4", tool)
         tool.sounds[str(source)] = SOUND_CORRUPT
+        tool.cut_sounds_all[str(source)] = SOUND_CORRUPT
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
-        assert source.is_file()
-        assert tool.single_clip_commands() == []
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not source.exists()
         assert any(
-            line.startswith("UNREADABLE") and "sound could not be decoded" in line
+            line.startswith("SILENCE") and "sound would not decode" in line
             for line in note_lines(day_folder)
         )
 
@@ -3240,11 +3358,18 @@ class TestKeepGoingPastAFailedPerson:
     """One person's failure is reported and skipped; the rest of the day goes on."""
 
     def _failed_person(self, day_folder, tool):
-        """Make a person whose step cannot finish, with one good and one bad Clip."""
+        """Make a person whose day cannot be built: neither Clip will open.
+
+        A damaged Clip is healed rather than refused, so the one way a person's
+        step still cannot finish here is a day with nothing to build from: both
+        Clips are unopenable, so the ladder admits no unit and gives up without
+        writing a day file.
+        """
         person = day_folder / "A_Life"
         person.mkdir()
         good = write_clip(person, "A_Life_260105_230000.mp4", tool)
         broken = write_clip(person, "A_Life_260105_233000.mp4", tool)
+        del tool.media[str(good)]
         del tool.media[str(broken)]
         return person, good, broken
 
@@ -3285,7 +3410,7 @@ class TestKeepGoingPastAFailedPerson:
         assert len(result.summary.unfinished) == 1
         sentence = result.summary.unfinished[0]
         assert sentence.startswith("A_Life:")
-        assert "could not be read as a Clip" in sentence
+        assert "nothing in A_Life's Clips could be read" in sentence
         # The note keeps the same sentence, and says the day is not complete.
         block = " ".join(summary_block(day_folder))
         assert "Unfinished:     A_Life:" in block
@@ -3634,6 +3759,63 @@ def _make_synthetic_clip(path, seconds=2):
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return result.returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# Reading a damaged Clip: the tolerant read, the declared span, the words
+# ---------------------------------------------------------------------------
+
+class TestTheLaddersOwnCommands:
+    """The two readings a damaged Clip needs, and how their answers are worded."""
+
+    def test_the_tolerant_read_skips_errors_and_counts_pictures(self):
+        command = cleanup_engine.build_tolerant_read_command("ffmpeg", "clip.mp4")
+
+        source = command.index("-i")
+        # Both error-skipping flags are input options: they must be known before
+        # the file is opened, or the job dies on the first rotten packet.
+        assert command.index("-err_detect") < source
+        assert command.index("-fflags") < source
+        assert command[command.index("-err_detect") + 1] == "ignore_err"
+        assert command[command.index("-fflags") + 1] == "+discardcorrupt"
+        # Nothing is written, and the picture is what is counted.
+        assert command[command.index("-map") + 1] == "0:v:0"
+        assert command[-1] == "-"
+        assert "-progress" in command
+
+    def test_the_declared_span_is_asked_for_without_decoding_anything(self):
+        command = cleanup_engine.build_declared_span_command("ffmpeg", "clip.mp4")
+
+        # Only the input is named: no output, no progress report, and no log
+        # level that would swallow the header line the duration lives in.
+        assert command[-1] == "clip.mp4"
+        assert command[command.index("-i") + 1] == "clip.mp4"
+        assert "-progress" not in command
+        assert "-y" not in command
+        assert "error" not in command
+
+    def test_a_declared_duration_is_read_from_the_headers_own_words(self):
+        output = (
+            "Input #0, mov, from 'clip.mp4':\n"
+            "  Duration: 00:01:12.50, start: 0.000000, bitrate: 100 kb/s\n"
+            "At least one output file must be specified\n"
+        )
+
+        assert cleanup_engine.parse_declared_span(output) == 72.5
+
+    def test_a_header_with_no_duration_is_no_figure_at_all(self):
+        # A recording whose index was never written says N/A, and a file that
+        # cannot be opened says nothing. Neither may become an invented figure.
+        assert cleanup_engine.parse_declared_span("Duration: N/A, bitrate: 0\n") is None
+        assert cleanup_engine.parse_declared_span("moov atom not found\n") is None
+        assert cleanup_engine.parse_declared_span("Duration: 00:00:00.00\n") is None
+
+    def test_missing_time_is_said_the_way_a_person_says_it(self):
+        assert cleanup_engine.spoken_seconds(0.8) == "0.8 s"
+        assert cleanup_engine.spoken_seconds(12.0) == "12 s"
+        assert cleanup_engine.spoken_seconds(72.0) == "1 m 12 s"
+        assert cleanup_engine.spoken_seconds(120.0) == "2 m"
+        assert cleanup_engine.spoken_seconds(-1.0) == "0 s"
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="no recording tool on this machine")

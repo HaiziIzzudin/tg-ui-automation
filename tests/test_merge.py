@@ -314,6 +314,16 @@ def write_clip(folder, name, tool, frames=300, seconds=10.0, content=b"clip byte
     return path
 
 
+def units_offered_by(engine, clip_paths):
+    """Return the units a person's Clips give the day, without building it.
+
+    The survey (R0 and, where it fails, R1) is read-only, and the ladder proper
+    turns it into units; asking both is what the engine does for every person.
+    """
+    survey = engine._heal_units("Alif", clip_paths)
+    return engine._from_survey("Alif", survey, [])
+
+
 def note_lines(day_folder):
     path = Path(day_folder) / DAY_NOTE_NAME
     if not path.is_file():
@@ -623,9 +633,10 @@ class TestTheCheck:
             )
 
         engine = make_engine(day_folder, tool, bin_box, clock)
-        prepared, _unusable = engine._readable_clips(
-            [str(path) for path in sorted(person.iterdir())]
+        healed = units_offered_by(
+            engine, [str(path) for path in sorted(person.iterdir())]
         )
+        prepared = healed.units
 
         assert sum(clip.facts.picture_count for clip in prepared) == 938
         # A length-times-thirty projection is deliberately a different figure, so
@@ -639,9 +650,9 @@ class TestTheCheck:
     def test_a_clip_that_cannot_be_read_never_enters_the_claim(
         self, day_folder, person, tool, bin_box, clock
     ):
-        # Only what was actually joined may be counted. The unreadable Clip is
-        # reported and left where it lies, and its pictures are not part of what
-        # the day is measured against.
+        # Only what was actually joined may be counted. The Clip nothing can be
+        # read from is admitted as no unit at all, and the day is built from what
+        # is left rather than being refused.
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
         broken = write_clip(
             person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0
@@ -649,17 +660,22 @@ class TestTheCheck:
         del tool.media[str(broken)]
 
         engine = make_engine(day_folder, tool, bin_box, clock)
+        healed = units_offered_by(
+            engine, [str(path) for path in sorted(person.iterdir())]
+        )
+
+        assert sum(clip.facts.picture_count for clip in healed.units) == 300
+        assert [clip.relative for clip in healed.clips if clip.lost] == [
+            "Alif/Alif_260105_233000.mp4"
+        ]
+
         result = engine.run()
 
-        assert result.exit_code == EXIT_STOPPED
-        assert bin_box.recycled == []
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert broken.is_file()
-
-        prepared, unusable = engine._readable_clips(
-            [str(path) for path in sorted(person.iterdir())]
-        )
-        assert sum(clip.facts.picture_count for clip in prepared) == 300
-        assert unusable == ["Alif/Alif_260105_233000.mp4"]
+        assert [os.path.basename(p) for p in bin_box.recycled] == [
+            "Alif_260105_230000.mp4"
+        ]
 
     def test_a_day_file_that_holds_937_of_938_pictures_is_refused(
         self, day_folder, person, tool, bin_box, clock
@@ -869,7 +885,7 @@ class TestEndState:
 # ---------------------------------------------------------------------------
 
 class TestUnreadableClip:
-    """A Clip that cannot be opened is named and left, never guessed at."""
+    """A Clip nothing can be read from is named and left, never guessed at."""
 
     def test_an_unreadable_clip_is_named_and_left_untouched(
         self, day_folder, person, tool, bin_box, clock
@@ -880,13 +896,16 @@ class TestUnreadableClip:
 
         result = make_engine(day_folder, tool, bin_box, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert broken.is_file()
         assert any(
-            line.startswith("UNREADABLE") and "Alif_260105_233000.mp4" in line
+            line.startswith("LOST") and "Alif_260105_233000.mp4" in line
             for line in note_lines(day_folder)
         )
-        assert bin_box.recycled == []
+        # Only the Clip that really became the day went to the bin.
+        assert [os.path.basename(p) for p in bin_box.recycled] == [
+            "Alif_260105_230000.mp4"
+        ]
 
     def test_a_broken_clip_cannot_half_merge_the_rest_of_the_day(
         self, day_folder, person, tool, bin_box, clock
@@ -897,9 +916,11 @@ class TestUnreadableClip:
 
         make_engine(day_folder, tool, bin_box, clock).run()
 
-        # Nothing was merged around the broken Clip.
+        # Nothing was merged around the broken Clip: one admitted unit takes the
+        # one-Clip path, so the graph never sees the Clip nothing can be read from.
         assert tool.merges() == []
-        assert good.is_file()
+        assert not good.exists()
+        assert broken.is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -933,10 +954,10 @@ class TestLongDays:
         write_clip(person, "Alif_260105_230000.mp4", tool, content=b"x" * each)
 
         engine = make_engine(day_folder, tool, bin_box, clock)
-        prepared, _unusable = engine._readable_clips(
-            [str(path) for path in sorted(person.iterdir())]
+        healed = units_offered_by(
+            engine, [str(path) for path in sorted(person.iterdir())]
         )
-        groups = engine._clip_groups(prepared)
+        groups = engine._clip_groups(healed.units)
 
         assert [len(group) for group in groups] == [1, 1, 1]
 
@@ -948,14 +969,14 @@ class TestLongDays:
         write_clip(person, "Alif_260105_220000.mp4", tool, content=b"x" * 10)
 
         engine = make_engine(day_folder, tool, bin_box, clock)
-        prepared, _unusable = engine._readable_clips(
-            [str(path) for path in sorted(person.iterdir())]
+        healed = units_offered_by(
+            engine, [str(path) for path in sorted(person.iterdir())]
         )
         # A real huge file cannot be made cheaply, so the grouping is checked
         # through the same call the engine makes on real sizes.
         engine._size_of = lambda path: huge
 
-        groups = engine._clip_groups(prepared)
+        groups = engine._clip_groups(healed.units)
 
         assert [len(group) for group in groups] == [1, 1]
 

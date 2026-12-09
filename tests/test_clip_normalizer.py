@@ -720,6 +720,74 @@ def test_a_single_clip_close_without_sound_facts_is_todays_command_untouched():
 
 
 # ---------------------------------------------------------------------------
+# Cutting a damaged Clip into pieces, and building silence into one
+# ---------------------------------------------------------------------------
+
+def test_the_cut_copies_the_picture_and_the_sound_without_re_encoding():
+    command = clip_normalizer.build_piece_cut_command(
+        "ffmpeg", "clip.mp4", "piece-%03d.mp4"
+    )
+    assert argument_after(command, "-c") == "copy"
+    assert "-filter_complex" not in command
+    assert argument_after(command, "-i") == "clip.mp4"
+    assert argument_after(command, "-map") == "0:v:0"
+    # A piece of a Clip with no sound stream is still a piece.
+    assert "0:a:0?" in command
+
+
+def test_the_cut_makes_each_piece_its_own_index():
+    # The segmented writer ignores a plain -movflags completely: every piece has
+    # to be written self-indexed through -segment_format_options, or none of them
+    # can be read back. This is the measured gotcha the recipe exists for.
+    command = clip_normalizer.build_piece_cut_command(
+        "ffmpeg", "clip.mp4", "piece-%03d.mp4"
+    )
+    assert argument_after(command, "-f") == "segment"
+    assert argument_after(command, "-segment_format") == TARGET_CONTAINER
+    assert argument_after(command, "-segment_format_options") == (
+        clip_normalizer.PIECE_INDEX_FLAGS
+    )
+    assert "movflags=frag_keyframe+empty_moov" in command
+
+
+def test_the_cut_splits_on_five_second_boundaries_and_resets_each_piece():
+    command = clip_normalizer.build_piece_cut_command(
+        "ffmpeg", "clip.mp4", "piece-%03d.mp4"
+    )
+    assert argument_after(command, "-segment_time") == "5"
+    assert argument_after(command, "-reset_timestamps") == "1"
+    assert command[-1] == "piece-%03d.mp4"
+
+
+def test_the_cut_walks_past_the_rot_instead_of_dying_on_it():
+    command = clip_normalizer.build_piece_cut_command(
+        "ffmpeg", "clip.mp4", "piece-%03d.mp4"
+    )
+    source = command.index("-i")
+    assert command.index("-err_detect") < source
+    assert argument_after(command, "-err_detect") == "ignore_err"
+    assert "+discardcorrupt" in command
+
+
+def test_the_sound_rescue_copies_the_picture_and_builds_silence_beside_it():
+    command = clip_normalizer.build_silent_piece_command(
+        "ffmpeg", "piece.mp4", "silent.mp4", 4.2
+    )
+    inputs = [
+        command[position + 1]
+        for position, argument in enumerate(command)
+        if argument == "-i"
+    ]
+    # The piece, then a silent source sized to the piece's own pictures.
+    assert inputs == ["piece.mp4", "anullsrc=r=48000:cl=stereo:d=4.200000"]
+    assert argument_after(command, "-c:v") == "copy"
+    assert "0:a:0" not in command
+    assert "1:a:0" in command
+    # The rescue writes a finished file, so its index moves to the front.
+    assert "faststart" in argument_after(command, "-movflags")
+
+
+# ---------------------------------------------------------------------------
 # The recording tool's capability
 # ---------------------------------------------------------------------------
 
@@ -1015,3 +1083,105 @@ def test_the_single_clip_path_leaves_the_picture_untouched_and_re_encodes_the_so
 
         stamp = clean_creation_time_tag(after["format"]["tags"]["creation_time"])
         assert stamp.startswith("2024-01-05T04:00:00"), stamp
+
+
+def make_keyframe_clip(path, size="320x240", rate=25, seconds=12):
+    """Write a tiny Clip with a keyframe every second, so it can be cut.
+
+    The tangled part of cutting a Clip is that a piece can only start at a
+    keyframe. A Clip with one keyframe at its start is one piece however long it
+    is, so a cut test needs a source the recorder could really have written.
+    """
+    subprocess.run(
+        [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "lavfi", "-i", f"testsrc=size={size}:rate={rate}:duration={seconds}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={seconds}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", str(rate),
+            "-c:a", "aac", "-shortest",
+            path,
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+@needs_the_real_tools
+def test_a_real_clip_is_cut_into_self_indexed_pieces_that_lose_no_picture():
+    # The cut copies the picture and the sound, so the pieces hold every picture
+    # the Clip held and each of them is readable on its own. This is the recipe
+    # the salvage ladder stands on: without a self-indexed piece, the rot in one
+    # place would take the whole Clip with it.
+    with tempfile.TemporaryDirectory() as folder:
+        source = os.path.join(folder, "clip.mp4")
+        make_keyframe_clip(source, rate=25, seconds=12)
+        pattern = os.path.join(folder, "piece-%03d.mp4")
+
+        completed = subprocess.run(
+            clip_normalizer.build_piece_cut_command(FFMPEG, source, pattern),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert completed.returncode == 0, completed.stderr
+
+        pieces = sorted(
+            os.path.join(folder, name)
+            for name in os.listdir(folder)
+            if name.startswith("piece-")
+        )
+        assert len(pieces) >= 3
+
+        source_pictures = int(
+            stream_of("video", probe_streams(source))["nb_read_frames"]
+        )
+        counted = 0
+        for index, piece in enumerate(pieces):
+            probed = probe_streams(piece)
+            picture = stream_of("video", probed)
+            sound = stream_of("audio", probed)
+            assert int(picture["nb_read_frames"]) > 0
+            assert sound["codec_name"] == "aac"
+            # Every piece but the last is at least as long as the cut asked for;
+            # the last one is whatever the Clip had left.
+            if index < len(pieces) - 1:
+                assert float(probed["format"]["duration"]) >= 5.0
+            counted += int(picture["nb_read_frames"])
+        # A copy cut neither makes nor loses a picture.
+        assert counted == source_pictures
+
+
+@needs_the_real_tools
+def test_a_real_piece_gets_silence_built_at_its_own_picture_length():
+    # The sound rescue copies the picture and builds silence beside it, so the
+    # rotten sound bytes are never read and the picture loses nothing.
+    with tempfile.TemporaryDirectory() as folder:
+        source = os.path.join(folder, "clip.mp4")
+        rescued = os.path.join(folder, "rescued.mp4")
+        make_synthetic_clip(source, rate=25, seconds=2)
+
+        completed = subprocess.run(
+            clip_normalizer.build_silent_piece_command(
+                FFMPEG, source, rescued, 2.0
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert completed.returncode == 0, completed.stderr
+
+        before = probe_streams(source)
+        after = probe_streams(rescued)
+        picture = stream_of("video", after)
+        sound = stream_of("audio", after)
+
+        assert int(picture["nb_read_frames"]) == int(
+            stream_of("video", before)["nb_read_frames"]
+        )
+        assert video_md5(rescued) == video_md5(source)
+        assert sound["codec_name"] == "aac"
+        assert int(sound["sample_rate"]) == 48000
+        assert sound["channels"] == 2
+        # The silence is as long as the picture it sits beside, not shorter.
+        assert float(after["format"]["duration"]) >= 1.9
