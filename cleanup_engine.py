@@ -57,6 +57,20 @@ every fault is a fact to log rather than a crash, and the ladder's own scratch
 carries the temporary prefix and is deleted when the step ends whatever the
 ending.
 
+Three counts keep a run finite. A run walks each Person Folder once and never
+re-enters it, so no ladder can restart itself. One Clip's ladder is at most
+seven steps — every rung once, with the tolerant read once more after a rebuild
+— and its counter refuses an eighth. One person's day is built at most twice:
+when the first build fails a check it is rebuilt once from the same admitted
+pieces, and the second result decides. The day is given up — no day file under
+its real name, no done mark, every Original where it lies, the reason in the
+note — when nothing was admitted, when less than half of what was recorded
+survived, or when the second build fails too. An empty day file is never
+written, because it would look like a success and recycle the day's Originals.
+A fault outside the ladder — an index tool that stopped answering, a person
+refused for room, a name in the way — ends a day with the same footprint and
+changes none of these counts.
+
 A run is also a disk consumer, never a space-maker. Cleaning a person's day
 writes a new file beside the Clips and sends the Originals to the recycle bin,
 which keeps occupying the drive until a human empties it. So the engine checks
@@ -1120,6 +1134,126 @@ class IndexRebuildToolGone(Exception):
     """
 
 
+class LadderExhausted(Exception):
+    """Raised when the ladder is asked for a step it may not take.
+
+    The guard below is what makes "at most seven steps per Clip" a fact the
+    program keeps rather than a claim about its own control flow. It should
+    never fire: every rung is offered where the design puts it. If a change ever
+    lets a ladder loop, this stops it and the person's day ends unfinished with
+    everything kept, instead of a run that never ends.
+    """
+
+
+# The rungs of one Clip's ladder, named exactly as the design names them.
+RUNG_HEALTH_READ = "R0"
+RUNG_TOLERANT_READ = "R1"
+RUNG_CUT = "R2"
+RUNG_DAMAGED_PIECE = "R3"
+RUNG_INDEX_REBUILD = "R4"
+RUNG_DROP = "R5"
+
+_RUNG_NAMES = {
+    RUNG_HEALTH_READ: "the health read",
+    RUNG_TOLERANT_READ: "the tolerant read",
+    RUNG_CUT: "the cut into pieces",
+    RUNG_DAMAGED_PIECE: "the damaged piece",
+    RUNG_INDEX_REBUILD: "the index rebuild",
+    RUNG_DROP: "the drop",
+}
+
+# At most seven steps per Clip: R0, R1, R2, R3 or R3s, R4, R1 a second time (only
+# after a rebuild) and R5. The drop of R3 and the sound rescue of R3s share one
+# step, because a Clip either drops its damaged piece or rescues its sound.
+MAX_CLIP_STEPS = 7
+
+# At most two builds for one person's day: the first, and one rebuild from the
+# same admitted pieces when the first fails a check. The second build's result is
+# the one that decides, and a rebuild never heals a Clip again — the pieces are
+# exactly the ones the first build had, so a piece a check threw out stays out.
+MAX_DAY_BUILDS = 2
+
+
+class ClipSteps:
+    """The counter that makes one Clip's ladder terminate, and says so as it runs.
+
+    Two rules are enforced here rather than left to be true by construction:
+
+    * every rung is taken at most once — the only re-entry the ladder permits is
+      the return to the tolerant read after an index rebuild, which is why that
+      one rung is allowed twice and only there;
+    * no Clip is ever asked for an eighth step.
+
+    Each rung is logged the moment it is entered, so a crash mid-ladder leaves a
+    log that is true up to the last finished step, and the count is readable in
+    that log rather than inferred after the fact.
+    """
+
+    def __init__(self, person: str = "", clip: str = "") -> None:
+        self.person = person
+        self.clip = clip
+        self._rungs: List[str] = []
+
+    def __repr__(self) -> str:  # pragma: no cover - a debugging aid
+        return f"ClipSteps({self.person!r}, {self.clip!r}, {self.rungs!r})"
+
+    @property
+    def count(self) -> int:
+        """Return how many steps this Clip's ladder has taken so far."""
+        return len(self._rungs)
+
+    @property
+    def rungs(self) -> Tuple[str, ...]:
+        """Return the rungs taken, in the order they were entered."""
+        return tuple(self._rungs)
+
+    def enter(self, rung: str) -> int:
+        """Take one step of the ladder, or refuse with :class:`LadderExhausted`.
+
+        Returns the step number, counted from one.
+        """
+        seen = self._rungs.count(rung)
+        if rung == RUNG_TOLERANT_READ:
+            if seen >= 2 or (seen and RUNG_INDEX_REBUILD not in self._rungs):
+                raise LadderExhausted(
+                    f"{self._where()} cannot read tolerantly again; the only "
+                    f"return the ladder allows is the one after a rebuild"
+                )
+        elif seen:
+            raise LadderExhausted(
+                f"{self._where()} cannot take {rung} again; every rung is taken "
+                f"at most once"
+            )
+        if self.count + 1 > MAX_CLIP_STEPS:
+            raise LadderExhausted(
+                f"{self._where()} has already taken all {MAX_CLIP_STEPS} of the "
+                f"steps a Clip is allowed"
+            )
+        self._rungs.append(rung)
+        logger.debug(
+            f"{self._where()} ladder step {self.count} of {MAX_CLIP_STEPS} - "
+            f"{rung} {_RUNG_NAMES.get(rung, rung)}."
+        )
+        return self.count
+
+    def enter_once(self, rung: str) -> int:
+        """Take *rung* without an error when it is already recorded.
+
+        The damaged-piece step covers both of its shapes — the piece dropped
+        whole and the piece whose sound is rescued — so a Clip with one piece
+        dropped and another rescued still spends one step, never two.
+        """
+        if rung in self._rungs:
+            return self.count
+        return self.enter(rung)
+
+    def _where(self) -> str:
+        """Return the person-and-Clip label every line of this ladder starts with."""
+        if self.clip:
+            return f'{self.person}: "{self.clip}"' if self.person else f'"{self.clip}"'
+        return self.person or "this Clip"
+
+
 @dataclass(frozen=True)
 class NoteRecord:
     """One line of the day note, kept as its three parts.
@@ -1829,6 +1963,11 @@ class DayCleanup:
         # The note's record count when this run started, so a run that changed
         # nothing never writes a summary of its own refusal.
         self._note_start_count = 0
+        # One pass per Person Folder per run, and one ladder per Clip: these two
+        # sets are the guard rails that keep a folder from being entered twice
+        # inside one run, so no ladder can restart itself.
+        self._people_visited: set = set()
+        self._ladder_steps: Dict[str, ClipSteps] = {}
         # Files the front guard read twice at the same size in this run. They
         # have already proved they are settled, so the per-person step does not
         # make a finished day wait a second time.
@@ -1987,6 +2126,10 @@ class DayCleanup:
         # A run starts with no opinion about the drive; only this run's own
         # findings put the reminder in its report.
         self._space_was_tight = False
+        # A run walks each Person Folder once and takes each Clip through the
+        # ladder once; both guards start empty on every run.
+        self._people_visited = set()
+        self._ladder_steps = {}
 
         bad_input = self._bad_input_reason()
         if bad_input is not None:
@@ -2203,6 +2346,12 @@ class DayCleanup:
             # its messages; sending them in both places would print every
             # unfinished person twice. The per-person log line above is the trail.
             #
+            # This ending always states itself in the note, even when the work
+            # changed nothing else: a give-up's footprint is "no day file, no
+            # done mark, every Original where it lies, and the day note says
+            # why". A refusal at the door (disk room, a bad argument) is the
+            # other rule and still leaves the folder exactly as it was.
+            #
             # One fault is not a verdict on the Clips but a machine that stopped
             # answering: the index-rebuild tool. Its ending states itself, with
             # its own instruction, because "run the cleanup by hand once the cause
@@ -2215,6 +2364,7 @@ class DayCleanup:
                     messages=(),
                     unfinished=self._unfinished_lines(left),
                     action=stopped.action,
+                    always_report=True,
                 )
             reason = self._unfinished_reason(left)
             return self._stopped(
@@ -2222,6 +2372,7 @@ class DayCleanup:
                 reason=reason,
                 messages=(),
                 unfinished=self._unfinished_lines(left),
+                always_report=True,
             )
 
         summary = self._summarise(layout, complete=True)
@@ -2390,6 +2541,19 @@ class DayCleanup:
         ending — a day file, a give-up, a failed step — because it was never a
         record of anything.
         """
+        # One pass, enforced rather than assumed: a Person Folder is walked once
+        # per run, so nothing can re-enter it and restart a ladder inside a run.
+        folded = person_name.casefold()
+        if folded in self._people_visited:
+            reason = (
+                "their folder was already walked once in this run, so it is left "
+                "as it is"
+            )
+            logger.error(f"{person_name}: {reason}.")
+            return PersonResult.failed(person_name, reason)
+        self._people_visited.add(folded)
+        logger.debug(f"{person_name}: the one pass over their folder begins.")
+
         pending = [path for path in clip_paths if not self._is_handled(path)]
 
         if not pending:
@@ -2439,6 +2603,15 @@ class DayCleanup:
                 logger.error(f"{person_name}: {reason}.")
                 return PersonResult.failed(person_name, reason)
 
+            # The second give-up condition: the day's material is the ladder's to
+            # judge, and a day that keeps less than half of what was recorded is
+            # not a day worth writing. Nothing has been built yet, so nothing has
+            # to be undone.
+            coverage = self._coverage_problem(person_name, healed)
+            if coverage is not None:
+                logger.error(f"{person_name}: {coverage}.")
+                return PersonResult.failed(person_name, coverage)
+
             if len(healed.units) == 1:
                 return self._finish_single_unit(
                     person_name, healed, healed.units[0]
@@ -2455,14 +2628,128 @@ class DayCleanup:
                 f"nothing was marked."
             )
             return vanished
+        except LadderExhausted as error:
+            # The guard stopped a ladder that would otherwise keep going. That is
+            # a fault in this program, not a verdict on the Clips: everything is
+            # kept, nothing is marked, and the day is left unfinished.
+            reason = (
+                f"the ladder ran out of steps without deciding one of "
+                f"{person_name}'s Clips, so the day was left unfinished"
+            )
+            logger.error(f"{person_name}: {reason}. {error}.")
+            return PersonResult.failed(person_name, reason)
         finally:
             # The ladder's pieces and re-encodes are scratch: whatever the ending,
             # none of them is left behind, and no Original was ever one of them.
             self._remove_scratch(scratch)
 
     # ------------------------------------------------------------------
-    # The healing ladder: survey, cut, drop, sound rescue
+    # The healing ladder: the step counter, the survey, cut, drop, sound rescue
     # ------------------------------------------------------------------
+    def _coverage_problem(
+        self, person_name: str, healed: HealedPerson
+    ) -> Optional[str]:
+        """Return the give-up sentence when the day keeps less than half of it.
+
+        This is check D6 in plain words: the picture time the day keeps is
+        compared with the day's own recorded span, and a day below half of what
+        was recorded is given up rather than written as a shadow of itself.
+
+        The recorded span is each Clip's kept picture time plus the Missing Time
+        its own header declared. A Clip whose header declares nothing is not
+        guessed at, so it can only ever hold its kept part — which is why a day
+        whose Clips declare no lengths can never fail this floor, rather than
+        failing it on an invented figure.
+        """
+        kept = sum(unit.facts.picture_length for unit in healed.units)
+        recorded = sum(
+            sum(unit.facts.picture_length for unit in clip.units)
+            + clip.missing_seconds
+            for clip in healed.clips
+        )
+        if recorded <= 0.0:
+            logger.debug(
+                f"{person_name}: the day declares no recorded length, so there is "
+                f"nothing to weigh it against."
+            )
+            return None
+        if kept + 1e-9 >= recorded / 2.0:
+            logger.debug(
+                f"{person_name}: the day keeps {spoken_seconds(kept)} of the "
+                f"{spoken_seconds(recorded)} recorded, which is at least half."
+            )
+            return None
+        logger.info(
+            f"{person_name}: the day keeps {spoken_seconds(kept)} of the "
+            f"{spoken_seconds(recorded)} recorded, which is less than half, so it "
+            f"is given up rather than written as a shadow of itself."
+        )
+        return (
+            f"only {spoken_seconds(kept)} of the {spoken_seconds(recorded)} "
+            f"recorded for the day could be kept, and a day needs at least half "
+            f"of it; the day was left unfinished"
+        )
+
+    def _steps_for(self, path: str, person_name: str = "") -> "ClipSteps":
+        """Return the step counter of one Clip, made on first use."""
+        key = os.path.abspath(path).casefold()
+        found = self._ladder_steps.get(key)
+        if found is None:
+            found = ClipSteps(person_name, os.path.basename(path))
+            self._ladder_steps[key] = found
+        return found
+
+    def ladder_steps(self, path: str) -> Tuple[str, ...]:
+        """Return the rungs this run took one Clip through, in the order taken.
+
+        This is the counter the seven-step rule is enforced by, read back: an
+        empty answer means the Clip has not been through the ladder in this run.
+        """
+        found = self._ladder_steps.get(os.path.abspath(str(path)).casefold())
+        return found.rungs if found is not None else ()
+
+    def _build_day(
+        self, person_name: str, attempt: Callable[[], Optional[Failure]]
+    ) -> Optional[Failure]:
+        """Write one person's day file at most twice, from the same pieces.
+
+        The first build is R6. When it fails a check, the day is rebuilt once —
+        and only once — from exactly the units the first build had: nothing is
+        re-read, no Clip is healed again, and a piece a check threw out stays
+        out. The second build's result is the one that decides, so a day that
+        passes on the second try is a finished day and one that fails again is a
+        give-up.
+
+        Each attempt reports its own failure as a :class:`Failure` and removes
+        whatever half-written file it made, which is what leaves the folder
+        exactly as it was found when the second build fails too.
+        """
+        problem: Optional[Failure] = None
+        for number in range(1, MAX_DAY_BUILDS + 1):
+            problem = attempt()
+            if problem is None:
+                if number > 1:
+                    logger.info(
+                        f"{person_name}: the second build of the day's file "
+                        f"passed every check."
+                    )
+                return None
+            if number < MAX_DAY_BUILDS:
+                logger.warning(
+                    f"{person_name}: build {number} of {MAX_DAY_BUILDS} of the "
+                    f"day's file did not pass ({problem.plain}); it is built once "
+                    f"more from the same pieces."
+                )
+        plain = problem.plain if problem is not None else "no build was made"
+        detail = problem.detail if problem is not None else ""
+        logger.error(
+            f"{person_name}: the second build of the day's file still failed "
+            f"({plain}), so the day was left unfinished; every Original stays "
+            f"where it lies and nothing was marked."
+            + (f" ({detail})" if detail else "")
+        )
+        return problem
+
     # A damaged Clip is healed, never refused. The rungs run in one fixed order
     # and each is attempted at most once per Clip:
     #
@@ -2519,6 +2806,8 @@ class DayCleanup:
         self, person_name: str, path: str, name: ClipName, relative: str
     ) -> "ClipSurvey":
         """Take R0, then R1 only when R0 failed, and hold both answers."""
+        steps = self._steps_for(path, person_name)
+        steps.enter(RUNG_HEALTH_READ)
         healthy = self._health_read(path)
         if healthy is not None:
             return ClipSurvey(
@@ -2533,6 +2822,7 @@ class DayCleanup:
         # R1: the tolerant read. Its answer is the only thing that tells "opens
         # but rotten" from "does not open at all", and it is also the stretch a
         # cut may work inside.
+        steps.enter(RUNG_TOLERANT_READ)
         readable = self._attempt(
             f"reading '{relative}' as far as it goes",
             lambda: self._readable_prefix(path),
@@ -2620,9 +2910,9 @@ class DayCleanup:
             rebuilt = self._index_rebuild_rung(
                 person_name, path, name, relative, readable, scratch, survey
             )
-        except IndexRebuildToolGone:
-            # A machine fault, not a verdict on the Clips: let it reach the
-            # person's step, which ends the day with its own sentence.
+        except (IndexRebuildToolGone, LadderExhausted):
+            # A machine fault, and a ladder that must not go further: both reach
+            # the person's step, which ends the day with its own sentence.
             raise
         except Exception as error:  # a rung that fails is a fact, not a crash
             logger.warning(
@@ -2631,6 +2921,10 @@ class DayCleanup:
             )
             rebuilt = None
         if rebuilt is not None:
+            if rebuilt.lost:
+                # R5 is where a Clip that yielded nothing ends, whichever rung
+                # got it there.
+                self._steps_for(path).enter(RUNG_DROP)
             return rebuilt
 
         # The rebuild was spent without an answer, so whatever it wrote is a copy
@@ -2653,6 +2947,7 @@ class DayCleanup:
             # the day, so it is named and left exactly where it lies — and the
             # pieces this Clip's cut wrote are deleted at its end, because
             # nothing from it enters the day file.
+            self._steps_for(path).enter(RUNG_DROP)
             self._drop_scratch(scratch, before)
             logger.info(
                 f'{person_name}: "{os.path.basename(path)}" could not be '
@@ -2760,6 +3055,7 @@ class DayCleanup:
         if readable_seconds is None or readable_seconds <= 0.0:
             return [], 0.0, False
 
+        self._steps_for(path).enter(RUNG_CUT)
         cutting = source or path
         pattern = os.path.join(
             os.path.dirname(path),
@@ -2885,8 +3181,10 @@ class DayCleanup:
                 self._remove_quietly(piece_path)
                 if piece_path in scratch:
                     scratch.remove(piece_path)
+                self._steps_for(origin).enter_once(RUNG_DAMAGED_PIECE)
                 return self._piece_unit(origin, built, piece_name), True
 
+        self._steps_for(origin).enter_once(RUNG_DAMAGED_PIECE)
         logger.info(
             f"'{os.path.basename(piece_path)}' did not pass its check "
             f"({verdict.failed}: {verdict.reason}); it is dropped whole."
@@ -3085,6 +3383,9 @@ class DayCleanup:
         if readable_seconds is not None:
             return None
 
+        steps = self._steps_for(path)
+        steps.enter(RUNG_INDEX_REBUILD)
+
         import cleanup_checks
 
         reference = self._rebuild_reference(path, survey)
@@ -3136,6 +3437,7 @@ class DayCleanup:
         # the ladder carries on at R2/R3 on that readable prefix.
         second = None
         if measured is not None and measured.pictures > 0:
+            steps.enter(RUNG_TOLERANT_READ)
             second = self._attempt(
                 f"reading the rebuilt '{relative}' again",
                 lambda: self._readable_prefix(output),
@@ -3352,9 +3654,16 @@ class DayCleanup:
         stops a run. So every step of the ladder goes through here, and the
         ladder's own answer for a step that could not be taken is the answer that
         moves it on.
+
+        Two signals are deliberately let through: the index tool that can no
+        longer be started, and a ladder that has used up its steps. Both end the
+        person's day rather than being swallowed into "this one piece was
+        dropped", because a guard whose breach is hidden is not a guard.
         """
         try:
             return action()
+        except (IndexRebuildToolGone, LadderExhausted):
+            raise
         except Exception as error:  # a broken tool is a fact, never a crash
             logger.warning(f"{what} failed ({error}); the ladder moves on.")
             return fallback
@@ -3421,28 +3730,32 @@ class DayCleanup:
             sound=sound_facts,
             shape=facts.shape,
         )
-        outcome = self._run(command)
-        if outcome.return_code != 0 or not self._has_content(temporary_path):
+
+        def build() -> Optional[Failure]:
+            """Write the day's file once, under its temporary name, and check it."""
+            outcome = self._run(command)
+            if outcome.return_code != 0 or not self._has_content(temporary_path):
+                self._remove_quietly(temporary_path)
+                failure = describe_tool_failure(outcome.return_code, outcome.output)
+                return Failure(
+                    plain=f"closing the Clip failed: {failure.plain}",
+                    detail=failure.detail,
+                )
+            problem = self._verify_against_original(unit.path, temporary_path, facts)
+            if problem is not None:
+                self._remove_quietly(temporary_path)
+                return Failure(plain=problem)
+            return None
+
+        problem = self._build_day(person_name, build)
+        if problem is not None:
             self._remove_quietly(temporary_path)
-            failure = describe_tool_failure(outcome.return_code, outcome.output)
-            reason = say_plainly(
-                f"closing the Clip failed: {failure.plain}", failure.detail
-            )
+            reason = say_plainly(problem.plain, problem.detail)
             self._note.append_once(
                 NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=reason)
             )
             return PersonResult.failed(
                 person_name, f"{relative_source}: {reason}; the Original was kept"
-            )
-
-        problem = self._verify_against_original(unit.path, temporary_path, facts)
-        if problem is not None:
-            self._remove_quietly(temporary_path)
-            self._note.append_once(
-                NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=problem)
-            )
-            return PersonResult.failed(
-                person_name, f"{relative_source}: {problem}; the Original was kept"
             )
 
         if final_path.casefold() != unit.path.casefold() and os.path.exists(final_path):
@@ -3714,11 +4027,13 @@ class DayCleanup:
         long day from becoming one huge filter graph and one fragile process.
 
         The result is written under the temporary name throughout and checked
-        against the units that went into it. Only after that check passes are the
-        Originals recycled and the real name given, which is the collision guard:
-        the day-file name may already belong to an Original still on disk. A
-        failure removes only the half-written output and leaves every Original
-        and every scratch piece for a human to inspect.
+        against the units that went into it. A failed first build is rebuilt once
+        from exactly the same units, and the second result decides. Only after
+        that check passes are the Originals recycled and the real name given,
+        which is the collision guard: the day-file name may already belong to an
+        Original still on disk. A give-up removes only the half-written output
+        and this step's own groups, and leaves every Original exactly where it
+        lies.
         """
         units = list(healed.units)
         originals = list(healed.originals)
@@ -3744,46 +4059,48 @@ class DayCleanup:
 
         scratch: List[str] = []
         try:
-            encoder = clip_normalizer.choose_encoder(self._tool_path, self._run)
-            problem = self._build_merge_output(
-                groups, temporary_path, creation_moment, encoder, scratch
-            )
-            if problem is not None:
-                self._remove_quietly(temporary_path)
-                return self._fail_merge(
-                    person_name, len(originals), final_path, problem, expected_pictures
-                )
+            def build() -> Optional[Failure]:
+                """Write the day's file once from *units*, and check it."""
+                before = len(scratch)
+                try:
+                    encoder = clip_normalizer.choose_encoder(
+                        self._tool_path, self._run
+                    )
+                    problem = self._build_merge_output(
+                        groups, temporary_path, creation_moment, encoder, scratch
+                    )
+                    if problem is None:
+                        problem = self._verify_merge(
+                            temporary_path, expected_pictures, len(groups)
+                        )
+                except clip_normalizer.NoEncoderAvailable as error:
+                    problem = Failure(
+                        plain="no video encoder on this machine could do the job",
+                        detail=_one_line(str(error)),
+                    )
+                except OSError as error:
+                    problem = Failure(
+                        plain="the recording tool could not be started",
+                        detail=_one_line(str(error)),
+                    )
+                if problem is not None:
+                    # The half-written output and this attempt's own groups go
+                    # now, so the second build starts from the same pieces and
+                    # nothing else.
+                    self._remove_quietly(temporary_path)
+                    self._drop_scratch(scratch, before)
+                return problem
 
-            problem = self._verify_merge(
-                temporary_path, expected_pictures, len(groups)
-            )
+            problem = self._build_day(person_name, build)
             if problem is not None:
-                self._remove_quietly(temporary_path)
                 return self._fail_merge(
                     person_name, len(originals), final_path, problem, expected_pictures
                 )
-        except clip_normalizer.NoEncoderAvailable as error:
-            self._remove_quietly(temporary_path)
-            return self._fail_merge(
-                person_name,
-                len(originals),
-                final_path,
-                Failure(
-                    plain="no video encoder on this machine could do the job",
-                    detail=_one_line(str(error)),
-                ),
-            )
-        except OSError as error:
-            self._remove_quietly(temporary_path)
-            return self._fail_merge(
-                person_name,
-                len(originals),
-                final_path,
-                Failure(
-                    plain="the recording tool could not be started",
-                    detail=_one_line(str(error)),
-                ),
-            )
+        finally:
+            # Whatever the ending, the groups and the list this step wrote are
+            # its own scratch and never a record: on a give-up they go, and on a
+            # finished day they go too.
+            self._remove_scratch(scratch)
 
         # The day-file name may already belong to one of these Originals (the
         # recorder names a Clip by its start moment, and the day file takes the
@@ -3865,7 +4182,6 @@ class DayCleanup:
                 ),
             )
         )
-        self._remove_scratch(scratch)
 
         if remaining:
             return PersonResult.failed(
@@ -4184,7 +4500,7 @@ class DayCleanup:
         problem: Failure,
         expected_pictures: Optional[int] = None,
     ) -> PersonResult:
-        """Report a failed merge and leave every Original and scratch piece.
+        """Report a day that failed its build and leave every Original as it lies.
 
         The sentence leads with what went wrong in plain words, because that is
         what a human acts on. The pictures the units should have contributed and
@@ -4209,8 +4525,9 @@ class DayCleanup:
         plain = f"merging {where} failed: {problem.plain}"
         sentence = say_plainly(plain, detail)
         message = (
-            f"{sentence}. The {originals} Original(s) and the scratch pieces "
-            f"were kept, and nothing was retried automatically"
+            f"{sentence}. The {originals} Original(s) are exactly where they lie, "
+            f"the ladder's scratch was cleared, and nothing will be tried again "
+            f"until the cleanup is run by hand"
         )
         if final_path:
             # The note's own line already names the file, so its detail does not
@@ -4619,18 +4936,23 @@ class DayCleanup:
         problem: str = "",
         unfinished: Sequence[str] = (),
         action: str = "",
+        always_report: bool = False,
     ) -> DayResult:
         """Return a stopped run's result, and report in the note when work was done.
 
-        A run that changed nothing leaves the folder exactly as it was, so its
-        summary appears on the console and in the log only. A run that did change
-        something writes its summary block too, with the pass-or-fail line saying
-        the day is unfinished: that block, sitting in the folder without a
-        ``COMPLETE`` line, is the one in-folder hint a human will trip over.
+        A run refused at the door changed nothing, so it leaves the folder exactly
+        as it was and its summary appears on the console and in the log only. A
+        run that did change something writes its summary block too, with the
+        pass-or-fail line saying the day is unfinished: that block, sitting in a
+        folder without a ``COMPLETE`` line, is the one in-folder hint a human will
+        trip over.
 
-        *unfinished* carries the sentence for every person whose step failed, so
-        the summary block names them beside the files left behind. *action* is the
-        instruction the pass-or-fail line ends with, when the ending has its own.
+        *always_report* is for the ending that leaves people unfinished: a
+        give-up's footprint is "no day file, nothing else changed, no done mark,
+        and the day note says why", so that reason is written even when the run
+        changed nothing else. *unfinished* carries the sentence for every person
+        whose step failed. *action* is the instruction the pass-or-fail line ends
+        with, when the ending has its own.
         """
         summary = self._summarise(
             layout,
@@ -4639,7 +4961,10 @@ class DayCleanup:
             unfinished=unfinished,
             action=action,
         )
-        if self._note is not None and self._note.record_count > self._note_start_count:
+        if self._note is not None and (
+            always_report
+            or self._note.record_count > self._note_start_count
+        ):
             self._write_summary_block(summary)
         return DayResult(
             exit_code=EXIT_STOPPED,

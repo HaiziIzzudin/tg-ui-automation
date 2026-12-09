@@ -1184,7 +1184,12 @@ class TestStillGrowing:
             for line in result.summary.unfinished
         )
         assert "Day complete:   NO" in result.ending_line()
-        assert note_lines(day_folder) == []
+        # The run states why in the note, and nothing else changed: the Clip is
+        # exactly where it was and no day file was written.
+        lines = note_lines(day_folder)
+        assert any(line.startswith("SUMMARY") and "complete=no" in line for line in lines)
+        assert any("still recording after 60 seconds" in line for line in lines)
+        assert not any(line.startswith("COMPLETE") for line in lines)
         assert growing.exists()
         # Four polls of fifteen seconds is the wait this run was given.
         assert clock.now == 60.0
