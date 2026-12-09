@@ -1312,21 +1312,25 @@ def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_
         expected_screen_size = (expected_width, expected_height)
 
     rotation_correct = current_rotation == expected_rotation
-    size_correct = (current_width, current_height) == expected_screen_size
+    size_matches = (current_width, current_height) == expected_screen_size
 
-    if rotation_correct and size_correct:
+    if rotation_correct and size_matches:
         logger.debug(
             f"Screen is correct (rotation {current_rotation} deg, "
             f"size {current_width}x{current_height})."
         )
         return
 
+    # Only one of the two is named, and the Rotation comes first: at a wrong
+    # Rotation Windows reports the pair turned with the screen, which says nothing
+    # about the size at Rotation 0 — and the size move reads the size again there,
+    # so warning about the turned pair would be a warning about nothing.
     if not rotation_correct:
         logger.warning(
             f"Rotation mismatch: current {current_rotation} deg, "
             f"expected {expected_rotation} deg. Fixing..."
         )
-    if not size_correct:
+    elif not size_matches:
         logger.warning(
             f"Resolution mismatch: current {current_width}x{current_height}, "
             f"expected {expected_screen_size[0]}x{expected_screen_size[1]} "

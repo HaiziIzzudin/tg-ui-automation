@@ -321,6 +321,38 @@ class TestAlreadyRightAtRotationZero:
         assert "Rotation 0 deg" in message
         assert "refresh rate is left as it is" in message
 
+    def test_a_rotation_only_cycle_warns_once_about_the_rotation(self, caplog):
+        # Live check step 3. The screen was turned by hand, so Windows reports the
+        # turned pair; that pair says nothing about the size once the screen is
+        # back at Rotation 0, and the size move reads it again there. So the log
+        # carries exactly one warning, and it is the Rotation's.
+        display, metrics = screen(orientation=90)
+        tool = FakeSizeTool(metrics)
+
+        with caplog.at_level(logging.INFO, logger="main"):
+            run_fix(CONFIGURED, 0, display, tool, metrics, FakeModeList())
+
+        said = warnings(caplog)
+        assert len(said) == 1
+        assert said[0].getMessage().startswith("Rotation mismatch")
+
+    def test_a_genuine_size_mismatch_still_warns_about_the_resolution(
+        self, caplog
+    ):
+        # The size warning is the one that must survive: at the right Rotation the
+        # reported pair is the size the screen really holds, and it is wrong.
+        display, metrics = screen(orientation=0, width=1600, height=1200)
+        tool = FakeSizeTool(metrics)
+
+        with caplog.at_level(logging.INFO, logger="main"):
+            run_fix(CONFIGURED, 0, display, tool, metrics, FakeModeList())
+
+        said = warnings(caplog)
+        assert len(said) == 1
+        assert said[0].getMessage().startswith(
+            "Resolution mismatch: current 1600x1200, expected 1920x1200"
+        )
+
 
 # ---------------------------------------------------------------------------
 # A genuine size change
