@@ -654,7 +654,16 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
         undo_topmost(target_win)
 
 def setup_second_window() -> bool:
-    """Find, resize, and move the secondary target window."""
+    """Find, resize, and move the secondary target window.
+
+    The configured size and position are 100%-scale pixels, so both are
+    multiplied by the current Scale Factor first. The size is then clamped
+    against the screen as Windows reports it at that moment - already in the
+    shape it is really in, Rotation included - so the Target Window is never
+    made larger than the screen in front of it. The clamp only ever shrinks a
+    size and never touches the screen; it names both pairs in one warning when
+    it changes anything.
+    """
     logger.info(f"Searching for secondary window: '{config.second_window_title}'...")
     windows = gw.getWindowsWithTitle(config.second_window_title)
     
@@ -674,7 +683,10 @@ def setup_second_window() -> bool:
             target_win.maximize()
         else:
             sf = config.refresh_scale_factor()
-            screen_w, screen_h = config.get_screen_bounds()
+            # The screen as Windows reports it right now, already turned to the
+            # shape it is really in. No setting decides this, so a sideways
+            # Rotation is never turned a second time here.
+            screen_w, screen_h = read_screen_size()
             req_w, req_h = config.second_window_size
             real_w = int(req_w * sf)
             real_h = int(req_h * sf)
@@ -685,8 +697,8 @@ def setup_second_window() -> bool:
             clamped_h = min(real_h, screen_h)
             if clamped_w != real_w or clamped_h != real_h:
                 logger.warning(
-                    f"Converted size {real_w}x{real_h} exceeds screen bounds "
-                    f"{screen_w}x{screen_h}; clamping to {clamped_w}x{clamped_h}."
+                    f"Target size {real_w}x{real_h} is larger than the screen "
+                    f"{screen_w}x{screen_h}; using {clamped_w}x{clamped_h}."
                 )
 
             req_x, req_y = config.second_window_pos
