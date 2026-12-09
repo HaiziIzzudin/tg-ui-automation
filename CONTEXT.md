@@ -52,6 +52,30 @@ _Avoid_: Delay, backoff
 The pause after each click of the Click Sequence before the next one, taken from settings; a longer one gives a slow machine time to react. Distinct from the Cooldown, which follows Recovery.
 _Avoid_: Click speed, click interval
 
+**Foreground Lock**:
+Windows refusing to hand the front to a program the person is not looking at. It leaves no error number behind, which is why the window library words the empty slot as "the operation completed successfully" — a refusal, never a failed click.
+_Avoid_: Fake error, focus bug
+
+**Quiet Click**:
+The default way the automator raises the Primary Window: put it on screen if it is hidden or minimized, never ask for the front, and click. Whatever the person is doing keeps the front, which is fine because a mouse click lands on whichever window is topmost under it.
+_Avoid_: Silent click, passive raise
+
+**Force To Front**:
+The other raise mode, chosen by one setting: Telegram is pulled over whatever the person is doing once per click run — not once per step — so the window pops in front and, when Windows allows the switch, ends focused. Needed only for a control that really wants the keyboard.
+_Avoid_: Aggressive mode, focus stealing
+
+**Occlusion Guard**:
+The automator's two questions about one Click Target, asked right before its click: does that pixel lie inside the Primary Window's own rectangle at all, and which window sits on that pixel. A pixel beside the window is just as unreachable as one a window covers. When the answer is another window, the guard lifts the Primary Window above every ordinary window — which needs no front — and asks again.
+_Avoid_: Focus check, hit test
+
+**Covered Click Target**:
+A Click Target that cannot be shown to be on top of the Primary Window: another window sits over it, the pixel lies outside the window's rectangle, or the question itself cannot be answered. Uncovered and clicked when the guard can lift Telegram above the coverer, and a real failure — in plain words — in every other case.
+_Avoid_: Blocked click, missed click
+
+**Raise Result**:
+What one raise of the Primary Window really achieved: on screen and, when the force mode asked for it, in front. A refused front is a false in it, never a failure. It claims nothing about the Click Targets: each one is asked about on its own turn, right before its click.
+_Avoid_: Raise status, return value
+
 **Rotation**:
 The orientation of the primary screen in degrees (0, 90, 180, 270); the automator enforces the configured Rotation alongside resolution.
 _Avoid_: Orientation, tilt

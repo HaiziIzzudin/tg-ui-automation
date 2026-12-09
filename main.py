@@ -24,6 +24,13 @@ from recorder import (
 from broadcaster import BroadcastSettings, Broadcaster, check_report
 import cleanup_trigger
 import day_folders
+import window_raise
+from window_raise import (
+    NOT_ON_SCREEN,
+    ensure_point_uncovered,
+    raise_window,
+    undo_topmost,
+)
 
 # Load environment variables from .env file
 load_dotenv()
@@ -45,9 +52,6 @@ ACTION_DELAY = 0.5          # Seconds to wait between window actions (resize/act
 # automator puts the window back to it after every launch or tray restore.
 TELEGRAM_SIZE = (800, 600)
 
-# ShowWindow flags, used to pull a window back out of the tray.
-SW_RESTORE = 9
-
 # In a dry run, only this many clicks of the Click Sequence are performed for
 # real; the rest (starting with the third click, the one that opens the Target
 # Window) are skipped.
@@ -55,6 +59,12 @@ DRY_RUN_CLICKS = 2
 
 # Initialize config from environment variables
 config = Config()
+
+# One owner for the raise mode: the settings object built here is where the
+# window helper reads it from, instead of parsing the same line a second time.
+# The helper falls back to its own read only when nothing installs one, which is
+# how a bare import of that module still answers for itself.
+window_raise.settings_reader = lambda: config.window_raise_mode
 
 # ==============================================================================
 # LOGGING SETUP
@@ -314,10 +324,6 @@ _GWL_EXSTYLE = -20
 _WS_EX_TOOLWINDOW = 0x00000080
 _GW_OWNER = 4
 
-# SetWindowPos flags: show the window without moving or resizing it. Used only
-# when the app cancels the ordinary show request.
-_SWP_SHOW_WITHOUT_MOVING = 0x0001 | 0x0002 | 0x0040
-
 
 def find_hidden_primary_window():
     """Return the window handle of a hidden Primary Window, or None.
@@ -365,25 +371,19 @@ def find_hidden_primary_window():
 
 
 def show_window_from_tray(hwnd) -> bool:
-    """Show and raise a window the tray hid; True when it is now on screen."""
-    user32 = ctypes.windll.user32
-    try:
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        if not user32.IsWindowVisible(hwnd):
-            # Some apps cancel the ordinary show request; setting the style
-            # directly brings the window back without asking the app.
-            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_SHOW_WITHOUT_MOVING)
-    except Exception as error:
-        logger.debug(f"Could not bring the hidden window on screen: {error}")
+    """Show a window the tray hid; True when it is now on screen.
+
+    The showing itself belongs to the shared helper: it brings a hidden window
+    back without moving or resizing it, and the answer is the helper's own -
+    on screen, or not. The old foreground fight is gone from here: a background
+    program is not given the front, and asking a second time was no escape
+    hatch. Only visibility is wanted too, so a force run pulls Telegram to the
+    front once, in the click run, rather than once per raise site.
+    """
+    if not raise_window(hwnd, want_focus=False).visible:
+        logger.error(NOT_ON_SCREEN)
         return False
-    try:
-        if not user32.SetForegroundWindow(hwnd):
-            # Windows refuses the foreground request from a program the user
-            # is not looking at; this older call still raises the window.
-            user32.SwitchToThisWindow(hwnd, True)
-    except Exception as error:
-        logger.debug(f"The window is showing but could not be raised: {error}")
-    return bool(user32.IsWindowVisible(hwnd))
+    return True
 
 
 def ensure_primary_window():
@@ -426,7 +426,7 @@ def ensure_primary_window():
 
 
 def resize_primary_window(window) -> bool:
-    """Put the Primary Window at its fixed working size, then raise it.
+    """Put the Primary Window at its fixed working size, then keep it visible.
 
     The size comes from ``TELEGRAM_SIZE`` and is not a setting: the Click
     Targets are measured against exactly this window, so every launch and every
@@ -434,6 +434,12 @@ def resize_primary_window(window) -> bool:
     already on screen — :func:`ensure_primary_window` guarantees that. The
     Scale Factor is read fresh here. May raise; the caller treats that as a
     failed step.
+
+    The window is raised by the shared helper, which follows the raise mode
+    (quiet by default, so no focus is asked for). A refused front is one plain
+    note from the helper and the size is still set. Only a window that cannot be
+    put on screen at all fails the step, and it fails after the size is set, as
+    it did before.
     """
     config.refresh_scale_factor()
     scale = config.scale_factor
@@ -444,8 +450,13 @@ def resize_primary_window(window) -> bool:
         f"@ scale {scale} -> real {real_w}x{real_h}..."
     )
     window.resizeTo(real_w, real_h)
-    window.activate()  # Bring to front
+    # Only visibility is wanted here: the front belongs to the click run, which
+    # asks for it once. Asking here too would tap the force keys twice per run.
+    visible = raise_window(window, want_focus=False).visible
     time.sleep(ACTION_DELAY)
+    if not visible:
+        logger.error(NOT_ON_SCREEN)
+        return False
     return True
 
 
@@ -525,8 +536,11 @@ def perform_telegram_actions(dry_run: bool = False) -> bool:
         return False
         
     try:
-        # 1. Resize Telegram (scale-compensated, fixed size)
-        resize_primary_window(target_win)
+        # 1. Resize Telegram (scale-compensated, fixed size). A window nobody can
+        # see is a real failure: the clicks would land beside it, so the sequence
+        # is not even started. The resizer says the plain sentence itself.
+        if not resize_primary_window(target_win):
+            return False
         
         # 2. Perform Clicks
         return perform_click_sequence(dry_run=dry_run)
@@ -555,6 +569,22 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
 
     The window may have been minimized to the tray, which hides it; it is
     brought back on screen first so the clicks land inside it.
+
+    Raising the window is quiet and optional: Windows refuses the front to a
+    program the person is not looking at, and that refusal is normal, so it is
+    the shared helper's plain note and never the end of the run. A click lands
+    on whatever window is topmost under the cursor, so only two things stop it:
+    the window cannot be found at all, or it is not on screen and cannot be
+    shown.
+
+    A physical click also lands on whatever window is on top at that pixel, so
+    every target is guarded right before its click: the pixel must lie inside the
+    window and have Telegram on top of it. A point another window covers is
+    uncovered by putting Telegram above the rest - which needs no front - and
+    asked about again. A target that stays covered, or whose check cannot be
+    answered at all, is the third real failure. Whatever the run achieves with
+    the stacking is undone on every way out, and only a lift this run made is put
+    back, so a pinned Telegram keeps the person's own choice.
     """
     target_win, _came_back = ensure_primary_window()
     
@@ -572,7 +602,12 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
         scale = config.scale_factor
         logger.info(f"Click Sequence Scale Factor: {scale}")
         
-        target_win.activate()
+        if not raise_window(target_win).visible:
+            # Hidden or minimized and the show attempt did not bring it back;
+            # clicking into a window nobody can see would land on whatever is
+            # under that pixel instead.
+            logger.error(NOT_ON_SCREEN)
+            return False
         time.sleep(ACTION_DELAY)
         
         win_x, win_y = target_win.topleft
@@ -592,15 +627,31 @@ def perform_click_sequence(dry_run: bool = False) -> bool:
                 f"Click target ({offset_x}, {offset_y}) * scale {scale} -> "
                 f"real pixel ({real_x}, {real_y})"
             )
-            
+
+            # The coverer can arrive mid-sequence - the third click opens the
+            # second window - so each pixel is asked about on its own turn
+            # rather than once up front.
+            if not ensure_point_uncovered(target_win, real_x, real_y):
+                logger.error(
+                    "A click target is covered by another window and could not be uncovered."
+                )
+                return False
+
             pyautogui.moveTo(real_x, real_y, duration=0.2)
             pyautogui.click()
             time.sleep(config.click_delay_seconds)
-        
+
         return True
     except Exception as e:
-        logger.error(f"Error during click sequence: {e}")
+        # The retry/recovery around a failed step reads the plain sentence; the
+        # library's own words are kept for whoever debugs this run.
+        logger.debug(f"The click sequence stopped with: {e}")
+        logger.error("The click sequence hit an unexpected problem.")
         return False
+    finally:
+        # Every way out of the sequence, success or failure: the stacking is put
+        # back, so the second window is never trapped behind Telegram.
+        undo_topmost(target_win)
 
 def setup_second_window() -> bool:
     """Find, resize, and move the secondary target window."""
