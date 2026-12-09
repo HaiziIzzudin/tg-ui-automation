@@ -889,6 +889,104 @@ def build_group_join_command(
 
 
 # ---------------------------------------------------------------------------
+# Cutting a damaged Clip into pieces, and building silence into one
+# ---------------------------------------------------------------------------
+
+# The length of one piece a damaged Clip is cut into. It is a target and not a
+# promise: a cutter can only start a piece at a keyframe, so a piece runs from one
+# keyframe to the next and is never shorter than this. Its own length is measured
+# afterwards, never assumed.
+PIECE_SECONDS = 5.0
+
+# How a piece is made self-indexed. The segmented writer ignores a plain
+# ``-movflags`` completely: with ``-f segment`` the flags have to travel through
+# ``-segment_format_options``, or every piece is written without an index and not
+# one of them can be read back ("moov atom not found", measured). The fragmented
+# form is what makes each piece complete the moment it is closed, so a piece is
+# readable even when the Clip it came from is not.
+PIECE_INDEX_FLAGS = "movflags=frag_keyframe+empty_moov"
+
+
+def build_piece_cut_command(
+    tool_path: str, source_path: str, output_pattern: str
+) -> List[str]:
+    """Return the command that copies *source_path* into self-indexed pieces.
+
+    The picture and the sound are copied, never encoded again: a piece is a slice
+    of what was recorded, and re-encoding a slice would lose quality on the part
+    that survived. The tools can only begin a piece at a keyframe, so the pieces
+    are keyframe-aligned and each of them is measured on its own afterwards; a
+    piece that does not hold what it says it holds is dropped by its check.
+
+    The error-skipping flags are the point of cutting a damaged file at all: the
+    copier walks past the rotten bytes instead of dying on them. Every piece is
+    its own index, so the rot is confined to the piece it lands in and the pieces
+    on either side stay readable.
+
+    *output_pattern* carries one ``%03d`` for the tool to fill with the piece's
+    number, and the caller reads the files back by that same pattern. Every piece
+    a caller writes carries the cleanup's own temporary prefix, so the folder
+    reader can never mistake one for a Clip.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        # The input is damaged by definition here: skip the rot, do not stop on
+        # it, and do not refuse a packet the demuxer dislikes.
+        "-err_detect", "ignore_err",
+        "-fflags", "+discardcorrupt",
+        "-i", source_path,
+        "-map", "0:v:0",
+        # A piece of a Clip with no sound stream at all is still a piece.
+        "-map", "0:a:0?",
+        "-c", "copy",
+        "-f", "segment",
+        "-segment_time", f"{PIECE_SECONDS:g}",
+        "-reset_timestamps", "1",
+        "-segment_format", TARGET_CONTAINER,
+        "-segment_format_options", PIECE_INDEX_FLAGS,
+        output_pattern,
+    ]
+
+
+def build_silent_piece_command(
+    tool_path: str,
+    source_path: str,
+    output_path: str,
+    picture_seconds: float,
+) -> List[str]:
+    """Return the command that gives one piece a sound of built silence.
+
+    This is the sound rescue: a piece whose picture is clean and whose sound is
+    rotten enters the day with silence in place of the rot. The silence is built
+    at the piece's own measured picture length and the picture is copied
+    untouched, so nothing is padded over the rotten bytes: they are simply not
+    read. The finished file gets ``faststart``, because it is about to be checked
+    under a name and then used as a unit of the day.
+    """
+    sound = SoundFacts(picture_seconds=picture_seconds, has_usable_sound=False)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-i", source_path,
+        *silent_sound_input(sound),
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", FINISHED_METADATA_FLAGS,
+        output_path,
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Reading a picture's own shape
 # ---------------------------------------------------------------------------
 
