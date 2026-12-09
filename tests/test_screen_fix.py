@@ -10,8 +10,9 @@ and runs three moves in a fixed order:
     3. turn the screen to the configured Rotation.
 
 Every move gets at most two attempts, each verified by a read-back. The
-procedure never raises. These tests drive it with three fakes — a display, a
-size tool, and an OS screen-size reader — and never touch a real screen.
+procedure never raises. These tests drive it with four stand-ins — the rotation
+display, the size tool, the Windows screen-size reading, and the mode-list
+reader — and never touch a real screen.
 """
 import logging
 import sys
@@ -20,7 +21,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from main import ensure_correct_screen, set_screen_size
+import main
+from main import ensure_correct_screen, read_screen_mode_list, set_screen_size
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +69,12 @@ class FakeSizeTool:
     Callable; ``calls`` records every requested ``(width, height)``. With
     ``fail=True`` every call raises. On success the screen-metrics reader is
     updated to the requested size, like a real size change would.
+
+    The seam carries four fields — width, height, refresh rate, bit depth — and
+    the tool's own answer (its printed text and exit code). Today's fix asks
+    for the size only, so the recording stays at two fields; the rate, the
+    depth and the answer text are recorded once the mode is chosen from the
+    list.
     """
 
     def __init__(self, reader, fail=False, events=None):
@@ -103,11 +111,34 @@ class FakeScreenMetrics:
         return self.size
 
 
-def _run_fix(expected_size, expected_rotation, display, set_size, metrics):
+class FakeModeList:
+    """Stand-in for the size tool's mode-list reader.
+
+    Callable; answers with one run of the tool's full printed list as text
+    (``text``) and counts every read in ``reads``. ``fail=True`` makes every
+    read raise. Today's procedure asks it nothing yet — the seam is here so the
+    chosen mode can be read from the list without a real tool.
+    """
+
+    def __init__(self, text="", fail=False):
+        self.text = text
+        self.fail = fail
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        if self.fail:
+            raise RuntimeError("mode list read failed")
+        return self.text
+
+
+def _run_fix(expected_size, expected_rotation, display, set_size, metrics,
+             mode_list=None):
     """Run the procedure once with the clock patched so waits are instant."""
+    modes = mode_list if mode_list is not None else FakeModeList()
     with patch("main.time"):
         return ensure_correct_screen(
-            expected_size, expected_rotation, display, set_size, metrics
+            expected_size, expected_rotation, display, set_size, metrics, modes
         )
 
 
@@ -379,6 +410,52 @@ class TestNeverRaises:
 
 
 # ---------------------------------------------------------------------------
+# The mode-list seam: passed in, asked nothing until the chooser arrives
+# ---------------------------------------------------------------------------
+
+class TestModeListSeam:
+    """The mode-list reader is a collaborator the fix can reach, not a new read.
+
+    The list is what the chosen mode will be read from once the size move
+    chooses one; today the fix sets the configured pair without asking, so the
+    reader stays unread — and a reader that fails changes nothing either.
+    """
+
+    def test_a_correct_screen_reads_no_mode_list(self):
+        display = FakeDisplay(orientation=0)
+        metrics = FakeScreenMetrics(1920, 1080)
+        tool = FakeSizeTool(metrics)
+        modes = FakeModeList()
+
+        _run_fix((1920, 1080), 0, display, tool, metrics, modes)
+
+        assert modes.reads == 0
+
+    def test_a_correcting_cycle_reads_no_mode_list(self):
+        display = FakeDisplay(orientation=90)
+        metrics = FakeScreenMetrics(1000, 700)
+        tool = FakeSizeTool(metrics)
+        modes = FakeModeList()
+
+        _run_fix((1920, 1080), 90, display, tool, metrics, modes)
+
+        assert tool.calls == [(1920, 1080)]
+        assert modes.reads == 0
+
+    def test_a_mode_list_that_would_fail_changes_nothing(self):
+        display = FakeDisplay(orientation=90)
+        metrics = FakeScreenMetrics(1000, 700)
+        tool = FakeSizeTool(metrics)
+        modes = FakeModeList(fail=True)
+
+        _run_fix((1920, 1080), 90, display, tool, metrics, modes)
+
+        assert display.turns == [0, 90]
+        assert tool.calls == [(1920, 1080)]
+        assert display.current_orientation == 90
+
+
+# ---------------------------------------------------------------------------
 # The real size tool command: size only, never an orientation flag
 # ---------------------------------------------------------------------------
 
@@ -398,3 +475,41 @@ class TestRealSizeToolCommand:
         assert "-h" in tokens and "1080" in tokens
         assert "-noprompt" in tokens
         assert mock_sub.run.call_args[1]["check"] is True
+
+    @patch("main.subprocess")
+    def test_the_seam_carries_the_rate_and_the_depth(self, mock_sub):
+        # The four fields are the seam's shape; today's tool call still asks
+        # for the size only, because the mode list decides the rest later.
+        set_screen_size(1920, 1200, 165, 32)
+
+        command = mock_sub.run.call_args[0][0]
+        tokens = command[1].split()
+        assert "-w" in tokens and "1920" in tokens
+        assert "-h" in tokens and "1200" in tokens
+        assert "-noprompt" in tokens
+        assert "-f" not in tokens                 # no rate flag yet
+        assert "-b" not in tokens                 # no depth flag yet
+        assert "-o" not in tokens                 # no orientation flag, ever
+
+
+# ---------------------------------------------------------------------------
+# The real mode-list reader: the bundled tool's list, as printed
+# ---------------------------------------------------------------------------
+
+class TestRealModeListReader:
+    """The real reader asks the bundled tool for its list, without a shell."""
+
+    @patch("main.subprocess")
+    def test_it_returns_the_text_the_tool_printed(self, mock_sub):
+        mock_sub.run.return_value.stdout = " 1920x1200  165hz 32bit *\n"
+
+        text = main.read_screen_mode_list()
+
+        assert text == " 1920x1200  165hz 32bit *\n"
+        mock_sub.run.assert_called_once()
+        command = mock_sub.run.call_args[0][0]
+        assert "powershell" not in command
+        assert command[1:] == ["LIST", "-la"]
+        assert command[0].endswith("SetResolution.exe")
+        assert mock_sub.run.call_args[1]["capture_output"] is True
+        assert mock_sub.run.call_args[1]["text"] is True
