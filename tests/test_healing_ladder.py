@@ -497,14 +497,19 @@ class TestAFamilyAClipIsDroppedWhole:
         person.mkdir()
         broken = write_clip(person, "Alif_260105_233000.mp4", tool)
         del tool.media[str(broken)]
-        before = snapshot(day_folder)
+        before = snapshot(person)
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_STOPPED
         # No day file, no mark, and every file exactly as it was: an empty day
-        # file would look like a success and recycle the Original.
-        assert snapshot(day_folder) == before
+        # file would look like a success and recycle the Original. The note is
+        # the one record that changes, because it states why the day is unfinished.
+        assert snapshot(person) == before
+        assert not any(
+            line.startswith("COMPLETE") for line in note_lines(day_folder)
+        )
+        assert any("complete=no" in line for line in note_lines(day_folder))
         assert result.summary.fixed == 0 and result.summary.merged == 0
         assert note_kinds(day_folder, LOST_LINE) == []
         assert note_kinds(day_folder, SALVAGED_LINE) == []
@@ -1184,7 +1189,7 @@ class TestTheRebuiltIndex:
         broken = write_clip(person, "Alif_260105_233000.mp4", tool)
         del tool.media[str(broken)]
         rebuild_into(tool, broken, frames=300, seconds=10.0)
-        before = snapshot(day_folder)
+        before = snapshot(person)
 
         caplog.set_level("INFO", logger="cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
@@ -1195,7 +1200,13 @@ class TestTheRebuiltIndex:
         # No rebuild was attempted without a reference, and nothing was marked:
         # the day gave up, so a later run is free to heal this Clip again.
         assert rebuilds(tool) == []
-        assert snapshot(day_folder) == before
+        # Every Clip is exactly where it lies; the only file that changed is the
+        # note, which states why the day was left unfinished.
+        assert snapshot(person) == before
+        assert note_kinds(day_folder, LOST_LINE) == []
+        assert any(
+            "complete=no" in line for line in note_lines(day_folder)
+        )
 
     def test_lost_adds_a_count_and_never_seconds(
         self, day_folder, tool, bin_folder, clock
