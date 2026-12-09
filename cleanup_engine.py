@@ -2317,9 +2317,9 @@ class DayCleanup:
         self._people_visited: set = set()
         self._ladder_steps: Dict[str, ClipSteps] = {}
         # The numbers each file's own decode already reported in this run, keyed
-        # by its absolute path. A settled file does not change, so a question
-        # already answered (the Original beside its Fixed Copy, a Clip's declared
-        # length) is never paid for twice.
+        # by its absolute path, and the lengths its headers declared. A settled
+        # file does not change, so a question already answered (the Original
+        # beside its Fixed Copy, a Clip's recorded span) is never paid for twice.
         self._measured_units: Dict[str, object] = {}
         self._declared_spans: Dict[str, Optional[float]] = {}
         # Files the front guard read twice at the same size in this run. They
@@ -3874,14 +3874,12 @@ class DayCleanup:
         )
         if measured is not None:
             self._remember_unit(path, measured)
-        if measured is None:
-            return None
-        if measured.damaged or measured.decode_failures:
-            return None
-        if measured.pictures <= 0:
-            return None
-        if measured.sound == cleanup_checks.SOUND_BROKEN:
-            return None
+            if measured.damaged or measured.decode_failures:
+                return None
+            if measured.pictures <= 0:
+                return None
+            if measured.sound == cleanup_checks.SOUND_BROKEN:
+                return None
         return measured
 
     def _remember_unit(self, path: str, measured) -> None:

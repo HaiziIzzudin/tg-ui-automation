@@ -1394,6 +1394,26 @@ class TestMeasuringTheOtherFiles:
             day_name="Alif_20260105_230000.mp4",
         ) is None
 
+    def test_an_original_already_measured_is_not_measured_again(self):
+        # The health read always holds the Original's numbers, so the copy check
+        # takes them rather than asking the tool about the same Clip a second
+        # time: three processes for the copy, and none for the Original.
+        tool = FakeTool(pictures=(300, 10.0), converted=300, sound=(0, 10_000_000))
+        original = cleanup_checks.measure_file("ffmpeg", "original.mp4", tool)
+        tool.commands.clear()
+
+        measured = cleanup_checks.measure_fixed_copy(
+            "ffmpeg",
+            "copy.mp4",
+            "original.mp4",
+            tool,
+            day_name="copy.mp4",
+            original=original,
+        )
+
+        assert measured.original is original
+        assert len(tool.commands) == 3
+
     def test_a_day_file_is_counted_as_it_is_never_converted_again(self):
         # A day file is compared with the sum of its pieces' counts, so its own
         # count must be the count of the file, decoded once. Asking the day's
