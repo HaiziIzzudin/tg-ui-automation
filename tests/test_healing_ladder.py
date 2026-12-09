@@ -193,21 +193,22 @@ class TestAHealthyClipCostsNothing:
         assert ladder_commands(tool) == []
         assert note_kinds(day_folder, SALVAGED_LINE) == []
         assert note_kinds(day_folder, LOST_LINE) == []
-        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
 
-    def test_a_healthy_day_costs_the_same_measurements_as_before(
+    def test_a_healthy_day_costs_the_same_measurements_plus_the_one_at_the_top(
         self, day_folder, tool, bin_folder, clock
     ):
         # The health read is the Clip's own three decodes and nothing else, which
         # is exactly what a one-Clip day always paid for: three measurements of
-        # the Clip, then the close and its check.
+        # the Clip, then the close and its check. One read is added by promotion:
+        # the same picture check, asked of the file where it now sits.
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool)
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert len(tool.commands) == 5
+        assert len(tool.commands) == 6
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +241,7 @@ class TestAFamilyBClipIsCutAndSalvaged:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         # The day is the Clip's own name, built from the salvaged piece.
-        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert not source.exists()
         assert tolerant_reads(tool) != []
         assert len(cuts(tool)) == 1
@@ -430,7 +431,7 @@ class TestTheSoundRescue:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not source.exists()
-        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert len(note_kinds(day_folder, "SILENCE")) == 1
 
     def test_a_sound_that_was_never_recorded_is_still_the_plain_fill(
@@ -963,7 +964,7 @@ class TestTheRebuiltIndex:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         # The day is the broken Clip's own name, and the rebuild was its one unit,
         # so the day took the one-Clip path: nothing was merged.
-        assert (alif / "Alif_20260105_233000.mp4").is_file()
+        assert (day_folder / "Alif_20260105_233000.mp4").is_file()
         assert not broken.exists()
         assert result.summary.merged == 0
         rebuilt = note_kinds(day_folder, REBUILT_LINE)
@@ -1255,7 +1256,7 @@ class TestAFailedRebuild:
 
         # The day still compiles from the good Clip, and the broken one is named.
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert (person / "Alif_20260105_230000.mp4").is_file()
+        assert (day_folder / "Alif_20260105_230000.mp4").is_file()
         assert broken.is_file()
         assert len(note_kinds(day_folder, LOST_LINE)) == 1
         assert note_kinds(day_folder, REBUILT_LINE) == []
@@ -1376,7 +1377,7 @@ class TestTheIndexToolStopsAnswering:
         assert note_kinds(day_folder, REBUILT_LINE) == []
         assert not list(alif.glob(TEMP_PREFIX + "*"))
         # Every other person's day carried on.
-        assert (bilal / "Bilal_20260105_231500.mp4").is_file()
+        assert (day_folder / "Bilal_20260105_231500.mp4").is_file()
         assert result.summary.fixed == 1
         # The person counts once, among the run's unfinished people, and is named
         # in the sentence a human reads.
@@ -1415,7 +1416,7 @@ class TestTheIndexToolStopsAnswering:
         assert second.exit_code == EXIT_COMPLETE, second.reason
         # The rebuilt Clip and the healthy reference are both units of the day,
         # so the day takes the merged path under the first unit's own name.
-        assert (alif / "Alif_20260105_225000.mp4").is_file()
+        assert (day_folder / "Alif_20260105_225000.mp4").is_file()
         assert len(note_kinds(day_folder, REBUILT_LINE)) == 1
 
 
@@ -1540,7 +1541,7 @@ def test_a_real_index_is_rebuilt_by_the_real_program(tmp_path):
 
     assert result.exit_code == EXIT_COMPLETE, result.reason
     # Two units (the rebuilt Clip and the healthy reference) became one file.
-    assert (alif / "Alif_20260105_225000.mp4").is_file()
+    assert (day_folder / "Alif_20260105_225000.mp4").is_file()
     assert not reference.exists() and not broken.exists()
     rebuilt = note_kinds(day_folder, REBUILT_LINE)
     assert len(rebuilt) == 1

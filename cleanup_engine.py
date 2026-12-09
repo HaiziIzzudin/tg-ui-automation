@@ -22,6 +22,19 @@ it twice must never damage a record. Three things make it safe:
   go to the Windows recycle bin and are never hard-deleted; the only hard
   deletions are this module's own scratch and its own half-written output.
 
+A finished day does not stay in the Person Folder. The day file is built and
+verified under the temporary name inside that folder (P1), moved to the top of
+the Day Folder of its Recording Day under the exact name it already has (P2),
+opened and decoded again where it now sits under the same check it just passed
+(P3), and only then recorded (P4). The day-file record names the top-level file
+and is a done mark: a later run neither builds, promotes nor recycles that
+person again. Only after that proof does anything leave the folder — the
+Original Clips go to the Windows recycle bin one by one (P5), and the folder
+itself follows only when nothing is left inside it (P6). A name that is taken is
+never solved by a rename and never overwritten: before anything is built the
+name is looked for, and a file in the way that the note does not name stops the
+day where it stands, with every Original whole.
+
 What it deliberately does not do: it never scans for processes (a name in a
 command line proves nothing and breaks when a copy is renamed), it never
 invents a name for a file that fits neither Clip shape, and it never touches a
@@ -126,7 +139,7 @@ import re
 import shutil
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import clip_names
 import clip_normalizer
@@ -233,6 +246,12 @@ NOTE_RECYCLED = "RECYCLED"
 NOTE_SKIPPED = "SKIPPED"
 NOTE_UNREADABLE = "UNREADABLE"
 NOTE_SILENCE = "SILENCE"
+# The sentence a run says about a person's folder — one of the three endings of
+# section 3.6, or the one a second batch of Clips gets. It is written once, and it
+# is deliberately not a done mark: the day file's own FIXED or MERGED line is the
+# mark that stops a later run, and a sentence about where the folder went must
+# never be what decides whether a day is finished.
+NOTE_PROMOTED = "PROMOTED"
 NOTE_SUMMARY = "SUMMARY"
 NOTE_COMPLETE = "COMPLETE"
 
@@ -252,6 +271,7 @@ NOTE_KINDS = (
     NOTE_SKIPPED,
     NOTE_UNREADABLE,
     NOTE_SILENCE,
+    NOTE_PROMOTED,
     NOTE_SUMMARY,
     NOTE_COMPLETE,
     NOTE_REBUILT,
@@ -737,6 +757,78 @@ REBUILD_TOOL_GONE_TAIL = (
 # stays, and nothing is marked: a mark written under a broken tool would be a lie.
 REBUILD_TOOL_GONE_ACTION = "Run the cleanup by hand once it answers again"
 
+# ---------------------------------------------------------------------------
+# The sentences a finished day gets
+# ---------------------------------------------------------------------------
+# The three sentences of section 3.6, word for word, chosen by the ending the
+# promotion really reached. They are written to the log and to the day note as
+# one record, so a human reading either surface reads the same words.
+#
+# The plain ending: the day file is at the top and the emptied folder is in the
+# bin.
+TOP_OF_DAY_FOLDER_SAID = (
+    "{person}: the day file passed every check, so it is now at the top of the "
+    'day folder "{folder}" and her folder is in the recycle bin.'
+)
+# A healed day is a day: the same ending, plus the picture time the day does not
+# hold. The figure is Missing Time, spoken the way every other surface says it.
+TOP_OF_DAY_FOLDER_HEALED_SAID = (
+    "{person}: the day file passed every check, healed - {missing} missing. It "
+    "is at the top of the day folder and her folder is in the recycle bin."
+)
+# The folder still holds something — an Original that would not recycle, a Clip
+# nothing could be read from, a file whose name fits no Clip shape. It is never
+# sent to the bin, and the count is what a human will find inside it.
+TOP_OF_DAY_FOLDER_LEFT_SAID = (
+    "{person}: the day file passed every check and is at the top of the day "
+    "folder; her folder still holds {count} {files}, so it was left there."
+)
+# The folder is empty and still would not go: the one ending the design leaves
+# unnamed, and the honest answer is the reason the bin gave.
+TOP_OF_DAY_FOLDER_STUCK_SAID = (
+    "{person}: the day file passed every check and is at the top of the day "
+    "folder, but her folder could not be moved to the recycle bin ({reason}), "
+    "so it was left there."
+)
+
+# 3.4: a second batch of Clips for a person whose day file is already at the top.
+# The day was handed over once, so the new Clips are left exactly where they are
+# and the run says so, rather than building a second day file under a name of its
+# own choosing.
+DAY_FILE_ALREADY_AT_TOP_SAID = (
+    '{person}: her day file "{name}" is already at the top of the day folder, so '
+    "the files left in her folder are left where they are."
+)
+# The shorter form, kept for the per-file line: one record for the folder says
+# the sentence above, and each Clip left inside it says why it stayed.
+DAY_FILE_ALREADY_AT_TOP_SHORT = (
+    "left where it is, because her day file is already at the top of the day folder"
+)
+
+# The four ways a promotion can fail before the file has proved itself at its new
+# home. Each is one plain sentence with a part in the middle, and each leaves
+# every Original whole inside the Person Folder.
+DAY_FILE_BLOCKED_SAID = (
+    "a file this run did not write is in the way at the top of the day folder: "
+    '"{name}". Her folder is exactly as it was, so move or remove that file and '
+    "run the cleanup again"
+)
+DAY_FILE_APPEARED_SAID = (
+    'the name "{name}" was taken while the day file was being moved, so the move '
+    "was abandoned; the built file stays inside her folder under its temporary "
+    "name and nothing was sent to the recycle bin"
+)
+DAY_FILE_NOT_MOVED_SAID = (
+    "the day file could not be moved to the top of the day folder ({reason}), so "
+    "it stays inside her folder under its temporary name and nothing was sent to "
+    "the recycle bin"
+)
+DAY_FILE_NOT_PROVED_SAID = (
+    "the day file could not be read back where it now sits ({reason}), so it was "
+    "put back inside her folder under its temporary name and nothing was sent to "
+    "the recycle bin"
+)
+
 
 def spoken_seconds(seconds: float) -> str:
     """Return *seconds* the way a person says it: ``0.8 s`` or ``1 m 12 s``.
@@ -754,6 +846,11 @@ def spoken_seconds(seconds: float) -> str:
     if rest == 0.0:
         return f"{whole} m"
     return f"{whole} m {rest:g} s"
+
+
+def file_word(count: int) -> str:
+    """Return ``file`` or ``files`` for *count*, so no sentence says "1 files"."""
+    return "file" if count == 1 else "files"
 
 
 # ---------------------------------------------------------------------------
@@ -1660,6 +1757,26 @@ class HealedPerson:
 
 
 @dataclass(frozen=True)
+class PromotedDay:
+    """A day file that has passed every check and is at the top of its Day Folder.
+
+    The person's step hands this back instead of a finished result, because the
+    last two steps happen after the ladder's own scratch has been cleared: the
+    Original Clips go to the bin one by one (P5), and the folder follows only
+    when it really holds nothing (P6). ``missing_seconds`` is what the healed
+    sentence of 3.6 has to say, and is zero for a clean day.
+
+    ``day_file`` is the path the file now owns at the top, so the record and the
+    sentence both name the file where a human will find it.
+    """
+
+    person: str
+    person_folder: str
+    day_file: str
+    missing_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
 class DaySummary:
     """The numbers one day's cleanup reports, in the note's own wording.
 
@@ -2175,7 +2292,10 @@ class DayCleanup:
             )
 
         # A finished day with nothing new in it is answered before any size read,
-        # so asking a finished folder for its summary costs no waiting.
+        # so asking a finished folder for its summary costs no waiting. A second
+        # batch of Clips for a person whose day file is already at the top counts
+        # as new work here, so the run says what happened and closes the day
+        # again with its complete line last.
         pending_work = self._has_pending_work(layout)
         if note.complete and not pending_work:
             summary = self._summarise(layout, complete=True)
@@ -2256,6 +2376,13 @@ class DayCleanup:
             ]
             if not pending_paths:
                 logger.info(f"{person}: every Clip is already in the day note.")
+                continue
+            # 3.4: the person's day file is already at the top of the Day Folder,
+            # so this is a second batch of Clips. The day was handed over once:
+            # nothing is built, recycled or promoted, and the run says so.
+            promoted = self._named_day_file_for(person)
+            if promoted is not None:
+                self._say_already_at_the_top(person, promoted, pending_paths)
                 continue
             logger.info(
                 f"{person}: {len(pending_paths)} Clip(s) to handle, "
@@ -2535,7 +2662,14 @@ class DayCleanup:
            (:meth:`_from_survey`);
         5. the day's path follows the number of admitted units, never the number
            of Original Clips: one unit takes the one-Clip path, two or more take
-           the merge path, none gives up without writing a day file.
+           the merge path, none gives up without writing a day file;
+        6. a built day file is promoted — moved to the top of the Day Folder and
+           proved there (:meth:`_promote_day_file`, whose first step refuses the
+           person before anything is built when the name is taken), and its
+           Originals are recycled only after that proof;
+        7. the emptied folder goes to the bin last (:meth:`_dispose_person_folder`),
+           after the ladder's own scratch is gone, so a folder that still holds
+           anything stays exactly where it is.
 
         The ladder's own scratch is hard-deleted on the way out whatever the
         ending — a day file, a give-up, a failed step — because it was never a
@@ -2562,6 +2696,15 @@ class DayCleanup:
                 person=person_name, handled=True
             )
 
+        # P0 runs before anything is built: a day file already at the top of the
+        # Day Folder means this person's day is finished (the note's own record
+        # decides whether it is), and a file in the way that the note does not
+        # name is the one thing that stops the person where they stand. Nothing
+        # is read, cut or copied for either answer.
+        closed = self._close_or_block(person_name, pending)
+        if closed is not None:
+            return closed
+
         unsettled = [
             path for path in pending if path.casefold() not in self._settled
         ]
@@ -2578,6 +2721,7 @@ class DayCleanup:
                 )
 
         scratch: List[str] = []
+        promoted: Optional[PromotedDay] = None
         try:
             # The survey is the ladder's read-only opening: R0 on every waiting
             # Clip, R1 on every Clip that failed R0. Nothing is written, so the
@@ -2613,10 +2757,14 @@ class DayCleanup:
                 return PersonResult.failed(person_name, coverage)
 
             if len(healed.units) == 1:
-                return self._finish_single_unit(
+                built = self._finish_single_unit(
                     person_name, healed, healed.units[0]
                 )
-            return self._finish_several_units(person_name, healed)
+            else:
+                built = self._finish_several_units(person_name, healed)
+            if not isinstance(built, PromotedDay):
+                return built
+            promoted = built
         except IndexRebuildToolGone:
             # The tool answered its startup check and cannot be started now. The
             # person's day stops where it is: no day file, no done mark, every
@@ -2643,9 +2791,349 @@ class DayCleanup:
             # none of them is left behind, and no Original was ever one of them.
             self._remove_scratch(scratch)
 
+        # P6 is asked last, once the ladder's own scratch is gone, so "the folder
+        # holds nothing" is a fact about the folder as a human will find it.
+        if promoted is not None:
+            return self._dispose_person_folder(promoted)
+        return PersonResult(person=person_name)
+
+    # ------------------------------------------------------------------
+    # The day file at the top: P0 to P6
+    # ------------------------------------------------------------------
+    # A finished day is the day file at the top of its Day Folder, named by the
+    # note's own record for it. Getting it there is a fixed order, and every step
+    # before the proof trashes nothing:
+    #
+    #   P0 the free-name check      nothing built while the name is taken
+    #   P1 build and verify         under the temporary name, inside the folder
+    #   P2 promote                  moved to the top under its real name
+    #   P3 prove it at its new home the same check, asked again where it sits
+    #   P4 record it                the FIXED or MERGED line, a done mark
+    #   P5 recycle the Originals    one by one, each success recorded
+    #   P6 dispose of the folder    only when nothing is left inside it
+
+    def _top_level_clip_files(self) -> List[str]:
+        """Return every Clip-shaped file directly inside the Day Folder.
+
+        The day note and this program's own scratch are not files a run reasons
+        about, so they are skipped here as they are everywhere else. A file that
+        fits no Clip shape is nobody's day file and is never returned.
+        """
+        found: List[str] = []
+        try:
+            with os.scandir(self._day_folder) as entries:
+                for entry in entries:
+                    if entry.name == DAY_NOTE_NAME:
+                        continue
+                    if entry.name.startswith(TEMP_PREFIX):
+                        continue
+                    if entry.is_file() and is_clip_file_name(entry.name):
+                        found.append(entry.path)
+        except OSError as error:
+            logger.warning(f"The Day Folder could not be read: {error}")
+        return found
+
+    def _named_day_file_for(self, person_name: str) -> Optional[str]:
+        """Return the person's day file at the top that the day note names.
+
+        A file merely shaped like a day file is not one until the note's own
+        record says so (3.2). So this answer needs both facts: a Clip-shaped file
+        at the top with this person's Clean Name in it, and a ``FIXED`` or
+        ``MERGED`` record whose path is exactly that file's name.
+        """
+        if self._note is None:
+            return None
+        named = {
+            record.path.casefold()
+            for kind in (NOTE_FIXED, NOTE_MERGED)
+            for record in self._note.records(kind)
+            if record.path
+        }
+        for path in self._top_level_clip_files():
+            name = parse_clip_name(os.path.basename(path))
+            if name is None or name.person != person_name:
+                continue
+            if self._relative(path).casefold() in named:
+                return path
+        return None
+
+    def _say_already_at_the_top(
+        self, person_name: str, day_file: str, waiting: Sequence[str] = ()
+    ) -> str:
+        """Say once that this person's day is already finished, and return it.
+
+        3.4: the day was handed over once. Every Clip still waiting in the folder
+        is named as left where it is, so a human reading the note learns why the
+        folder was not emptied.
+        """
+        sentence = DAY_FILE_ALREADY_AT_TOP_SAID.format(
+            person=person_name, name=os.path.basename(day_file)
+        )
+        logger.info(sentence)
+        if self._note is not None:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_PROMOTED, path=self._relative(day_file), detail=sentence
+                )
+            )
+            for path in waiting:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_SKIPPED,
+                        path=self._relative(path),
+                        detail=DAY_FILE_ALREADY_AT_TOP_SHORT,
+                    )
+                )
+        return sentence
+
+    def _close_or_block(
+        self, person_name: str, pending: Sequence[str]
+    ) -> Optional[PersonResult]:
+        """P0: answer "does this person need a day built at all?" before building.
+
+        Two files can stand in the way, and each has one answer:
+
+        * the person's day file is already at the top **and the note names it** —
+          the day is finished (a crash between the record and the recycling, or a
+          second batch of Clips). Nothing is built, touched or lost, and the
+          person counts as finished.
+        * the day file's own name is taken by a file **the note does not name** —
+          the person is left exactly as found, nothing is built, recycled or sent
+          to the bin, and the run names the blocking file. This is also the guard
+          that stops a crash between P2 and P4 from producing a second day file:
+          the unrecorded first one blocks the second. Moving it away lifts the
+          block.
+
+        ``None`` means the name is free and the day may be built.
+        """
+        named = self._named_day_file_for(person_name)
+        if named is not None:
+            self._say_already_at_the_top(person_name, named, pending)
+            return PersonResult(person=person_name)
+
+        if not pending:
+            return None
+        name = parse_clip_name(os.path.basename(pending[0]))
+        if name is None:
+            # A file whose name fits no Clip shape is reported by the survey and
+            # never guessed at here.
+            return None
+        final_path = os.path.join(self._day_folder, day_file_name(person_name, name))
+        if not os.path.lexists(final_path):
+            return None
+
+        reason = DAY_FILE_BLOCKED_SAID.format(
+            person=person_name, name=os.path.basename(final_path)
+        )
+        logger.error(f"{person_name}: {reason}.")
+        self._note.append_once(
+            NoteRecord(
+                NOTE_SKIPPED, path=self._relative(final_path), detail=reason
+            )
+        )
+        return PersonResult.failed(person_name, reason)
+
+    def _promote_day_file(
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        temporary_path: str,
+        final_path: str,
+        record_kind: str,
+        record_detail: str,
+        prove: Callable[[str], Optional[str]],
+        silenced: Sequence[str] = (),
+    ) -> Union[PromotedDay, PersonResult]:
+        """P2 to P5: move the proved file to the top, prove it again, record it, recycle.
+
+        The file arriving here has already passed every check of 2.6 under its
+        temporary name inside the Person Folder (P1). Three things happen in a
+        fixed order, and each one can stop the day with every Original still
+        whole:
+
+        * **P2 — promote.** The name is looked at once more, because a file can
+          appear while the day is being built, and then the file is *moved* — not
+          copied — to the top under its real name. A record is never overwritten.
+        * **P3 — prove it at its new home.** The same check that just passed is
+          asked again of the file where it now sits. The move is a move, so this
+          carries no allowance: the same picture count and the same length are
+          required. A file that fails goes back inside the folder under its
+          temporary name, where the next run sweeps it as its own scratch.
+        * **P4 and P5 — record it, then recycle the Originals.** The day-file
+          record is written only after the proof, and it names the top-level file,
+          so it is a done mark. Each Original then goes to the Windows recycle bin
+          on its own, each real success recorded, each failure named as still on
+          disk.
+
+        The folder itself is not touched here: P6 runs after the ladder's own
+        scratch is cleared, so it can honestly ask what is left inside.
+        """
+        folder = os.path.dirname(temporary_path)
+
+        if os.path.lexists(final_path):
+            # P2's second look: the name appeared between P0 and now. The move is
+            # abandoned, and the built file stays under its temporary name inside
+            # the folder, where the next run sweeps it as its own scratch.
+            return self._promotion_failed(
+                person_name,
+                DAY_FILE_APPEARED_SAID.format(
+                    person=person_name, name=os.path.basename(final_path)
+                ),
+                self._relative(final_path),
+            )
+
+        try:
+            os.replace(temporary_path, final_path)
+        except OSError as error:
+            return self._promotion_failed(
+                person_name,
+                DAY_FILE_NOT_MOVED_SAID.format(
+                    person=person_name, reason=_one_line(str(error))
+                ),
+                self._relative(temporary_path),
+            )
+
+        problem = prove(final_path)
+        if problem is not None:
+            # P3 failed. The file goes back inside the folder under the temporary
+            # name it was built with, so no footage exists only in a doubtful file
+            # at the top.
+            try:
+                os.replace(final_path, temporary_path)
+            except OSError as error:
+                logger.error(
+                    f"{person_name}: the doubtful day file could not be put back "
+                    f"inside her folder ({_one_line(str(error))}); it stays at the "
+                    f"top and is named in the day note."
+                )
+            return self._promotion_failed(
+                person_name,
+                DAY_FILE_NOT_PROVED_SAID.format(
+                    person=person_name, reason=problem
+                ),
+                self._relative(temporary_path),
+            )
+
+        # P4: the record. It names the file at the top, with no folder in front of
+        # it, and it is written once — a done mark a later run reads instead of
+        # building, promoting or recycling this person again.
+        self._note_healing(healed)
+        self._note.append(
+            NoteRecord(
+                record_kind, path=self._relative(final_path), detail=record_detail
+            )
+        )
+        for original in silenced:
+            self._note_silence_fill(original)
+
+        # P5: the Originals, one by one. Each real success is recorded as it goes
+        # and each failure is named as still on disk, because a count that says
+        # "nothing was recycled" when some were would be a lie no hand run can
+        # undo.
+        recycled, remaining = self._recycle_originals(healed.originals)
+        for relative in recycled:
+            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+        for relative, error in remaining:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=relative,
+                    detail=(
+                        f"it could not be moved to the recycle bin ({error}), so "
+                        f"it is still on disk"
+                    ),
+                )
+            )
+
+        return PromotedDay(
+            person=person_name,
+            person_folder=folder,
+            day_file=final_path,
+            missing_seconds=healed.missing_seconds,
+        )
+
+    def _promotion_failed(
+        self, person_name: str, reason: str, note_path: str
+    ) -> PersonResult:
+        """Report a day that could not be promoted, and keep every Original whole.
+
+        The sentence is the whole of the report: it says what stopped the day and
+        what was kept. The note gets the same words on the file the sentence is
+        about, so a human reading either surface learns the same thing.
+        """
+        logger.error(f"{person_name}: {reason}.")
+        self._note.append_once(
+            NoteRecord(NOTE_SKIPPED, path=note_path, detail=reason)
+        )
+        return PersonResult.failed(person_name, reason)
+
+    def _dispose_person_folder(self, promoted: PromotedDay) -> PersonResult:
+        """P6: send the folder to the bin, and only when it holds nothing.
+
+        The file is already at the top and recorded, so this step can lose
+        nothing: a folder that still holds an Original, a Clip nothing could be
+        read from, or a file whose name fits no Clip shape simply stays where it
+        is, and the sentence says how many files a human will find inside it. The
+        number is read from the folder itself, never from a count of what this run
+        expected to be there.
+        """
+        left_inside = self._files_inside(promoted.person_folder)
+        if left_inside:
+            sentence = TOP_OF_DAY_FOLDER_LEFT_SAID.format(
+                person=promoted.person,
+                count=len(left_inside),
+                files=file_word(len(left_inside)),
+            )
+        elif not os.path.isdir(promoted.person_folder):
+            # The folder is already gone, which is the end state this step wants.
+            sentence = self._top_of_day_folder_sentence(promoted)
+        else:
+            try:
+                self._recycle(promoted.person_folder)
+            except Exception as error:
+                # The empty folder is all that is left, and the sentence names it
+                # as still on disk with the reason the bin gave.
+                sentence = TOP_OF_DAY_FOLDER_STUCK_SAID.format(
+                    person=promoted.person, reason=_one_line(str(error))
+                )
+            else:
+                sentence = self._top_of_day_folder_sentence(promoted)
+
+        logger.info(sentence)
+        self._note.append_once(
+            NoteRecord(
+                NOTE_PROMOTED,
+                path=self._relative(promoted.day_file),
+                detail=sentence,
+            )
+        )
+        return PersonResult(person=promoted.person)
+
+    def _top_of_day_folder_sentence(self, promoted: PromotedDay) -> str:
+        """Return the sentence for a day file at the top whose folder is in the bin."""
+        if promoted.missing_seconds > 0.0:
+            return TOP_OF_DAY_FOLDER_HEALED_SAID.format(
+                person=promoted.person,
+                missing=spoken_seconds(promoted.missing_seconds),
+            )
+        return TOP_OF_DAY_FOLDER_SAID.format(
+            person=promoted.person,
+            folder=os.path.basename(self._day_folder),
+        )
+
+    @staticmethod
+    def _files_inside(folder: str) -> List[str]:
+        """Return every file left inside *folder*, at any depth."""
+        found: List[str] = []
+        for root, _folders, names in os.walk(folder):
+            for name in names:
+                found.append(os.path.join(root, name))
+        return found
+
     # ------------------------------------------------------------------
     # The healing ladder: the step counter, the survey, cut, drop, sound rescue
     # ------------------------------------------------------------------
+
     def _coverage_problem(
         self, person_name: str, healed: HealedPerson
     ) -> Optional[str]:
@@ -3670,13 +4158,15 @@ class DayCleanup:
 
     def _finish_single_unit(
         self, person_name: str, healed: HealedPerson, unit: PreparedClip
-    ) -> PersonResult:
+    ) -> Union[PromotedDay, PersonResult]:
         """Close one unit, treat its sound, and make it the person's day file.
 
         This is the one-Clip path, unchanged in what it does: the picture is
         copied untouched, the sound is treated, the output is written under the
-        temporary name, checked against the unit it was built from, and only then
-        does the Original go to the bin and the real name get taken.
+        temporary name inside the Person Folder, and checked against the unit it
+        was built from. What follows is the promotion: the file is moved to the
+        top of the Day Folder under its real name, proved there, recorded, and
+        only then are the Originals recycled (:meth:`_promote_day_file`).
 
         What changed is only where the unit comes from. It may be the Clip itself,
         which is what a healthy Clip is, or one salvaged piece of a damaged Clip,
@@ -3685,7 +4175,9 @@ class DayCleanup:
         """
         clip = unit.name
         folder = os.path.dirname(unit.path)
-        final_path = os.path.join(folder, day_file_name(person_name, clip))
+        final_path = os.path.join(
+            self._day_folder, day_file_name(person_name, clip)
+        )
         temporary_path = os.path.join(folder, TEMP_PREFIX + os.path.basename(final_path))
         relative_source = self._relative(unit.original)
 
@@ -3758,86 +4250,31 @@ class DayCleanup:
                 person_name, f"{relative_source}: {reason}; the Original was kept"
             )
 
-        if final_path.casefold() != unit.path.casefold() and os.path.exists(final_path):
-            self._remove_quietly(temporary_path)
-            reason = "the day-file name is already taken by a file this run did not write"
-            self._note.append_once(
-                NoteRecord(NOTE_SKIPPED, path=relative_source, detail=reason)
-            )
-            return PersonResult.failed(person_name, f"{relative_source}: {reason}")
-
-        # The Original is disposed of before the real name is given, because the
-        # day-file name can already belong to that very Original (the recorder
-        # names a Clip by its own start moment, and the day file takes the first
-        # unit's moment). Recycling never destroys anything: a failure still
-        # leaves every byte recoverable from the recycle bin.
-        original = unit.original
-        try:
-            self._recycle(original)
-        except Exception as error:
-            # The Original is untouched, so nothing is lost. Our own scratch goes
-            # away and the folder is exactly as it was before the run. The plain
-            # cause leads, and the tool's own words stay as the detail — the same
-            # shape the several-Clip path uses for the same condition.
-            self._remove_quietly(temporary_path)
-            reason = say_plainly(
-                "the Original could not be moved to the recycle bin, so the Clip "
-                "was left untouched",
-                _one_line(str(error)),
-            )
-            self._note.append_once(
-                NoteRecord(NOTE_SKIPPED, path=relative_source, detail=reason)
-            )
-            return PersonResult.failed(person_name, f"{relative_source}: {reason}")
-
-        try:
-            os.replace(temporary_path, final_path)
-        except OSError as error:
-            # The Original is already in the recycle bin and the verified copy is
-            # still under its temporary name, so nothing is destroyed. The note
-            # names that temporary file so a human can rename it by hand.
-            reason = (
-                f"could not take the name '{os.path.basename(final_path)}' "
-                f"({error}); the good copy is '{os.path.basename(temporary_path)}' "
-                f"and the Original is in the recycle bin"
-            )
-            self._note.append_once(
-                NoteRecord(NOTE_SKIPPED, path=relative_source, detail=reason)
-            )
-            return PersonResult.failed(person_name, f"{relative_source}: {reason}")
-
-        # The day file owns its real name, so the healing it needed is now a fact
-        # the note may keep: before this moment a mark would write off a Clip no
-        # day had actually used.
-        self._note_healing(healed)
-        self._note.append(
-            NoteRecord(
-                NOTE_FIXED,
-                path=self._relative(final_path),
-                # A copied picture keeps its own frame rate, so the day's length
-                # is the length its own decode reported — the pictures' length,
-                # never the finished file's, which may carry one extra sound frame.
-                detail=(
-                    f"{'one salvaged piece' if unit.piece else 'single-clip'}, "
-                    f"{picture_seconds:.1f} seconds"
-                ),
-            )
+        # P1 is done: the file passed every check under its temporary name. P2 to
+        # P5 take it from there — moved to the top, proved again where it sits,
+        # recorded, and only then are the Originals recycled. The proof is the
+        # same check the build just passed, asked of the file at its new home, so
+        # a move can never be granted more room than the build had.
+        return self._promote_day_file(
+            person_name,
+            healed,
+            temporary_path,
+            final_path,
+            NOTE_FIXED,
+            # A copied picture keeps its own frame rate, so the day's length is the
+            # length its own decode reported — the pictures' length, never the
+            # finished file's, which may carry one extra sound frame.
+            (
+                f"{'one salvaged piece' if unit.piece else 'single-clip'}, "
+                f"{picture_seconds:.1f} seconds"
+            ),
+            lambda path: self._verify_against_original(unit.path, path, facts),
+            silenced=(
+                [unit.original]
+                if facts.sound_needs_fill and not unit.piece
+                else []
+            ),
         )
-        if facts.sound_needs_fill and not unit.piece:
-            self._note_silence_fill(original)
-        self._note.append(NoteRecord(NOTE_RECYCLED, path=self._relative(original)))
-        healed_note = ""
-        if healed.missing_seconds > 0.0:
-            healed_note = (
-                f", healed - {spoken_seconds(healed.missing_seconds)} missing"
-            )
-        one_word = "piece" if unit.piece else "Clip"
-        logger.info(
-            f"{person_name}: one {one_word} closed and sound treated; the day is "
-            f"{picture_seconds:.1f} seconds of pictures"
-            f"{healed_note}, and the Original is in the recycle bin."
-        )
-        return PersonResult(person=person_name)
 
     @staticmethod
     def _units_word(units: Sequence[PreparedClip]) -> str:
@@ -4010,7 +4447,7 @@ class DayCleanup:
 
     def _finish_several_units(
         self, person_name: str, healed: HealedPerson
-    ) -> PersonResult:
+    ) -> Union[PromotedDay, PersonResult]:
         """Turn two or more units into exactly one Merged Clip for the day.
 
         The units are what the ladder admitted, in recording order: whole Clips
@@ -4028,12 +4465,11 @@ class DayCleanup:
 
         The result is written under the temporary name throughout and checked
         against the units that went into it. A failed first build is rebuilt once
-        from exactly the same units, and the second result decides. Only after
-        that check passes are the Originals recycled and the real name given,
-        which is the collision guard: the day-file name may already belong to an
-        Original still on disk. A give-up removes only the half-written output
-        and this step's own groups, and leaves every Original exactly where it
-        lies.
+        from exactly the same units, and the second result decides. Only then is
+        the file promoted — moved to the top of the Day Folder, proved again
+        there, recorded, and the Originals recycled (:meth:`_promote_day_file`).
+        A give-up removes only the half-written output and this step's own groups,
+        and leaves every Original exactly where it lies.
         """
         units = list(healed.units)
         originals = list(healed.originals)
@@ -4049,7 +4485,9 @@ class DayCleanup:
 
         first = units[0]
         folder = os.path.dirname(first.path)
-        final_path = os.path.join(folder, day_file_name(person_name, first.name))
+        final_path = os.path.join(
+            self._day_folder, day_file_name(person_name, first.name)
+        )
         temporary_path = os.path.join(
             folder, TEMP_PREFIX + os.path.basename(final_path)
         )
@@ -4102,103 +4540,42 @@ class DayCleanup:
             # finished day they go too.
             self._remove_scratch(scratch)
 
-        # The day-file name may already belong to one of these Originals (the
-        # recorder names a Clip by its start moment, and the day file takes the
-        # first unit's moment). Those colliding Originals go to the bin first, so
-        # the rename below can never overwrite a record. Nothing else is recycled
-        # yet: until the output owns its real name, it is only a temporary file.
-        colliding = [
-            original for original in originals
-            if os.path.abspath(original).casefold() == final_path.casefold()
-        ]
-        recycled, collided_away = self._recycle_originals(colliding)
-        if collided_away:
-            # The one name that blocks the rename could not be freed, so the
-            # rename is impossible. Remove only our own output and keep every
-            # Original: the folder is exactly as it was before this run.
-            self._remove_quietly(temporary_path)
-            return self._fail_merge(
-                person_name,
-                len(originals),
-                final_path,
-                Failure(
-                    plain="the Original holding the day's name could not be "
-                    "moved to the recycle bin, so the day's file could not take "
-                    "its name",
-                    detail=", ".join(collided_away),
-                ),
-                expected_pictures,
-            )
-
-        try:
-            os.replace(temporary_path, final_path)
-        except OSError as error:
-            # Nothing was recycled apart from a name collision, which cannot
-            # happen here in practice; the output is still only a temporary
-            # file, so removing it keeps the folder as it was found.
-            self._remove_quietly(temporary_path)
-            return self._fail_merge(
-                person_name,
-                len(originals),
-                final_path,
-                Failure(
-                    plain="the day's file could not be given its real name",
-                    detail=_one_line(str(error)),
-                ),
-                expected_pictures,
-            )
-
-        # The verified output now owns its real name, so the remaining Originals
-        # can be disposed of. A failure here loses no footage: the day file
-        # already holds every frame, and whatever stayed behind is still on disk
-        # for a hand run, which adds it as one more file for the day.
-        rest = [original for original in originals if original not in colliding]
-        recycled_more, remaining = self._recycle_originals(rest)
-        recycled.extend(recycled_more)
-
-        # The day file owns its real name, so what the ladder made of these Clips
-        # is now a fact the note may keep.
-        self._note_healing(healed)
-        for relative in recycled:
-            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-        # A whole Clip with no usable sound is declared here, exactly as the
-        # one-Clip path declares it. A piece's rescue was declared by the ladder
-        # against the Clip it came from, so a scratch path never reaches the note.
-        for clip in units:
-            if clip.facts.sound_needs_fill and not clip.piece:
-                self._note_silence_fill(clip.original)
+        # P1 is done: the merged file passed every check under its temporary name
+        # inside the Person Folder. P2 to P5 take it from there — moved to the top
+        # of the Day Folder under its real name, proved again where it now sits,
+        # recorded, and only then are the Originals recycled one by one.
+        #
         # The length the note reports is the day's picture length, not the file's:
         # a day file 20.021 seconds long because the encoder padded its last sound
         # frame is a day of twenty seconds.
         day_seconds = expected_pictures / clip_normalizer.TARGET_FRAME_RATE
         unit_word = self._units_word(units)
-        self._note.append(
-            NoteRecord(
-                NOTE_MERGED,
-                path=self._relative(final_path),
-                detail=(
-                    f"from {len(units)} {unit_word}, "
-                    f"{day_seconds:.1f} seconds"
-                ),
-            )
+        outcome = self._promote_day_file(
+            person_name,
+            healed,
+            temporary_path,
+            final_path,
+            NOTE_MERGED,
+            f"from {len(units)} {unit_word}, {day_seconds:.1f} seconds",
+            lambda path: self._verify_merge(
+                path, expected_pictures, len(groups)
+            ),
+            # A whole Clip with no usable sound is declared by the promotion, as
+            # the one-Clip path declares it. A piece's rescue was declared by the
+            # ladder against the Clip it came from, so a scratch path never
+            # reaches the note.
+            silenced=[
+                clip.original
+                for clip in units
+                if clip.facts.sound_needs_fill and not clip.piece
+            ],
         )
-
-        if remaining:
-            return PersonResult.failed(
-                person_name,
-                f"'{os.path.basename(final_path)}' was written from "
-                f"{len(units)} {unit_word}, but "
-                f"{len(remaining)} Original(s) could not be recycled and were "
-                f"kept: {', '.join(remaining)}. Run the cleanup by hand to add "
-                f"them to the day",
+        if isinstance(outcome, PromotedDay):
+            logger.info(
+                f"{person_name}: {len(units)} {unit_word} became one Merged Clip "
+                f"'{os.path.basename(final_path)}' of {day_seconds:.1f} seconds."
             )
-
-        logger.info(
-            f"{person_name}: {len(units)} {unit_word} became one Merged Clip "
-            f"'{os.path.basename(final_path)}' of {day_seconds:.1f} seconds; the "
-            f"Originals are in the recycle bin."
-        )
-        return PersonResult(person=person_name)
+        return outcome
 
     def _build_merge_output(
         self,
@@ -4464,7 +4841,7 @@ class DayCleanup:
 
     def _recycle_originals(
         self, originals: Sequence[str]
-    ) -> Tuple[List[str], List[str]]:
+    ) -> Tuple[List[str], List[Tuple[str, str]]]:
         """Recycle every Original Clip, and say which went and which stayed.
 
         The paths handed in are always Original Clips, never the ladder's scratch
@@ -4472,24 +4849,25 @@ class DayCleanup:
         it can never appear in the note as recycled.
 
         Recycling is the last irreversible step of a successful day, so it runs
-        only after the output passed its check. It never hard-deletes and never
-        stops early: one locked file must not keep the others from being disposed
-        of, and the un-recycled file must stay readable for a hand run.
+        only after the output passed its check at its new home. It never
+        hard-deletes and never stops early: one locked file must not keep the
+        others from being disposed of, and the un-recycled file must stay readable
+        for a hand run.
 
         The two lists are what the caller needs to tell the truth: every Clip that
         really went to the bin must be recorded as recycled, and every Clip that
-        stayed must be named in the report. Reporting "nothing was recycled" when
-        some were would be a lie a later hand run cannot undo.
+        stayed must be named with the reason it stayed. Reporting "nothing was
+        recycled" when some were would be a lie a later hand run cannot undo.
         """
         recycled: List[str] = []
-        remaining: List[str] = []
+        remaining: List[Tuple[str, str]] = []
         for original in originals:
             relative = self._relative(original)
             try:
                 self._recycle(original)
                 recycled.append(relative)
             except Exception as error:
-                remaining.append(f"{relative} ({error})")
+                remaining.append((relative, _one_line(str(error))))
         return recycled, remaining
 
     def _fail_merge(
@@ -4879,7 +5257,12 @@ class DayCleanup:
         return tuple(items)
 
     def _people_finished(self, layout: DayLayout) -> int:
-        """Return how many Person Folders have no Clip still waiting."""
+        """Return how many people's days are finished, not merely Clip-free.
+
+        A Person Folder with no Clip still waiting is finished, and so is a person
+        whose day file already sits at the top of the Day Folder: the day was
+        handed over once, and whatever new Clips arrived are not a second day.
+        """
         finished = 0
         for person in layout.people:
             waiting = [
@@ -4887,7 +5270,7 @@ class DayCleanup:
                 for clip in layout.clips.get(person, ())
                 if not self._is_handled(clip.path)
             ]
-            if not waiting:
+            if not waiting or self._named_day_file_for(person) is not None:
                 finished += 1
         return finished
 

@@ -446,15 +446,19 @@ class TestHandRun:
             kwargs["runner"] = Tool()
             kwargs.setdefault("capability_probe", lambda: Ready())
             kwargs.setdefault("index_check", ready_index_check)
-            kwargs.setdefault("recycle", lambda path: os.remove(path))
+            kwargs.setdefault(
+                "recycle",
+                lambda path: os.rmdir(path) if os.path.isdir(path) else os.remove(path),
+            )
             kwargs.setdefault("recycle_probe", lambda: None)
             kwargs.setdefault("growth_check_seconds", 0.0)
             return original(*args, **kwargs)
 
         monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
         assert daily_cleanup.main([str(day_folder)]) == EXIT_COMPLETE
-        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert not source.exists()
+        assert not person.exists()
         assert (day_folder / cleanup_engine.DAY_NOTE_NAME).is_file()
 
     def test_a_tight_run_prints_the_empty_the_recycle_bin_reminder(

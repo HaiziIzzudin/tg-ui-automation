@@ -724,7 +724,7 @@ class TestACrashReusesNothing:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        day_file = person / "Alif_20260105_231500.mp4"
+        day_file = day_folder / "Alif_20260105_231500.mp4"
         assert day_file.is_file()
         # The day holds this run's own cut, not the dead run's leftover: the note
         # names the piece's real five seconds, never the leftover's 33.3.
