@@ -279,11 +279,26 @@ def clock():
     return Clock()
 
 
+def ready_index_check():
+    """One ready answer from the index-rebuild startup check.
+
+    The real check starts the bundled program, which no unit test may do.
+    """
+    import index_rebuild
+
+    return index_rebuild.ToolCheck(
+        ready=True,
+        found=True,
+        path=index_rebuild.default_tool_path(),
+        sentence=index_rebuild.READY_SENTENCE,
+    )
+
 def make_engine(day_folder, tool, bin_box, clock, **overrides):
     """Build the engine with every boundary faked."""
     options = dict(
         tool_path="ffmpeg",
         runner=tool,
+        index_check=ready_index_check,
         shape_reader=tool.shape,
         capability_probe=lambda: Ready(),
         recycle=bin_box,
@@ -1363,6 +1378,7 @@ def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_pictures(tmp_path):
     bin_box = FakeBin(tmp_path / "recycle-bin")
     result = DayCleanup(
         str(day_folder),
+        index_check=ready_index_check,
         recycle=bin_box,
         recycle_probe=lambda: None,
         growth_check_seconds=0.1,
@@ -1455,6 +1471,7 @@ def test_a_real_day_whose_clip_sound_outruns_its_pictures_has_no_hole(tmp_path):
 
     result = DayCleanup(
         str(day_folder),
+        index_check=ready_index_check,
         recycle=FakeBin(tmp_path / "recycle-bin"),
         recycle_probe=lambda: None,
         growth_check_seconds=0.1,
@@ -1501,6 +1518,7 @@ def test_a_real_portrait_day_comes_out_portrait_not_wide(tmp_path):
 
     result = DayCleanup(
         str(day_folder),
+        index_check=ready_index_check,
         recycle=FakeBin(tmp_path / "recycle-bin"),
         recycle_probe=lambda: None,
         growth_check_seconds=0.1,
@@ -1558,6 +1576,7 @@ def test_a_phone_clip_stored_sideways_is_written_upright(tmp_path):
 
     result = DayCleanup(
         str(day_folder),
+        index_check=ready_index_check,
         recycle=FakeBin(tmp_path / "recycle-bin"),
         recycle_probe=lambda: None,
         growth_check_seconds=0.1,

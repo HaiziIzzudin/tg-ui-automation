@@ -117,6 +117,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import clip_names
 import clip_normalizer
 import day_folders
+import index_rebuild
 import streams_config
 
 logger = logging.getLogger(__name__)
@@ -673,6 +674,40 @@ LOST_REASON = (
     "not contain it"
 )
 
+# How the note declares a Clip whose picture index was rebuilt at R4. It is a done
+# mark like the other two: a later run never heals that Clip again.
+REBUILT_REASON = (
+    "its picture index was rebuilt from another Clip of the same recording"
+)
+
+# The five sentences the index-rebuild rung says per Clip, word for word as the
+# shared design gives them. Each is the tail of one log line; the head is always
+# the person and the quoted Clip name, because that is how every other rung speaks.
+REBUILT_TAIL = (
+    "would not open; its picture index was rebuilt from a healthy Clip of the same "
+    "recording"
+)
+NO_REFERENCE_TAIL = (
+    "would not open; there was no healthy Clip in this day to rebuild its index from"
+)
+REBUILD_KEPT_TAIL = (
+    "would not open; its index could not be rebuilt, so only the part that could be "
+    "read was kept"
+)
+REBUILD_NOTHING_TAIL = (
+    "would not open; its index could not be rebuilt and nothing in it could be read, "
+    "so the day file does not contain it"
+)
+REBUILD_TOOL_GONE_TAIL = (
+    "would not open; the index rebuild tool stopped answering, so her day was left "
+    "unfinished"
+)
+
+# What that narrow ending says when the index-rebuild tool that passed its startup
+# check can no longer be started at all. The person's whole day stops, everything
+# stays, and nothing is marked: a mark written under a broken tool would be a lie.
+REBUILD_TOOL_GONE_ACTION = "Run the cleanup by hand once it answers again"
+
 
 def spoken_seconds(seconds: float) -> str:
     """Return *seconds* the way a person says it: ``0.8 s`` or ``1 m 12 s``.
@@ -1060,6 +1095,16 @@ class NoteError(Exception):
     """
 
 
+class IndexRebuildToolGone(Exception):
+    """Raised when the index-rebuild program passed its startup check and stopped.
+
+    This is the one ending that is a machine fault rather than a verdict on the
+    Clips: the program could be started at the beginning of the run and cannot be
+    started now. It stops that person's day and nothing else, because marking
+    anything done under a broken tool would be a lie.
+    """
+
+
 @dataclass(frozen=True)
 class NoteRecord:
     """One line of the day note, kept as its three parts.
@@ -1337,15 +1382,36 @@ class PersonResult:
     finish: their files are untouched and the day stays incomplete. The counts
     in the summary are read back from the day note, not accumulated here, so
     the note stays the one record of truth.
+
+    ``stopped`` and ``action`` carry the day's own pass-or-fail cause and the
+    sentence that tells a human what to do about it, for the one ending that is
+    a machine fault rather than a verdict on the Clips: the index-rebuild tool
+    that passed its startup check and then stopped answering. ``reason`` stays
+    the plain sentence the ``Unfinished:`` line quotes.
     """
 
     person: str
     handled: bool = True
     reason: str = ""
+    stopped: str = ""
+    action: str = ""
 
     @classmethod
     def failed(cls, person: str, reason: str) -> "PersonResult":
         return cls(person=person, handled=False, reason=reason)
+
+    @classmethod
+    def stopped_by_index_tool(cls, person: str) -> "PersonResult":
+        return cls(
+            person=person,
+            handled=False,
+            reason="the index rebuild tool stopped answering, so the day was left unfinished",
+            stopped=(
+                f"the index rebuild tool stopped answering, so {person}'s day "
+                f"was left unfinished"
+            ),
+            action=REBUILD_TOOL_GONE_ACTION,
+        )
 
 
 @dataclass(frozen=True)
@@ -1384,8 +1450,9 @@ class HealedClip:
     piece failed. ``missing_seconds`` is the part of the Clip's own declared
     recording that no admitted piece holds. ``cut`` says the Clip was taken
     through the ladder at all, ``lost`` says nothing of it could enter the day,
-    and ``silence_built`` says the sound rescue had to build silence for one of
-    its pieces.
+    ``rebuilt`` says its missing picture index was rebuilt and the result was
+    verified, and ``silence_built`` says the sound rescue had to build silence for
+    one of its pieces.
 
     Nothing is written to the note from here: a record describes a Clip, and only
     a day that really passes may mark it done.
@@ -1397,6 +1464,7 @@ class HealedClip:
     cut: bool = False
     lost: bool = False
     silence_built: bool = False
+    rebuilt: bool = False
 
 
 @dataclass(frozen=True)
@@ -1466,6 +1534,11 @@ class DaySummary:
     live in ``unfinished``, and the line names or counts those people without
     repeating their reasons.
 
+    ``action`` is the instruction the pass-or-fail line ends with. It is empty for
+    the ordinary "try again after fixing the cause" ending, and carries its own
+    sentence when the cause is a machine that stopped answering — a human reading
+    it then knows the one thing to do.
+
     ``unfinished`` names every person whose step failed, one sentence each, with
     the reason the step gave. The run carries on past a failed person, so this is
     where a human reads who was left and why; those people are not done marks, so
@@ -1486,6 +1559,7 @@ class DaySummary:
     people_finished: Optional[int] = None
     stopped: str = ""
     unfinished: Tuple[str, ...] = ()
+    action: str = ""
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -1570,12 +1644,13 @@ class DaySummary:
         runs past a line or two, because the detail is already in the skip list
         and the left-behind list above it.
         """
+        action = self.action or NOT_COMPLETE_ACTION
         if self.complete:
             return "Day complete:   yes"
         if self.stopped:
             reason = self.stopped.rstrip(".")
-            return f"Day complete:   NO - {reason}. {NOT_COMPLETE_ACTION}."
-        return f"Day complete:   NO - {NOT_COMPLETE_ACTION}."
+            return f"Day complete:   NO - {reason}. {action}."
+        return f"Day complete:   NO - {action}."
 
 
 @dataclass(frozen=True)
@@ -1665,6 +1740,9 @@ class DayCleanup:
         day_folder: Optional[str],
         *,
         tool_path: str = clip_normalizer.DEFAULT_VIDEO_TOOL,
+        untrunc_path: Optional[str] = None,
+        index_check: Optional[Callable] = None,
+        rebuild_runner: Optional[Callable] = None,
         runner: Optional[Callable] = None,
         shape_reader: Optional[Callable[[str, str], Optional[object]]] = None,
         capability_probe: Optional[Callable] = None,
@@ -1682,13 +1760,25 @@ class DayCleanup:
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
+        self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
         self._run = runner or clip_normalizer.run_command
+        self._rebuild_run = rebuild_runner or self._run
         # Reading a picture's size needs the tool's raw bytes, not its text, so the
         # reader is its own injection. Tests replace it, so no test starts a tool
         # for its own bytes; the default is the real measurement.
         self._read_shape = shape_reader or clip_normalizer.read_picture_shape
         self._capability_probe = capability_probe or (
             lambda: clip_normalizer.probe_recording_tool(tool_path, runner=runner)
+        )
+        # The index-rebuild program proves itself by rebuilding the shipped test
+        # pair, so the answer is a real short job and never a version number. It
+        # writes only in the system temporary folder and removes its own output.
+        self._index_check = index_check or (
+            lambda: index_rebuild.check_test_pair(
+                self._untrunc_path,
+                runner=self._run,
+                video_tool=self._tool_path,
+            )
         )
         self._recycle = recycle or recycle_to_bin
         # A supplied recycle callable is by definition available; only the real
@@ -1729,11 +1819,15 @@ class DayCleanup:
     def check_readiness(self) -> Readiness:
         """Answer whether the cleanup can run here, changing nothing.
 
-        Three questions, each answered in its own line: can the recording tool
+        Four questions, each answered in its own line: can the recording tool
         really do the pipeline's work (a capability probe, never a version
-        number), does the recycle helper load, and can this account write in the
-        Day Folder. The write check creates one tiny file and removes it again;
-        no Clip, no note, and no setting is touched.
+        number), can the index-rebuild program rebuild the shipped test pair (a
+        real short job, never a version number), does the recycle helper load, and
+        can this account write in the Day Folder. The index-rebuild question comes
+        before the write probe and before anything else touches the folder, because
+        a broken rung must keep everything rather than write off repairable Clips.
+        The write check creates one tiny file and removes it again; no Clip, no
+        note, and no setting is touched.
 
         Without a Day Folder the write question cannot be asked, and the answer
         says so rather than pretending.
@@ -1755,6 +1849,15 @@ class DayCleanup:
             problem = (
                 "the recording tool is not ready (see the line above); nothing "
                 "was changed"
+            )
+
+        index_capability = self._index_check()
+        lines.append(index_capability.line())
+        if not index_capability.ready:
+            ready = False
+            problem = problem or (
+                "the index rebuild tool is not ready (see the line above); "
+                "nothing was changed"
             )
 
         recycle_problem = self._recycle_probe()
@@ -2051,6 +2154,20 @@ class DayCleanup:
             # summary, because the hand run prints the summary block right after
             # its messages; sending them in both places would print every
             # unfinished person twice. The per-person log line above is the trail.
+            #
+            # One fault is not a verdict on the Clips but a machine that stopped
+            # answering: the index-rebuild tool. Its ending states itself, with
+            # its own instruction, because "run the cleanup by hand once the cause
+            # is fixed" is not what a human can do about it.
+            stopped = next((item for item in left if item.stopped), None)
+            if stopped is not None:
+                return self._stopped(
+                    layout,
+                    reason=stopped.stopped,
+                    messages=(),
+                    unfinished=self._unfinished_lines(left),
+                    action=stopped.action,
+                )
             reason = self._unfinished_reason(left)
             return self._stopped(
                 layout,
@@ -2267,6 +2384,17 @@ class DayCleanup:
                     person_name, healed, healed.units[0]
                 )
             return self._finish_several_units(person_name, healed)
+        except IndexRebuildToolGone:
+            # The tool answered its startup check and cannot be started now. The
+            # person's day stops where it is: no day file, no done mark, every
+            # Original exactly where it lies, and none of its Clips spends one of
+            # its two lifetime attempts. Every other person's day carries on.
+            vanished = PersonResult.stopped_by_index_tool(person_name)
+            logger.error(
+                f"{person_name}: {vanished.stopped}; everything was kept and "
+                f"nothing was marked."
+            )
+            return vanished
         finally:
             # The ladder's pieces and re-encodes are scratch: whatever the ending,
             # none of them is left behind, and no Original was ever one of them.
@@ -2372,10 +2500,10 @@ class DayCleanup:
     ) -> HealedPerson:
         """Take every surveyed Clip through the rungs that write, and admit units.
 
-        This is the half of the ladder that copies: R4's rebuild (the seam), R2's
-        cut, R3's drop, R3s's sound rescue and R5's drop. It is a separate step
-        from the survey only because the survey must be finished, and the room it
-        implies asked about, before the first copy of a damaged Clip is written.
+        This is the half of the ladder that copies: R4's rebuild, R2's cut, R3's
+        drop, R3s's sound rescue and R5's drop. It is a separate step from the
+        survey only because the survey must be finished, and the room it implies
+        asked about, before the first copy of a damaged Clip is written.
 
         The units come back in recording order, because that is the order the day
         is built in and a person's Clips are not necessarily in it.
@@ -2391,7 +2519,7 @@ class DayCleanup:
                 )
                 clips.append(HealedClip(relative=entry.relative, units=(unit,)))
                 continue
-            clips.append(self._heal_clip(person_name, entry, scratch))
+            clips.append(self._heal_clip(person_name, entry, scratch, survey))
 
         units = [unit for clip in clips for unit in clip.units]
         units.sort(key=lambda unit: clip_moment(unit.name))
@@ -2402,25 +2530,41 @@ class DayCleanup:
         person_name: str,
         entry: "ClipSurvey",
         scratch: List[str],
+        survey: Sequence["ClipSurvey"] = (),
     ) -> HealedClip:
-        """Take one damaged Clip through the rest of the ladder."""
+        """Take one damaged Clip through the rest of the ladder.
+
+        The order is the one the design pins. R4 is offered first, and only to a
+        Clip that does not open at all: the picture bytes are on disk and intact,
+        so a missing index is the disease, and the repair is to rebuild that index
+        against a healthy Clip of the same recording. A Clip that opens and is
+        rotten has an index; its disease is the rot, and the cut is its rung.
+
+        R4 answers with the Clip's whole healed record when it lands, because its
+        three outcomes are three different marks. When it does not land, the ladder
+        carries on at R2/R3 on whatever could be read.
+        """
         path = entry.path
         name = entry.name
         relative = entry.relative
         readable = entry.readable_seconds
 
-        # R4: the index rebuild. This is the seam the index-rebuild rung fills:
-        # it is asked here, after the tolerant read and before the cut, and it
-        # answers with a whole unit when a rebuild was admitted.
-        rebuilt = self._attempt(
-            f"rebuilding the picture index of '{relative}'",
-            lambda: self._index_rebuild_rung(
-                person_name, path, name, relative, readable, scratch
-            ),
-            None,
-        )
+        try:
+            rebuilt = self._index_rebuild_rung(
+                person_name, path, name, relative, readable, scratch, survey
+            )
+        except IndexRebuildToolGone:
+            # A machine fault, not a verdict on the Clips: let it reach the
+            # person's step, which ends the day with its own sentence.
+            raise
+        except Exception as error:  # a rung that fails is a fact, not a crash
+            logger.warning(
+                f"rebuilding the picture index of '{relative}' failed ({error}); "
+                f"the ladder moves on."
+            )
+            rebuilt = None
         if rebuilt is not None:
-            return HealedClip(relative=relative, units=(rebuilt,))
+            return rebuilt
 
         # R2, R3 and R3s: cut, drop the damaged piece, rescue a rotten sound.
         declared = self._attempt(
@@ -2522,6 +2666,7 @@ class DayCleanup:
         relative: str,
         readable_seconds: Optional[float],
         scratch: List[str],
+        source: Optional[str] = None,
     ) -> Tuple[List[PreparedClip], float, bool]:
         """Cut a damaged Clip into pieces and admit the ones that are clean.
 
@@ -2529,17 +2674,25 @@ class DayCleanup:
         sound rescue had to build silence for any of them. A Clip that does not
         open yields nothing here: there is no stretch to cut, so the ladder's
         next rung is the drop.
+
+        *path* is the Original Clip, which is what every unit carries as its
+        origin. *source* is the file the bytes really come from when that is not
+        the Original itself — a rebuilt index whose Clip was still rotten, say.
+        Cutting a scratch file has to leave the Original as the origin, because
+        the Original is the only file a later step may recycle and the only path a
+        person's note may name.
         """
         if readable_seconds is None or readable_seconds <= 0.0:
             return [], 0.0, False
 
+        cutting = source or path
         pattern = os.path.join(
             os.path.dirname(path),
             f"{TEMP_PREFIX}piece-%03d-{os.path.basename(path)}",
         )
         cut = self._attempt(
             f"cutting '{relative}' into pieces",
-            lambda: self._cut_pieces(path, pattern),
+            lambda: self._cut_pieces(cutting, pattern),
             [],
         )
         if not cut:
@@ -2811,20 +2964,210 @@ class DayCleanup:
         relative: str,
         readable_seconds: Optional[float],
         scratch: List[str],
-    ) -> Optional[PreparedClip]:
-        """The seam for R4, the picture-index rebuild — not part of this release.
+        survey: Sequence["ClipSurvey"] = (),
+    ) -> Optional[HealedClip]:
+        """R4: rebuild a missing picture index against a healthy Clip, and verify.
 
-        It sits exactly where the ladder needs it: after the tolerant read has
-        told the two damage diseases apart and before the Clip is cut into
-        pieces. The rung it will hold rebuilds a missing index against a healthy
-        Clip of the same recording, verifies the result by decoding, and answers
-        with the whole Clip as one unit — or with nothing, and then the ladder
-        carries on to the cut.
+        This rung belongs to family A alone — a Clip that does not open at all,
+        because its mp4 index was never written. The picture bytes are on disk and
+        intact, so the repair is to rebuild that index against a healthy Clip
+        recorded by the same recorder. The picture is copied, never encoded again,
+        so no quality is lost.
 
-        It answers ``None`` today, which is the honest answer for a ladder with no
-        rebuild to offer: the Clip is cut, and whatever can be read of it is kept.
+        The reference search order is fixed and never leaves the Day Folder: a
+        healthy Clip from the same Person Folder (most recent first), then a
+        healthy Clip from another Person Folder in the same Day Folder, then
+        nothing at all. A reference from another Day Folder is never used, because
+        the recorder's settings can change between days — which is the documented
+        failure mode. The reference is only read, never touched and never marked.
+
+        Three outcomes, exactly as the design pins them:
+
+        * **rebuilt** — produced and verified. The Clip is admitted whole, one
+          unit, and carries the ``REBUILT`` done mark.
+        * **failed rung** — it ran and produced nothing usable (it crashed on the
+          bytes, its output failed the check, or no reference existed). The ladder
+          carries on at R2/R3 on the readable prefix; nothing readable means R5.
+          A rebuild that opens and is still rotten re-enters R1 exactly once.
+        * **program gone** — it passed the startup check and can no longer be
+          started at all. That stops this person's day and marks nothing; the
+          caller turns the raised signal into the day's own ending.
+
+        The answer is the Clip's whole healed record when this rung decides it. A
+        Clip that opens has an index, so the answer is ``None`` and the caller's
+        cut is the rung.
         """
+        basename = os.path.basename(path)
+        spoken = f'{person_name}: "{basename}"'
+
+        # Family B: it opens, so it has an index. The rot is what the cut is for.
+        if readable_seconds is not None:
+            return None
+
+        import cleanup_checks
+
+        reference = self._rebuild_reference(path, survey)
+        if reference is None:
+            logger.info(f"{spoken} {NO_REFERENCE_TAIL}")
+            return HealedClip(relative=relative, cut=True, lost=True)
+
+        output = os.path.join(
+            os.path.dirname(path), f"{TEMP_PREFIX}rebuilt-{basename}"
+        )
+        self._remove_quietly(output)
+        attempt = index_rebuild.rebuild(
+            reference,
+            path,
+            output,
+            tool_path=self._untrunc_path,
+            runner=self._rebuild_run,
+        )
+        if not attempt.started:
+            # It answered the startup check at the beginning of this run and
+            # cannot be started now. Marking anything done under a broken tool
+            # would be a lie, so the person's day stops here.
+            logger.error(f"{spoken} {REBUILD_TOOL_GONE_TAIL}")
+            raise IndexRebuildToolGone(person_name)
+
+        scratch.append(output)
+        measured = None
+        if attempt.wrote and self._has_content(output):
+            measured = self._attempt(
+                f"verifying the rebuilt index of '{relative}'",
+                lambda: cleanup_checks.measure_file(
+                    self._tool_path, output, self._run
+                ),
+                None,
+            )
+        if measured is not None and cleanup_checks.check_rebuilt_index(
+            measured
+        ).passed:
+            unit = PreparedClip(
+                path=output,
+                name=name,
+                facts=self._facts_from_measurement(output, measured),
+                origin=path,
+            )
+            logger.info(f"{spoken} {REBUILT_TAIL}")
+            return HealedClip(relative=relative, units=(unit,), rebuilt=True)
+
+        # A rebuild that opens and is still rotten re-enters R1 exactly once, and
+        # the ladder carries on at R2/R3 on that readable prefix.
+        second = None
+        if measured is not None and measured.pictures > 0:
+            second = self._attempt(
+                f"reading the rebuilt '{relative}' again",
+                lambda: self._readable_prefix(output),
+                None,
+            )
+        if second is None:
+            logger.info(f"{spoken} {REBUILD_NOTHING_TAIL}")
+            return HealedClip(relative=relative, cut=True, lost=True)
+
+        declared = self._attempt(
+            f"asking the rebuilt '{relative}' how long it recorded",
+            lambda: self._declared_span(output),
+            None,
+        )
+        units, kept_seconds, silence_built = self._cut_and_admit(
+            person_name, path, name, relative, second, scratch, source=output
+        )
+        if not units:
+            logger.info(f"{spoken} {REBUILD_NOTHING_TAIL}")
+            return HealedClip(relative=relative, cut=True, lost=True)
+
+        missing = 0.0
+        if declared is not None:
+            missing = max(0.0, declared - kept_seconds)
+        logger.info(f"{spoken} {REBUILD_KEPT_TAIL}")
+        return HealedClip(
+            relative=relative,
+            units=tuple(units),
+            missing_seconds=missing,
+            cut=True,
+            silence_built=silence_built,
+        )
+
+    def _rebuild_reference(
+        self,
+        path: str,
+        survey: Sequence["ClipSurvey"] = (),
+    ) -> Optional[str]:
+        """Return the healthy Clip this Clip's index may be rebuilt against.
+
+        The order is the design's, and it never leaves the Day Folder:
+
+        1. a healthy Clip from the same Person Folder, most recent first — the
+           Clips the survey has just read are free, and the newest one is the one
+           most likely to share the recorder's settings;
+        2. a healthy Clip from another Person Folder in the same Day Folder —
+           only Clips that have settled, because a Clip still being written is
+           not a reference;
+        3. ``None``, and then the rung says plainly that this day had no healthy
+           Clip to rebuild from.
+        """
+        current = os.path.dirname(os.path.abspath(path))
+        same = sorted(
+            (
+                entry
+                for entry in survey
+                if entry.healthy is not None
+                and os.path.dirname(os.path.abspath(entry.path)).casefold()
+                == current.casefold()
+                and os.path.abspath(entry.path).casefold() != os.path.abspath(path).casefold()
+            ),
+            key=lambda entry: clip_moment(entry.name),
+            reverse=True,
+        )
+        if same:
+            return same[0].path
+
+        others: List[Tuple[datetime.datetime, str]] = []
+        try:
+            with os.scandir(self._day_folder) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    folder = os.path.join(self._day_folder, entry.name)
+                    if os.path.abspath(folder).casefold() == current.casefold():
+                        continue
+                    for found in self._clips_in(folder):
+                        others.append((clip_moment(found.name), found.path))
+        except OSError:
+            return None
+
+        others.sort(reverse=True)
+        for _moment, candidate in others:
+            if self._is_handled(candidate):
+                # A file this day already produced — a day file, a Fixed Copy —
+                # is not a recording the recorder wrote, so it is no reference.
+                continue
+            if candidate.casefold() not in self._settled:
+                # Still being written: never a reference, never waited for here.
+                continue
+            if self._health_read(candidate) is not None:
+                return candidate
         return None
+
+    def _clips_in(self, folder: str) -> List["ClipFile"]:
+        """Return the Clip-named files directly inside *folder*, unsorted."""
+        found: List["ClipFile"] = []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not entry.is_file():
+                        continue
+                    if entry.name == DAY_NOTE_NAME or entry.name.startswith(
+                        TEMP_PREFIX
+                    ):
+                        continue
+                    name = parse_clip_name(entry.name)
+                    if name is None:
+                        continue
+                    found.append(ClipFile(path=entry.path, name=name))
+        except OSError:
+            return []
+        return found
 
     def _repair_room_problem(
         self, person_name: str, survey: Sequence[ClipSurvey]
@@ -2851,8 +3194,11 @@ class DayCleanup:
         Called only once the day file has taken its real name, so a day that gave
         up marks nothing and a later run is still free to heal those Clips. The
         records are the note's own table, in the wording the design pins: a
-        salvaged Clip names its Missing Time, a lost Clip says plainly that the
-        day does not contain it, and built silence is declared beside them.
+        rebuilt Clip says its index was rebuilt against another Clip of the same
+        recording, a salvaged Clip names its Missing Time, a lost Clip says plainly
+        that the day does not contain it, and built silence is declared beside
+        them. All three healing marks are done marks, so a later run never retries
+        those Clips.
         """
         for clip in healed.clips:
             if clip.lost:
@@ -2860,7 +3206,13 @@ class DayCleanup:
                     NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
                 )
                 continue
-            if clip.cut:
+            if clip.rebuilt:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_REBUILT, path=clip.relative, detail=REBUILT_REASON
+                    )
+                )
+            elif clip.cut:
                 detail = (
                     SALVAGED_REASON.format(
                         spoken=spoken_seconds(clip.missing_seconds)
@@ -3977,6 +4329,7 @@ class DayCleanup:
         complete: bool,
         problem: str = "",
         unfinished: Sequence[str] = (),
+        action: str = "",
     ) -> DaySummary:
         """Return the day's numbers and the reasons behind them, from the note.
 
@@ -3991,6 +4344,8 @@ class DayCleanup:
         because it is about the run rather than about one file: a day refused for
         disk room skips nothing, yet still has to say why it stopped. *unfinished*
         names each person whose step failed and is passed through unchanged.
+        *action* is the instruction the pass-or-fail line ends with, for the one
+        ending whose next step is not the usual one.
         """
         note = self._note
         skips = list(self._skip_details(note))
@@ -4011,6 +4366,7 @@ class DayCleanup:
             people_finished=self._people_finished(layout),
             stopped="" if complete else problem,
             unfinished=tuple(unfinished),
+            action="" if complete else action,
         )
 
     def _skip_details(self, note: Optional[DayNote]) -> List[str]:
@@ -4137,6 +4493,7 @@ class DayCleanup:
         messages: Sequence[str],
         problem: str = "",
         unfinished: Sequence[str] = (),
+        action: str = "",
     ) -> DayResult:
         """Return a stopped run's result, and report in the note when work was done.
 
@@ -4147,13 +4504,15 @@ class DayCleanup:
         ``COMPLETE`` line, is the one in-folder hint a human will trip over.
 
         *unfinished* carries the sentence for every person whose step failed, so
-        the summary block names them beside the files left behind.
+        the summary block names them beside the files left behind. *action* is the
+        instruction the pass-or-fail line ends with, when the ending has its own.
         """
         summary = self._summarise(
             layout,
             complete=False,
             problem=problem or reason,
             unfinished=unfinished,
+            action=action,
         )
         if self._note is not None and self._note.record_count > self._note_start_count:
             self._write_summary_block(summary)

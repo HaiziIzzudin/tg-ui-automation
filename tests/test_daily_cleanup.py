@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import cleanup_engine
 import daily_cleanup
+import index_rebuild
 from cleanup_engine import (
     EXIT_BAD_INPUT,
     EXIT_COMPLETE,
@@ -63,6 +64,19 @@ def day_folder(tmp_path):
     return folder
 
 
+def ready_index_check():
+    """One ready answer from the index-rebuild startup check.
+
+    The real check starts the bundled program and decodes its output, which
+    no test of the entry program may do.
+    """
+    return index_rebuild.ToolCheck(
+        ready=True,
+        found=True,
+        path=index_rebuild.default_tool_path(),
+        sentence=index_rebuild.READY_SENTENCE,
+    )
+
 def ready_engine(monkeypatch):
     """Make the entry program build an engine that answers "ready"."""
     class Ready:
@@ -75,6 +89,7 @@ def ready_engine(monkeypatch):
 
     def build(*args, **kwargs):
         kwargs.setdefault("capability_probe", lambda: Ready())
+        kwargs.setdefault("index_check", ready_index_check)
         kwargs.setdefault("recycle_probe", lambda: None)
         return original(*args, **kwargs)
 
@@ -148,6 +163,7 @@ class TestCheckSwitch:
 
         def build(*args, **kwargs):
             kwargs.setdefault("capability_probe", lambda: NotReady())
+            kwargs.setdefault("index_check", ready_index_check)
             kwargs.setdefault("recycle_probe", lambda: None)
             return original(*args, **kwargs)
 
@@ -157,6 +173,59 @@ class TestCheckSwitch:
     def test_the_check_with_no_folder_still_answers(self, monkeypatch):
         ready_engine(monkeypatch)
         assert daily_cleanup.main(["--check"]) == EXIT_COMPLETE
+
+    def test_the_check_prints_the_index_rebuild_line(
+        self, day_folder, monkeypatch, capsys
+    ):
+        # The operator reads four questions: the recording tool, the index-rebuild
+        # program, the recycle helper and write access.
+        ready_engine(monkeypatch)
+
+        assert daily_cleanup.main(["--check", str(day_folder)]) == EXIT_COMPLETE
+
+        captured = capsys.readouterr()
+        printed = captured.out + captured.err
+        assert (
+            "Index rebuild tool: ready. It rebuilt a test Clip from its test "
+            "reference." in printed
+        )
+
+    def test_a_check_that_cannot_rebuild_refuses_the_run(
+        self, day_folder, monkeypatch
+    ):
+        class Ready:
+            ready = True
+            identity = "ffmpeg test build"
+            encoder = None
+            reason = "the recording tool 'ffmpeg' is ready."
+
+        class CannotRebuild:
+            ready = False
+            found = True
+            path = index_rebuild.default_tool_path()
+            sentence = index_rebuild.CANNOT_REBUILD_SENTENCE
+
+            def line(self):
+                return self.sentence
+
+        original = daily_cleanup.DayCleanup
+
+        def build(*args, **kwargs):
+            kwargs.setdefault("capability_probe", lambda: Ready())
+            kwargs.setdefault("index_check", lambda: CannotRebuild())
+            kwargs.setdefault("recycle_probe", lambda: None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
+        person = day_folder / "Alif"
+        person.mkdir()
+        clip = person / "Alif_260105_231500.mp4"
+        clip.write_bytes(b"clip bytes")
+
+        assert daily_cleanup.main(["--check", str(day_folder)]) == EXIT_STOPPED
+        assert daily_cleanup.main([str(day_folder)]) == EXIT_STOPPED
+        assert clip.is_file()
+        assert not (day_folder / cleanup_engine.DAY_NOTE_NAME).exists()
 
     def test_the_check_does_not_clean_a_finished_day(self, day_folder, monkeypatch):
         ready_engine(monkeypatch)
@@ -258,6 +327,7 @@ class TestHandRun:
         def build(*args, **kwargs):
             kwargs["runner"] = Tool()
             kwargs.setdefault("capability_probe", lambda: Ready())
+            kwargs.setdefault("index_check", ready_index_check)
             kwargs.setdefault("recycle", lambda path: os.remove(path))
             kwargs.setdefault("recycle_probe", lambda: None)
             kwargs.setdefault("growth_check_seconds", 0.0)
@@ -375,6 +445,7 @@ class TestHandRun:
         def build(*args, **kwargs):
             kwargs["runner"] = Tool()
             kwargs.setdefault("capability_probe", lambda: Ready())
+            kwargs.setdefault("index_check", ready_index_check)
             kwargs.setdefault("recycle", lambda path: os.remove(path))
             kwargs.setdefault("recycle_probe", lambda: None)
             kwargs.setdefault("growth_check_seconds", 0.0)
