@@ -263,12 +263,13 @@ class TestTheRestIsUntouched:
 class TestTheResolvedPath:
     """The path is resolved once, and its file name drives detection and kill."""
 
-    def test_an_absent_setting_uses_the_per_user_install(self):
-        # The worktree's settings file never names TELEGRAM_PATH, so the loaded
-        # settings already hold the per-user install.
-        from config import DEFAULT_TELEGRAM_PATH
-
-        assert main.telegram_program_path() == DEFAULT_TELEGRAM_PATH
+    def test_the_resolved_path_comes_from_the_settings(self):
+        # The absent-setting default belongs to the settings reader and is
+        # tested there; what matters here is that this program asks the
+        # settings, never the environment or a path of its own.
+        cfg = _make_config(r"D:\Apps\Telegram Coworkers\Telegram.exe")
+        with patch.object(main, "config", cfg):
+            assert main.telegram_program_path() == cfg.telegram_path
 
     def test_the_process_name_follows_the_file_name(self):
         cfg = _make_config(r"D:\Apps\Telegram Coworkers\TelegramX.exe")
