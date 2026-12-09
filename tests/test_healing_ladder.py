@@ -978,6 +978,52 @@ class TestTheRebuiltIndex:
         # Nothing of the ladder is left behind.
         assert not list(alif.glob(TEMP_PREFIX + "*"))
 
+    def test_nothing_a_person_reads_carries_a_path_flag_or_exit_code(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        # Every word a person reads comes from the note, the console summary or
+        # the log. None of them may name a folder, an executable, a command-line
+        # flag or an exit code; only the readiness line names the program's path,
+        # and only because it tells an operator how to fix an installation.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        write_clip(bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0)
+
+        caplog.set_level("DEBUG", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        read = "\n".join(
+            [record.getMessage() for record in caplog.records]
+            + note_lines(day_folder)
+            + list(result.summary.report_lines())
+            + list(result.messages)
+        )
+        forbidden = [
+            str(day_folder),
+            os.path.dirname(str(day_folder)),
+            "-dst",
+            "-err_detect",
+            ".exe",
+            index_rebuild.PROGRAM_NAME,
+            "exit code",
+            "stderr",
+            "stdout",
+        ]
+        for text in forbidden:
+            assert text not in read, f"a person read '{text}'"
+        # The one place a path is allowed is the readiness line that names what
+        # the operator must fix, and that line is not part of a person's report.
+        unhappy = index_rebuild.NOT_FOUND_SENTENCE.format(path=r"C:\nowhere\x.exe")
+        assert r"C:\nowhere\x.exe" in unhappy
+        assert r"C:\nowhere" not in read
+
     def test_the_reference_is_only_read_and_never_marked(
         self, day_folder, tool, bin_folder, clock
     ):
