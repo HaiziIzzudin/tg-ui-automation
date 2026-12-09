@@ -152,11 +152,42 @@ class FakeRecordingTool:
         """Answer the picture's size the way one written frame would."""
         return self.shapes.get(str(path), clip_normalizer.LANDSCAPE)
 
+    @staticmethod
+    def _temporary_name(path):
+        """Return the temporary name the engine writes *path* under, or None.
+
+        The engine writes the day file under the cleanup's temporary name inside
+        the Person Folder and renames it to its real name at the top of the Day
+        Folder. The fake remembers a file by the name it was written under, so a
+        decode of the real name is answered by that temporary name's own facts:
+        the rename moved the bytes, it did not change what they are. Only the
+        temporary name is matched, never a plain base name, because an Original
+        Clip can legitimately carry the same name as its day file.
+        """
+        name = os.path.basename(str(path))
+        if name.startswith(cleanup_engine.TEMP_PREFIX):
+            return None
+        return cleanup_engine.TEMP_PREFIX + name
+
+    def _lookup(self, table, path):
+        """Answer *path*'s entry in *table*, following a rename when needed."""
+        key = str(path)
+        if key in table:
+            return table[key]
+        wanted = self._temporary_name(key)
+        if wanted is None:
+            return None
+        for stored, value in table.items():
+            if os.path.basename(stored) == wanted:
+                return value
+        return None
+
     def converted_count(self, path):
         """Return the pictures *path* contributes through the day's conversion."""
-        if str(path) in self.converted:
-            return self.converted[str(path)]
-        facts = self.media.get(str(path))
+        converted = self._lookup(self.converted, path)
+        if converted is not None:
+            return converted
+        facts = self._lookup(self.media, path)
         return facts[0] if facts else 0
 
     def __call__(self, command):
@@ -191,7 +222,7 @@ class FakeRecordingTool:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
 
         for source in sources:
-            if self.media.get(source) is None:
+            if self._lookup(self.media, source) is None:
                 return clip_normalizer.CommandOutcome(1, "cannot open the input")
 
         output = command[-1]
@@ -199,7 +230,7 @@ class FakeRecordingTool:
             # A remux carries the picture and its timeline across untouched, and
             # the sound chain cuts the sound at that picture.
             content = b"fixed copy"
-            frames, seconds = self.media[sources[0]]
+            frames, seconds = self._lookup(self.media, sources[0])
             self.sound_ends[output] = seconds
         elif "-filter_complex" in command:
             # The filter merge re-times every input through the conversion, so
@@ -212,8 +243,8 @@ class FakeRecordingTool:
             # The demuxer join copies the groups one after another, each starting
             # where the previous one ended, and adds one final sound frame.
             content = b"joined groups"
-            frames = sum(self.media[source][0] for source in sources)
-            seconds = sum(self.media[source][1] for source in sources)
+            frames = sum(self._lookup(self.media, source)[0] for source in sources)
+            seconds = sum(self._lookup(self.media, source)[1] for source in sources)
             self.sound_ends[output] = seconds + SOUND_FRAME_SECONDS
         Path(output).write_bytes(content)
         self.media[output] = (frames, seconds)
@@ -238,18 +269,23 @@ class FakeRecordingTool:
     def _header(self, command):
         """Answer what the file's own header declares it recorded."""
         source = command[command.index("-i") + 1]
-        seconds = self.declared.get(str(source))
+        seconds = self._lookup(self.declared, source)
         if seconds is None:
-            facts = self.media.get(str(source))
+            facts = self._lookup(self.media, source)
             seconds = facts[1] if facts else None
         if seconds is None:
             return clip_normalizer.CommandOutcome(
                 1, f"{source}: Invalid data found when processing input\n"
             )
+        # The tool prints the length as hours, minutes and seconds, so a Clip
+        # longer than a minute reads the way the real header does.
+        hours, rest = divmod(seconds, 3600.0)
+        minutes, rest = divmod(rest, 60.0)
+        stamp = f"{int(hours):02d}:{int(minutes):02d}:{rest:05.2f}"
         return clip_normalizer.CommandOutcome(
             1,
             f"Input #0, mov, from '{source}':\n"
-            f"  Duration: 00:00:{seconds:05.2f}, start: 0.000000, bitrate: 100 kb/s\n"
+            f"  Duration: {stamp}, start: 0.000000, bitrate: 100 kb/s\n"
             f"At least one output file must be specified\n",
         )
 
@@ -333,8 +369,8 @@ class FakeRecordingTool:
         if "-err_detect" in command:
             if str(source) in self.tolerant_reads_return_nothing:
                 return clip_normalizer.CommandOutcome(1, "moov atom not found")
-            prefix = self.prefixes.get(str(source))
-            facts = self.media.get(str(source))
+            prefix = self._lookup(self.prefixes, source)
+            facts = self._lookup(self.media, source)
             if facts is None:
                 return clip_normalizer.CommandOutcome(1, "moov atom not found")
             if prefix is None:
@@ -342,7 +378,7 @@ class FakeRecordingTool:
             frames = int(round(prefix * clip_normalizer.TARGET_FRAME_RATE))
             return self._picture_answer(frames, prefix)
 
-        facts = self.media.get(source)
+        facts = self._lookup(self.media, source)
         if facts is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
         frames, seconds = facts
@@ -369,10 +405,11 @@ class FakeRecordingTool:
         """
         if source in self.sounds:
             return_code, microseconds = self.sounds[source]
-        elif source in self.sound_ends:
-            return_code, microseconds = 0, int(self.sound_ends[source] * 1_000_000)
+        elif self._lookup(self.sound_ends, source) is not None:
+            return_code = 0
+            microseconds = int(self._lookup(self.sound_ends, source) * 1_000_000)
         else:
-            facts = self.media.get(source)
+            facts = self._lookup(self.media, source)
             if facts is None:
                 return clip_normalizer.CommandOutcome(1, "cannot open the input")
             return_code, microseconds = 0, int(facts[1] * 1_000_000)
@@ -450,7 +487,10 @@ class FakeBin:
 
     def __call__(self, path: str) -> None:
         self.recycled.append(path)
-        os.remove(path)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
 
 
 class FakeDrive:
@@ -1050,10 +1090,11 @@ class TestPreflight:
         )
         assert tool.commands == []
 
-        # The fix is one rerun: the same folder cleans normally afterwards.
+        # The fix is one rerun: the same folder cleans normally afterwards, and
+        # the finished day file sits at the top of its Day Folder.
         fixed = make_engine(day_folder, tool, bin_folder, clock)
         assert fixed.run().exit_code == EXIT_COMPLETE
-        assert (person / "Alif_20260105_230000.mp4").is_file()
+        assert (day_folder / "Alif_20260105_230000.mp4").is_file()
 
     def test_a_setting_naming_a_full_path_is_used_as_given(
         self, tool, bin_folder, clock
@@ -1156,7 +1197,8 @@ class TestStillGrowing:
 
         assert result.exit_code == EXIT_COMPLETE
         assert not growing.exists()
-        assert (person / "Alif_20260105_100000.mp4").is_file()
+        assert (day_folder / "Alif_20260105_100000.mp4").is_file()
+        assert not person.exists()
 
     def test_the_wait_is_bounded_and_leaves_the_day_unfinished(
         self, day_folder, tool, bin_folder, clock
@@ -1214,8 +1256,11 @@ class TestSingleClipDay:
 
         assert result.exit_code == EXIT_COMPLETE
         assert not source.exists()
-        final = person / "Alif_20260105_231500.mp4"
+        # The finished day file sits at the top of its Day Folder, and the folder
+        # it was built in is in the bin.
+        final = day_folder / "Alif_20260105_231500.mp4"
         assert final.is_file()
+        assert not person.exists()
         assert result.summary.fixed == 1
         assert result.summary.recycled == 1
         assert result.summary.complete is True
@@ -1224,10 +1269,10 @@ class TestSingleClipDay:
         self, day_folder, tool, bin_folder, clock
     ):
         # The recorder now writes four-digit years, so an Original can already
-        # carry the day-file name. The temporary-name-then-rename rule has to
-        # cope with the final name being the source's own name: the Original
+        # carry the day-file name. The Original is in the Person Folder and the
+        # day file belongs at the top, so the two never collide: the Original
         # must still reach the recycle bin and the fixed copy must take its
-        # place.
+        # place at the top.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, "Alif_20260105_231500.mp4", tool)
@@ -1237,7 +1282,7 @@ class TestSingleClipDay:
 
         assert result.exit_code == EXIT_COMPLETE
         assert (bin_folder / source.name).read_bytes() == b"clip bytes"
-        final = person / "Alif_20260105_231500.mp4"
+        final = day_folder / "Alif_20260105_231500.mp4"
         assert final.is_file()
         assert final.read_bytes() == b"fixed copy"
 
@@ -1298,8 +1343,10 @@ class TestSingleClipDay:
         assert os.path.basename(output).startswith(TEMP_PREFIX)
         # The check read the Original's picture, its count through the day's own
         # conversion and its sound, then the fixed copy's picture: five commands,
-        # three of them the Clip's own three decodes.
-        assert len(tool.commands) == 5
+        # three of them the Clip's own three decodes. The sixth is the same
+        # picture check asked again of the file at its new home, which is the
+        # proof a move is never given more room than the build had.
+        assert len(tool.commands) == 6
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock
@@ -1385,9 +1432,12 @@ class TestSingleClipDay:
 
         assert result.exit_code == EXIT_COMPLETE
         assert not first.exists() and not second.exists()
-        assert sorted(path.name for path in person.iterdir()) == [
+        # One Merged Clip for the day, at the top of its Day Folder, with the
+        # folder it was built in now empty and in the bin.
+        assert sorted(path.name for path in day_folder.glob("Alif_2026*.mp4")) == [
             "Alif_20260105_230000.mp4"
         ]
+        assert not person.exists()
         assert result.summary.merged == 1
         assert result.summary.recycled == 2
         lines = note_lines(day_folder)
@@ -1505,7 +1555,7 @@ class TestRepeatSafety:
 
         assert result.exit_code == EXIT_COMPLETE
         assert len(tool.single_clip_commands()) == 1
-        assert (person / "Alif_20260105_233000.mp4").is_file()
+        assert (day_folder / "Alif_20260105_233000.mp4").is_file()
         lines = note_lines(day_folder)
         assert sum(1 for line in lines if line.startswith("COMPLETE")) == 1
         assert lines[-1].startswith("COMPLETE")
@@ -1546,7 +1596,7 @@ class TestRepeatSafety:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE
-        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert sum(
             1 for line in note_lines(day_folder) if line.startswith("UNREADABLE")
         ) == 1
@@ -1598,7 +1648,9 @@ class TestRepeatSafety:
         handled = note.handled_paths()
         assert "alif/alif_260105_230000.mp4" in handled
         assert "alif/alif_260105_233000.mp4" in handled
-        assert "alif/alif_20260105_230000.mp4" in handled
+        # The day file's own record names the file where it sits: at the top, so
+        # no folder is in front of it.
+        assert "alif_20260105_230000.mp4" in handled
         assert note.count(cleanup_engine.NOTE_MERGED) == 1
         assert note.count(cleanup_engine.NOTE_RECYCLED) == 2
         assert note.count(cleanup_engine.NOTE_SKIPPED) == 0
@@ -1715,7 +1767,7 @@ class TestScreenClipsAndSummary:
         assert "recycled=1" in payload
         assert "screen-clips=0" in payload
 
-    def test_the_person_folder_holds_only_the_days_file(
+    def test_the_person_folder_is_gone_and_the_day_file_is_at_the_top(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -1725,7 +1777,9 @@ class TestScreenClipsAndSummary:
         engine = make_engine(day_folder, tool, bin_folder, clock)
         engine.run()
 
-        assert sorted(path.name for path in person.iterdir()) == [
+        # The day file leaves the folder, and the folder leaves the day.
+        assert not person.exists()
+        assert sorted(path.name for path in day_folder.glob("Alif_*.mp4")) == [
             "Alif_20260105_231500.mp4"
         ]
 
@@ -2110,7 +2164,7 @@ class TestPortraitDays:
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert (person / "Alif_20260105_230000.mp4").is_file()
+        assert (day_folder / "Alif_20260105_230000.mp4").is_file()
         assert not source.exists() and not second.exists()
 
     def test_the_shape_reading_asks_for_one_frame_of_the_first_picture(self):
@@ -2161,9 +2215,8 @@ class TestSilenceFill:
 
         assert result.exit_code == EXIT_COMPLETE
         assert not silent.exists()
-        assert sorted(path.name for path in person.iterdir()) == [
-            "Alif_20260105_230000.mp4"
-        ]
+        assert (day_folder / "Alif_20260105_230000.mp4").is_file()
+        assert not person.exists()
         assert result.summary.merged == 1
 
     def test_the_merge_splices_in_a_sized_silence_for_the_silent_clip(
@@ -2411,9 +2464,8 @@ class TestSilenceFillOnAOneClipDay:
 
         assert result.exit_code == EXIT_COMPLETE
         assert not source.exists()
-        assert sorted(path.name for path in person.iterdir()) == [
-            "Alif_20260105_231500.mp4"
-        ]
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+        assert not person.exists()
         assert result.summary.fixed == 1
 
     def test_the_close_adds_a_sized_silence_and_maps_it(
@@ -2512,9 +2564,10 @@ class TestSilenceFillOnAOneClipDay:
     def test_a_one_clip_recycle_failure_leads_with_plain_words(
         self, day_folder, tool, bin_folder, clock
     ):
-        # A raw exception is not a headline. The cause is said plainly and the
-        # exception's own words ride in the detail, as the merge path already
-        # does. The person stays unfinished and the Original is kept.
+        # A raw exception is not a headline. The day file is finished and at the
+        # top — the record was written before anything was recycled — and the
+        # Original that would not go is named in plain words, with the exception's
+        # own words as the detail, while its folder keeps it.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, "Alif_260105_231500.mp4", tool)
@@ -2526,15 +2579,17 @@ class TestSilenceFillOnAOneClipDay:
             day_folder, tool, bin_folder, clock, recycle=refuse
         ).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE
         assert source.is_file()
-        line = result.summary.unfinished[0]
-        body = line.split(": ", 1)[1]
-        sentence, _, detail = body.partition("(detail:")
-        assert "the Original could not be moved to the recycle bin" in sentence
-        assert "the Clip was left untouched" in sentence
-        assert "held open" not in sentence
-        assert "the file is held open by another program" in detail
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+        left = [
+            line
+            for line in summary_block(day_folder)
+            if line.startswith("Left behind:")
+        ]
+        assert any("could not be moved to the recycle bin" in line for line in left)
+        assert any("the file is held open by another program" in line for line in left)
+        assert not any("Traceback" in line for line in note_lines(day_folder))
 
     def test_the_silence_line_survives_a_reread_of_the_note(
         self, day_folder, tool, bin_folder, clock
@@ -2861,7 +2916,7 @@ class TestTheDayFolderHoldsNoLog:
         allowed = {
             DAY_NOTE_NAME,
             "20260105_230000.mp4",
-            os.path.join("Alif", "Alif_20260105_230000.mp4"),
+            "Alif_20260105_230000.mp4",
             os.path.join("Alif", "a note from me.txt"),
         }
         after = {
@@ -3271,7 +3326,7 @@ class TestDiskPressureDuringRun:
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE
-        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert result.summary.reminder == ""
 
     def test_a_mid_run_fill_removes_only_the_half_written_output(
@@ -3297,7 +3352,7 @@ class TestDiskPressureDuringRun:
         # The Original is kept; only the run's own half-written output is gone.
         assert source.is_file()
         assert not list(person.glob(TEMP_PREFIX + "*"))
-        assert not (person / "Alif_20260105_231500.mp4").exists()
+        assert not (day_folder / "Alif_20260105_231500.mp4").exists()
         # The report names the person and the step it died at, in plain words:
         # the drive, not a raw status, is what a human reads first. The person's
         # own reason travels in the summary's unfinished line, printed once.
@@ -3364,10 +3419,10 @@ class TestDiskPressureDuringRun:
         assert result.exit_code == EXIT_STOPPED
         # Alif's day really is done: the day file is there and the Original is
         # in the bin, not deleted.
-        assert (alif / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert (bin_folder / alif_clip.name).is_file()
         note = note_lines(day_folder)
-        assert any(line.startswith("FIXED") and "Alif/" in line for line in note)
+        assert any(line.startswith("FIXED") and "Alif_20260105" in line for line in note)
         assert any(line.startswith("RECYCLED") and "Alif/" in line for line in note)
         # Bilal was not touched and no half-written piece was left behind.
         assert bilal_clip.is_file()
@@ -3413,7 +3468,7 @@ class TestDiskPressureDuringRun:
         result = engine.run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert (alif / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert (bin_folder / alif_clip.name).is_file()
         assert bilal_clip.is_file()
         assert not list(bilal.glob(TEMP_PREFIX + "*"))
@@ -3454,7 +3509,7 @@ class TestDiskPressureDuringRun:
 
         assert result.exit_code == EXIT_STOPPED
         # Alif stays finished, Bilal stays untouched, nothing is half-written.
-        assert (alif / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert (bin_folder / alif_clip.name).is_file()
         assert bilal_clip.is_file()
         assert not list(bilal.glob(TEMP_PREFIX + "*"))
@@ -3635,8 +3690,8 @@ class TestKeepGoingPastAFailedPerson:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         # Both later people really finished, even though the first one failed.
-        assert (bilal / "Bilal_20260105_231500.mp4").is_file()
-        assert (carol / "Carol_20260105_232000.mp4").is_file()
+        assert (day_folder / "Bilal_20260105_231500.mp4").is_file()
+        assert (day_folder / "Carol_20260105_232000.mp4").is_file()
         # The failed person is left exactly as found: both Originals are still
         # there and no half-written piece was left behind.
         assert good.is_file() and broken.is_file()
@@ -3686,8 +3741,8 @@ class TestKeepGoingPastAFailedPerson:
         # Bilal is not redone: his day was a done mark from the first run.
         note = cleanup_engine.DayNote.load(str(day_folder))
         assert note.count(cleanup_engine.NOTE_FIXED) == 2
-        assert (bilal / "Bilal_20260105_231500.mp4").is_file()
-        assert (carol / "Carol_20260105_235500.mp4").is_file()
+        assert (day_folder / "Bilal_20260105_231500.mp4").is_file()
+        assert (day_folder / "Carol_20260105_235500.mp4").is_file()
         # The failed person was retried and is still named, not silently dropped.
         assert second.exit_code == EXIT_STOPPED
         assert len(second.summary.unfinished) == 1
@@ -4093,8 +4148,9 @@ def test_a_real_synthetic_clip_goes_through_the_whole_single_clip_path(tmp_path)
     result = engine.run()
 
     assert result.exit_code == EXIT_COMPLETE, result.reason
-    final = person / "Alif_20260105_231500.mp4"
+    final = day_folder / "Alif_20260105_231500.mp4"
     assert final.is_file()
     assert not source.exists()
     assert (bin_folder / source.name).is_file()
+    assert not person.exists()
     assert any(line.startswith("COMPLETE") for line in note_lines(day_folder))

@@ -537,7 +537,7 @@ class TestTheCoverageFloor:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert (person / "Alif_20260105_231500.mp4").is_file()
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
         assert len(note_kinds(day_folder, SALVAGED_LINE)) == 1
 
     def test_a_clip_that_declares_no_length_can_never_fail_the_floor(
@@ -687,4 +687,4 @@ class TestTheStoppedToolSpendsNothing:
         assert result.summary.unfinished[0].startswith("Alif:")
         assert any(item.startswith("Alif/") for item in result.summary.left_behind)
         # Every other person's day carried on.
-        assert (bilal / "Bilal_20260105_231500.mp4").is_file()
+        assert (day_folder / "Bilal_20260105_231500.mp4").is_file()
