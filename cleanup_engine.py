@@ -502,6 +502,34 @@ ACCEPTED_LIMIT = (
     "something."
 )
 
+# The one sentence the healed report adds to the footnote. A healed day file is
+# a real day file; what it does not hold is named in the note, in seconds, so a
+# human reads both surfaces and learns the same two facts.
+HEALED_FOOTNOTE = (
+    "A healed day file contains only the parts that could be read; the day note "
+    "says how much is missing."
+)
+
+# The day's own line in the log. It is said once, when the file has taken its real
+# name, and it is the only place a healed day announces itself beside the note.
+DAY_FILE_WRITTEN_HEALED_SAID = "{person}: day file written, healed - {missing} missing"
+DAY_FILE_WRITTEN_HEALED_WHOLE_SAID = (
+    "{person}: day file written, healed - nothing is missing"
+)
+
+# The honesty rule: a tail that ended because the recorder died is reported as
+# the recording stopping there, never as Missing Time. Nothing after that moment
+# ever existed, so no figure is invented for it.
+RECORDING_STOPPED_SAID = (
+    '"{clip}": the recording stopped here, so nothing after that moment is '
+    "missing from the day file"
+)
+
+# The healed block's own labels, padded like the rest of the summary's table.
+HEALED_DAYS_LABEL = "Healed days:    "
+HEALED_PERSON_LABEL = "Healed:         "
+DAY_FILES_AT_TOP_LABEL = "Day files at the top: "
+
 # The one sentence that tells a human what a failed day needs. It is shared by
 # the note's summary block and the hand run's last line, so both surfaces say the
 # same thing and a person learns one wording.
@@ -886,6 +914,40 @@ def spoken_seconds(seconds: float) -> str:
 def file_word(count: int) -> str:
     """Return ``file`` or ``files`` for *count*, so no sentence says "1 files"."""
     return "file" if count == 1 else "files"
+
+
+def clip_word(count: int) -> str:
+    """Return ``Clip`` or ``Clips`` for *count*, so no line says "1 Clips"."""
+    return "Clip" if count == 1 else "Clips"
+
+
+# One spoken figure: an optional minute part and an optional seconds part, as
+# :func:`spoken_seconds` writes them. Names are captured so a malformed tail is
+# simply not matched rather than half-read.
+_SPOKEN_MINUTES = re.compile(r"(\d+)\s*m\b")
+_SPOKEN_SECONDS = re.compile(r"(\d+(?:\.\d+)?)\s*s\b")
+
+
+def spoken_seconds_value(text: str) -> float:
+    """Return the seconds a spoken figure names, or ``0.0`` when it names none.
+
+    The note's healing records speak Missing Time the way a person reads it, and
+    that text is the note's only machine-readable copy of the figure — the note
+    is the record of truth, so a resumed run must read it back rather than keep a
+    second tally beside it. ``1 m 12 s`` answers 72, ``30 s`` answers 30. An
+    answer of zero for text that names nothing is the honest one: no figure was
+    written, so none is invented.
+    """
+    if not text:
+        return 0.0
+    total = 0.0
+    minutes = _SPOKEN_MINUTES.search(text)
+    if minutes is not None:
+        total += int(minutes.group(1)) * 60
+    seconds = _SPOKEN_SECONDS.search(text)
+    if seconds is not None:
+        total += float(seconds.group(1))
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -1860,6 +1922,47 @@ class PromotedDay:
 
 
 @dataclass(frozen=True)
+class HealedDayReport:
+    """One healed person's day, in the words the summary block uses.
+
+    ``damaged`` is how many of the person's Clips the ladder had to touch,
+    ``missing_seconds`` is the Missing Time their day file does not hold and
+    ``lost`` is how many Clips nothing in could be read. Every figure is read
+    back from the note's own healing records, so a resumed run reports the whole
+    day and the note stays the one record of truth.
+
+    The sentence is built here rather than at each surface, so the note, the
+    console and any later reader say the same plain words.
+    """
+
+    person: str
+    damaged: int
+    missing_seconds: float
+    lost: int
+
+    def sentence(self) -> str:
+        """Return the one sentence a human reads about this person's day."""
+        damage = (
+            f"{self.damaged} {clip_word(self.damaged)} "
+            f"{'was' if self.damaged == 1 else 'were'} damaged"
+        )
+        if self.missing_seconds > 0.0:
+            missing = (
+                f"{spoken_seconds(self.missing_seconds)} is missing from her day file"
+            )
+        else:
+            missing = "nothing is missing from her day file"
+        text = f"{self.person} - {damage}; {missing}"
+        if self.lost:
+            text += (
+                f"; {self.lost} {clip_word(self.lost)} could not be read at all, "
+                f"so her day file does not contain "
+                f"{'it' if self.lost == 1 else 'them'}"
+            )
+        return text
+
+
+@dataclass(frozen=True)
 class DaySummary:
     """The numbers one day's cleanup reports, in the note's own wording.
 
@@ -1902,6 +2005,13 @@ class DaySummary:
     the reason the step gave. The run carries on past a failed person, so this is
     where a human reads who was left and why; those people are not done marks, so
     the next run retries them.
+
+    ``healed``, ``missing_seconds`` and ``lost`` are the healing counts, read
+    back from the note's own ``REBUILT`` / ``SALVAGED`` / ``LOST`` records, so a
+    resumed run reports the whole day rather than only its own work.
+    ``promoted`` is how many finished day files sit at the top of the Day Folder.
+    ``healed_days`` carries one plain sentence per healed person, already worded,
+    so every surface that prints the summary says the same thing.
     """
 
     day: Optional[datetime.date]
@@ -1912,6 +2022,11 @@ class DaySummary:
     skipped: int
     screen_clips: int
     complete: bool
+    healed: int = 0
+    missing_seconds: float = 0.0
+    lost: int = 0
+    promoted: int = 0
+    healed_days: Tuple[str, ...] = ()
     reminder: str = ""
     skips: Tuple[str, ...] = ()
     left_behind: Tuple[str, ...] = ()
@@ -1924,10 +2039,12 @@ class DaySummary:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
 
         The machine-readable line comes first in the note's summary block so a
-        script can read the counts without parsing the sentences under it. The
-        reminder, when there is one, rides on the end as its own plain sentence:
-        the note keeps it forever beside the counts, which is where a human
-        reading the folder will look.
+        script can read the counts without parsing the sentences under it: the
+        day, the file counts, whether the day completed, then the four healing
+        counts in their pinned order — healed people, missing seconds, lost Clips
+        and day files at the top. The reminder, when there is one, rides on the
+        end as its own plain sentence: the note keeps it forever beside the
+        counts, which is where a human reading the folder will look.
         """
         day_text = self.day.isoformat() if self.day else "unknown"
         text = (
@@ -1935,6 +2052,12 @@ class DaySummary:
             f"merged={self.merged} recycled={self.recycled} "
             f"skipped={self.skipped} screen-clips={self.screen_clips} "
             f"complete={'yes' if self.complete else 'no'}"
+        )
+        # The healing counts come after ``complete=``, in the order the design
+        # pins, so a script reads one shape whatever the day was.
+        text += (
+            f" healed={self.healed} missing={int(round(self.missing_seconds))} "
+            f"lost={self.lost} promoted={self.promoted}"
         )
         if self.reminder:
             text += f" reminder=\"{self.reminder}\""
@@ -1947,10 +2070,12 @@ class DaySummary:
         counts, the reason behind each skip, the files left behind and why, one
         ``Unfinished:`` line per person whose step failed (with that step's own
         reason), whether the day completed, the empty-the-recycle-bin reminder
-        when space was tight, the single screen-Clip count, and the accepted
-        limit of every recording. Both the note and the console render these
-        exact sentences, which is why the console's messages never repeat the
-        unfinished lines.
+        when space was tight, the single screen-Clip count, the accepted limit of
+        every recording, and the healed block: how many days were healed, one
+        plain sentence per healed person, how many day files sit at the top, and
+        the footnote that says what a healed day file holds. Both the note and
+        the console render these exact sentences, which is why the console's
+        messages never repeat the unfinished lines.
         """
         day_text = self.day.isoformat() if self.day else "unknown"
         lines: List[str] = [
@@ -1960,8 +2085,12 @@ class DaySummary:
             f"Files merged:   {self.merged}",
             f"Files recycled: {self.recycled}",
             self.skipped_line(),
-            f"screen Clips left untouched: {self.screen_clips}",
+            f"{HEALED_DAYS_LABEL}{self.healed}",
         ]
+        for item in self.healed_days:
+            lines.append(f"{HEALED_PERSON_LABEL}{item}")
+        lines.append(f"screen Clips left untouched: {self.screen_clips}")
+        lines.append(f"{DAY_FILES_AT_TOP_LABEL}{self.promoted}")
         for item in self.left_behind:
             lines.append(f"Left behind:    {item}")
         for item in self.unfinished:
@@ -1970,6 +2099,7 @@ class DaySummary:
         if self.reminder:
             lines.append(self.reminder)
         lines.append(ACCEPTED_LIMIT)
+        lines.append(HEALED_FOOTNOTE)
         return tuple(lines)
 
     def people_line(self) -> str:
@@ -2974,6 +3104,22 @@ class DayCleanup:
                 return path
         return None
 
+    def _promoted_day_files_at_top(self) -> List[str]:
+        """Return every finished day file sitting at the top, as the note names it.
+
+        The count is read from the folder as it is now, not from the layout the
+        run started with, because this run's own promotions belong in its report:
+        a day cleaned once says how many day files it put at the top. Both facts
+        are needed — a Clip-shaped file at the top and the note's own record for
+        it (3.2) — so a file merely shaped like a day file is never counted.
+        """
+        named = self._recorded_day_file_names()
+        return [
+            path
+            for path in self._top_level_clip_files()
+            if self._relative(path).casefold() in named
+        ]
+
     def _say_already_at_the_top(
         self, person_name: str, day_file: str, waiting: Sequence[str] = ()
     ) -> str:
@@ -3143,6 +3289,7 @@ class DayCleanup:
         )
         for original in silenced:
             self._note_silence_fill(original)
+        self._say_the_day_is_written(person_name, healed)
 
         # P5: the Originals, one by one. Each real success is recorded as it goes
         # and each failure is named as still on disk, because a count that says
@@ -3168,6 +3315,82 @@ class DayCleanup:
             person_folder=folder,
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
+        )
+
+    def _say_the_day_is_written(
+        self, person_name: str, healed: HealedPerson
+    ) -> None:
+        """Say the day's own line, and where the recorder stopped.
+
+        A clean day says nothing here: it already reads exactly as it always
+        did, and the footnote carries the one fact a short Clip needs. A healed
+        day says in one plain line how much of it is missing; a day that kept
+        everything it could says so instead of inventing a figure.
+
+        The honesty rule lands beside it: when the day's last unit is a healthy
+        Clip whose own header declares more recording than its pictures hold, the
+        shortfall is where the recorder died, so it is named as the recording
+        stopping here and is never counted as Missing Time.
+        """
+        if not self._healed_at_all(healed):
+            return
+        if healed.missing_seconds > 0.0:
+            logger.info(
+                DAY_FILE_WRITTEN_HEALED_SAID.format(
+                    person=person_name,
+                    missing=spoken_seconds(healed.missing_seconds),
+                )
+            )
+        else:
+            logger.info(
+                DAY_FILE_WRITTEN_HEALED_WHOLE_SAID.format(person=person_name)
+            )
+        self._say_where_the_recording_stopped(person_name, healed)
+
+    @staticmethod
+    def _healed_at_all(healed: HealedPerson) -> bool:
+        """True when the ladder had to touch at least one of the day's Clips."""
+        return any(clip.cut or clip.rebuilt for clip in healed.clips)
+
+    def _say_where_the_recording_stopped(
+        self, person_name: str, healed: HealedPerson
+    ) -> None:
+        """Name the day's dead tail, if its last unit ends where the recorder died.
+
+        The day ends with its last admitted unit. When that unit is a healthy
+        Clip — the ladder never touched it — and its own header declares more
+        recording than its pictures really hold, the shortfall was never
+        recorded: the recorder stopped there. Saying so is the honest answer, and
+        it is why no figure for it ever reaches the summary.
+        """
+        if not healed.units:
+            return
+        last = healed.units[-1]
+        relative = self._relative(last.original)
+        clip = next(
+            (
+                item
+                for item in healed.clips
+                if item.relative.casefold() == relative.casefold()
+            ),
+            None,
+        )
+        if clip is None or clip.cut or clip.rebuilt or clip.lost:
+            return
+        declared = self._attempt(
+            f"asking '{relative}' how long it recorded",
+            lambda: self._declared_span(last.original),
+            None,
+        )
+        if declared is None:
+            return
+        if declared <= last.facts.picture_length + DURATION_TOLERANCE_SECONDS:
+            return
+        logger.info(
+            f"{person_name}: "
+            + RECORDING_STOPPED_SAID.format(
+                clip=os.path.basename(last.original)
+            )
         )
 
     def _promotion_failed(
@@ -5302,6 +5525,7 @@ class DayCleanup:
         note = self._note
         skips = list(self._skip_details(note))
         skipped = note.count(NOTE_SKIPPED) if note else 0
+        healed_reports = self._healed_reports(note)
 
         return DaySummary(
             day=layout.day,
@@ -5312,6 +5536,13 @@ class DayCleanup:
             skipped=skipped,
             screen_clips=len(layout.screen_clips),
             complete=complete,
+            healed=len(healed_reports),
+            missing_seconds=sum(
+                report.missing_seconds for report in healed_reports
+            ),
+            lost=sum(report.lost for report in healed_reports),
+            promoted=len(self._promoted_day_files_at_top()),
+            healed_days=tuple(report.sentence() for report in healed_reports),
             reminder=EMPTY_RECYCLE_BIN_REMINDER if self._space_was_tight else "",
             skips=tuple(skips),
             left_behind=self._left_behind(layout),
@@ -5319,6 +5550,49 @@ class DayCleanup:
             stopped="" if complete else problem,
             unfinished=tuple(unfinished),
             action="" if complete else action,
+        )
+
+    def _healed_reports(
+        self, note: Optional[DayNote]
+    ) -> Tuple[HealedDayReport, ...]:
+        """Return one report per person whose day the note says was healed.
+
+        The three healing kinds are done marks: a Clip the ladder finished with
+        is never healed again, so the note is the whole of what this day's
+        healing was, across however many runs it took. A person is counted once;
+        *damaged* counts every Clip the ladder had to touch, *missing* is what
+        their ``SALVAGED`` lines say the day does not hold, and *lost* is how many
+        Clips nothing could be read from.
+        """
+        if note is None:
+            return ()
+
+        people: Dict[str, List] = {}
+        order: List[str] = []
+        for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST):
+            for record in note.records(kind):
+                person = record.path.split("/", 1)[0] if record.path else ""
+                if not person:
+                    continue
+                key = person.casefold()
+                entry = people.get(key)
+                if entry is None:
+                    entry = [person, 0, 0.0, 0]
+                    people[key] = entry
+                    order.append(key)
+                entry[1] += 1
+                if kind == NOTE_LOST:
+                    entry[3] += 1
+                elif kind == NOTE_SALVAGED:
+                    entry[2] += spoken_seconds_value(record.detail)
+        return tuple(
+            HealedDayReport(
+                person=people[key][0],
+                damaged=people[key][1],
+                missing_seconds=people[key][2],
+                lost=people[key][3],
+            )
+            for key in order
         )
 
     def _skip_details(self, note: Optional[DayNote]) -> List[str]:

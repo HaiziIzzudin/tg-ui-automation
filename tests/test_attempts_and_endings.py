@@ -680,8 +680,12 @@ class TestTheStoppedToolSpendsNothing:
             and "Alif/" in line
         ] == []
         payload = summary_payloads(day_folder)[0]
-        for key in ("healed=", "missing=", "lost=", "promoted="):
-            assert key not in payload
+        # Nothing was healed and nothing was lost; the one day file at the top is
+        # Bilal's, whose day carried on.
+        assert "healed=0" in payload
+        assert "missing=0" in payload
+        assert "lost=0" in payload
+        assert "promoted=1" in payload
         # The person counts once, among the unfinished, and their Clips are named.
         assert len(result.summary.unfinished) == 1
         assert result.summary.unfinished[0].startswith("Alif:")
