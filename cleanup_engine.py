@@ -40,6 +40,21 @@ command line proves nothing and breaks when a copy is renamed), it never
 invents a name for a file that fits neither Clip shape, and it never touches a
 screen Clip or a nameless Clip at the Day Folder's top level.
 
+A finished day is the day file at the top of its Day Folder: a file directly
+inside that folder, in the one Clip shape the program already reads, and named by
+the day note's own record for it (``FIXED`` for a one-Clip day, ``MERGED`` for a
+several-Clip day) written with the file's name and no folder in front of it. A
+file that merely looks like a day file is not one until the note says so, so the
+four kinds of top-level file are told apart mechanically: the note and this
+program's own scratch are bookkeeping and count as nothing; a Clip-shaped name
+with no person part is a screen Clip, never touched and counted as one; a
+Clip-shaped name with a person part the note names is that person's finished day;
+and a Clip-shaped name with a person part the note does not name is a file this
+run did not write — never touched, never trusted as done, and it blocks a second
+day file for that person until a human moves it away. The people count is the
+Person Folders still present plus the day files already at the top, so a day
+cleaned twice still reports every person it had.
+
 A person's several Clips become exactly one file for the day. Each Clip is
 re-encoded to the one target format and joined with the filter-level concat, so
 a day whose stream changed mid-day still ends uniform. Every Clip's sound is
@@ -347,6 +362,26 @@ def clip_moment(clip: ClipName) -> datetime.datetime:
     both to stamp an output and to order a person's Clips.
     """
     return datetime.datetime.combine(clip.date, clip.time)
+
+
+def persons_named_in(paths: Sequence[str]) -> Tuple[str, ...]:
+    """Return the person each file name speaks for, once each and in order.
+
+    A Clip-shaped name with no person part speaks for nobody, so it is skipped:
+    that is the screen Clip, which no person's day ever belongs to.
+    """
+    found: List[str] = []
+    seen: set = set()
+    for path in paths:
+        name = parse_clip_name(os.path.basename(path))
+        if name is None or not name.person:
+            continue
+        folded = name.person.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        found.append(name.person)
+    return tuple(found)
 
 
 def recording_day_from_folder_name(folder_name: str) -> Optional[datetime.date]:
@@ -1606,10 +1641,25 @@ class PreparedClip:
 class DayLayout:
     """Everything one Day Folder holds, sorted into the groups that matter.
 
-    ``people`` are the Person Folders, ``clips`` their Clips, ``screen_clips``
-    the Clips at the top level (screen Clips and nameless Clips, never touched),
-    and ``strays`` the files inside a Person Folder whose names fit neither Clip
-    shape (left alone and reported).
+    ``people`` are the Person Folders and ``clips`` their Clips. ``strays`` are
+    the files inside a Person Folder whose names fit neither Clip shape (left
+    alone and reported).
+
+    The files at the top level are already told apart, because they mean four
+    different things and only one of them is a Clip:
+
+    * the day note and this program's own scratch are bookkeeping, skipped here
+      and counted as nothing;
+    * ``screen_clips`` are the Clip-shaped names with **no** person part: screen
+      Clips, never touched, counted as one screen Clip each;
+    * ``promoted_day_files`` are the Clip-shaped names **with** a person part that
+      the day note names: finished days, never touched;
+    * ``unrecorded_day_files`` are the Clip-shaped names **with** a person part
+      that the note does not name: files this run did not write, never touched and
+      never trusted as done.
+
+    ``person_names`` is the one reading of "how many people does this folder speak
+    for", so the report and the finished count cannot disagree.
     """
 
     day: datetime.date
@@ -1617,6 +1667,39 @@ class DayLayout:
     clips: Dict[str, Tuple[ClipFile, ...]]
     screen_clips: Tuple[str, ...]
     strays: Tuple[str, ...]
+    promoted_day_files: Tuple[str, ...] = ()
+    unrecorded_day_files: Tuple[str, ...] = ()
+
+    @property
+    def person_names(self) -> Tuple[str, ...]:
+        """Return every person this Day Folder speaks for, once each.
+
+        A Person Folder, a promoted day file at the top, and a person-part file
+        the note does not name can all speak for the same person; that is still
+        one person, which is what makes a day cleaned twice report every person
+        it had instead of nobody. The order is the folders first (what a run
+        walks), then whoever only a top-level file speaks for.
+        """
+        found: List[str] = list(self.people)
+        seen = {person.casefold() for person in found}
+        for person in persons_named_in(
+            self.promoted_day_files + self.unrecorded_day_files
+        ):
+            if person.casefold() in seen:
+                continue
+            seen.add(person.casefold())
+            found.append(person)
+        return tuple(found)
+
+    @property
+    def promoted_persons(self) -> Tuple[str, ...]:
+        """Return the persons whose finished day file sits at the top, once each."""
+        return persons_named_in(self.promoted_day_files)
+
+    @property
+    def unrecorded_persons(self) -> Tuple[str, ...]:
+        """Return the persons a file the note does not name speaks for, once each."""
+        return persons_named_in(self.unrecorded_day_files)
 
 
 @dataclass(frozen=True)
@@ -2833,27 +2916,61 @@ class DayCleanup:
             logger.warning(f"The Day Folder could not be read: {error}")
         return found
 
+    def _recorded_day_file_names(self) -> set:
+        """Return every finished day the note itself records, as its own name.
+
+        Only the two records a finished day gets count (``FIXED`` for a one-Clip
+        day, ``MERGED`` for a several-Clip day), and only when the name is written
+        with no folder in front of it: a record naming a file inside a Person
+        Folder is not a finished day (3.2). The comparison is casefolded, because
+        Windows would open either spelling.
+        """
+        if self._note is None:
+            return set()
+        return {
+            record.path.casefold()
+            for kind in (NOTE_FIXED, NOTE_MERGED)
+            for record in self._note.records(kind)
+            if record.path
+            and "/" not in record.path
+            and "\\" not in record.path
+        }
+
     def _named_day_file_for(self, person_name: str) -> Optional[str]:
         """Return the person's day file at the top that the day note names.
 
         A file merely shaped like a day file is not one until the note's own
         record says so (3.2). So this answer needs both facts: a Clip-shaped file
         at the top with this person's Clean Name in it, and a ``FIXED`` or
-        ``MERGED`` record whose path is exactly that file's name.
+        ``MERGED`` record whose path is exactly that file's name. Names are
+        compared casefolded, because Windows would open either spelling.
         """
-        if self._note is None:
-            return None
-        named = {
-            record.path.casefold()
-            for kind in (NOTE_FIXED, NOTE_MERGED)
-            for record in self._note.records(kind)
-            if record.path
-        }
+        wanted = person_name.casefold()
+        named = self._recorded_day_file_names()
         for path in self._top_level_clip_files():
             name = parse_clip_name(os.path.basename(path))
-            if name is None or name.person != person_name:
+            if name is None or name.person.casefold() != wanted:
                 continue
             if self._relative(path).casefold() in named:
+                return path
+        return None
+
+    def _unrecorded_day_file_for(self, person_name: str) -> Optional[str]:
+        """Return a person-part file at the top the day note does not name.
+
+        Such a file is one this run did not write, so it is never trusted as a
+        finished day and it blocks a second day file for that person (3.4): the
+        guard that stops a crash between the move and its record from ever
+        producing two day files, and the reason a human must move it away. The
+        person is compared casefolded, because Windows would open either spelling.
+        """
+        wanted = person_name.casefold()
+        named = self._recorded_day_file_names()
+        for path in self._top_level_clip_files():
+            name = parse_clip_name(os.path.basename(path))
+            if name is None or not name.person or name.person.casefold() != wanted:
+                continue
+            if self._relative(path).casefold() not in named:
                 return path
         return None
 
@@ -2897,12 +3014,12 @@ class DayCleanup:
           the day is finished (a crash between the record and the recycling, or a
           second batch of Clips). Nothing is built, touched or lost, and the
           person counts as finished.
-        * the day file's own name is taken by a file **the note does not name** —
-          the person is left exactly as found, nothing is built, recycled or sent
-          to the bin, and the run names the blocking file. This is also the guard
-          that stops a crash between P2 and P4 from producing a second day file:
-          the unrecorded first one blocks the second. Moving it away lifts the
-          block.
+        * a person-part file is at the top and **the note does not name it** — the
+          person is left exactly as found, nothing is built, recycled or sent to
+          the bin, and the run names the file in the way. This is also the guard
+          that stops a crash between the move and its record from producing a
+          second day file: the unrecorded first one blocks the second. Moving the
+          file away lifts the block.
 
         ``None`` means the name is free and the day may be built.
         """
@@ -2913,22 +3030,23 @@ class DayCleanup:
 
         if not pending:
             return None
-        name = parse_clip_name(os.path.basename(pending[0]))
-        if name is None:
-            # A file whose name fits no Clip shape is reported by the survey and
-            # never guessed at here.
-            return None
-        final_path = os.path.join(self._day_folder, day_file_name(person_name, name))
-        if not os.path.lexists(final_path):
+
+        # A person-part file the note does not name is one this run did not write.
+        # It is never trusted as done and it blocks a second day file for this
+        # person, whether it carries the exact name the new file would take or
+        # any other clock: the day was maybe handed over once without the record
+        # that proves it, and a second file beside it would be a second truth.
+        intruder = self._unrecorded_day_file_for(person_name)
+        if intruder is None:
             return None
 
         reason = DAY_FILE_BLOCKED_SAID.format(
-            person=person_name, name=os.path.basename(final_path)
+            person=person_name, name=os.path.basename(intruder)
         )
         logger.error(f"{person_name}: {reason}.")
         self._note.append_once(
             NoteRecord(
-                NOTE_SKIPPED, path=self._relative(final_path), detail=reason
+                NOTE_SKIPPED, path=self._relative(intruder), detail=reason
             )
         )
         return PersonResult.failed(person_name, reason)
@@ -4955,6 +5073,9 @@ class DayCleanup:
 
         people: List[str] = []
         screen_clips: List[str] = []
+        promoted_day_files: List[str] = []
+        unrecorded_day_files: List[str] = []
+        recorded = self._recorded_day_file_names()
         with os.scandir(self._day_folder) as entries:
             for entry in sorted(entries, key=lambda item: item.name.casefold()):
                 if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
@@ -4962,7 +5083,16 @@ class DayCleanup:
                 if entry.is_dir():
                     people.append(entry.name)
                 elif entry.is_file() and is_clip_file_name(entry.name):
-                    screen_clips.append(entry.path)
+                    # The four kinds are told apart here, once: a name with no
+                    # person part is a screen Clip, a name with one is a day file
+                    # only when the note's own record names it at the top.
+                    name = parse_clip_name(entry.name)
+                    if name is None or not name.person:
+                        screen_clips.append(entry.path)
+                    elif self._relative(entry.path).casefold() in recorded:
+                        promoted_day_files.append(entry.path)
+                    else:
+                        unrecorded_day_files.append(entry.path)
 
         clips: Dict[str, Tuple[ClipFile, ...]] = {}
         strays: List[str] = []
@@ -4989,6 +5119,8 @@ class DayCleanup:
             clips=clips,
             screen_clips=tuple(screen_clips),
             strays=tuple(strays),
+            promoted_day_files=tuple(promoted_day_files),
+            unrecorded_day_files=tuple(unrecorded_day_files),
         )
 
     def _has_pending_work(self, layout: DayLayout) -> bool:
@@ -5173,7 +5305,7 @@ class DayCleanup:
 
         return DaySummary(
             day=layout.day,
-            people=len(layout.people),
+            people=len(layout.person_names),
             fixed=note.count(NOTE_FIXED) if note else 0,
             merged=note.count(NOTE_MERGED) if note else 0,
             recycled=note.count(NOTE_RECYCLED) if note else 0,
@@ -5261,16 +5393,23 @@ class DayCleanup:
 
         A Person Folder with no Clip still waiting is finished, and so is a person
         whose day file already sits at the top of the Day Folder: the day was
-        handed over once, and whatever new Clips arrived are not a second day.
+        handed over once, and whatever new Clips arrived are not a second day. A
+        person only a file the note does not name speaks for is never counted as
+        finished, because that file is not trusted as a day file at all.
         """
+        unrecorded = {person.casefold() for person in layout.unrecorded_persons}
+        promoted = {person.casefold() for person in layout.promoted_persons}
         finished = 0
-        for person in layout.people:
+        for person in layout.person_names:
+            folded = person.casefold()
+            if folded in unrecorded:
+                continue
             waiting = [
                 clip
                 for clip in layout.clips.get(person, ())
                 if not self._is_handled(clip.path)
             ]
-            if not waiting or self._named_day_file_for(person) is not None:
+            if not waiting or folded in promoted:
                 finished += 1
         return finished
 
