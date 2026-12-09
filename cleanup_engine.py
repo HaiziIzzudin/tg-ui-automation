@@ -277,6 +277,11 @@ NOTE_COMPLETE = "COMPLETE"
 NOTE_REBUILT = "REBUILT"
 NOTE_SALVAGED = "SALVAGED"
 NOTE_LOST = "LOST"
+# The one bookkeeping kind: it says a run healed a Clip and left it unmarked, so
+# the Clip has spent one of its two lifetime attempts. It is written and read in
+# this same release, because a kind the note reader does not know makes the whole
+# note unreadable by design.
+NOTE_ATTEMPT = "ATTEMPT"
 
 NOTE_KINDS = (
     NOTE_FIXED,
@@ -291,6 +296,7 @@ NOTE_KINDS = (
     NOTE_REBUILT,
     NOTE_SALVAGED,
     NOTE_LOST,
+    NOTE_ATTEMPT,
 )
 
 # The record kinds that mean "this file is finished, do not touch it again".
@@ -306,7 +312,9 @@ NOTE_KINDS = (
 # and REBUILT name a Clip whose parts are in the day; LOST names a Clip nothing
 # could be read from, which is left exactly where it lies. A healing mark is only
 # written once the day file has taken its real name, so a day that gave up writes
-# none and a later run is still free to try again.
+# none and a later run is still free to try again — and that is exactly what the
+# ATTEMPT kind is for: it records the spent attempt without ever standing in for a
+# finished Clip.
 _DONE_KINDS = (
     NOTE_FIXED,
     NOTE_MERGED,
@@ -789,6 +797,17 @@ LOST_REASON = (
 # mark like the other two: a later run never heals that Clip again.
 REBUILT_REASON = (
     "its picture index was rebuilt from another Clip of the same recording"
+)
+
+# How the note records that a run healed a Clip and left it unmarked, because the
+# day gave up before a mark could be written. It is deliberately **not** a done
+# mark: it is the run's own record that this Clip has spent one of the two ladder
+# attempts it is allowed over its whole life, so a later run knows it is on the
+# final attempt. One record is enough — the count the rule needs is "none yet" or
+# "one already".
+ATTEMPT_REASON = (
+    "a run healed it and the day did not finish, so it has had one of its two "
+    "attempts; a later run may try once more"
 )
 
 # The five sentences the index-rebuild rung says per Clip, word for word as the
@@ -2940,6 +2959,11 @@ class DayCleanup:
 
         scratch: List[str] = []
         promoted: Optional[PromotedDay] = None
+        healed: Optional[HealedPerson] = None
+        attempted = self._clips_already_attempted(pending)
+        # A machine fault that ends the day decides nothing about the Clips, so it
+        # must not spend one of their lifetime attempts either.
+        spends_attempts = True
         try:
             # The survey is the ladder's read-only opening: R0 on every waiting
             # Clip, R1 on every Clip that failed R0. Nothing is written, so the
@@ -2956,6 +2980,9 @@ class DayCleanup:
                 )
 
             healed = self._from_survey(person_name, survey, scratch)
+            # A Clip that yields nothing on its second and final attempt ends with
+            # a mark, which is what stops a hand run from trying it forever.
+            self._mark_final_attempt_losses(person_name, healed, attempted)
 
             if not healed.units:
                 reason = (
@@ -2988,6 +3015,7 @@ class DayCleanup:
             # person's day stops where it is: no day file, no done mark, every
             # Original exactly where it lies, and none of its Clips spends one of
             # its two lifetime attempts. Every other person's day carries on.
+            spends_attempts = False
             vanished = PersonResult.stopped_by_index_tool(person_name)
             logger.error(
                 f"{person_name}: {vanished.stopped}; everything was kept and "
@@ -2998,6 +3026,7 @@ class DayCleanup:
             # The guard stopped a ladder that would otherwise keep going. That is
             # a fault in this program, not a verdict on the Clips: everything is
             # kept, nothing is marked, and the day is left unfinished.
+            spends_attempts = False
             reason = (
                 f"the ladder ran out of steps without deciding one of "
                 f"{person_name}'s Clips, so the day was left unfinished"
@@ -3005,6 +3034,15 @@ class DayCleanup:
             logger.error(f"{person_name}: {reason}. {error}.")
             return PersonResult.failed(person_name, reason)
         finally:
+            # A run that healed a Clip and did not mark it still spent the
+            # attempt, so the note says so before the step ends. The Clips
+            # themselves, and everything else on disk, are never touched by this.
+            if spends_attempts and healed is not None:
+                self._attempt(
+                    "recording the day's ladder attempts in the note",
+                    lambda: self._note_attempts(person_name, healed),
+                    None,
+                )
             # The ladder's pieces and re-encodes are scratch: whatever the ending,
             # none of them is left behind, and no Original was ever one of them.
             self._remove_scratch(scratch)
@@ -4520,6 +4558,87 @@ class DayCleanup:
                         detail=BUILT_SILENCE_NOTE,
                     )
                 )
+
+    def _attempts_so_far(self, relative: str) -> int:
+        """Return how many lifetime attempts the note already records for a Clip."""
+        if self._note is None:
+            return 0
+        wanted = relative.casefold()
+        return sum(
+            1
+            for record in self._note.records(NOTE_ATTEMPT)
+            if record.path.casefold() == wanted
+        )
+
+    def _clips_already_attempted(self, pending: Sequence[str]) -> set:
+        """Return the Clips this day has already spent one ladder attempt on.
+
+        The note is the record of truth, so a resumed run reads the attempts the
+        same way it reads the marks: nothing is kept beside it in memory.
+        """
+        found = set()
+        for path in pending:
+            relative = self._relative(path)
+            if self._attempts_so_far(relative) >= 1:
+                found.add(relative.casefold())
+        return found
+
+    def _mark_final_attempt_losses(
+        self, person_name: str, healed: HealedPerson, attempted: set
+    ) -> None:
+        """End a Clip that failed its second and final attempt with a LOST mark.
+
+        A Clip that yields nothing is normally left unmarked, so a hand run may try
+        again. The last attempt is different: the rule allows two attempts over a
+        Clip's whole life and ends it with a mark either way, so a Clip the note
+        already shows one attempt for, and which admits nothing this time, is
+        marked LOST here. That mark is a done mark: no later run tries it again,
+        and the Clip itself is left exactly where it lies.
+        """
+        for clip in healed.clips:
+            if not clip.lost or self._note is None:
+                continue
+            if clip.relative.casefold() not in attempted:
+                continue
+            self._note.append_once(
+                NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
+            )
+            logger.info(
+                f'{person_name}: "{os.path.basename(clip.relative)}" has now had '
+                f"both of its attempts and nothing in it could be read, so it is "
+                f"marked lost and no later run tries it again."
+            )
+
+    def _note_attempts(self, person_name: str, healed: HealedPerson) -> None:
+        """Record one spent ladder attempt for every Clip left unmarked.
+
+        Called as the person's step ends, whatever the ending, because the attempt
+        is a fact the step really spent. A Clip that carries a done mark needs no
+        record — the mark says everything — and one record is enough for the rule,
+        which only asks whether a Clip has been tried yet. The Clips themselves are
+        never touched: this writes one bookkeeping line in the day note and
+        nothing else.
+        """
+        if self._note is None:
+            return
+        handled = self._note.handled_paths()
+        for clip in healed.clips:
+            if not (clip.cut or clip.rebuilt or clip.lost):
+                continue
+            if clip.relative.casefold() in handled:
+                continue
+            if self._attempts_so_far(clip.relative) >= 1:
+                continue
+            self._note.append(
+                NoteRecord(
+                    NOTE_ATTEMPT, path=clip.relative, detail=ATTEMPT_REASON
+                )
+            )
+            logger.info(
+                f'{person_name}: "{os.path.basename(clip.relative)}" was healed '
+                f"and left unmarked, so it has spent one of its two attempts; a "
+                f"later run may try once more."
+            )
 
     @staticmethod
     def _attempt(what: str, action: Callable, fallback):
