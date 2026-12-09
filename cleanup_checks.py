@@ -487,6 +487,39 @@ def check_unit(measurement: UnitMeasurement) -> CheckResult:
     reasons = []
     notes = []
 
+    _judge_pictures(measurement, failures, reasons)
+    _judge_sound(measurement, "U4", failures, reasons, notes)
+    return _verdict(failures, reasons, notes, measurement)
+
+
+def check_rebuilt_index(measurement: UnitMeasurement) -> CheckResult:
+    """Judge a Clip whose picture index was just rebuilt against a reference.
+
+    The spec's rule is one sentence: a rebuild is admitted only if it opens,
+    decodes with zero failures, and its pictures sit within the unit tolerance of
+    its own span. Those are the picture rows of :func:`check_unit` — U1, U5, U2 and
+    U3 — and they are extracted rather than restated, so a rebuild and a Clip can
+    never disagree about the band.
+
+    The sound is deliberately not judged here. A rebuild copies the picture bytes
+    and leaves the sound exactly as the recorder wrote it, so whatever its sound
+    is, it is treated by exactly the step that treats a healthy Clip's: the day's
+    own sound handling, and the sound rescue if the sound bytes are rotten. Only
+    the picture is the index's question.
+    """
+    failures = []
+    reasons = []
+    _judge_pictures(measurement, failures, reasons)
+    return _verdict(failures, reasons, [], measurement)
+
+
+def _judge_pictures(measurement, failures: list, reasons: list) -> None:
+    """Judge a file's picture alone: U1, U5, U2 and U3, in that order.
+
+    One body for the Clip check and the rebuilt-index check, because the four rows
+    are the same rows: a decoded picture count, a count against the recording time
+    it says it held, and the picture time against that same recording time.
+    """
     if measurement.decode_failures:
         failures.append("U1")
         reasons.append(
@@ -526,9 +559,6 @@ def check_unit(measurement: UnitMeasurement) -> CheckResult:
                 f"long where its recording is "
                 f"{measurement.recording_seconds:.2f}"
             )
-
-    _judge_sound(measurement, "U4", failures, reasons, notes)
-    return _verdict(failures, reasons, notes, measurement)
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,95 @@
+untrunc - rebuild a missing mp4 picture index
+=============================================
+
+What this folder is
+-------------------
+This is the index-rebuild program the Daily Cleanup uses at rung R4. A family-A
+Clip (one whose mp4 index was never written) is repaired by rebuilding that
+index against any healthy Clip recorded by the same recorder. The picture bytes
+are copied, never re-encoded, so no quality is lost and the rebuild costs
+seconds rather than minutes.
+
+Everything here ships with the repository: nothing is fetched, installed or
+unpacked on the operator's machine. Cloning or copying the repository delivers a
+working rung.
+
+Where it came from
+------------------
+Upstream project:  https://github.com/anthwlock/untrunc
+Release address:   https://github.com/anthwlock/untrunc/releases/download/latest/untrunc_x64.zip
+Licence:           GNU General Public License, version 2 (GPL-2.0)
+Licence text:      LICENCE.txt in this folder, copied from the upstream
+                   repository's COPYING file, unchanged.
+
+`untrunc` is a fork of ponchio's original untrunc
+(https://github.com/ponchio/untrunc). The build shipped here is the upstream
+Windows x64 release, unpacked as published. No file was rebuilt, patched or
+edited for this project.
+
+What is shipped, and what is not
+--------------------------------
+Shipped: the command-line program `untrunc.exe`, the seven DLLs it loads, the
+upstream licence text, this file, and a small test pair.
+
+Not shipped: `untrunc-gui.exe`, the optional graphical front end from the same
+archive. The Daily Cleanup never runs a window, and a second executable nobody
+runs is a second thing to keep honest.
+
+How the program is found
+------------------------
+From the running program's own folder, never the working directory: the default
+is `tools/untrunc/untrunc.exe` beside the programs. The setting
+`STREAMS_UNTRUNC_PATH` overrides it, following `STREAMS_FFMPEG_PATH`: a bare
+name is looked up on the system path, a full path is used as given, and an empty
+or absent value means the default - never "off". There is deliberately no switch
+for this rung.
+
+The test pair
+-------------
+`test-reference.mp4` is a two-second healthy recording: libx264 picture at
+320x240 and 30 frames a second, AAC sound at 44.1 kHz, written by ffmpeg.
+
+`test-broken.mp4` is a copy of that same recording with its `moov` atom removed
+from the top level - the exact damage family A describes: the picture bytes are
+on disk and intact, and nothing can open the file.
+
+The recipe that made them, and the check that proves the rebuild works, is
+reproducible from a machine with ffmpeg:
+
+  ffmpeg -v error -y -f lavfi -i testsrc=size=320x240:rate=30:duration=2 \
+         -f lavfi -i sine=frequency=440:sample_rate=44100:duration=2 \
+         -c:v libx264 -preset ultrafast -c:a aac -shortest test-reference.mp4
+
+then strip every top-level `moov` atom (size and type walk over the top-level
+atoms, copying all but `moov`) into `test-broken.mp4`.
+
+At startup the shipped pair is really rebuilt, in the system temporary folder,
+and the result must open, decode with zero decode failures, and report a length
+within one second of `test-reference.mp4`'s. A version number is never compared:
+the build is pinned by the fingerprints below and proves itself by working.
+
+Fingerprints (SHA-256, lowercase hex)
+------------------------------------
+Every shipped file, with its size in bytes:
+
+  63d6aaa8ade3cc0449f4aadff105b3622f0d6a7215681dbf3bd707223878c1da  AVCODEC-57.DLL       24300544
+  55b8871102a54728b76e61d18bd2739d32cd650605fca27b3304bbe0437e3eec  AVFORMAT-57.DLL       2787328
+  c11b92d817529d53006eb67e09fafe15feb3870d700209570d2c63e49ec3cc9f  AVUTIL-55.DLL          663552
+  3776dae2a0a196651bc9a5f3e79cfdebcf7a63c7ac522a9b2f9b1604996e1e1b  LIBGCC_S_SEH-1.DLL     149364
+  d5f362b6956185e24af7c710ae9ed794af92ffa325e50a165c26a1a31f35d694  LIBSTDC++-6.DLL       2658711
+  1725ef0f43addfe0a9448371d7d805f2d6117137ca55e89dd939c5618e2acd23  LIBWINPTHREAD-1.DLL     71775
+  d9310978058cc0def11befd94c85e484350322c746ed4dec3f3e03b04e60d295  LICENCE.txt            14867
+  e391db3e9efe7fde5b329fa27f3d1797ab4fd266c3911a5482b3425cd04deda4  SWRESAMPLE-2.DLL       376832
+  2006edf6423102eb18e2c31b335371173ea6d7e2b21bcec3c5b9a7a381c63272  test-broken.mp4        33226
+  f713056523ff190e1d357657ad612932833c50caa487a468fb6b1301067259c2  test-reference.mp4     36772
+  431d76b82481bacaac1256017c54c70704fdd28a02d9bc5928d537a8b59fc64d  untrunc.exe           564224
+
+This file's own fingerprint is not listed: a file cannot carry its own hash. The
+eleven above are what a reviewer checks against a fresh copy, and what makes "is
+this the build we reviewed?" a question with an answer.
+
+To check a copy of the folder on any machine:
+
+  Get-ChildItem tools\untrunc -File | Get-FileHash -Algorithm SHA256
+
+and compare each line with the list above.

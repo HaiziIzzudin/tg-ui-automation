@@ -1,0 +1,4 @@
+# Every file in this folder is pinned by the SHA-256 in SOURCE.txt, so Git must
+# never rewrite its bytes: no line-ending conversion, no "text" guessing. A
+# checkout has to hand back exactly what the fingerprints describe.
+* -text

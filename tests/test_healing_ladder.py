@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import cleanup_checks
 import cleanup_engine
 import clip_normalizer
+import index_rebuild
 from cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_COMPLETE,
@@ -45,11 +46,14 @@ from test_cleanup_engine import (
     DAY_FOLDER_NAME,
     FakeClock,
     FakeRecordingTool,
+    REBUILD_VANISHES,
+    REBUILD_WRITES_NOTHING,
     SOUND_ABSENT,
     SOUND_CORRUPT,
     make_engine,
     note_lines,
     snapshot,
+    summary_payloads,
     write_clip,
 )
 
@@ -57,6 +61,29 @@ from test_cleanup_engine import (
 # implementation's own constant for the sentence it is checking.
 SALVAGED_LINE = "SALVAGED"
 LOST_LINE = "LOST"
+REBUILT_LINE = "REBUILT"
+
+# The five sentences R4 says per Clip, word for word from the design.
+REBUILT_SAID = (
+    'would not open; its picture index was rebuilt from a healthy Clip of the '
+    'same recording'
+)
+NO_REFERENCE_SAID = (
+    'would not open; there was no healthy Clip in this day to rebuild its index '
+    'from'
+)
+REBUILD_KEPT_SAID = (
+    'would not open; its index could not be rebuilt, so only the part that could '
+    'be read was kept'
+)
+REBUILD_NOTHING_SAID = (
+    'would not open; its index could not be rebuilt and nothing in it could be '
+    'read, so the day file does not contain it'
+)
+REBUILD_TOOL_GONE_SAID = (
+    'would not open; the index rebuild tool stopped answering, so her day was '
+    'left unfinished'
+)
 
 
 @pytest.fixture
@@ -432,7 +459,7 @@ class TestTheSoundRescue:
 # ---------------------------------------------------------------------------
 
 class TestAFamilyAClipIsDroppedWhole:
-    """A Clip that does not open is named, left where it lies, and never retried."""
+    """A family-A Clip whose rebuild fails is named, left, and never retried."""
 
     def test_a_clip_that_does_not_open_is_dropped_and_the_day_is_still_built(
         self, day_folder, tool, bin_folder, clock
@@ -443,6 +470,9 @@ class TestAFamilyAClipIsDroppedWhole:
         broken = write_clip(person, "Alif_260105_233000.mp4", tool)
         del tool.media[str(broken)]
         tool.declared[str(broken)] = None
+        # The rebuild runs and produces nothing usable, so the ladder carries on
+        # to the drop: this is the failed-rung route, which is what this test is.
+        tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
@@ -484,43 +514,32 @@ class TestAFamilyAClipIsDroppedWhole:
     def test_the_rebuild_seam_is_asked_after_the_read_and_before_the_cut(
         self, day_folder, tool, bin_folder, clock
     ):
-        # The rung the index-rebuild ticket fills is asked exactly where the
-        # ladder needs it. This test stands in for that ticket and proves the
-        # seam: when it answers with a whole unit, no cut happens at all.
+        # R4 sits exactly where the ladder needs it: after the tolerant read has
+        # told the two damage diseases apart, and before any cut. This test proves
+        # the order, with the rung answering "nothing usable".
         person = day_folder / "Alif"
         person.mkdir()
         broken = write_clip(person, "Alif_260105_233000.mp4", tool)
         del tool.media[str(broken)]
-        rebuilt = person / (TEMP_PREFIX + "rebuilt")
-        rebuilt.write_bytes(b"rebuilt picture")
-        tool.media[str(rebuilt)] = (300, 10.0)
         asked = []
 
         engine = make_engine(day_folder, tool, bin_folder, clock)
 
-        def rebuild(person_name, path, name, relative, readable, scratch):
+        def rebuild(person_name, path, name, relative, readable, scratch, survey=()):
             asked.append((relative, readable, [list(c) for c in tool.commands]))
-            return cleanup_engine.PreparedClip(
-                path=str(rebuilt),
-                name=name,
-                facts=cleanup_engine.DecodedFacts(
-                    frame_count=300, seconds=10.0, converted_frames=300
-                ),
-                origin=path,
-            )
+            return None
 
         engine._index_rebuild_rung = rebuild
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert result.exit_code == EXIT_STOPPED, result.reason
+        # The rung was asked exactly once, after the tolerant read had already
+        # run, and no cut was ever made of a Clip that does not open.
         assert len(asked) == 1
-        # The rebuild was asked after the tolerant read had already run, and the
-        # cut never happened because the rebuild answered first.
         assert any("-err_detect" in command for command in asked[0][2])
         assert cuts(tool) == []
-        # The rebuilt file became the day, and the Original went to the bin.
-        assert (person / "Alif_20260105_233000.mp4").is_file()
-        assert not broken.exists()
+        # Nothing of the ladder is left behind.
+        assert not list(person.glob(TEMP_PREFIX + "*"))
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +700,8 @@ class TestTheHealingMarks:
         good = write_clip(person, "Alif_260105_230000.mp4", tool)
         broken = write_clip(person, "Alif_260105_233000.mp4", tool)
         del tool.media[str(broken)]
+        # A rebuild that produces nothing usable, so the Clip really ends LOST.
+        tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
         make_engine(day_folder, tool, bin_folder, clock).run()
 
         before = len(tool.commands)
@@ -879,6 +900,515 @@ def output_commands(tool):
 
 
 # ---------------------------------------------------------------------------
+# R4: the index rebuild, its reference search and its three outcomes
+# ---------------------------------------------------------------------------
+
+REBUILD_OUTPUT_FLAG = "-dst"
+
+
+def rebuilds(tool):
+    """Return every rebuild of the index-rebuild program, in order."""
+    return [
+        command for command in tool.commands if REBUILD_OUTPUT_FLAG in command
+    ]
+
+
+def rebuild_command_for(tool, broken):
+    """Return the one rebuild command naming *broken*, or fail."""
+    matching = [command for command in rebuilds(tool) if command[-1] == str(broken)]
+    assert len(matching) == 1, matching
+    return matching[0]
+
+
+def spoken(tool, source):
+    """Return what a rebuild of *source* makes its output hold."""
+    return tool.rebuilds.get(str(source))
+
+
+def rebuild_into(tool, broken, frames=300, seconds=10.0):
+    """Script the rebuild program: *broken* rebuilds into these numbers."""
+    tool.rebuilds[str(broken)] = (frames, seconds)
+
+
+class TestTheRebuiltIndex:
+    """Family A is repaired against a healthy Clip, and only what it says is used."""
+
+    def test_a_rebuilt_clip_is_admitted_whole_and_marked(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        # One Clip in the folder will not open; another healthy Clip of the same
+        # recording is there to rebuild it against. The rebuild verifies, so the
+        # Clip is admitted whole, as one unit, with the REBUILT done mark.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        reference = write_clip(
+            bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0
+        )
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        # The day is the broken Clip's own name, and the rebuild was its one unit,
+        # so the day took the one-Clip path: nothing was merged.
+        assert (alif / "Alif_20260105_233000.mp4").is_file()
+        assert not broken.exists()
+        assert result.summary.merged == 0
+        rebuilt = note_kinds(day_folder, REBUILT_LINE)
+        assert len(rebuilt) == 1
+        assert rebuilt[0] == (
+            "REBUILT   Alif/Alif_260105_233000.mp4  its picture index was "
+            "rebuilt from another Clip of the same recording"
+        )
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert f'"{broken.name}" {REBUILT_SAID}' in said
+        # The rebuild really ran, against the healthy Clip, and it wrote its own
+        # file under the temporary name (the scratch rule).
+        command = rebuild_command_for(tool, broken)
+        assert command[-2] == str(reference)
+        destination = command[command.index(REBUILD_OUTPUT_FLAG) + 1]
+        assert os.path.basename(destination).startswith(TEMP_PREFIX)
+        # Nothing of the ladder is left behind.
+        assert not list(alif.glob(TEMP_PREFIX + "*"))
+
+    def test_nothing_a_person_reads_carries_a_path_flag_or_exit_code(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        # Every word a person reads comes from the note, the console summary or
+        # the log. None of them may name a folder, an executable, a command-line
+        # flag or an exit code; only the readiness line names the program's path,
+        # and only because it tells an operator how to fix an installation.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        write_clip(bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0)
+
+        caplog.set_level("DEBUG", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        read = "\n".join(
+            [record.getMessage() for record in caplog.records]
+            + note_lines(day_folder)
+            + list(result.summary.report_lines())
+            + list(result.messages)
+        )
+        forbidden = [
+            str(day_folder),
+            os.path.dirname(str(day_folder)),
+            "-dst",
+            "-err_detect",
+            ".exe",
+            index_rebuild.PROGRAM_NAME,
+            "exit code",
+            "stderr",
+            "stdout",
+        ]
+        for text in forbidden:
+            assert text not in read, f"a person read '{text}'"
+        # The one place a path is allowed is the readiness line that names what
+        # the operator must fix, and that line is not part of a person's report.
+        unhappy = index_rebuild.NOT_FOUND_SENTENCE.format(path=r"C:\nowhere\x.exe")
+        assert r"C:\nowhere\x.exe" in unhappy
+        assert r"C:\nowhere" not in read
+
+    def test_the_reference_is_only_read_and_never_marked(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The reference is a healthy Clip of another person's day, so that day
+        # recycles it like any Original. What must never happen is a healing mark
+        # against it: it was read, and that is all R4 did with it.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        reference = write_clip(
+            bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0
+        )
+        before = reference.read_bytes()
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        # Its bytes reach the recycle bin exactly as they were…
+        recycled = bin_folder / reference.name
+        assert recycled.is_file()
+        assert recycled.read_bytes() == before
+        # …and no healing mark names it: R4 never wrote a line about a reference.
+        for line in note_lines(day_folder):
+            for kind in (LOST_LINE, SALVAGED_LINE, REBUILT_LINE, "UNREADABLE"):
+                if line.startswith(kind):
+                    assert f"Bilal/{reference.name}" not in line
+
+    def test_the_rebuild_carries_no_picture_re_encode(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The rebuild copies the picture bytes; the day's own closure then treats
+        # the sound. So the rebuild command carries no encoder at all, and the
+        # day file's picture is a copy (`-c:v copy`).
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        write_clip(bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        command = rebuild_command_for(tool, broken)
+        assert "-c:v" not in command
+        assert "-c:a" not in command
+        assert "-filter_complex" not in command
+        # The one-Clip path copies the picture: the two closures (one per person,
+        # since the rebuild emits a file of its own before them).
+        closing = [
+            command
+            for command in tool.single_clip_commands()
+            if not command[0].endswith("untrunc.exe")
+        ]
+        assert len(closing) == 2
+        for one in closing:
+            assert one[one.index("-c:v") + 1] == "copy"
+
+    def test_a_rebuilt_clip_is_never_healed_again(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        write_clip(bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0)
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        # The REBUILT line is a done mark: the second run asks the ladder nothing
+        # and starts no rebuild.
+        before = len(tool.commands)
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert second.exit_code == EXIT_COMPLETE
+        assert [c for c in tool.commands[before:] if "-dst" in c] == []
+        assert [c for c in tool.commands[before:] if "-err_detect" in c] == []
+        assert len(note_kinds(day_folder, REBUILT_LINE)) == 1
+
+    def test_the_reference_is_the_most_recent_healthy_clip_of_the_same_person(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        older = write_clip(person, "Alif_260105_210000.mp4", tool)
+        newer = write_clip(person, "Alif_260105_220000.mp4", tool)
+        broken = write_clip(person, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        command = rebuild_command_for(tool, broken)
+        assert command[-2] == str(newer)
+        assert command[-2] != str(older)
+        # The broken Clip itself is never its own reference.
+        assert command[-2] != str(broken)
+
+    def test_a_healthy_clip_from_another_person_folder_is_used_when_none_is_here(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # This is what lets a one-Clip day heal: the recorder's command line is
+        # the same across Person Folders of one Day Folder.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        broken = write_clip(alif, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        reference = write_clip(bilal, "Bilal_260105_231500.mp4", tool)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        command = rebuild_command_for(tool, broken)
+        assert command[-2] == str(reference)
+        assert len(note_kinds(day_folder, REBUILT_LINE)) == 1
+
+    def test_a_reference_from_another_day_folder_is_never_used(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # Settings can change between days, which is the documented failure mode,
+        # so a Clip outside this Day Folder is never a reference. With no
+        # reference at all the Clip is named and the ladder moves on.
+        person = day_folder / "Alif"
+        person.mkdir()
+        broken = write_clip(person, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        elsewhere = day_folder.parent / "Clips-20260104"
+        elsewhere.mkdir()
+        write_clip(elsewhere, "Alif_260104_233000.mp4", tool)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert rebuilds(tool) == []
+        assert result.exit_code == EXIT_STOPPED
+        assert broken.is_file()
+
+    def test_no_healthy_clip_in_the_day_is_said_plainly(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        broken = write_clip(person, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=300, seconds=10.0)
+        before = snapshot(day_folder)
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert f'"{broken.name}" {NO_REFERENCE_SAID}' in said
+        # No rebuild was attempted without a reference, and nothing was marked:
+        # the day gave up, so a later run is free to heal this Clip again.
+        assert rebuilds(tool) == []
+        assert snapshot(day_folder) == before
+
+    def test_lost_adds_a_count_and_never_seconds(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A map-less Clip has no readable length, so inventing missing time would
+        # break the honesty rule. The mark says only that nothing could be read.
+        person = day_folder / "Alif"
+        person.mkdir()
+        good = write_clip(person, "Alif_260105_230000.mp4", tool)
+        broken = write_clip(person, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        tool.declared[str(broken)] = None
+        tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
+
+        make_engine(day_folder, tool, bin_folder, clock).run()
+
+        lost = note_kinds(day_folder, LOST_LINE)
+        assert len(lost) == 1
+        assert lost[0].endswith(
+            "nothing in it could be read, so it was left untouched and the day "
+            "file does not contain it"
+        )
+        # No seconds anywhere on that line: a count, never a length.
+        assert "s of it is missing" not in lost[0]
+        assert not any("missing" in line for line in note_kinds(
+            day_folder, SALVAGED_LINE
+        ))
+
+
+class TestAFailedRebuild:
+    """A rung that ran and produced nothing usable is a failed rung, not a stop."""
+
+    def test_a_rebuild_that_writes_nothing_falls_through_to_the_cut(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        good = write_clip(person, "Alif_260105_230000.mp4", tool)
+        broken = write_clip(person, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        tool.declared[str(broken)] = None
+        tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        # The day still compiles from the good Clip, and the broken one is named.
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert (person / "Alif_20260105_230000.mp4").is_file()
+        assert broken.is_file()
+        assert len(note_kinds(day_folder, LOST_LINE)) == 1
+        assert note_kinds(day_folder, REBUILT_LINE) == []
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert f'"{broken.name}" {REBUILD_NOTHING_SAID}' in said
+
+    def test_a_rotten_rebuild_reenters_the_tolerant_read_exactly_once(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        # The rebuild produces a file that opens and can be read part of the way,
+        # but not the whole width of the Clip. That re-enters R1 exactly once and
+        # the ladder carries on at the cut: the readable part is kept and named.
+        person = day_folder / "Alif"
+        person.mkdir()
+        reference = write_clip(
+            person, "Alif_260105_225000.mp4", tool, frames=300, seconds=10.0
+        )
+        broken = write_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=150, seconds=5.0)
+        tool.rebuild_damage.add(str(broken))
+        # The rebuilt file's own tolerant read reaches five seconds of picture,
+        # and its cut writes two pieces of it.
+        rebuilt_output = person / (TEMP_PREFIX + "rebuilt-" + broken.name)
+        tool.prefixes[str(rebuilt_output)] = 5.0
+        tool.cut_plan[str(rebuilt_output)] = [(150, 5.0)]
+        tool.declared[str(rebuilt_output)] = 10.0
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert f'"{broken.name}" {REBUILD_KEPT_SAID}' in said
+        # Exactly one tolerant read of the rebuilt file: the second R1.
+        rebuilt_reads = [
+            command
+            for command in tolerant_reads(tool)
+            if command[command.index("-i") + 1] == str(rebuilt_output)
+        ]
+        assert len(rebuilt_reads) == 1
+        # The kept part is a Salvaged Piece, and the Clip is not marked rebuilt.
+        salvaged = note_kinds(day_folder, SALVAGED_LINE)
+        assert len(salvaged) == 1
+        assert f"Alif/{broken.name}" in salvaged[0]
+        assert note_kinds(day_folder, REBUILT_LINE) == []
+        # Nothing of the ladder is left behind.
+        assert not list(person.glob(TEMP_PREFIX + "*"))
+
+    def test_a_rotten_rebuild_with_nothing_readable_is_dropped(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        reference = write_clip(
+            person, "Alif_260105_225000.mp4", tool, frames=300, seconds=10.0
+        )
+        broken = write_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        rebuild_into(tool, broken, frames=150, seconds=5.0)
+        tool.rebuild_damage.add(str(broken))
+        # The rebuilt file does not open on the tolerant read at all, so no part
+        # of it can be kept: this is the failed rung with nothing readable.
+        rebuilt_output = person / (TEMP_PREFIX + "rebuilt-" + broken.name)
+        tool.tolerant_reads_return_nothing.add(str(rebuilt_output))
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert note_kinds(day_folder, LOST_LINE) != []
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert f'"{broken.name}" {REBUILD_NOTHING_SAID}' in said
+
+
+class TestTheIndexToolStopsAnswering:
+    """The narrow third row: it passed the check and then could not be started."""
+
+    def test_that_one_persons_day_stops_and_the_others_carry_on(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        reference = write_clip(
+            alif, "Alif_260105_225000.mp4", tool, frames=300, seconds=10.0
+        )
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        tool.rebuilds[str(broken)] = REBUILD_VANISHES
+        bilal = day_folder / "Bilal"
+        bilal.mkdir()
+        write_clip(bilal, "Bilal_260105_231500.mp4", tool)
+        before = snapshot(alif)
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        # The run ends unfinished, and the day note says exactly why.
+        assert result.exit_code == EXIT_STOPPED
+        assert result.summary.complete is False
+        assert result.summary.complete_line() == (
+            "Day complete:   NO - the index rebuild tool stopped answering, so "
+            "Alif's day was left unfinished. Run the cleanup by hand once it "
+            "answers again."
+        )
+        # Nothing was decided about Alif's Clips: both are exactly where they
+        # lay, and neither carries a done mark.
+        assert snapshot(alif) == before
+        assert broken.is_file() and reference.is_file()
+        assert note_kinds(day_folder, LOST_LINE) == []
+        assert note_kinds(day_folder, SALVAGED_LINE) == []
+        assert note_kinds(day_folder, REBUILT_LINE) == []
+        assert not list(alif.glob(TEMP_PREFIX + "*"))
+        # Every other person's day carried on.
+        assert (bilal / "Bilal_20260105_231500.mp4").is_file()
+        assert result.summary.fixed == 1
+        # The person counts once, among the run's unfinished people, and is named
+        # in the sentence a human reads.
+        assert len(result.summary.unfinished) == 1
+        assert result.summary.unfinished[0].startswith("Alif:")
+        # Their Clips stayed in their folder, so the day names them as left behind.
+        assert any(
+            item.startswith("Alif/") for item in result.summary.left_behind
+        )
+        assert "complete=no" in summary_payloads(day_folder)[0]
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert f'"{broken.name}" {REBUILD_TOOL_GONE_SAID}' in said
+
+    def test_the_ending_does_not_charge_a_lifetime_attempt_or_spend_a_build(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The stop comes before any build and before any mark, so a rerun is all
+        # it takes once the tool answers again: the very same Clips heal.
+        alif = day_folder / "Alif"
+        alif.mkdir()
+        reference = write_clip(
+            alif, "Alif_260105_225000.mp4", tool, frames=300, seconds=10.0
+        )
+        broken = write_clip(
+            alif, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        tool.rebuilds[str(broken)] = REBUILD_VANISHES
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.exit_code == EXIT_STOPPED
+
+        # The tool answers again; the rerun heals the very same Clips.
+        tool.rebuilds[str(broken)] = (300, 10.0)
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        # The rebuilt Clip and the healthy reference are both units of the day,
+        # so the day takes the merged path under the first unit's own name.
+        assert (alif / "Alif_20260105_225000.mp4").is_file()
+        assert len(note_kinds(day_folder, REBUILT_LINE)) == 1
+
+
+# ---------------------------------------------------------------------------
 # One real damaged Clip, taken through the ladder by the real tool
 # ---------------------------------------------------------------------------
 
@@ -934,3 +1464,75 @@ def write_a_real_clip(path, seconds=2, rate=30):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+
+
+def strip_the_index(source, destination):
+    """Copy *source* to *destination* without its top-level mp4 index.
+
+    This is family A exactly: the picture bytes are copied and intact, and the
+    `moov` atom that gives them a map is simply absent. Nothing can open it.
+    """
+    import struct
+
+    data = Path(source).read_bytes()
+    kept = bytearray()
+    position = 0
+    while position + 8 <= len(data):
+        size = struct.unpack(">I", data[position:position + 4])[0]
+        kind = data[position + 4:position + 8]
+        if size == 1:
+            size = struct.unpack(">Q", data[position + 8:position + 16])[0]
+        elif size == 0:
+            size = len(data) - position
+        if kind != b"moov":
+            kept += data[position:position + size]
+        position += size
+    Path(destination).write_bytes(bytes(kept))
+
+
+needs_the_bundled_rebuild_program = pytest.mark.skipif(
+    not os.path.isfile(index_rebuild.default_tool_path()),
+    reason="the bundled index-rebuild program is not in this checkout",
+)
+
+
+@needs_the_real_tool
+@needs_the_bundled_rebuild_program
+def test_a_real_index_is_rebuilt_by_the_real_program(tmp_path):
+    """Family A, end to end: the shipped program rebuilds a real broken Clip.
+
+    The healthy reference and the broken copy hold the same two seconds of
+    pictures and sound; only the index is missing. The startup check runs the
+    shipped pair first, so a machine whose tool cannot work refuses here rather
+    than writing anything off.
+    """
+    day_folder = tmp_path / DAY_FOLDER_NAME
+    day_folder.mkdir()
+    alif = day_folder / "Alif"
+    alif.mkdir()
+    reference = alif / "Alif_260105_225000.mp4"
+    broken = alif / "Alif_260105_233000.mp4"
+    write_a_real_clip(reference, seconds=2)
+    strip_the_index(reference, broken)
+    assert broken.read_bytes() != reference.read_bytes()
+
+    engine = DayCleanup(
+        str(day_folder),
+        recycle=lambda path: os.remove(path),
+        recycle_probe=lambda: None,
+        growth_check_seconds=0.1,
+        wait_poll_seconds=0.1,
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
+    )
+    result = engine.run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    # Two units (the rebuilt Clip and the healthy reference) became one file.
+    assert (alif / "Alif_20260105_225000.mp4").is_file()
+    assert not reference.exists() and not broken.exists()
+    rebuilt = note_kinds(day_folder, REBUILT_LINE)
+    assert len(rebuilt) == 1
+    assert "Alif/Alif_260105_233000.mp4" in rebuilt[0]
+    # Nothing of the ladder is left behind.
+    assert not list(alif.glob(TEMP_PREFIX + "*"))

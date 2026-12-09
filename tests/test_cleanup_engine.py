@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import cleanup_engine
 import clip_normalizer
+import index_rebuild
 from cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_BAD_INPUT,
@@ -46,6 +47,11 @@ from cleanup_engine import (
 # so a test that fails does so for the reason it names.
 DAY = datetime.date(2026, 1, 5)
 DAY_FOLDER_NAME = "Clips-20260105"
+
+# The three ways the index-rebuild program can answer, as the fake scripts them.
+# A Clip with no script rebuilds into the ten seconds its name promised.
+REBUILD_WRITES_NOTHING = object()
+REBUILD_VANISHES = object()
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +104,13 @@ class FakeRecordingTool:
     ``shapes`` maps a path to the picture size the frame reading answers. A Clip
     with no entry is wide, which is what every Clip was written as before a shape
     was read, so no older test had to change.
+
+    ``rebuilds`` scripts the index-rebuild program, keyed by the broken Clip it is
+    asked to repair. A value is the ``(frames, seconds)`` the rebuilt file holds,
+    or :data:`REBUILD_WRITES_NOTHING` for a program that runs and produces no
+    file, or :data:`REBUILD_VANISHES` for one that can no longer be started at
+    all. ``rebuild_references`` records the reference each rebuild was given, and
+    ``rebuild_outputs`` the file it wrote.
     """
 
     def __init__(self):
@@ -124,6 +137,16 @@ class FakeRecordingTool:
         self.cut_damage = {}
         self.cut_sounds = {}
         self.cut_sounds_all = {}
+        # The index-rebuild program, scripted per broken Clip.
+        self.rebuilds = {}
+        self.rebuild_prefixes = {}
+        self.rebuild_damage = set()
+        # A file whose tolerant read answers nothing at all, even though its
+        # ordinary read produced pictures: a rebuilt index that is still rotten
+        # everywhere it matters.
+        self.tolerant_reads_return_nothing = set()
+        self.rebuild_references = {}
+        self.rebuild_outputs = []
 
     def shape(self, tool_path, path):
         """Answer the picture's size the way one written frame would."""
@@ -139,6 +162,11 @@ class FakeRecordingTool:
     def __call__(self, command):
         command = list(command)
         self.commands.append(command)
+
+        # The index-rebuild program is its own process and speaks its own
+        # command line: a healthy reference, a broken Clip, and -dst.
+        if index_rebuild.QUIET_FLAG in command and "-dst" in command:
+            return self._rebuild(command)
 
         if "-progress" in command:
             return self._decode(command)
@@ -225,6 +253,34 @@ class FakeRecordingTool:
             f"At least one output file must be specified\n",
         )
 
+    def _rebuild(self, command):
+        """Answer one rebuild of the index-rebuild program.
+
+        The script is keyed by the broken Clip's path, because that is what a test
+        says something about: "this one rebuilds into ten seconds", "this one runs
+        and writes nothing", "this one can no longer be started". The reference the
+        program was handed is recorded, so a test can prove which Clip was chosen.
+        """
+        reference = command[-2]
+        broken = command[-1]
+        output = command[command.index("-dst") + 1]
+        self.rebuild_references.setdefault(str(broken), []).append(str(reference))
+
+        scripted = self.rebuilds.get(str(broken), REBUILD_WRITES_NOTHING)
+        if scripted is REBUILD_VANISHES:
+            raise OSError("the index rebuild tool vanished")
+        if scripted is REBUILD_WRITES_NOTHING:
+            return clip_normalizer.CommandOutcome(1, "no moov atom found")
+
+        frames, seconds = scripted
+        Path(output).write_bytes(b"rebuilt picture")
+        self.media[str(output)] = (frames, seconds)
+        self.converted[str(output)] = frames
+        self.rebuild_outputs.append(str(output))
+        if str(broken) in self.rebuild_damage:
+            self.damaged_clips.add(str(output))
+        return clip_normalizer.CommandOutcome(0, "Info: saving the fixed file")
+
     def _cut(self, command):
         """Write the pieces the segmenter would write, and teach them to the fake."""
         source = command[command.index("-i") + 1]
@@ -275,6 +331,8 @@ class FakeRecordingTool:
             return self._sound_answer(source)
 
         if "-err_detect" in command:
+            if str(source) in self.tolerant_reads_return_nothing:
+                return clip_normalizer.CommandOutcome(1, "moov atom not found")
             prefix = self.prefixes.get(str(source))
             facts = self.media.get(str(source))
             if facts is None:
@@ -445,6 +503,32 @@ class Settings:
     reason = "the recording tool 'ffmpeg' is ready."
 
 
+def ready_index_check():
+    """One ready answer from the index-rebuild startup check.
+
+    The real check starts the bundled program and decodes its output, which is
+    exactly what a unit test must not do. A test that cares about the check's own
+    answers passes its own, and the tests of the program itself drive the real
+    one; every other test only needs the line the report would carry.
+    """
+    return index_rebuild.ToolCheck(
+        ready=True,
+        found=True,
+        path=index_rebuild.default_tool_path(),
+        sentence=index_rebuild.READY_SENTENCE,
+    )
+
+
+def index_check_saying(sentence, *, ready=False, found=True):
+    """Return an index-rebuild answer that prints *sentence*."""
+    return lambda: index_rebuild.ToolCheck(
+        ready=ready,
+        found=found,
+        path=index_rebuild.default_tool_path(),
+        sentence=sentence,
+    )
+
+
 class NotReady:
     """One refusal from the capability probe."""
 
@@ -499,6 +583,9 @@ def make_engine(
     wait_poll_seconds=15.0,
     disk_warn_bytes=cleanup_engine.DISK_WARN_BYTES,
     disk_stop_bytes=cleanup_engine.DISK_STOP_BYTES,
+    untrunc_path=None,
+    index_check=None,
+    rebuild_runner=None,
 ):
     """Build the engine with every boundary faked.
 
@@ -508,12 +595,20 @@ def make_engine(
     drive to change between reads, as a mid-run fill does, and ``runner`` wraps
     the fake tool when a test needs a write to fail halfway. ``recycle`` replaces
     the bin that simply moves files when a test needs it to refuse.
+
+    ``index_check`` answers the index-rebuild startup check, and is ready by
+    default: the real one starts the bundled program, which no unit test may do.
+    ``rebuild_runner`` is the process boundary the rebuild itself goes through, so
+    a test scripts it through the same fake tool.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
         str(day_folder),
         tool_path="ffmpeg",
         runner=runner or tool,
+        rebuild_runner=rebuild_runner or runner or tool,
+        untrunc_path=untrunc_path,
+        index_check=index_check or ready_index_check,
         # The fake tool answers the picture's size itself, so a test never starts a
         # real process for its bytes. An explicit shape on a Clip wins over the
         # source's own, which is how a test spells "this Clip is portrait".
@@ -826,6 +921,7 @@ class TestPreflight:
             runner=tool,
             shape_reader=tool.shape,
             capability_probe=probe,
+            index_check=ready_index_check,
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
             free_space_bytes=lambda folder: 10 ** 13,
@@ -848,7 +944,8 @@ class TestPreflight:
         readiness = engine.check_readiness()
 
         assert readiness.ready is True
-        assert len(readiness.lines) == 3
+        assert len(readiness.lines) == 4
+        assert any(line.startswith("Index rebuild tool:") for line in readiness.lines)
         assert snapshot(day_folder) == before
         assert tool.commands == []
         assert note_lines(day_folder) == []
@@ -861,6 +958,7 @@ class TestPreflight:
             runner=tool,
             shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
+            index_check=ready_index_check,
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
             clock=clock.monotonic,
@@ -871,6 +969,146 @@ class TestPreflight:
 
         assert readiness.ready is True
         assert any("not checked" in line for line in readiness.lines)
+
+    def test_the_three_index_rebuild_lines_land_word_for_word(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The ready line, the not-found line (which names the path and the
+        # setting) and the cannot-rebuild line are the whole readiness answer for
+        # this rung, so each one is checked as a literal string.
+        ready = make_engine(
+            day_folder, tool, bin_folder, clock, index_check=ready_index_check
+        )
+        assert (
+            "Index rebuild tool: ready. It rebuilt a test Clip from its test "
+            "reference."
+        ) in ready.check_readiness().lines
+
+        missing = index_rebuild.NOT_FOUND_SENTENCE.format(
+            path=r"C:\nowhere\untrunc.exe"
+        )
+        not_found = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            index_check=index_check_saying(missing, found=False),
+        )
+        readiness = not_found.check_readiness()
+        assert readiness.ready is False
+        assert missing in readiness.lines
+        assert readiness.problem == (
+            "the index rebuild tool is not ready (see the line above); nothing "
+            "was changed"
+        )
+
+        cannot = index_rebuild.CANNOT_REBUILD_SENTENCE
+        broken = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            index_check=index_check_saying(cannot),
+        )
+        readiness = broken.check_readiness()
+        assert readiness.ready is False
+        assert cannot in readiness.lines
+
+    def test_a_failed_index_check_refuses_the_run_and_changes_nothing(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A broken installation must keep everything: nothing created, renamed,
+        # recycled or marked, so one rerun after the fix is all it takes.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+        before = snapshot(day_folder)
+        cannot = index_rebuild.CANNOT_REBUILD_SENTENCE
+
+        engine = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            index_check=index_check_saying(cannot),
+        )
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert snapshot(day_folder) == before
+        assert note_lines(day_folder) == []
+        assert cannot in result.messages
+        assert result.reason == (
+            "the index rebuild tool is not ready (see the line above); nothing "
+            "was changed"
+        )
+        # The check runs before the write probe, so nothing was written in the
+        # folder and no Clip was even read.
+        assert not any(
+            name.startswith(cleanup_engine.WRITE_PROBE_NAME)
+            for name in os.listdir(day_folder)
+        )
+        assert tool.commands == []
+
+        # The fix is one rerun: the same folder cleans normally afterwards.
+        fixed = make_engine(day_folder, tool, bin_folder, clock)
+        assert fixed.run().exit_code == EXIT_COMPLETE
+        assert (person / "Alif_20260105_230000.mp4").is_file()
+
+    def test_a_setting_naming_a_full_path_is_used_as_given(
+        self, tool, bin_folder, clock
+    ):
+        engine = DayCleanup(
+            None,
+            runner=tool,
+            capability_probe=lambda: Settings(),
+            index_check=ready_index_check,
+            untrunc_path=r"D:\tools\untrunc\untrunc.exe",
+            recycle=_bin_writer(bin_folder),
+            recycle_probe=lambda: None,
+            clock=clock.monotonic,
+            sleep=clock.sleep,
+            growth_check_seconds=0.0,
+        )
+
+    def test_the_index_check_runs_on_every_readiness_check_and_every_run(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # Not once per installation: antivirus removing a video-parsing program is
+        # a real event, so the check is asked again on every look at the machine.
+        asked = []
+
+        def answer():
+            asked.append(True)
+            return ready_index_check()
+
+        engine = make_engine(
+            day_folder, tool, bin_folder, clock, index_check=answer
+        )
+        engine.check_readiness()
+        engine.check_readiness()
+        assert len(asked) == 2
+
+        engine.run()
+        assert len(asked) == 3
+
+    def test_an_absent_or_empty_setting_means_the_bundled_program(
+        self, tool, bin_folder, clock
+    ):
+        for value in (None, "", "   "):
+            engine = DayCleanup(
+                None,
+                runner=tool,
+                capability_probe=lambda: Settings(),
+                index_check=ready_index_check,
+                untrunc_path=value,
+                recycle=_bin_writer(bin_folder),
+                recycle_probe=lambda: None,
+                clock=clock.monotonic,
+                sleep=clock.sleep,
+                growth_check_seconds=0.0,
+            )
+            assert engine._untrunc_path == index_rebuild.default_tool_path()
 
 
 # ---------------------------------------------------------------------------
@@ -1078,6 +1316,7 @@ class TestSingleClipDay:
             runner=lose_frames,
             shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
+            index_check=ready_index_check,
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
             free_space_bytes=lambda folder: 10 ** 13,
@@ -1114,6 +1353,7 @@ class TestSingleClipDay:
             runner=failing_close,
             shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
+            index_check=ready_index_check,
             recycle=lambda path: (_ for _ in ()).throw(AssertionError("recycled")),
             recycle_probe=lambda: None,
             free_space_bytes=lambda folder: 10 ** 13,
@@ -1287,6 +1527,7 @@ class TestRepeatSafety:
             runner=failing_close,
             shape_reader=tool.shape,
             capability_probe=lambda: Settings(),
+            index_check=ready_index_check,
             recycle=_bin_writer(bin_folder),
             recycle_probe=lambda: None,
             free_space_bytes=lambda folder: 10 ** 13,
@@ -3834,6 +4075,7 @@ def test_a_real_synthetic_clip_goes_through_the_whole_single_clip_path(tmp_path)
     bin_folder.mkdir()
     engine = DayCleanup(
         str(day_folder),
+        index_check=ready_index_check,
         recycle=_bin_writer(bin_folder),
         recycle_probe=lambda: None,
         growth_check_seconds=0.2,

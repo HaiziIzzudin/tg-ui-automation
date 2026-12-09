@@ -47,6 +47,7 @@ from typing import Optional, Sequence
 from dotenv import load_dotenv
 
 import config
+import index_rebuild
 import logging_setup
 import streams_config
 from cleanup_engine import (
@@ -202,6 +203,7 @@ def run_hand_run(day_folder: str) -> int:
     engine = DayCleanup(
         day_folder,
         tool_path=tool_path_from_settings(),
+        untrunc_path=untrunc_path_from_settings(),
         disk_warn_bytes=rule.warn_bytes,
         disk_stop_bytes=rule.stop_bytes,
     )
@@ -223,6 +225,21 @@ def tool_path_from_settings() -> str:
     )
 
 
+def untrunc_path_from_settings() -> str:
+    """Return the index-rebuild program the settings name, or the bundled one.
+
+    The default is the program in ``tools/untrunc/`` beside the programs, so a
+    cloned repository works with no setting at all. The line follows
+    ``STREAMS_FFMPEG_PATH``: a bare name is looked up on the system path, a full
+    path is used as given, and an empty or absent value means the default — there
+    is no spelling that means "off".
+    """
+    return config.parse_text(
+        os.getenv("STREAMS_UNTRUNC_PATH", index_rebuild.default_tool_path()),
+        index_rebuild.default_tool_path(),
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Read the command line, do one thing, and return the exit code.
 
@@ -238,7 +255,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if day_folder is not None and not os.path.isdir(day_folder):
             logger.error(f"'{day_folder}' is not a folder, so it cannot be checked.")
             return EXIT_BAD_INPUT
-        engine = DayCleanup(day_folder, tool_path=tool_path_from_settings())
+        engine = DayCleanup(
+            day_folder,
+            tool_path=tool_path_from_settings(),
+            untrunc_path=untrunc_path_from_settings(),
+        )
         return print_readiness(engine)
 
     if day_folder is None:
