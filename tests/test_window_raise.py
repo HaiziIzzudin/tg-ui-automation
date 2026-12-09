@@ -764,3 +764,51 @@ class TestFaultsDoNotRaise:
 
         assert raise_window(Unshowable()).visible is False
 
+
+class TestTheSharedWindowsLibraryIsLeftAlone:
+    """Our argument types must never rewrite the process-wide window library.
+
+    The window library fills its own rectangle class. Once a declared argument
+    type sits on the shared ``ctypes.windll.user32``, that class no longer fits
+    and every one of its rectangle reads dies with "expected LP_RECT instance
+    instead of pointer to RECT" - which stops the whole run. The layer therefore
+    declares its types on a handle of its own.
+    """
+
+    def test_reading_a_rectangle_leaves_the_shared_binding_untouched(self):
+        import ctypes
+
+        shared = ctypes.windll.user32
+        declared_before = shared.GetWindowRect.argtypes
+
+        layer = window_raise.WindowsLayer()
+        layer.window_rect(shared.GetDesktopWindow())
+
+        assert shared.GetWindowRect.argtypes == declared_before
+
+    def test_the_window_librarys_own_rectangle_still_fits(self):
+        import ctypes
+
+        from pygetwindow import _pygetwindow_win
+
+        layer = window_raise.WindowsLayer()
+        layer.window_rect(ctypes.windll.user32.GetDesktopWindow())
+
+        # The exact call that used to raise ArgumentError.
+        rect = _pygetwindow_win.RECT()
+        assert ctypes.windll.user32.GetWindowRect(
+            ctypes.windll.user32.GetDesktopWindow(), ctypes.byref(rect)
+        )
+
+    def test_our_own_rectangle_is_read_with_our_own_declaration(self):
+        import ctypes
+
+        layer = window_raise.WindowsLayer()
+        desktop = ctypes.windll.user32.GetDesktopWindow()
+
+        rect = layer.window_rect(desktop)
+
+        assert rect is not None
+        left, top, right, bottom = rect
+        assert left == 0 and top == 0
+        assert right > left and bottom > top

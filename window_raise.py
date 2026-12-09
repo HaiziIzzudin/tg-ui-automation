@@ -129,14 +129,43 @@ def _handle_of(window):
     return handle if isinstance(handle, int) else None
 
 
+def _own_user32():
+    """Return this module's own handle on the Windows function library.
+
+    The process-wide ``ctypes.windll.user32`` is shared with every other library
+    in it, and a few of the calls here need a declared argument type to read a
+    wide handle or a rectangle correctly. Declaring those types on the shared
+    object would rewrite the rules for everybody: the window library, for one,
+    fills its own rectangle class, which a declared type would then reject with
+    "expected LP_RECT instance", and the whole run stops with that error. A
+    separate handle keeps our declarations to ourselves while driving exactly the
+    same Windows functions.
+    """
+    try:
+        return ctypes.WinDLL("user32")
+    except Exception as error:
+        logger.debug(f"Could not open a private window library handle: {error}")
+        return ctypes.windll.user32
+
+
 class WindowsLayer:
     """The real window layer: the window library's calls and the Windows ones."""
 
     def __init__(self) -> None:
+        # This layer's own handle, so the argument types declared below are
+        # never written onto the copy the rest of the process uses.
+        self._user32 = None
         # The windows this layer put above the rest itself, by handle. The undo
         # only puts back a stacking this program set: a window the person pinned
         # always-on-top themselves was never ours, so it is left alone.
         self._lifted: set = set()
+
+    @property
+    def user32(self):
+        """The Windows function library, opened once per layer."""
+        if self._user32 is None:
+            self._user32 = _own_user32()
+        return self._user32
 
     def is_minimized(self, window) -> bool:
         return getattr(window, "isMinimized", False) is True
@@ -154,7 +183,7 @@ class WindowsLayer:
             return not getattr(window, "isMinimized", False) and bool(
                 getattr(window, "visible", True)
             )
-        return bool(ctypes.windll.user32.IsWindowVisible(handle))
+        return bool(self.user32.IsWindowVisible(handle))
 
     def show(self, window) -> None:
         """Show a hidden window without moving or resizing it.
@@ -165,7 +194,7 @@ class WindowsLayer:
         handle = _handle_of(window)
         if handle is None:
             return
-        user32 = ctypes.windll.user32
+        user32 = self.user32
         user32.ShowWindow(handle, SW_RESTORE)
         if not user32.IsWindowVisible(handle):
             user32.SetWindowPos(handle, 0, 0, 0, 0, 0, _SWP_SHOW_WITHOUT_MOVING)
@@ -181,17 +210,17 @@ class WindowsLayer:
         and a bare Alt press is the smallest such event. Its side effect is a
         menu bar opening in the focused app, which ``press_ctrl`` closes.
         """
-        _tap_key(VK_MENU)
+        _tap_key(self.user32, VK_MENU)
 
     def press_ctrl(self) -> None:
         """Tap Ctrl, closing any menu bar the Alt tap opened."""
-        _tap_key(VK_CONTROL)
+        _tap_key(self.user32, VK_CONTROL)
 
     def is_in_front(self, window) -> bool:
         handle = _handle_of(window)
         if handle is None:
             return False
-        return ctypes.windll.user32.GetForegroundWindow() == handle
+        return self.user32.GetForegroundWindow() == handle
 
     def window_rect(self, window):
         """The window's own rectangle on screen, as (left, top, right, bottom).
@@ -202,9 +231,10 @@ class WindowsLayer:
         handle = _handle_of(window)
         if handle is None:
             return None
-        user32 = ctypes.windll.user32
+        user32 = self.user32
         rect = wintypes.RECT()
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
         if not user32.GetWindowRect(handle, ctypes.byref(rect)):
             return None
         return (rect.left, rect.top, rect.right, rect.bottom)
@@ -218,7 +248,7 @@ class WindowsLayer:
         handle = _handle_of(window)
         if handle is None:
             return False
-        exstyle = ctypes.windll.user32.GetWindowLongW(handle, _GWL_EXSTYLE)
+        exstyle = self.user32.GetWindowLongW(handle, _GWL_EXSTYLE)
         return bool(exstyle & _WS_EX_TOPMOST)
 
     def window_at_point(self, x, y) -> Optional[int]:
@@ -229,7 +259,7 @@ class WindowsLayer:
         window, because a button and the window around it are the same answer to
         the question "is this Telegram".
         """
-        user32 = ctypes.windll.user32
+        user32 = self.user32
         # A handle is pointer-sized and ctypes would otherwise read it as a
         # signed 32-bit number, which cuts a real handle in half.
         user32.WindowFromPoint.argtypes = [wintypes.POINT]
@@ -254,7 +284,7 @@ class WindowsLayer:
         if handle is None:
             return
         already_topmost = self.is_topmost(window)
-        ctypes.windll.user32.SetWindowPos(
+        self.user32.SetWindowPos(
             handle, HWND_TOPMOST, 0, 0, 0, 0, _SWP_KEEP_PLACE
         )
         if not already_topmost:
@@ -271,7 +301,7 @@ class WindowsLayer:
         if handle is None or handle not in self._lifted:
             return
         self._lifted.discard(handle)
-        ctypes.windll.user32.SetWindowPos(
+        self.user32.SetWindowPos(
             handle, HWND_NOTOPMOST, 0, 0, 0, 0, _SWP_KEEP_PLACE
         )
 
@@ -282,9 +312,8 @@ class WindowsLayer:
 DEFAULT_LAYER = WindowsLayer()
 
 
-def _tap_key(virtual_key: int) -> None:
+def _tap_key(user32, virtual_key: int) -> None:
     """Press and release *virtual_key*, the smallest synthetic input event."""
-    user32 = ctypes.windll.user32
     user32.keybd_event(virtual_key, 0, 0, 0)
     user32.keybd_event(virtual_key, 0, _KEYEVENTF_KEYUP, 0)
 
