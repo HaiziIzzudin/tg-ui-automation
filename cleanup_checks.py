@@ -1213,6 +1213,7 @@ def measure_fixed_copy(
     day_name: str,
     picture_copied: bool = True,
     retimed: bool = False,
+    original: Optional[UnitMeasurement] = None,
 ) -> Optional[CopyMeasurement]:
     """Decode a Fixed Copy and its Original, and hand both to the copy check.
 
@@ -1220,10 +1221,14 @@ def measure_fixed_copy(
     it was read under, and the name rule compares the two. A copy the tool cannot
     read at all is answered as unreadable rather than as no measurement, because
     that is exactly the fact the name rule has to report.
+
+    ``original`` is the Original's own measurement when the caller already holds
+    it — the health read always does — so one Clip is never decoded twice for the
+    same numbers. It is measured here when it is not given.
     """
     run = runner or clip_normalizer.run_command
     copy_unit = measure_file(tool_path, copy_path, run, retimed=retimed)
-    original_unit = measure_file(tool_path, original_path, run)
+    original_unit = original or measure_file(tool_path, original_path, run)
     if original_unit is None:
         return None
     if copy_unit is None:

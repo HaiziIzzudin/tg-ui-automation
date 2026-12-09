@@ -199,16 +199,18 @@ class TestAHealthyClipCostsNothing:
         self, day_folder, tool, bin_folder, clock
     ):
         # The health read is the Clip's own three decodes and nothing else, which
-        # is exactly what a one-Clip day always paid for: three measurements of
-        # the Clip, then the close and its check. One read is added by promotion:
-        # the same picture check, asked of the file where it now sits.
+        # is what a one-Clip day always paid for. What follows is the close, the
+        # day's own header read for its accounting, and the two proofs of the copy:
+        # the Fixed Copy check before the move and the same check at the top, each
+        # reading the copy's picture, its conversion and its sound. The Original is
+        # never measured twice: the health read's numbers answer for it.
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool)
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert len(tool.commands) == 6
+        assert len(tool.commands) == 11
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +492,30 @@ class TestAFamilyAClipIsDroppedWhole:
         )
         # The day file holds the good Clip alone, so it took the one-Clip path.
         assert result.summary.fixed == 1
+
+    def test_a_missing_reference_is_a_failed_rung_and_not_a_verdict(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        # Spec 2.5: "or no reference existed" is one of the failed-rung answers, so
+        # the ladder carries on to the cut and the drop in its own rungs instead of
+        # ending the Clip at R4. Nothing is readable here, so the day still ends
+        # unfinished — but every step was taken, and the drop says its own words.
+        person = day_folder / "Alif"
+        person.mkdir()
+        broken = write_clip(person, "Alif_260105_233000.mp4", tool)
+        del tool.media[str(broken)]
+        tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
+
+        caplog.set_level("INFO", logger="cleanup_engine")
+        engine = make_engine(day_folder, tool, bin_folder, clock)
+        result = engine.run()
+
+        assert result.exit_code == EXIT_STOPPED
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert NO_REFERENCE_SAID in said
+        assert "could not be salvaged; it is left untouched" in said
+        assert engine.ladder_steps(broken) == ("R0", "R1", "R4", "R5")
+        assert broken.is_file()
 
     def test_a_person_whose_clips_all_will_not_open_gives_up_without_a_day_file(
         self, day_folder, tool, bin_folder, clock

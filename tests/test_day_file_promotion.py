@@ -397,8 +397,11 @@ class TestNoTrashBeforeTheProof:
             outcome = real(command)
             if "-progress" not in command and outcome.return_code == 0:
                 # The same bytes read back at the new home report the wrong
-                # picture count, which is exactly what must not be trusted.
+                # picture count, which is exactly what must not be trusted. The
+                # conversion follows the file it is asked about, so it loses the
+                # pictures too.
                 tool.media[str(final)] = (250, 10.0)
+                tool.converted[str(final)] = 250
             return outcome
 
         result = make_engine(

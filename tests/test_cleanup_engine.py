@@ -459,8 +459,17 @@ class FakeRecordingTool:
         return sources
 
     def single_clip_commands(self):
-        """Return the commands that close a Clip (everything but the decodes)."""
-        return [command for command in self.commands if "-progress" not in command]
+        """Return the commands that close a Clip (everything but the decodes).
+
+        Asking a file for its own header is a read, not a closure: it carries no
+        ``-y`` and writes nothing, so it is told apart from the close here.
+        """
+        return [
+            command
+            for command in self.commands
+            if "-progress" not in command
+            and not self._asks_for_the_header(command)
+        ]
 
     def merge_commands(self):
         """Return the commands that join a normalized group with the filter."""
@@ -1341,12 +1350,13 @@ class TestSingleClipDay:
         closing = tool.single_clip_commands()[0]
         output = closing[-1]
         assert os.path.basename(output).startswith(TEMP_PREFIX)
-        # The check read the Original's picture, its count through the day's own
-        # conversion and its sound, then the fixed copy's picture: five commands,
-        # three of them the Clip's own three decodes. The sixth is the same
-        # picture check asked again of the file at its new home, which is the
-        # proof a move is never given more room than the build had.
-        assert len(tool.commands) == 6
+        # The check reads the Original's picture, its count through the day's own
+        # conversion and its sound once (three commands), then the Fixed Copy
+        # twice: once under its temporary name before the move and once at the top
+        # under the day file's real name. Each of those reads the copy's picture,
+        # its conversion and its sound, because the day's own sound rule is judged
+        # on the file itself. One header read answers the day's accounting.
+        assert len(tool.commands) == 11
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock
@@ -1356,11 +1366,14 @@ class TestSingleClipDay:
         source = write_clip(person, "Alif_260105_231500.mp4", tool, frames=300)
         original_call = tool.__call__
 
-        # Copy the facts wrongly after writing, as a broken join would.
+        # Copy the facts wrongly after writing, as a broken join would. The
+        # conversion follows the file it is asked about, so it loses the pictures
+        # too: one file cannot hold 250 pictures and convert them into 300.
         def lose_frames(command):
             outcome = original_call(command)
             if "-progress" not in command and outcome.return_code == 0:
                 tool.media[command[-1]] = (250, 10.0)
+                tool.converted[command[-1]] = 250
             return outcome
 
         engine = DayCleanup(
@@ -1387,6 +1400,87 @@ class TestSingleClipDay:
             note_lines(day_folder)[0]
         )
         assert not list(person.glob(TEMP_PREFIX + "*"))
+
+    def test_a_fixed_copy_whose_picture_runs_longer_than_the_original_is_refused(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The copy's picture time is compared at the check's own band, 0.1
+        # seconds, not at whatever allowance the step used to keep by hand: half
+        # a second is a different picture, not the container's own rounding.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+        original_call = tool.__call__
+
+        def stretch_the_copy(command):
+            outcome = original_call(command)
+            if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+                tool.media[command[-1]] = (300, 10.5)
+                tool.sound_ends[command[-1]] = 10.5
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=stretch_the_copy
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert source.is_file()
+        assert (
+            "the fixed copy is 10.50 seconds long where the Original is 10.00"
+            in result.summary.unfinished[0]
+        )
+
+    def test_a_fixed_copy_whose_sound_ends_before_its_pictures_is_refused(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # F4: a file's sound never ends before its pictures. The old hand-rolled
+        # comparison never looked at the sound at all, so this day used to pass.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+        original_call = tool.__call__
+
+        def cut_the_sound_early(command):
+            outcome = original_call(command)
+            if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+                tool.sound_ends[command[-1]] = 9.9
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=cut_the_sound_early
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert source.is_file()
+        assert "the fixed copy's sound does not end with its pictures" in (
+            result.summary.unfinished[0]
+        )
+        assert "100.0 ms before its pictures do" in result.summary.unfinished[0]
+
+    def test_a_day_whose_own_numbers_do_not_add_up_is_refused(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # D7: a Clip whose own header declares eight and a half seconds while its
+        # picture really runs ten does not add up, and no part of the day's
+        # arithmetic may paper over the gap.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+        )
+        tool.declared[str(source)] = 8.5
+        before = snapshot(day_folder)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert source.is_file()
+        assert "the day file's own numbers do not add up" in (
+            result.summary.unfinished[0]
+        )
+        assert "against the day's 8.50" in result.summary.unfinished[0]
+        # Nothing but the note changed: no day file, no mark, every Original kept.
+        assert set(snapshot(day_folder)) - set(before) == {DAY_NOTE_NAME}
 
     def test_a_failed_close_removes_only_the_half_written_output(
         self, day_folder, tool, bin_folder, clock
@@ -2136,6 +2230,7 @@ class TestPortraitDays:
             outcome = original(command)
             if "-filter_complex" in command and outcome.return_code == 0:
                 tool.media[command[-1]] = (290, 290 / 30)
+                tool.converted[command[-1]] = 290
             return outcome
 
         result = make_engine(

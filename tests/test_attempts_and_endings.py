@@ -21,6 +21,7 @@ from cleanup_engine import (
     EXIT_STOPPED,
     TEMP_PREFIX,
     ClipSteps,
+    DayNote,
     LadderExhausted,
 )
 
@@ -631,6 +632,122 @@ class TestAcrossRuns:
 
         assert engine.ladder_steps(broken) == ()
         assert tool.commands[before:] == []
+
+
+class TestTheLifetimeAttempts:
+    """Two ladder attempts per Clip over its whole life, and a mark either way."""
+
+    def test_a_give_up_writes_one_attempt_record_and_no_done_mark(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A day that gave up marks nothing done, so a later run is still free to
+        # heal the Clip. It is not free forever: the note keeps one attempt line,
+        # which is the run's own record that this Clip has had one of its two.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+        )
+        damage(tool, source, readable=5.0, declared=5.0, pieces=[(150, 5.0)])
+        real = tool.__call__
+
+        def refuse_every_build(command):
+            if is_a_day_build(command):
+                real(command)
+                return clip_normalizer.CommandOutcome(1, "encoder failed")
+            return real(command)
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=refuse_every_build
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        attempts = note_kinds(day_folder, "ATTEMPT")
+        assert len(attempts) == 1
+        assert "Alif/Alif_260105_231500.mp4" in attempts[0]
+        assert note_kinds(day_folder, SALVAGED_LINE) == []
+        assert note_kinds(day_folder, LOST_LINE) == []
+
+        # The record round-trips, and it is not a done mark: the note still reads,
+        # and the Clip it names is still waiting for a later run.
+        note = DayNote.load(str(day_folder))
+        assert note.count("ATTEMPT") == 1
+        assert "alif/alif_260105_231500.mp4" not in note.handled_paths()
+
+    def test_the_second_attempt_that_admits_nothing_ends_the_clip_lost(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The first run gives up on a Clip nothing could be read from. The second
+        # run finds one attempt and no mark, so it is the final attempt: nothing
+        # admitted means the Clip ends LOST, which is a done mark, and no third
+        # attempt can ever happen.
+        person = day_folder / "Alif"
+        person.mkdir()
+        broken = write_clip(
+            person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
+
+        first = make_engine(day_folder, tool, bin_folder, clock)
+        assert first.run().exit_code == EXIT_STOPPED
+        assert len(note_kinds(day_folder, "ATTEMPT")) == 1
+        assert note_kinds(day_folder, LOST_LINE) == []
+
+        second = make_engine(day_folder, tool, bin_folder, clock)
+        assert second.run().exit_code == EXIT_STOPPED
+        lost = note_kinds(day_folder, LOST_LINE)
+        assert len(lost) == 1
+        assert "Alif/Alif_260105_231500.mp4" in lost[0]
+
+        # The mark ends it: a third run asks the ladder nothing at all.
+        third = make_engine(day_folder, tool, bin_folder, clock)
+        before = len(tool.commands)
+        third.run()
+
+        assert third.ladder_steps(broken) == ()
+        assert tool.commands[before:] == []
+
+    def test_a_clip_the_first_attempt_healed_writes_no_attempt_record(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A mark is the whole record of an attempt: a run that lands SALVAGED or
+        # REBUILT leaves no attempt line behind, so the note does not grow two
+        # ways about the same Clip.
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+        )
+        damage(tool, source, readable=5.0, declared=5.0, pieces=[(150, 5.0)])
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert note_kinds(day_folder, SALVAGED_LINE) != []
+        assert note_kinds(day_folder, "ATTEMPT") == []
+
+    def test_the_stopped_index_tool_spends_no_attempt(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A machine fault decides nothing about the Clips, so no mark may be
+        # written under a broken tool and none of them spends a lifetime attempt.
+        person = day_folder / "Alif"
+        person.mkdir()
+        # A healthy Clip sits beside it, so the reference search succeeds and the
+        # rebuild really is attempted: that is what reaches the tool.
+        write_clip(person, "Alif_260105_225000.mp4", tool)
+        broken = write_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0
+        )
+        del tool.media[str(broken)]
+        tool.rebuilds[str(broken)] = REBUILD_VANISHES
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert note_kinds(day_folder, "ATTEMPT") == []
+        assert note_kinds(day_folder, LOST_LINE) == []
 
 
 # ---------------------------------------------------------------------------
