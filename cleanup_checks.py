@@ -1,0 +1,1305 @@
+"""The checks the Daily Cleanup judges everything by, and the numbers behind them.
+
+The Daily Cleanup builds one file out of a person's Clips. Before it trusts
+anything, it measures it: every number below is obtained by decoding the file the
+number belongs to, and a picture count is a count of pictures the decoder made.
+Nothing here projects a length onto a frame grid, and nothing here ever takes a
+decode's progress-report end time for a file's length: a file's picture length is
+its picture count divided by 30.
+
+Every check is a plain function over the numbers a decode reported, so a step can
+judge a file without being able to run a tool, and so the bands can be tested on
+their own numbers rather than on a video file:
+
+* :func:`check_unit` — one Clip, or one piece cut out of a Clip, before it may
+  enter a day (the table rows U1-U5).
+* :func:`check_fixed_copy` — the temporary copy the cleanup writes before it
+  takes a day file's real name (F1-F5).
+* :func:`check_day_file` — the finished day file itself (D1-D7).
+* :func:`check_salvaged_piece` — a piece cut out of a damaged Clip (S1-S5). It is
+  never compared with the stretch it replaced: a piece shorter than the damage is
+  a success, and the difference is Missing Time.
+
+A few thin adapters run the tool and hand the numbers to those functions. Only
+two of them start a process: :func:`measure_file` (one Clip or one piece, counted
+twice — its own count and its count through the day's conversion) and
+:func:`measure_day_file` (the day file, counted **as it is**, because converting
+it a second time would compare it with something it is not).
+:func:`measure_salvaged_piece` and :func:`measure_fixed_copy` are compositions of
+those two and run nothing of their own.
+:func:`measure_twice` is the rule that a failing check is measured once more and
+the second measurement decides, and :func:`day_accounting` is the one arithmetic
+that makes a short day a good one.
+
+The bands, in one place, because they are measurements and not opinions:
+
+* one picture frame at 30 a second is 33.333 ms (:data:`PICTURE_FRAME_SECONDS`);
+* one sound (AAC) frame at 48 kHz is 1024 samples, 21.333 ms
+  (:data:`SOUND_END_PASS_SECONDS`) — the physical bound a healthy file may end
+  after its pictures;
+* 50 ms (:data:`SOUND_END_FLAG_SECONDS`) is where measurement slop ends and a join
+  fault begins. Between the physical bound and that figure a file is accepted and
+  the log notes the number; above it the check fails, because the sound was not cut
+  at the pictures.
+
+Faults never raise. A measurement that could not be taken is a value that says
+what failed, so a step can log it and carry on.
+"""
+
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Sequence, Tuple
+
+import cleanup_engine
+import clip_normalizer
+
+logger = cleanup_engine.logger.getChild("checks")
+
+# The day's own picture rate. Every count compared with another count is expressed
+# through this rate, because a day file is written at it.
+FRAME_RATE = clip_normalizer.TARGET_FRAME_RATE
+
+# One picture frame at that rate, in seconds. It bounds a salvaged piece's own
+# agreement with itself, and the day's own accounting.
+PICTURE_FRAME_SECONDS = 1 / FRAME_RATE
+
+# What a decode reports its times in: whole microseconds. The sound bands are
+# compared in this unit, because subtracting two large second figures loses the
+# last digit to the arithmetic itself, and a band a measurement can decide must
+# never be decided by that noise.
+MICROSECONDS = 1_000_000
+
+# One sound (AAC) frame at 48 kHz: the physical bound under which a healthy file
+# ends after its pictures. This is the engine's own figure, shared rather than
+# restated, so the two can never disagree about it.
+SOUND_FRAME_SECONDS = cleanup_engine.SOUND_FRAME_SECONDS
+SOUND_END_PASS_SECONDS = SOUND_FRAME_SECONDS
+
+# Where measurement slop ends and a join fault begins. Above one sound frame and
+# up to here the file is accepted and the note carries the number; above here it
+# is refused.
+SOUND_END_FLAG_SECONDS = cleanup_engine.SOUND_END_FLAG_SECONDS
+
+# The same two bounds in the unit a decode actually reports times in.
+SOUND_END_PASS_MICROSECONDS = int(SOUND_END_PASS_SECONDS * MICROSECONDS)
+SOUND_END_FLAG_MICROSECONDS = int(SOUND_END_FLAG_SECONDS * MICROSECONDS)
+
+# The picture bands (U2 / F2). Two pictures over a ten-second Clip is 0.67 % of
+# it: the rounding a variable-rate source makes when it is laid on the day's own
+# grid. A picture that had to be re-timed gets one more picture, because the
+# conversion itself rounds.
+PICTURE_TOLERANCE = 2
+RETIMED_PICTURE_TOLERANCE = 3
+
+# The picture-time band (U3 / F3 / S4), in seconds.
+PICTURE_TIME_TOLERANCE_SECONDS = 0.1
+
+# A day file may run past its pictures' length by one sound frame for each group
+# joined, and by no more.
+SOUND_FRAMES_PER_GROUP = 1
+
+# The coverage floor (D6): the picture time a day file keeps must be at least half
+# the recorded span of the day. It is a floor, and it is not widable. Written as a
+# fraction rather than a figure, because the only figure in this module is a
+# measured band and the retired half-a-second has no place here.
+COVERAGE_FLOOR = 1 / 2
+
+# The exit status the damage detector reports. Every picture it could read is
+# still decoded — the tool finishes the job — but at least one could not be, so the
+# file is short or rotten. Exit codes never prove a result; this one only vetoes it.
+DAMAGE_STATUS = 69
+
+# What a Clip's sound turned out to be. The four shapes are measured, and they are
+# the four the two sound answers describe, so no caller re-derives them.
+#
+# * ``kept`` — real sound came out and its decode ended cleanly.
+# * ``absent`` — nothing was ever recorded: a clean decode of no sound, or a file
+#   with no sound stream at all. There is nothing to lose, so a day may hold it.
+# * ``built`` — silence was built over sound that would not decode. Honest only
+#   when the day note declares it.
+# * ``broken`` — the bytes are garbage, whatever they decoded to before the tool
+#   gave up. Padding such a stream was measured to kill a whole merge, so a unit
+#   with this sound is refused.
+SOUND_KEPT = "kept"
+SOUND_ABSENT = "absent"
+SOUND_BUILT = "built"
+SOUND_BROKEN = "broken"
+
+
+# ---------------------------------------------------------------------------
+# The verdict
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CheckResult:
+    """One check's verdict, and the numbers behind it.
+
+    ``failures`` holds the table rows that failed, in table order, so a step can
+    log exactly which rules refused the file. ``reason`` is the sentence for the
+    first of them: the most fundamental failure leads, because widening a count is
+    pointless while the decode itself is unclean.
+
+    ``note`` is a sentence a check wants said without refusing the file — the
+    accepted sound-end band is the one case — and it is empty when there is
+    nothing to say. ``measurement`` carries the numbers the verdict was reached
+    on, so a log line can quote them without measuring again.
+    """
+
+    passed: bool
+    failures: Tuple[str, ...] = ()
+    reason: str = ""
+    note: str = ""
+    measurement: Optional[object] = None
+
+    @property
+    def failed(self) -> str:
+        """Return the first table row that failed, or an empty string."""
+        return self.failures[0] if self.failures else ""
+
+
+# ---------------------------------------------------------------------------
+# The measured numbers
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class UnitMeasurement:
+    """What one Clip's own decodes reported: its pictures, its time, its sound.
+
+    ``pictures`` is the count through the day's own 30-a-second conversion — the
+    number that may be added to a day's claim — and ``own_pictures`` is the count
+    the file holds itself, carried only so a log line can name both.
+
+    ``recording_seconds`` is where the file's own picture decode says its picture
+    timeline ends: its recording time. ``sound_seconds`` is where a separate
+    sound-only decode says its sound ends. Both come from the same kind of report,
+    so they compare like with like; neither is ever reported as a length, which is
+    a count divided by the frame rate.
+
+    ``sound`` is one of the three measured shapes: kept, absent (there was never
+    any sound), or built (silence was built over sound that would not decode).
+    ``silence_declared`` says whether the day note carries that build.
+
+    ``retimed`` says the picture had to be re-timed onto the day's grid, which
+    earns the wider picture band.
+
+    ``damaged`` says the damage detector reported at least one picture it could
+    not read. It is the U1 row, and it is separate from ``decode_failures`` (a
+    count) because these are two different statements: the detector only says
+    whether there was any, and the salvage step counts them.
+    """
+
+    pictures: int
+    recording_seconds: float
+    sound_seconds: float = 0.0
+    sound: str = SOUND_KEPT
+    own_pictures: Optional[int] = None
+    silence_declared: bool = False
+    decode_failures: int = 0
+    retimed: bool = False
+    damaged: bool = False
+
+    @property
+    def picture_seconds(self) -> float:
+        """Return the length of the pictures: their count divided by 30.
+
+        This is the only picture length anything may report or compare. A decode's
+        progress-report end time is the last picture's display end, one frame
+        period later, and it is never reported as a length.
+        """
+        return self.pictures / FRAME_RATE
+
+
+@dataclass(frozen=True)
+class CopyMeasurement:
+    """What a Fixed Copy's own decode reported, beside its Original's.
+
+    A Fixed Copy is the temporary file the cleanup writes before it takes the day
+    file's real name. Its picture was either **copied** — the bytes are the same
+    bytes, so its count is compared exactly — or **encoded again** (a portrait
+    picture rebuilt, a re-timed picture, a rebuilt index). Encoding a picture again
+    means laying it on the day's grid, so its own count legitimately changes and it
+    is compared through that same conversion, with the wider band the rounding
+    needs.
+
+    ``read_name`` is the name the copy was read under, and ``readable`` says
+    whether that read produced a picture at all. A copy that only reads under its
+    temporary name cannot take the real name.
+    """
+
+    copy: UnitMeasurement
+    original: UnitMeasurement
+    day_name: str
+    read_name: str
+    readable: bool = True
+    picture_copied: bool = True
+
+    @property
+    def encoded_again(self) -> bool:
+        """True when the picture went through the conversion again."""
+        # A portrait picture rebuilt into the day's box, a picture laid on the grid
+        # because it had to be re-timed, and a picture read back from a rebuilt
+        # index all pass through the conversion; a copied picture is the only one
+        # that does not.
+        return not self.picture_copied or self.copy.retimed
+
+
+@dataclass(frozen=True)
+class PieceMeasurement:
+    """What one salvaged piece's own decodes reported.
+
+    A piece cut out of a damaged Clip must be a clean recording in its own right,
+    so its numbers are judged only against each other — never against the stretch
+    it replaced, which is dead bytes by definition.
+
+    ``recording_seconds`` is where the piece's own picture decode says its picture
+    timeline ends, and ``kept_seconds`` is the span the cut really kept from the
+    original. The first must agree with the piece's picture count over 30, and the
+    second must agree with that picture length.
+    """
+
+    pictures: int
+    recording_seconds: float
+    kept_seconds: float
+    sound_seconds: float = 0.0
+    sound: str = SOUND_KEPT
+    silence_declared: bool = False
+    decode_failures: int = 0
+
+    @property
+    def picture_seconds(self) -> float:
+        """Return the length of this piece's pictures: its count divided by 30."""
+        return self.pictures / FRAME_RATE
+
+
+@dataclass(frozen=True)
+class DayMeasurement:
+    """What the finished day file's own decodes reported, and how it was built.
+
+    ``file_seconds`` is the file's own measured length: where a decode says its
+    sound ends, which after every Clip's sound is cut at its pictures *is* the
+    file's length. ``picture_end_seconds`` is where the picture decode says its
+    picture timeline ends — the number the sound end is compared with, from a
+    decode of the same file, so the two compare like with like. Neither is ever
+    reported as a picture length: that is :attr:`picture_seconds`, the count over
+    30.
+
+    ``pieces`` are the pieces the day was built from, each with the count it
+    measured through the same conversion and whether it passed its own check, so
+    the sum is the exact number the day must hold and D1 inherits their verdicts.
+
+    ``groups_joined`` is how many group files the join copied one after another,
+    because each of them may add one final sound frame to the file's length.
+
+    ``recorded_seconds`` is the day's own recorded span: what its Originals'
+    decodes say they held, whether or not the day file contains all of it.
+    ``kept_seconds``, ``missing_seconds`` and ``dead_tail_seconds`` are the day's
+    own accounting: what it keeps, what was dropped, and the ends where the
+    recorder stopped. A dead tail is never Missing Time — nothing after that
+    moment ever existed — so it is carried, not dropped.
+
+    ``read_name`` is the name the file was read under, and ``readable`` says
+    whether that read produced a picture at all.
+
+    ``merged`` says the day's picture was written through the day's own
+    conversion, so its picture length is exactly its count over 30 and the length
+    check applies. A single-Clip day whose picture was copied keeps that Clip's
+    own frame rate and its own picture length instead, so only the sound rule
+    bounds it.
+    """
+
+    pictures: int
+    file_seconds: float
+    picture_end_seconds: float
+    pieces: Tuple["PieceVerdict", ...] = ()
+    groups_joined: int = 1
+    recorded_seconds: float = 0.0
+    kept_seconds: float = 0.0
+    missing_seconds: float = 0.0
+    dead_tail_seconds: float = 0.0
+    read_name: str = ""
+    final_name: str = ""
+    readable: bool = True
+    merged: bool = True
+
+    @property
+    def picture_seconds(self) -> float:
+        """Return the length of the day's pictures: their count divided by 30."""
+        return self.pictures / FRAME_RATE
+
+
+@dataclass(frozen=True)
+class PieceVerdict:
+    """One piece a day was built from: the count it contributes, and its verdict.
+
+    ``passed`` is the piece's own check result, carried rather than re-judged: a
+    day inherits the verdicts of what went into it (D1), it does not decide them
+    again.
+    """
+
+    pictures: int
+    passed: bool = True
+
+
+# ---------------------------------------------------------------------------
+# The bands
+# ---------------------------------------------------------------------------
+
+def _milliseconds(seconds: float) -> str:
+    """Return *seconds* as a short millisecond figure for a human sentence."""
+    return f"{seconds * 1000:.1f} ms"
+
+
+def _picture_tolerance(retimed: bool) -> int:
+    """Return the picture band for a picture that was, or was not, re-timed."""
+    return RETIMED_PICTURE_TOLERANCE if retimed else PICTURE_TOLERANCE
+
+
+def judge_sound_end(
+    sound_seconds: float, picture_end_seconds: float
+) -> Tuple[bool, str, str]:
+    """Judge where a sound ends against where its pictures end.
+
+    Returns ``(passed, reason, note)``: ``passed`` is False when the sound-end rule
+    refused the file and ``reason`` says why; ``note`` carries the one sentence the
+    accepted band wants said, and is empty otherwise.
+
+    Both numbers come from a decode of the same file, so they compare like with
+    like. The band is the physical bound: a healthy file ends its sound exactly at
+    its pictures, and the encoder pads its last sound frame to its own boundary,
+    which is at most one sound frame (21.333 ms) later. Anything between that
+    bound and 50 ms is accepted and noted, because two sound frames plus change is
+    where measurement slop ends and a join fault begins. Past 50 ms the sound was
+    not cut at the pictures, and the file is refused.
+
+    The comparison is made in whole microseconds, the unit a decode reports its
+    times in, so the last digit of a long second figure cannot decide a band.
+    """
+    excess = round((sound_seconds - picture_end_seconds) * MICROSECONDS)
+    if excess < 0:
+        return (
+            False,
+            f"its sound ends {_milliseconds(-excess / MICROSECONDS)} before its "
+            f"pictures do",
+            "",
+        )
+    if excess <= SOUND_END_PASS_MICROSECONDS:
+        return (True, "", "")
+    if excess <= SOUND_END_FLAG_MICROSECONDS:
+        return (
+            True,
+            "",
+            (
+                f"its sound ends {_milliseconds(excess / MICROSECONDS)} after its "
+                f"pictures; within the accepted limit of "
+                f"{_milliseconds(SOUND_END_FLAG_SECONDS)}"
+            ),
+        )
+    return (
+        False,
+        (
+            f"its sound ends {_milliseconds(excess / MICROSECONDS)} after its "
+            f"pictures, past the accepted limit of "
+            f"{_milliseconds(SOUND_END_FLAG_SECONDS)}, so it was not cut at the "
+            f"pictures"
+        ),
+        "",
+    )
+
+
+def _judge_sound(
+    measurement, row: str, failures: list, reasons: list, notes: list
+) -> None:
+    """Judge one file's sound, appending its failure or its note to the lists.
+
+    One body for the three files whose sound is judged the same way, so a Clip, a
+    Fixed Copy and a day file can never disagree about the band.
+    """
+    if measurement.sound == SOUND_ABSENT:
+        return
+    if measurement.sound == SOUND_BROKEN:
+        failures.append(row)
+        reasons.append(
+            "its sound bytes are corrupt, so its sound could not be cut at its "
+            "pictures"
+        )
+        return
+    if measurement.sound == SOUND_BUILT and not measurement.silence_declared:
+        failures.append(row)
+        reasons.append(
+            "its sound would not decode and was replaced by silence, but the day "
+            "note does not say so"
+        )
+        return
+
+    ok, reason, note = judge_sound_end(
+        measurement.sound_seconds, measurement.recording_seconds
+    )
+    if not ok:
+        failures.append(row)
+        reasons.append(reason)
+    elif note:
+        notes.append(note)
+    if measurement.sound == SOUND_BUILT and ok:
+        notes.append(
+            "its sound would not decode, so the day note names the built silence "
+            "in its place"
+        )
+
+
+def _verdict(
+    failures: list, reasons: list, notes: list, measurement
+) -> CheckResult:
+    """Return the one check result every check hands back."""
+    return CheckResult(
+        passed=not failures,
+        failures=tuple(failures),
+        reason=reasons[0] if reasons else "",
+        note="; ".join(notes),
+        measurement=measurement,
+    )
+
+
+# ---------------------------------------------------------------------------
+# U1-U5: one Clip, or one piece, before it may enter a day
+# ---------------------------------------------------------------------------
+
+def check_unit(measurement: UnitMeasurement) -> CheckResult:
+    """Judge one Clip, or one piece cut out of one, before it enters a day.
+
+    The rules, in the order they are judged, because a later one cannot mean
+    anything while an earlier one fails:
+
+    * **U1** the whole picture decoded with no decode failure. The damage detector
+      is armed by the caller's command, so a file that is short or rotten says so
+      here.
+    * **U5** it holds at least one picture.
+    * **U2** its picture count is within 2 pictures of the count its own recording
+      time produces at 30 a second — within 3 when its picture had to be re-timed.
+    * **U3** its picture time (its count over 30) is within 0.1 seconds of that
+      same recording time.
+    * **U4** its sound ends with its pictures, by the band :func:`judge_sound_end`
+      states — or it has no sound, or built silence replaced sound that would not
+      decode and the day note declares it.
+
+    It does not measure twice. :func:`measure_twice` is the entry point that does
+    when a caller wants the second reading to decide.
+    """
+    failures = []
+    reasons = []
+    notes = []
+
+    if measurement.decode_failures:
+        failures.append("U1")
+        reasons.append(
+            f"it did not decode cleanly: {measurement.decode_failures} "
+            f"picture(s) could not be read"
+        )
+    elif measurement.damaged:
+        failures.append("U1")
+        reasons.append(
+            "it did not decode cleanly: at least one picture could not be read"
+        )
+
+    if measurement.pictures <= 0:
+        failures.append("U5")
+        reasons.append("it holds no pictures")
+
+    if measurement.pictures > 0:
+        tolerance = _picture_tolerance(measurement.retimed)
+        expected = measurement.recording_seconds * FRAME_RATE
+        count_gap = measurement.pictures - expected
+        if abs(count_gap) > tolerance:
+            re_timed = ", and it had to be re-timed" if measurement.retimed else ""
+            failures.append("U2")
+            reasons.append(
+                f"it holds {measurement.pictures} pictures where its "
+                f"{measurement.recording_seconds:.2f} seconds of recording make "
+                f"{expected:.0f} at 30 frames a second "
+                f"({abs(count_gap) / FRAME_RATE:.2f} seconds of a difference, and "
+                f"{tolerance} pictures is the limit{re_timed})"
+            )
+
+        time_gap = measurement.picture_seconds - measurement.recording_seconds
+        if abs(time_gap) > PICTURE_TIME_TOLERANCE_SECONDS:
+            failures.append("U3")
+            reasons.append(
+                f"its pictures are {measurement.picture_seconds:.2f} seconds "
+                f"long where its recording is "
+                f"{measurement.recording_seconds:.2f}"
+            )
+
+    _judge_sound(measurement, "U4", failures, reasons, notes)
+    return _verdict(failures, reasons, notes, measurement)
+
+
+# ---------------------------------------------------------------------------
+# F1-F5: the Fixed Copy the cleanup writes before the real name
+# ---------------------------------------------------------------------------
+
+def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
+    """Judge the temporary copy the cleanup writes before the real name.
+
+    * **F1** its picture count equals the Original's, exactly, when the picture was
+      copied: the bytes are the same bytes, so a difference is a real picture lost
+      or gained and there is no benign direction.
+    * **F2** within 2 pictures — 3 when the picture was re-timed — of the
+      Original's count through the same conversion, when the picture was encoded
+      again. The conversion itself rounds, so that is where the allowance sits.
+    * **F3** its picture time is within 0.1 seconds of the Original's.
+    * **F4** its sound ends with its pictures, by the band
+      :func:`judge_sound_end` states.
+    * **F5** it can be read under the day file's name.
+    """
+    failures = []
+    reasons = []
+    notes = []
+
+    if not measurement.readable:
+        failures.append("F5")
+        reasons.append(
+            f"the copy could not be read as a picture at all, not even under the "
+            f'name "{measurement.read_name}"'
+        )
+    elif measurement.read_name != measurement.day_name:
+        failures.append("F5")
+        reasons.append(
+            f'the copy was read under the name "{measurement.read_name}", not '
+            f'the day file\'s own "{measurement.day_name}"'
+        )
+
+    if measurement.encoded_again:
+        tolerance = _picture_tolerance(
+            measurement.copy.retimed or measurement.original.retimed
+        )
+        gap = measurement.copy.pictures - measurement.original.pictures
+        if abs(gap) > tolerance:
+            failures.append("F2")
+            reasons.append(
+                f"the copy holds {measurement.copy.pictures} pictures where the "
+                f"Original becomes {measurement.original.pictures} at 30 frames a "
+                f"second ({tolerance} pictures is the limit once the picture has "
+                f"been encoded again)"
+            )
+    elif measurement.copy.pictures != measurement.original.pictures:
+        failures.append("F1")
+        reasons.append(
+            f"the copy holds {measurement.copy.pictures} pictures where the "
+            f"Original has {measurement.original.pictures}"
+        )
+
+    # The picture time is compared on one basis on both sides: a picture that was
+    # copied keeps its own timeline, and one that was encoded again was laid on
+    # the day's grid, so its time is its count over 30.
+    if measurement.encoded_again:
+        copy_time = measurement.copy.picture_seconds
+        original_time = measurement.original.picture_seconds
+    else:
+        copy_time = measurement.copy.recording_seconds
+        original_time = measurement.original.recording_seconds
+    if abs(copy_time - original_time) > PICTURE_TIME_TOLERANCE_SECONDS:
+        failures.append("F3")
+        reasons.append(
+            f"the copy's picture runs {copy_time:.2f} seconds where the "
+            f"Original's runs {original_time:.2f}"
+        )
+
+    _judge_sound(measurement.copy, "F4", failures, reasons, notes)
+    return _verdict(failures, reasons, notes, measurement)
+
+
+# ---------------------------------------------------------------------------
+# S1-S5: a salvaged piece, judged only against itself
+# ---------------------------------------------------------------------------
+
+def check_salvaged_piece(measurement: PieceMeasurement) -> CheckResult:
+    """Judge one piece cut out of a damaged Clip.
+
+    A piece is salvaged when, and only when, it is a clean recording in its own
+    right:
+
+    * **S1** it decodes from its first picture to its last with no decode failure;
+    * **S2** it holds at least one picture;
+    * **S3** its picture count divided by 30 equals its picture timeline within one
+      picture frame — the picture grid leaves no room for more;
+    * **S4** the span it kept from the cut equals that picture length within 0.1
+      seconds, so a piece cannot claim time it does not hold;
+    * **S5** its sound either decodes and ends with its pictures, by the usual
+      band, or built silence replaced it and the day note declares that.
+
+    It is **never** compared with the stretch it replaced. A piece shorter than
+    that stretch is a success — that is the normal outcome — and the difference is
+    Missing Time rather than a failure.
+    """
+    failures = []
+    reasons = []
+    notes = []
+
+    if measurement.decode_failures:
+        failures.append("S1")
+        reasons.append(
+            f"it did not decode cleanly: {measurement.decode_failures} "
+            f"picture(s) could not be read"
+        )
+
+    if measurement.pictures <= 0:
+        failures.append("S2")
+        reasons.append("it holds no pictures")
+
+    if measurement.pictures > 0:
+        count_gap = measurement.picture_seconds - measurement.recording_seconds
+        if abs(count_gap) > PICTURE_FRAME_SECONDS:
+            failures.append("S3")
+            reasons.append(
+                f"its {measurement.pictures} pictures are "
+                f"{measurement.picture_seconds:.2f} seconds long, but the piece "
+                f"it was cut as is {measurement.recording_seconds:.2f} long; one "
+                f"picture frame is the limit"
+            )
+
+        kept_gap = measurement.kept_seconds - measurement.picture_seconds
+        if abs(kept_gap) > PICTURE_TIME_TOLERANCE_SECONDS:
+            failures.append("S4")
+            reasons.append(
+                f"it kept {measurement.kept_seconds:.2f} seconds where its own "
+                f"pictures are {measurement.picture_seconds:.2f}, a difference of "
+                f"{abs(kept_gap):.2f} seconds"
+            )
+
+    _judge_sound(measurement, "S5", failures, reasons, notes)
+    return _verdict(failures, reasons, notes, measurement)
+
+
+# ---------------------------------------------------------------------------
+# D1-D7: the finished day file
+# ---------------------------------------------------------------------------
+
+def check_day_file(measurement: DayMeasurement) -> CheckResult:
+    """Judge the finished day file.
+
+    * **D1** every piece in it passed its own check.
+    * **D2** its picture count is exactly the sum of those pieces' counts measured
+      the same way — no allowance, because the join copies contents and a copy
+      neither makes nor loses a picture. This band is not free to widen.
+    * **D3** its picture length is its picture count divided by 30, plus at most
+      21.333 ms for each group joined; up to 50 ms beyond that is accepted and
+      noted, more than that fails.
+    * **D4** its sound ends with its pictures, by the same band.
+    * **D5** it can be read under its final name.
+    * **D6** the picture time it keeps is at least half the day's recorded span.
+      This is a floor: it is not widable.
+    * **D7** its own numbers add up — what it keeps, plus what is missing, plus the
+      ends where the recorder stopped, equals the day's recorded span, to within
+      one picture frame for each Clip.
+
+    Its length is never compared with the total length of the Clips, and no number
+    here is a length multiplied by a frame rate.
+    """
+    failures = []
+    reasons = []
+    notes = []
+
+    failing_pieces = [piece for piece in measurement.pieces if not piece.passed]
+    if failing_pieces:
+        failures.append("D1")
+        reasons.append("a piece it was built from did not pass its own check")
+
+    if not measurement.readable:
+        failures.append("D5")
+        reasons.append(
+            f"it could not be read as a picture at all, not even under the name "
+            f'"{measurement.read_name}"'
+        )
+    elif measurement.read_name != measurement.final_name:
+        failures.append("D5")
+        reasons.append(
+            f'the day file was read under the name "{measurement.read_name}", '
+            f'not its own "{measurement.final_name}"'
+        )
+
+    expected_pictures = sum(piece.pictures for piece in measurement.pieces)
+    if measurement.pictures != expected_pictures:
+        failures.append("D2")
+        reasons.append(
+            f"it has {measurement.pictures} pictures where the pieces it was "
+            f"built from have {expected_pictures}"
+        )
+
+    if measurement.merged and measurement.file_seconds > 0:
+        allowed = (
+            SOUND_FRAMES_PER_GROUP * SOUND_FRAME_SECONDS * measurement.groups_joined
+        )
+        excess = measurement.file_seconds - measurement.picture_seconds
+        if excess < -PICTURE_FRAME_SECONDS:
+            failures.append("D3")
+            reasons.append(
+                f"it is {measurement.file_seconds:.2f} seconds long where its "
+                f"{measurement.pictures} pictures are "
+                f"{measurement.picture_seconds:.2f}"
+            )
+        elif excess > allowed + SOUND_END_FLAG_SECONDS:
+            failures.append("D3")
+            reasons.append(
+                f"it is {measurement.file_seconds:.2f} seconds long where its "
+                f"pictures are {measurement.picture_seconds:.2f} seconds, "
+                f"{_milliseconds(excess - allowed)} past the one sound frame each "
+                f"of its {measurement.groups_joined} group(s) may add"
+            )
+        elif excess > allowed:
+            notes.append(
+                f"it ends {_milliseconds(excess - allowed)} past the one sound "
+                f"frame each of its {measurement.groups_joined} group(s) may add; "
+                f"within the accepted limit of "
+                f"{_milliseconds(SOUND_END_FLAG_SECONDS)}"
+            )
+    # A single-Clip day whose picture was copied keeps that Clip's own frame rate,
+    # so its length is the one its own decode reported and is not its count over
+    # 30. Only the sound rule (D4) bounds it past its pictures, and it does so
+    # exactly as it does for a merged day.
+
+    if measurement.recorded_seconds > 0:
+        kept_gap = measurement.kept_seconds / measurement.recorded_seconds
+        if kept_gap < COVERAGE_FLOOR:
+            failures.append("D6")
+            reasons.append(
+                f"it keeps {measurement.kept_seconds:.2f} seconds of the day's "
+                f"{measurement.recorded_seconds:.2f} seconds, which is less than "
+                f"half of it"
+            )
+
+    accounted = (
+        measurement.kept_seconds
+        + measurement.missing_seconds
+        + measurement.dead_tail_seconds
+    )
+    accounting_gap = accounted - measurement.recorded_seconds
+    allowance = PICTURE_FRAME_SECONDS * len(measurement.pieces)
+    if abs(accounting_gap) > allowance:
+        failures.append("D7")
+        reasons.append(
+            f"it keeps {measurement.kept_seconds:.2f} seconds, "
+            f"{measurement.missing_seconds:.2f} are missing and "
+            f"{measurement.dead_tail_seconds:.2f} are where the recorder "
+            f"stopped, which is {accounted:.2f} seconds against the day's "
+            f"{measurement.recorded_seconds:.2f}"
+        )
+
+    if measurement.picture_end_seconds > 0:
+        ok, reason, note = judge_sound_end(
+            measurement.file_seconds, measurement.picture_end_seconds
+        )
+        if not ok:
+            failures.append("D4")
+            reasons.append(reason)
+        elif note:
+            notes.append(note)
+
+    return _verdict(failures, reasons, notes, measurement)
+
+
+# ---------------------------------------------------------------------------
+# U6: a failing check is measured once more, and the second result decides
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TwiceResult:
+    """A check that was measured once, or twice, and what the deciding one said.
+
+    ``verdict`` is the check's own result for the measurement that decided —
+    the first when it passed, the second otherwise. ``measurements_taken`` is how
+    many readings were needed, so a caller can say whether a file had to be read
+    twice without owning that counter itself.
+    """
+
+    verdict: CheckResult
+    measurements_taken: int = 1
+
+    @property
+    def passed(self) -> bool:
+        return self.verdict.passed
+
+    @property
+    def failures(self) -> Tuple[str, ...]:
+        return self.verdict.failures
+
+    @property
+    def failed(self) -> str:
+        return self.verdict.failed
+
+    @property
+    def reason(self) -> str:
+        return self.verdict.reason
+
+    @property
+    def note(self) -> str:
+        return self.verdict.note
+
+    @property
+    def measurement(self) -> Optional[object]:
+        return self.verdict.measurement
+
+
+def measure_twice(
+    measure: Callable[[], Optional[object]],
+    check: Callable[[object], CheckResult],
+) -> TwiceResult:
+    """Measure once, and again only when the first reading failed.
+
+    ``measure`` takes one reading and returns the numbers, or ``None`` when they
+    could not be taken at all. ``check`` judges them.
+
+    A reading that could not be taken is a failed measurement like any other, so
+    it is retried once; two unreadable readings are refused by the decode rule
+    (U1), because a file nothing can read is not a file a day may contain. The
+    second reading is the one carried forward, whatever it says: measuring again
+    does not forgive a fault, it refuses to drop a good piece over a bad reading.
+    """
+    numbers = measure()
+    if numbers is None:
+        verdict = _unreadable_verdict()
+    else:
+        verdict = check(numbers)
+    if verdict.passed:
+        return TwiceResult(verdict=verdict, measurements_taken=1)
+
+    logger.debug(
+        f"A check failed on the first reading ({verdict.failed}: "
+        f"{verdict.reason}); measuring once more."
+    )
+    numbers = measure()
+    if numbers is None:
+        verdict = _unreadable_verdict()
+    else:
+        verdict = check(numbers)
+    return TwiceResult(verdict=verdict, measurements_taken=2)
+
+
+def _unreadable_verdict() -> CheckResult:
+    """Return the verdict for a measurement that could not be taken at all.
+
+    It fails the decode rule, because the decode rule is the one every other rule
+    rests on: a file whose picture nobody could read is not a file a day may hold.
+    """
+    return CheckResult(
+        passed=False,
+        failures=("U1",),
+        reason="it could not be read at all, so its picture could not be counted",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Missing Time
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DroppedPiece:
+    """One piece this day did not hold, and the recorded span it really had.
+
+    ``recorded_seconds`` is what the piece's own decode said it held — never a
+    difference between two file lengths, and never the stretch it was cut out of.
+    A piece that was dropped is exactly what Missing Time is made of.
+    """
+
+    name: str
+    recorded_seconds: float
+
+
+def missing_time_seconds(dropped: Sequence[DroppedPiece]) -> float:
+    """Return the Missing Time of a day: the recorded span of every dropped piece.
+
+    Summed, because a day can lose several pieces and each of them is owed
+    separately. A dead tail — the moment the recorder stopped — is deliberately
+    not representable here: nothing after that moment ever existed, so it is never
+    Missing Time.
+    """
+    return sum(piece.recorded_seconds for piece in dropped)
+
+
+@dataclass(frozen=True)
+class DayAccounting:
+    """The day's own numbers, in the one way they have to add up.
+
+    ``kept`` is the picture time the day file really holds (its count over 30),
+    ``missing`` is the recorded span of every dropped piece, and ``dead_tail`` is
+    the stretch where the recorder stopped. The three must equal the day's
+    recorded span, to within one picture frame for each Clip — which is what
+    :func:`check_day_file` enforces as D7.
+    """
+
+    recorded_seconds: float
+    kept_seconds: float
+    missing_seconds: float
+    dead_tail_seconds: float
+
+    @property
+    def accounted_seconds(self) -> float:
+        """Return everything the day can explain: kept, missing and the dead tail."""
+        return self.kept_seconds + self.missing_seconds + self.dead_tail_seconds
+
+    @property
+    def unaccounted_seconds(self) -> float:
+        """Return what none of the three explain, as a positive figure."""
+        return self.recorded_seconds - self.accounted_seconds
+
+
+def day_accounting(
+    kept_pictures: int,
+    dropped: Sequence[DroppedPiece],
+    recorded_seconds: float,
+    dead_tail_seconds: float = 0.0,
+) -> DayAccounting:
+    """Return what a day keeps, what it lost, and where the recorder stopped.
+
+    The one arithmetic that makes "a salvaged piece shorter than the damage it
+    replaced is a success" measurable rather than a slogan: Missing Time is the
+    recorded span of the pieces the day does not hold, a dead tail is the moment
+    the recorder stopped, and the three together are the day's recorded span.
+
+    ``kept_pictures`` is the day file's picture count, so the kept time is its
+    length by definition (a count over 30), never a length read from a decode.
+    ``dead_tail_seconds`` is a fact only the caller possesses: it is what the
+    Originals' decodes say was never recorded at all.
+    """
+    return DayAccounting(
+        recorded_seconds=recorded_seconds,
+        kept_seconds=kept_pictures / FRAME_RATE,
+        missing_seconds=missing_time_seconds(dropped),
+        dead_tail_seconds=dead_tail_seconds,
+    )
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One piece offered to a day, and what became of it.
+
+    ``measurement`` is the numbers the deciding reading produced, or ``None`` when
+    nothing could be measured at all — either way the piece's own recorded span
+    still has to be owed if it does not enter. ``verdict`` is the deciding check
+    result. ``measurements_taken`` says whether the piece had to be read twice.
+    """
+
+    name: str
+    recorded_seconds: float
+    measurement: Optional[object]
+    verdict: CheckResult
+    measurements_taken: int = 1
+
+    @property
+    def entered(self) -> bool:
+        """True when this piece may enter a day."""
+        return self.verdict.passed
+
+    @property
+    def dropped(self) -> Optional[DroppedPiece]:
+        """Return this piece as Missing Time, or ``None`` when it entered.
+
+        A piece that failed its check twice is dropped whole, and its recorded
+        span is exactly what the day is owed. A piece that entered is not Missing
+        Time: it is in the day.
+        """
+        if self.entered:
+            return None
+        return DroppedPiece(
+            name=self.name, recorded_seconds=self.recorded_seconds
+        )
+
+
+def admit(
+    name: str,
+    recorded_seconds: float,
+    measure: Callable[[], Optional[object]],
+    check: Callable[[object], CheckResult],
+) -> Candidate:
+    """Offer one piece to a day: measure it twice at most, and record the verdict.
+
+    This is the measure-twice rule joined to the arithmetic that follows it, so
+    "a second failure drops the piece into Missing Time" is one decision in one
+    place: the deciding reading's verdict says whether the piece enters, and the
+    piece's own recorded span (never a difference between two file lengths) is
+    what the day is owed when it does not.
+
+    It never raises: a measurement that cannot be taken is a verdict that says so.
+    """
+    twice = measure_twice(measure, check)
+    return Candidate(
+        name=name,
+        recorded_seconds=recorded_seconds,
+        measurement=twice.measurement,
+        verdict=twice.verdict,
+        measurements_taken=twice.measurements_taken,
+    )
+
+
+def missing_time_of(candidates: Sequence[Candidate]) -> float:
+    """Return the Missing Time a set of admitted-or-dropped pieces leaves.
+
+    The recorded span of every dropped piece, summed, and nothing else: a piece
+    that entered is in the day, and a dead tail is not a piece that was dropped.
+    """
+    return missing_time_seconds(
+        [piece for piece in (item.dropped for item in candidates) if piece]
+    )
+
+
+# ---------------------------------------------------------------------------
+# The one adapter that runs a tool
+# ---------------------------------------------------------------------------
+# Everything above is arithmetic over numbers a decode reported. This is the only
+# place in this module that starts a process, and it does it through the engine's
+# own commands and parsers rather than spelling a second decode: the two must
+# never disagree about how a picture is counted.
+
+def measure_file(
+    tool_path: str,
+    path: str,
+    runner: Optional[Callable] = None,
+    *,
+    retimed: bool = False,
+    silence_built: bool = False,
+    silence_declared: bool = False,
+) -> Optional[UnitMeasurement]:
+    """Decode *path* and return what its pictures and its sound really hold.
+
+    Two separate processes on purpose, because one process answering two
+    questions is what let a good picture hide a dead sound: the picture decode is
+    taken twice (the file's own count, and the count through the day's 30-a-second
+    conversion, which is the number that may enter a day's claim), and the sound
+    decode is its own process on the first sound stream.
+
+    ``None`` means the pictures could not be read at all. A sound that would not
+    decode is not ``None``: it is a fact carried in the answer, either as built
+    silence (when the caller built one) or as broken sound, which the sound rule
+    refuses. Faults never raise: a tool that cannot be started is answered the
+    same way as a file that cannot be read.
+    """
+    run = runner or clip_normalizer.run_command
+    try:
+        picture_command = _armed(
+            cleanup_engine.build_decoded_facts_command(tool_path, path)
+        )
+        picture = run(picture_command)
+        own = cleanup_engine.parse_decoded_facts(picture.output)
+        if own is None:
+            return None
+
+        converted = run(
+            _armed(cleanup_engine.build_converted_count_command(tool_path, path))
+        )
+        converted_facts = cleanup_engine.parse_decoded_facts(converted.output)
+        # A conversion that cannot be read leaves the file's own count standing in,
+        # exactly as the engine does, rather than stopping the day.
+        pictures = (
+            converted_facts.frame_count
+            if converted_facts is not None
+            else own.frame_count
+        )
+
+        sound = run(cleanup_engine.build_sound_facts_command(tool_path, path))
+        reading = cleanup_engine.parse_sound_reading(
+            sound.output, sound.return_code
+        )
+    except Exception as error:  # a tool that cannot be started is not a crash
+        logger.warning(f"'{path}' could not be measured: {error}")
+        return None
+
+    if silence_built:
+        # Silence is built to the picture's own length, so the sound it replaces
+        # will end with the pictures by construction. It is only honest when the
+        # day note declares it, which the check requires separately.
+        shape, sound_seconds = SOUND_BUILT, own.seconds
+    elif reading.broken:
+        shape, sound_seconds = SOUND_BROKEN, 0.0
+    elif reading.needs_silence:
+        shape, sound_seconds = SOUND_ABSENT, 0.0
+    else:
+        shape, sound_seconds = SOUND_KEPT, reading.seconds
+
+    return UnitMeasurement(
+        pictures=pictures,
+        recording_seconds=own.seconds,
+        sound_seconds=sound_seconds,
+        sound=shape,
+        own_pictures=own.frame_count,
+        silence_declared=silence_declared,
+        damaged=picture.return_code == DAMAGE_STATUS,
+        retimed=retimed,
+    )
+
+
+def _armed(command: Sequence[str]) -> List[str]:
+    """Return *command* with the damage detector armed.
+
+    ``-max_error_rate 0`` is the detector: any picture the decoder could not read
+    makes the run finish with :data:`DAMAGE_STATUS` while still producing every
+    picture it could. Without it the tool tolerates a corrupt region silently and
+    exits 0, which is how a short file passes for a whole one.
+    """
+    return list(command) + ["-max_error_rate", "0"]
+
+
+def measure_salvaged_piece(
+    tool_path: str,
+    path: str,
+    runner: Optional[Callable] = None,
+    *,
+    kept_seconds: float,
+    silence_built: bool = False,
+    silence_declared: bool = False,
+) -> Optional[PieceMeasurement]:
+    """Decode one piece cut out of a damaged Clip, and judge it against itself.
+
+    ``kept_seconds`` is the span the cut really kept from the original, which the
+    caller knows because it made the cut. Everything else is measured: the piece
+    is never compared with the stretch it replaced, only with its own numbers.
+
+    A piece is not converted through the day's grid on its own: it is a clean
+    recording in its own right, so its count is asked through the same conversion
+    and its own timeline decides whether it agrees with that count.
+    """
+    unit = measure_file(
+        tool_path,
+        path,
+        runner,
+        silence_built=silence_built,
+        silence_declared=silence_declared,
+    )
+    if unit is None:
+        return None
+    return PieceMeasurement(
+        pictures=unit.pictures,
+        recording_seconds=unit.recording_seconds,
+        kept_seconds=kept_seconds,
+        sound_seconds=unit.sound_seconds,
+        sound=unit.sound,
+        silence_declared=unit.silence_declared,
+        decode_failures=unit.decode_failures,
+    )
+
+
+def measure_fixed_copy(
+    tool_path: str,
+    copy_path: str,
+    original_path: str,
+    runner: Optional[Callable] = None,
+    *,
+    day_name: str,
+    picture_copied: bool = True,
+    retimed: bool = False,
+) -> Optional[CopyMeasurement]:
+    """Decode a Fixed Copy and its Original, and hand both to the copy check.
+
+    ``day_name`` is the name the copy will take; ``copy_path``'s own name is what
+    it was read under, and the name rule compares the two. A copy the tool cannot
+    read at all is answered as unreadable rather than as no measurement, because
+    that is exactly the fact the name rule has to report.
+    """
+    run = runner or clip_normalizer.run_command
+    copy_unit = measure_file(tool_path, copy_path, run, retimed=retimed)
+    original_unit = measure_file(tool_path, original_path, run)
+    if original_unit is None:
+        return None
+    if copy_unit is None:
+        # A copy that cannot be read is not a crash and not an absence: it is a
+        # copy that failed its own check, which is what the answer says.
+        empty = UnitMeasurement(
+            pictures=0, recording_seconds=0.0, own_pictures=0, retimed=retimed
+        )
+        return CopyMeasurement(
+            copy=empty,
+            original=original_unit,
+            day_name=day_name,
+            read_name=copy_path,
+            readable=False,
+            picture_copied=picture_copied,
+        )
+    return CopyMeasurement(
+        copy=copy_unit,
+        original=original_unit,
+        day_name=day_name,
+        read_name=copy_path,
+        picture_copied=picture_copied,
+    )
+
+
+def measure_day_file(
+    tool_path: str,
+    path: str,
+    runner: Optional[Callable] = None,
+    *,
+    pieces: Sequence[PieceVerdict],
+    groups_joined: int,
+    recorded_seconds: float,
+    kept_seconds: float,
+    missing_seconds: float = 0.0,
+    dead_tail_seconds: float = 0.0,
+    final_name: str = "",
+    merged: bool = True,
+) -> DayMeasurement:
+    """Decode the finished day file and hand it, with its own numbers, to the check.
+
+    The day file is counted **as it is**: no conversion is asked about it, because
+    its count is a count of the pictures it really holds. What it was built from,
+    how many groups were joined, and the day's own accounting all arrive as
+    arguments, because the caller is the one that knows them.
+
+    A file that cannot be read at all is answered as unreadable rather than as no
+    measurement, so the day's own name rule has a measurement to speak about and a
+    step can log one sentence either way.
+    """
+    run = runner or clip_normalizer.run_command
+    try:
+        outcome = run(
+            _armed(cleanup_engine.build_decoded_facts_command(tool_path, path))
+        )
+        own = cleanup_engine.parse_decoded_facts(outcome.output)
+    except Exception as error:  # a tool that cannot be started is not a crash
+        logger.warning(f"'{path}' could not be measured: {error}")
+        own = None
+
+    if own is None or own.frame_count <= 0:
+        return DayMeasurement(
+            pictures=0,
+            file_seconds=0.0,
+            picture_end_seconds=0.0,
+            pieces=tuple(pieces),
+            groups_joined=groups_joined,
+            recorded_seconds=recorded_seconds,
+            kept_seconds=kept_seconds,
+            missing_seconds=missing_seconds,
+            dead_tail_seconds=dead_tail_seconds,
+            read_name=path,
+            final_name=final_name or path,
+            readable=False,
+            merged=merged,
+        )
+
+    # The file's length is where its sound ends: every Clip's sound is cut at its
+    # pictures, so that is the file's own length and never the picture decode's
+    # progress end. A file with no sound is as long as its pictures.
+    file_seconds = _sound_end_seconds(tool_path, path, run)
+    if file_seconds is None:
+        file_seconds = own.seconds
+
+    return DayMeasurement(
+        pictures=own.frame_count,
+        file_seconds=file_seconds,
+        picture_end_seconds=own.seconds,
+        pieces=tuple(pieces),
+        groups_joined=groups_joined,
+        recorded_seconds=recorded_seconds,
+        kept_seconds=kept_seconds,
+        missing_seconds=missing_seconds,
+        dead_tail_seconds=dead_tail_seconds,
+        read_name=path,
+        final_name=final_name or path,
+        merged=merged,
+    )
+
+
+def _sound_end_seconds(
+    tool_path: str, path: str, run: Callable
+) -> Optional[float]:
+    """Return where *path*'s sound ends, or ``None`` when it holds no sound."""
+    outcome = run(cleanup_engine.build_sound_facts_command(tool_path, path))
+    reading = cleanup_engine.parse_sound_reading(outcome.output, outcome.return_code)
+    if reading.seconds <= 0.0:
+        return None
+    return reading.seconds
