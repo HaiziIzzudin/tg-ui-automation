@@ -452,15 +452,20 @@ def clean_creation_time_tag(value: str) -> str:
 class SoundFacts:
     """What one Clip's own decode proved, in the two facts the builders need.
 
-    ``picture_frames`` is the number of picture frames the Clip will have after
-    the normalizer has re-timed it: the picture's decoded length rounded onto the
-    target frame rate, which is not the frame count a source recorded at another
-    rate decodes to. A 25 fps Clip of ten seconds decodes to 250 frames but comes
-    out of the normalizer as 300, and the sound has to match the picture that is
-    actually written. The sound's target length is that count divided by the
-    frame rate, never the container's declared duration: the declared duration
-    is a little longer than the picture, and padding to it changed the bytes of a
-    healthy merge (measured).
+    ``picture_seconds`` is the length of the picture this sound must end with, as
+    it was really measured — never a length times a frame rate. Which
+    measurement it is depends on what happens to the picture, and the caller
+    knows that and this builder does not:
+
+    * a picture that is re-encoded goes out through the ``fps=30`` conversion, so
+      the target is that conversion's own count divided by 30. A 25 fps Clip of
+      10.2 seconds becomes 306 pictures, which is 10.2 seconds of the day;
+    * a picture that is copied keeps its own frame rate, so the target is that
+      Clip's own decoded picture length.
+
+    Never the container's declared duration: the declared duration is a little
+    longer than the picture, and padding to it changed the bytes of a healthy
+    merge (measured).
 
     ``has_usable_sound`` is one yes/no the caller decides from its own decode:
     the sound decoded to the end without an error, and it produced more than
@@ -469,31 +474,37 @@ class SoundFacts:
     kills a whole merge, so the caller must never answer yes for it.
     """
 
-    picture_frames: int
+    picture_seconds: float
     has_usable_sound: bool
-
-    @property
-    def picture_seconds(self) -> float:
-        """Return the picture's own length: its frame count at the target rate."""
-        return self.picture_frames / TARGET_FRAME_RATE
 
 
 def sound_chain(sound: SoundFacts) -> str:
     """Return the sound filter chain for a Clip whose sound is usable.
 
     ``apad=whole_dur=<picture seconds>`` means "make this sound stream at least
-    this long". On a sound that is already long enough it does nothing at all —
-    a healthy merge came out byte-for-byte identical with it (measured) — and on
-    a sound that stopped early it appends exactly the missing time. So one chain
-    covers both a good sound and a short one.
+    this long": on a sound that stopped early it appends exactly the missing
+    time.
+
+    ``atrim=end=<picture seconds>`` is the other half, and it is what keeps the
+    join honest. A Clip ends where its pictures end; sound that outruns them has
+    no picture to play against and must not stretch the day's timeline. Measured:
+    thirteen seconds of sound beside ten seconds of pictures made two groups of
+    ten and five seconds of pictures join into a picture stream eighteen seconds
+    long, with a three-second hole; cut at the pictures, the same two groups join
+    into fifteen seconds with no hole. In the ordinary case the cut removes only
+    the encoder's own tail padding, never more than one sound frame (21.333 ms).
+
+    The pad and the cut sit in each Clip's own chain, never on the group after
+    the Clips were joined: inside a group the Clips' sounds run back to back, so
+    one Clip's overrun would push every later Clip's sound forward.
 
     The padding comes AFTER the project's own normalizer, so the loudness
-    treatment only ever sees sound that was really recorded. There is
-    deliberately no ``atrim``: a healthy Clip's sound runs slightly past its
-    picture (the encoder pads its last frame), so trimming would change every
-    healthy merge, while padding never shortens anything.
+    treatment only ever sees sound that was really recorded.
     """
-    return f"{AUDIO_NORMALIZER},apad=whole_dur={sound.picture_seconds:.6f}"
+    target = sound.picture_seconds
+    return (
+        f"{AUDIO_NORMALIZER},apad=whole_dur={target:.6f},atrim=end={target:.6f}"
+    )
 
 
 def silent_sound_input(sound: SoundFacts) -> List[str]:
@@ -501,7 +512,9 @@ def silent_sound_input(sound: SoundFacts) -> List[str]:
 
     The length lives in the source string itself, so it cannot drift away from
     the graph that refers to it. The target rate and the stereo layout are named
-    here, so the synthetic stream already matches what the merge expects.
+    here, so the synthetic stream already matches what the merge expects. It is
+    built at exactly the picture's measured length, so it needs no pad and no
+    cut of its own.
     """
     return [
         "-f", "lavfi",
