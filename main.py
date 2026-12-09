@@ -761,135 +761,6 @@ def _attempt_screen_move(action, verify, settle_seconds, description) -> bool:
     return False
 
 
-def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_size, read_screen_size, read_mode_list) -> None:
-    """Check the primary screen's Rotation and size and fix them when off.
-
-    The whole screen fix lives here. It reads the current Rotation and the
-    current size; when both already match the configuration it returns at
-    once without touching the screen (no flicker), logging at debug level
-    only. When either is off it warns and runs three moves in this fixed
-    order:
-
-    1. turn the screen to Rotation 0 (always issued, even as a no-op),
-    2. set the configured size through the size tool — size only, never an
-       orientation flag — while the screen is at Rotation 0,
-    3. turn the screen to the configured Rotation (always issued).
-
-    Every move gets at most two attempts; after each attempt the screen is
-    read back and a match ends the move early. A failed first turn stops the
-    fix for this cycle: the size is never set on a sideways screen. A failed
-    size move still lets the final turn run, so the screen is never left
-    sideways. Nothing raises out of this function — the process never exits.
-
-    ``expected_size`` is the configured ``(width, height)`` exactly as
-    written. It is compared with the OS-reported size with width and height
-    swapped when ``expected_rotation`` is 90 or 270 (the OS reports the
-    rotated size); the swap is comparison-only — the size is always *set*
-    from the configured pair as written, at Rotation 0.
-
-    The four inputs are passed in, never reached for:
-
-    * ``display`` — the rotation display (reads the Rotation, turns it; can
-      refuse a turn, can fail a read);
-    * ``set_screen_size`` — the size tool (``(width, height, rate, depth)``),
-    * ``read_screen_size`` — the Windows size reading (the live pair, and it
-      can fail),
-    * ``read_mode_list`` — the mode-list reader, answering one full run of the
-      size tool's list as printed text.
-
-    Today the configured pair is set as written, so the list reader is never
-    asked; the seam is here so the mode can be chosen from that list without a
-    real tool.
-    """
-    expected_width, expected_height = expected_size
-
-    # Read the current state. When the screen cannot be read, leave it alone.
-    try:
-        current_rotation = display.current_orientation
-        current_width, current_height = read_screen_size()
-    except Exception as e:
-        logger.warning(
-            f"Could not read the current screen state: {e}. "
-            f"Skipping the screen check this cycle."
-        )
-        return
-
-    # The OS reports the size rotated with the screen at 90 and 270, so the
-    # expected size is swapped for comparison only.
-    if expected_rotation in (90, 270):
-        expected_screen_size = (expected_height, expected_width)
-    else:
-        expected_screen_size = (expected_width, expected_height)
-
-    rotation_correct = current_rotation == expected_rotation
-    size_correct = (current_width, current_height) == expected_screen_size
-
-    if rotation_correct and size_correct:
-        logger.debug(
-            f"Screen is correct (rotation {current_rotation} deg, "
-            f"size {current_width}x{current_height})."
-        )
-        return
-
-    if not rotation_correct:
-        logger.warning(
-            f"Rotation mismatch: current {current_rotation} deg, "
-            f"expected {expected_rotation} deg. Fixing..."
-        )
-    if not size_correct:
-        logger.warning(
-            f"Resolution mismatch: current {current_width}x{current_height}, "
-            f"expected {expected_screen_size[0]}x{expected_screen_size[1]} "
-            f"(rotation {expected_rotation}). Fixing..."
-        )
-
-    # Move 1: turn to Rotation 0. Issued even when already there, so every fix
-    # takes the same known-good path and the size is never set sideways.
-    if _attempt_screen_move(
-        lambda: display.rotate_to(0),
-        lambda: display.current_orientation == 0,
-        SCREEN_FIX_SETTLE_TURN_SECONDS,
-        "turning the screen to Rotation 0",
-    ):
-        logger.info("Rotation corrected to 0 deg.")
-    else:
-        logger.warning(
-            "Could not turn the screen to Rotation 0; skipping the screen "
-            "fix this cycle. Will retry next cycle."
-        )
-        return
-
-    # Move 2: set the configured size while at Rotation 0. Size only — never
-    # an orientation flag. A failure here still lets the final turn run.
-    if _attempt_screen_move(
-        lambda: set_screen_size(expected_width, expected_height),
-        lambda: read_screen_size() == (expected_width, expected_height),
-        SCREEN_FIX_SETTLE_SIZE_SECONDS,
-        f"setting the Resolution to {expected_width}x{expected_height}",
-    ):
-        logger.info(f"Resolution corrected to {expected_width}x{expected_height}.")
-    else:
-        logger.warning(
-            f"Resolution still not {expected_width}x{expected_height} after "
-            f"{SCREEN_FIX_MAX_ATTEMPTS} attempts; will retry next cycle."
-        )
-
-    # Move 3: turn to the configured Rotation. A failure leaves the next cycle
-    # to retry; nothing raises.
-    if _attempt_screen_move(
-        lambda: display.rotate_to(expected_rotation),
-        lambda: display.current_orientation == expected_rotation,
-        SCREEN_FIX_SETTLE_TURN_SECONDS,
-        f"turning the screen to Rotation {expected_rotation}",
-    ):
-        logger.info(f"Rotation corrected to {expected_rotation} deg.")
-    else:
-        logger.warning(
-            f"Rotation still not {expected_rotation} deg after "
-            f"{SCREEN_FIX_MAX_ATTEMPTS} attempts; will retry next cycle."
-        )
-
-
 # ---------------------------------------------------------------------------
 # The size move's decision core: the list, the choice, the verdict, the call
 # ---------------------------------------------------------------------------
@@ -1020,6 +891,17 @@ def judge_screen_mode_answer(text):
     return SCREEN_MODE_UNREADABLE
 
 
+def _screen_mode_arguments(width, height, refresh_rate=None, bit_depth=None):
+    """The size call's own arguments, without the program's path."""
+    arguments = ["SET", "-w", str(width), "-h", str(height)]
+    if refresh_rate is not None:
+        arguments += ["-f", str(refresh_rate)]
+    if bit_depth is not None:
+        arguments += ["-b", str(bit_depth)]
+    arguments.append("-noprompt")
+    return arguments
+
+
 def screen_mode_command(program, width, height, refresh_rate=None, bit_depth=None):
     """Build the argument list for one size call, without running anything.
 
@@ -1027,13 +909,9 @@ def screen_mode_command(program, width, height, refresh_rate=None, bit_depth=Non
     ``-f <rate>`` and ``-b <depth>`` when a mode has been chosen, then
     ``-noprompt``. Never an orientation flag.
     """
-    command = [program, "SET", "-w", str(width), "-h", str(height)]
-    if refresh_rate is not None:
-        command += ["-f", str(refresh_rate)]
-    if bit_depth is not None:
-        command += ["-b", str(bit_depth)]
-    command.append("-noprompt")
-    return command
+    return [program] + _screen_mode_arguments(
+        width, height, refresh_rate, bit_depth
+    )
 
 
 def set_screen_size(width, height, refresh_rate=None, bit_depth=None):
@@ -1083,6 +961,422 @@ def read_screen_size():
     return (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
 
 
+# ---------------------------------------------------------------------------
+# The size move — shared by the per-cycle fix and the restore on the way out
+# ---------------------------------------------------------------------------
+# The screen is verified at Rotation 0 before this is called. The size is read
+# from Windows first: when it is already the configured pair, no tool runs at
+# all and the refresh rate the panel holds is left exactly as it is — the
+# configuration names no rate, and a size-only call would silently drop it.
+# Otherwise the tool's own mode list decides the one mode asked for, the tool's
+# own words are judged (never its exit code), and the Windows read-back decides
+# whether the move is done. A failure gets exactly one more attempt through the
+# same step, list read included. Nothing raises.
+
+# The one operator line about a size the main display does not offer is a
+# warning on its first appearance in a run and debug afterwards, so the log
+# cannot fill. Reset per process is enough.
+_screen_mode_missing_reported = False
+
+# A monitor row as the tool's list prints it: the monitor's number, then its
+# name, with a "*" on the selected one and "(Main)" on the primary.
+_SCREEN_MONITOR_HEADER = re.compile(r"^\d+\s+\S")
+
+# The name used when the tool's list carries no monitor row at all.
+_SCREEN_DISPLAY_UNKNOWN = "the Windows main display"
+
+
+def screen_monitor_names(text):
+    """The display names the tool printed, one per attached display.
+
+    Returns ``(name, is_the_one_named)`` pairs. A line that carries a mode is
+    never a monitor, and anything that is not a monitor row is skipped, so
+    headers, prose and rubbish simply contribute nothing.
+    """
+    monitors = []
+    for line in _strip_console_escapes(text).splitlines():
+        candidate = line.strip()
+        if not candidate or _SCREEN_MODE_ROW.search(candidate) is not None:
+            continue
+        if _SCREEN_MONITOR_HEADER.match(candidate) is None:
+            continue
+
+        name = candidate.split(None, 1)[1]
+        selected = "*" in name
+        name = name.replace("(Main)", "").replace("*", "").strip()
+        if re.search(r"[A-Za-z]{2,}", name) is None:
+            continue      # a bare size line is not a monitor
+        monitors.append((name, selected))
+    return monitors
+
+
+def describe_screen_display(text):
+    """The main display's name and how many displays the tool listed.
+
+    The size tool always talks to the Windows main display, which its list
+    prints as the selected monitor. A list with no monitor row falls back to a
+    plain name and one display, so a missing header can never raise.
+    """
+    monitors = screen_monitor_names(text)
+    if not monitors:
+        return _SCREEN_DISPLAY_UNKNOWN, 1
+    for name, selected in monitors:
+        if selected:
+            return name, len(monitors)
+    return monitors[0][0], len(monitors)
+
+
+def screen_no_mode_line(width, height, display_name, display_count):
+    """The one operator line about a size the main display does not offer.
+
+    The advice about making another display the main one appears only when
+    more than one display is attached: choosing between displays is
+    multi-monitor support, and out of scope here.
+    """
+    displays = "display" if display_count == 1 else "displays"
+    line = (
+        f"No {width}x{height} mode on the Windows main display "
+        f"({display_name}; {display_count} {displays} attached)."
+    )
+    if display_count > 1:
+        line += (
+            " The Screen Fix only ever changes the main display. If the screen"
+            " meant here is not the main display, make it the main display in"
+            " Windows settings."
+        )
+    return line
+
+
+def _screen_display_label(display_name):
+    """How a failure line names the display the tool talks to."""
+    if display_name == _SCREEN_DISPLAY_UNKNOWN:
+        return display_name
+    return f"{display_name} (Main)"
+
+
+def _asked_for(width, height, mode, display_label, rotation):
+    """The one sentence every failed attempt ends with."""
+    return (
+        f"Asked for {width}x{height} at {mode.refresh_rate}hz, "
+        f"{mode.bit_depth}bit on {display_label} with the screen at "
+        f"Rotation {rotation} deg."
+    )
+
+
+def _offered_rates(modes, width, height):
+    """The rates the list offers at one size, e.g. ``60hz and 165hz``."""
+    rates = sorted({
+        mode.refresh_rate
+        for mode in modes
+        if mode.width == width and mode.height == height and not mode.rotated
+    })
+    spoken = [f"{rate}hz" for rate in rates]
+    if len(spoken) <= 1:
+        return "".join(spoken)
+    return ", ".join(spoken[:-1]) + " and " + spoken[-1]
+
+
+def _answer_sentence(text):
+    """The tool's own accepted sentence, its line breaks folded to spaces."""
+    lines = [line.strip() for line in _strip_console_escapes(text).splitlines()]
+    for index, line in enumerate(lines):
+        if line.startswith(_SCREEN_MODE_ACCEPTED_PREFIX):
+            parts = [line]
+            for follower in lines[index + 1:]:
+                if not follower or _SCREEN_MODE_ROW.search(follower) is None:
+                    break
+                parts.append(follower)
+            return " ".join(parts)
+    return None
+
+
+def _answer_summary(text):
+    """The first thing the tool said, for a warning that quotes it."""
+    for line in _strip_console_escapes(text).splitlines():
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def _answer_reported_refresh_rate(text, width, height):
+    """The rate the tool's own sentence names for the chosen size, or None."""
+    for mode in parse_screen_modes(text):
+        if (mode.width, mode.height) == (width, height) and not mode.rotated:
+            return mode.refresh_rate
+    return None
+
+
+def _log_size_tool_output(text):
+    """Mirror every line of the tool's own output at debug level, in order."""
+    for line in _strip_console_escapes(text).splitlines():
+        if line.strip():
+            logger.debug(f"Size tool: {line.rstrip()}")
+
+
+def _report_missing_screen_mode(width, height, display_name, display_count):
+    """Say once per run that the main display offers no mode at the size."""
+    global _screen_mode_missing_reported
+
+    line = screen_no_mode_line(width, height, display_name, display_count)
+    if _screen_mode_missing_reported:
+        logger.debug(line)
+    else:
+        logger.warning(line)
+        _screen_mode_missing_reported = True
+
+
+def _run_size_move(width, height, rotation, set_size, read_size, read_mode_list) -> bool:
+    """Set the size while the screen is at Rotation 0; True when it is done.
+
+    The size is read from Windows first. When it already equals ``width`` and
+    ``height`` the tool is not run at all and the refresh rate is left exactly
+    as it is — the move is done. Otherwise one mode is chosen from the tool's
+    own list (32-bit rows at the size, then the highest rate), asked for once,
+    judged by the tool's words, and confirmed by the Windows read-back.
+
+    Any failure — a refusal, an unreadable answer, a non-zero exit code, a
+    read-back that disagrees — gets exactly one more attempt through the same
+    step, including a fresh list read whose answer is used. A list with no
+    usable mode ends the move with one warning, and the caller's final turn
+    still runs. A refresh rate other than the one asked for is reported once
+    as a warning and never corrected: the move still counts as done and the
+    retry is not spent. Nothing raises, whatever the stand-ins do.
+    """
+    try:
+        current_size = read_size()
+    except Exception as error:
+        logger.warning(
+            f"Could not read the screen size at Rotation {rotation} deg: "
+            f"{error}. Nothing is set this cycle."
+        )
+        return False
+
+    if current_size == (width, height):
+        logger.debug(
+            f"Size tool not run: the screen is already {width}x{height} at "
+            f"Rotation {rotation} deg; its refresh rate is left as it is."
+        )
+        return True
+
+    for _attempt in range(1, SCREEN_FIX_MAX_ATTEMPTS + 1):
+        try:
+            mode_list = read_mode_list()
+        except Exception as error:
+            logger.debug(f"Reading the size tool's mode list failed: {error}")
+            mode_list = None
+
+        modes = parse_screen_modes(mode_list)
+        if not modes:
+            logger.warning(
+                "Size tool returned no usable mode list; the size is left as "
+                "it is and the check repeats next cycle."
+            )
+            return False
+
+        display_name, display_count = describe_screen_display(mode_list)
+        display_label = _screen_display_label(display_name)
+        logger.info(f"Size tool mode list: {len(modes)} modes on {display_label}.")
+
+        chosen = choose_screen_mode(modes, width, height)
+        if chosen is None:
+            _report_missing_screen_mode(width, height, display_name, display_count)
+            return False
+
+        logger.info(
+            f"Size tool: {width}x{height} is offered at "
+            f"{_offered_rates(modes, width, height)}; asking for "
+            f"{chosen.refresh_rate}hz, {chosen.bit_depth}bit."
+        )
+        asked = _asked_for(width, height, chosen, display_label, rotation)
+
+        try:
+            answer, exit_code = set_size(
+                width, height, chosen.refresh_rate, chosen.bit_depth
+            )
+        except Exception as error:
+            logger.warning(f"Size tool could not be run: {error}. {asked}")
+            continue
+
+        time.sleep(SCREEN_FIX_SETTLE_SIZE_SECONDS)
+        _log_size_tool_output(answer)
+        called = " ".join(
+            _screen_mode_arguments(
+                width, height, chosen.refresh_rate, chosen.bit_depth
+            )
+        )
+        logger.debug(f"Size tool: exit code {exit_code}, called {called}.")
+
+        verdict = judge_screen_mode_answer(answer)
+        if verdict == SCREEN_MODE_REFUSED:
+            logger.warning(f"Size tool refused: {_answer_summary(answer)} {asked}")
+            continue
+        if verdict != SCREEN_MODE_ACCEPTED:
+            said = _answer_summary(answer) or "it said nothing"
+            logger.warning(f"Size tool gave an unrecognised answer: {said} {asked}")
+            continue
+        if exit_code != 0:
+            logger.warning(
+                f"Size tool exited with code {exit_code} while saying it had "
+                f"switched the mode; the attempt counts as failed. {asked}"
+            )
+            continue
+
+        try:
+            settled = read_size()
+        except Exception as error:
+            logger.warning(
+                f"Could not read the screen size back: {error}. {asked}"
+            )
+            continue
+
+        if settled != (width, height):
+            logger.warning(
+                f"Size tool said the mode was set, but Windows reports "
+                f"{settled[0]}x{settled[1]}. {asked}"
+            )
+            continue
+
+        logger.info(f"Size tool said: {_answer_sentence(answer)}")
+        reported = _answer_reported_refresh_rate(answer, width, height)
+        if reported is not None and reported != chosen.refresh_rate:
+            logger.warning(
+                f"Size tool reported {reported}hz after being asked for "
+                f"{chosen.refresh_rate}hz."
+            )
+        return True
+
+    logger.warning(
+        f"Could not set the screen to {width}x{height} at Rotation "
+        f"{rotation} deg after {SCREEN_FIX_MAX_ATTEMPTS} attempts; will "
+        f"retry next cycle."
+    )
+    return False
+
+
+def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_size, read_screen_size, read_mode_list) -> None:
+    """Check the primary screen's Rotation and size and fix them when off.
+
+    The whole screen fix lives here. It reads the current Rotation and the
+    current size; when both already match the configuration it returns at
+    once without touching the screen (no flicker), logging at debug level
+    only. When either is off it warns and runs three moves in this fixed
+    order:
+
+    1. turn the screen to Rotation 0 (always issued, even as a no-op),
+    2. run the size move at Rotation 0 — which skips the size tool when the
+       size is already right there, and otherwise asks for one mode the tool's
+       own list offers, never an orientation flag,
+    3. turn the screen to the configured Rotation (always issued).
+
+    Every move gets at most two attempts; after each attempt the screen is
+    read back and a match ends the move early. A failed first turn stops the
+    fix for this cycle: the size is never set on a sideways screen, and the
+    mode list is not even read. A failed size move still lets the final turn
+    run, so the screen is never left sideways. Nothing raises out of this
+    function — the process never exits.
+
+    ``expected_size`` is the configured ``(width, height)`` exactly as
+    written. It is compared with the OS-reported size with width and height
+    swapped when ``expected_rotation`` is 90 or 270 (the OS reports the
+    rotated size); the swap is comparison-only — the size is always *set*
+    from the configured pair as written, at Rotation 0.
+
+    The four inputs are passed in, never reached for:
+
+    * ``display`` — the rotation display (reads the Rotation, turns it; can
+      refuse a turn, can fail a read);
+    * ``set_screen_size`` — the size tool (``(width, height, rate, depth)``);
+    * ``read_screen_size`` — the Windows size reading (the live pair, and it
+      can fail);
+    * ``read_mode_list`` — the mode-list reader, answering one full run of the
+      size tool's list as printed text.
+    """
+    expected_width, expected_height = expected_size
+
+    # Read the current state. When the screen cannot be read, leave it alone.
+    try:
+        current_rotation = display.current_orientation
+        current_width, current_height = read_screen_size()
+    except Exception as e:
+        logger.warning(
+            f"Could not read the current screen state: {e}. "
+            f"Skipping the screen check this cycle."
+        )
+        return
+
+    # The OS reports the size rotated with the screen at 90 and 270, so the
+    # expected size is swapped for comparison only.
+    if expected_rotation in (90, 270):
+        expected_screen_size = (expected_height, expected_width)
+    else:
+        expected_screen_size = (expected_width, expected_height)
+
+    rotation_correct = current_rotation == expected_rotation
+    size_correct = (current_width, current_height) == expected_screen_size
+
+    if rotation_correct and size_correct:
+        logger.debug(
+            f"Screen is correct (rotation {current_rotation} deg, "
+            f"size {current_width}x{current_height})."
+        )
+        return
+
+    if not rotation_correct:
+        logger.warning(
+            f"Rotation mismatch: current {current_rotation} deg, "
+            f"expected {expected_rotation} deg. Fixing..."
+        )
+    if not size_correct:
+        logger.warning(
+            f"Resolution mismatch: current {current_width}x{current_height}, "
+            f"expected {expected_screen_size[0]}x{expected_screen_size[1]} "
+            f"(rotation {expected_rotation}). Fixing..."
+        )
+
+    # Move 1: turn to Rotation 0. Issued even when already there, so every fix
+    # takes the same known-good path and the size is never set sideways.
+    if _attempt_screen_move(
+        lambda: display.rotate_to(0),
+        lambda: display.current_orientation == 0,
+        SCREEN_FIX_SETTLE_TURN_SECONDS,
+        "turning the screen to Rotation 0",
+    ):
+        logger.info("Rotation corrected to 0 deg.")
+    else:
+        logger.warning(
+            "Could not turn the screen to Rotation 0; skipping the screen "
+            "fix this cycle. Will retry next cycle."
+        )
+        return
+
+    # Move 2: the size move, at Rotation 0 only. It reads the size first, so
+    # a Rotation-only correction runs no tool at all. A failure here still
+    # lets the final turn run.
+    _run_size_move(
+        expected_width,
+        expected_height,
+        0,
+        set_screen_size,
+        read_screen_size,
+        read_mode_list,
+    )
+
+    # Move 3: turn to the configured Rotation. A failure leaves the next cycle
+    # to retry; nothing raises.
+    if _attempt_screen_move(
+        lambda: display.rotate_to(expected_rotation),
+        lambda: display.current_orientation == expected_rotation,
+        SCREEN_FIX_SETTLE_TURN_SECONDS,
+        f"turning the screen to Rotation {expected_rotation}",
+    ):
+        logger.info(f"Rotation corrected to {expected_rotation} deg.")
+    else:
+        logger.warning(
+            f"Rotation still not {expected_rotation} deg after "
+            f"{SCREEN_FIX_MAX_ATTEMPTS} attempts; will retry next cycle."
+        )
+
+
 # ==============================================================================
 # THE SCREEN ON THE WAY OUT
 # ==============================================================================
@@ -1130,7 +1424,7 @@ def remember_screen_state(display=None) -> None:
     )
 
 
-def restore_screen_state(display=None, set_size=None, read_size=None) -> None:
+def restore_screen_state(display=None, set_size=None, read_size=None, read_mode_list=None) -> None:
     """Put the screen back the way it was at launch. Never raises.
 
     Does nothing when the launch reading never happened, and nothing when the
@@ -1140,8 +1434,15 @@ def restore_screen_state(display=None, set_size=None, read_size=None) -> None:
     to Rotation 0, the launch size is set there, and the launch Rotation is
     turned back on afterwards.
 
+    The size is put back by the same size move the per-cycle fix uses, skip
+    included: when the screen already holds the launch size at Rotation 0, no
+    size tool runs and the refresh rate is left as it is, so putting the
+    launch size back can no longer drop it. The launch reading stays Rotation +
+    size — it never carries a refresh rate, because a missing or broken size
+    tool must not be able to break the promise to put the screen back.
+
     The launch size is stored as the OS reported it, which is rotated at 90 and
-    270, so it is swapped for the size call exactly as the fix swaps the
+    270, so it is swapped for the size move exactly as the fix swaps the
     configured pair. Every move keeps the fix's two-attempt, read-back rule.
     """
     if _screen_at_launch is None:
@@ -1151,6 +1452,7 @@ def restore_screen_state(display=None, set_size=None, read_size=None) -> None:
     rotation, width, height = _screen_at_launch
     set_size = set_size or set_screen_size
     read_size = read_size or read_screen_size
+    read_mode_list = read_mode_list or read_screen_mode_list
 
     try:
         if display is None:
@@ -1172,34 +1474,35 @@ def restore_screen_state(display=None, set_size=None, read_size=None) -> None:
         return
 
     # The OS reports the size rotated with the screen at 90 and 270, so the
-    # stored pair is swapped back for the size call.
+    # stored pair is swapped back for the size move at Rotation 0.
     launch_size = (height, width) if rotation in (90, 270) else (width, height)
 
     restored = True
 
-    if not size_is_right:
-        if not _attempt_screen_move(
-            lambda: display.rotate_to(0),
-            lambda: display.current_orientation == 0,
-            SCREEN_FIX_SETTLE_TURN_SECONDS,
-            "turning the screen to Rotation 0 to put the size back",
-        ):
-            logger.warning(
-                "Could not turn the screen to Rotation 0; leaving the size as "
-                "it is."
-            )
-            restored = False
-        elif not _attempt_screen_move(
-            lambda: set_size(launch_size[0], launch_size[1]),
-            lambda: read_size() == launch_size,
-            SCREEN_FIX_SETTLE_SIZE_SECONDS,
-            f"setting the Resolution back to {launch_size[0]}x{launch_size[1]}",
-        ):
-            logger.warning(
-                f"Could not set the Resolution back to "
-                f"{launch_size[0]}x{launch_size[1]}."
-            )
-            restored = False
+    if not _attempt_screen_move(
+        lambda: display.rotate_to(0),
+        lambda: display.current_orientation == 0,
+        SCREEN_FIX_SETTLE_TURN_SECONDS,
+        "turning the screen to Rotation 0 to put the size back",
+    ):
+        logger.warning(
+            "Could not turn the screen to Rotation 0; leaving the size as "
+            "it is."
+        )
+        restored = False
+    elif not _run_size_move(
+        launch_size[0],
+        launch_size[1],
+        0,
+        set_size,
+        read_size,
+        read_mode_list,
+    ):
+        logger.warning(
+            f"Could not set the Resolution back to "
+            f"{launch_size[0]}x{launch_size[1]}."
+        )
+        restored = False
 
     # The turn back always runs, for the same reason the fix always issues its
     # final turn: the size move happens at Rotation 0, so the screen must be

@@ -278,7 +278,7 @@ class TestCommandBuilder:
     def test_it_never_carries_an_orientation_flag(self):
         command = screen_mode_command(r"C:\tools\SetResolution.exe", 1920, 1200, 165, 32)
 
-        assert "-o" not in command
+        assert not [arg for arg in command if arg.lower().startswith("-o")]
 
     def test_without_a_rate_and_depth_the_call_stays_size_only(self):
         # Today's fix knows only the size; the flags appear once a mode is
