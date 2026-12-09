@@ -17,7 +17,7 @@ Bringing the Primary Window back on screen after Telegram hid it in the tray, wh
 _Avoid_: Unhide, unminimize (both suggest a taskbar restore)
 
 **Target Window**:
-The secondary window, identified by its exact title, that the automator moves and resizes after the Click Sequence.
+The secondary window, identified by its exact title, that the automator moves and resizes after the Click Sequence. Clamped against the screen's live size, never against a setting.
 _Avoid_: Second window, secondary window
 
 **Click Sequence**:

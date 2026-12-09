@@ -510,14 +510,6 @@ class Config:
         self.scale_factor = get_scale_factor()
         return self.scale_factor
 
-    def get_screen_bounds(self) -> Tuple[int, int]:
-        user32 = ctypes.windll.user32
-        raw_w = user32.GetSystemMetrics(0)
-        raw_h = user32.GetSystemMetrics(1)
-        if self.screen_rotation in (90, 270):
-            return (raw_h, raw_w)
-        return (raw_w, raw_h)
-
     def get_expected_resolution(self) -> Tuple[int, int]:
         """Return the display size expected by the OS, accounting for rotation.
 
