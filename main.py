@@ -759,7 +759,7 @@ def _attempt_screen_move(action, verify, settle_seconds, description) -> bool:
     return False
 
 
-def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_size, read_screen_size) -> None:
+def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_size, read_screen_size, read_mode_list) -> None:
     """Check the primary screen's Rotation and size and fix them when off.
 
     The whole screen fix lives here. It reads the current Rotation and the
@@ -784,6 +784,20 @@ def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_
     swapped when ``expected_rotation`` is 90 or 270 (the OS reports the
     rotated size); the swap is comparison-only — the size is always *set*
     from the configured pair as written, at Rotation 0.
+
+    The four inputs are passed in, never reached for:
+
+    * ``display`` — the rotation display (reads the Rotation, turns it; can
+      refuse a turn, can fail a read);
+    * ``set_screen_size`` — the size tool (``(width, height, rate, depth)``),
+    * ``read_screen_size`` — the Windows size reading (the live pair, and it
+      can fail),
+    * ``read_mode_list`` — the mode-list reader, answering one full run of the
+      size tool's list as printed text.
+
+    Today the configured pair is set as written, so the list reader is never
+    asked; the seam is here so the mode can be chosen from that list without a
+    real tool.
     """
     expected_width, expected_height = expected_size
 
@@ -874,19 +888,41 @@ def ensure_correct_screen(expected_size, expected_rotation, display, set_screen_
         )
 
 
-def set_screen_size(width, height):
+def set_screen_size(width, height, refresh_rate=None, bit_depth=None):
     """Set the primary screen's size through the bundled resolution tool.
 
     Runs SetResolution.exe exactly as before: no prompt, and size only —
     never an orientation flag (the tool's orientation option is broken
     upstream; Rotation is handled separately through the rotation library).
     May raise on failure; the caller treats that as a failed attempt.
+
+    The seam carries four fields — width, height, refresh rate, bit depth —
+    because the tool is asked for exactly one mode once the mode list has been
+    read. Today nothing reads that list yet, so the two latter fields are
+    accepted and not used, and the command line is the same one as before.
     """
     exe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SetResolution.exe")
     subprocess.run(
         ['powershell', f'& "{exe_path}" SET -w {width} -h {height} -noprompt'],
         check=True,
     )
+
+
+def read_screen_mode_list():
+    """Return the bundled size tool's full mode list, exactly as it printed it.
+
+    One read-only run of the same program the size call uses, called directly
+    and never through a shell: the list itself is the answer. A failure to
+    start the program raises, like the size call; the caller decides what to do
+    with an empty or unreadable list.
+    """
+    exe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SetResolution.exe")
+    completed = subprocess.run(
+        [exe_path, "LIST", "-la"],
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout
 
 
 def read_screen_size():
@@ -2298,6 +2334,7 @@ def run_monitor_cycle(schedule, moment=None, dry_run=False):
         rotatescreen.get_primary_display(),
         set_screen_size,
         read_screen_size,
+        read_screen_mode_list,
     )
 
     # The stream is checked after the screen fix and before any Telegram work:

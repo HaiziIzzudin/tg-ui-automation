@@ -21,7 +21,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from schedule import parse_schedule
 
-from main import config, read_screen_size, run_monitor_cycle, set_screen_size
+from main import (
+    config,
+    read_screen_mode_list,
+    read_screen_size,
+    run_monitor_cycle,
+    set_screen_size,
+)
 
 
 # 2024-01-01 is a Monday.
@@ -97,6 +103,7 @@ class TestOneCallAtTheOldPlace:
         assert args[1] == config.screen_rotation
         assert args[3] is set_screen_size
         assert args[4] is read_screen_size
+        assert args[5] is read_screen_mode_list
 
     def test_fix_runs_once_even_when_click_retries_run(self):
         # Telegram running, second window missing, found on the second retry:
