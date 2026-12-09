@@ -76,12 +76,24 @@ _Avoid_: Blocked click, missed click
 What one raise of the Primary Window really achieved: on screen and, when the force mode asked for it, in front. A refused front is a false in it, never a failure. It claims nothing about the Click Targets: each one is asked about on its own turn, right before its click.
 _Avoid_: Raise status, return value
 
+**Screen Fix**:
+The per-cycle guard that keeps the primary screen at the configured Rotation and size: it reads the screen, corrects it with three moves in a fixed order — turn to Rotation 0, set the size there, turn to the configured Rotation — and puts the Launch Arrangement back when the run ends. It never sets the size on a sideways screen, and it decides by the resolution tool's own words because that tool's exit code says nothing. It is on by default; the Screen Fix Switch turns the whole of it off, and while it is off the screen is an Unmanaged Screen and one startup line says so.
+_Avoid_: Screen Guard, screen enforcement
+
+**Screen Fix Switch**:
+The one setting that decides whether the Screen Fix runs. On (the default) is what every existing setup already does. Off means the automator leaves the screen alone completely — no per-cycle check, no Launch Arrangement reading, no restore — and says so in one startup line, plus one line naming a screen that does not match the settings. It is read once at startup and is not re-read.
+_Avoid_: screen toggle, resolution switch
+
+**Unmanaged Screen**:
+The primary screen while the Screen Fix Switch is off. Nothing corrects it per cycle and nothing puts it back; it is read once at startup, only to say whether it already matches `SCREEN_RESOLUTION` and `SCREEN_ROTATION`. The Target Window is still clamped against it, because that clamp uses whatever size Windows reports at that moment.
+_Avoid_: raw screen, untouched screen, guest screen
+
 **Rotation**:
-The orientation of the primary screen in degrees (0, 90, 180, 270); the automator enforces the configured Rotation alongside resolution.
+The orientation of the primary screen in degrees (0, 90, 180, 270); the automator enforces the configured Rotation alongside resolution while the Screen Fix Switch is on.
 _Avoid_: Orientation, tilt
 
 **Launch Arrangement**:
-The screen's Rotation and size as they were when the automator started. Read once, before the first screen fix can change anything, and put back on the way out, so the user's own screen settings return when the run ends.
+The screen's Rotation and size as they were when the automator started. Read once, before the first screen fix can change anything, and put back on the way out, so the user's own screen settings return when the run ends. Not read at all while the Screen Fix Switch is off.
 _Avoid_: Default screen, original settings
 
 ## Scheduling
@@ -197,8 +209,8 @@ A Listed Person's display name after the characters Windows refuses are replaced
 _Avoid_: Sanitized name, safe name, slug
 
 **Person Folder**:
-The folder holding one Listed Person's Clips for one Recording Day, directly inside that day's Day Folder and named by exactly that person's Clean Name, so folder and Clip name always agree. Made when that person's first recording of the day starts, and never moved or deleted, even when the cleanup leaves it holding only the day's file. The Day Folder's own top level holds screen Clips and nameless Clips, not a person's.
-_Avoid_: Subfolder, per-person folder, person directory
+The folder holding one Listed Person's Clips for one Recording Day, directly inside that day's Day Folder and named by exactly that person's Clean Name, so folder and Clip name always agree. Made when that person's first recording of the day starts. When the Daily Cleanup has turned the person's Clips into the day's file and that file has been moved to the top of the Day Folder, the folder itself goes to the Windows recycle bin — provided it holds nothing any more; a folder that still holds a file stays and is named in the day note. It is never hard-deleted and never moved anywhere else.
+_Avoid_: person directory, streamer folder
 
 **Absence Grace**:
 The tolerance for a Listed Person missing from the Stream List: two replies in a row is what stops their recording, because one missing reply is not proof that they left.
@@ -227,22 +239,66 @@ The day a Clip belongs to, set by the Schedule and not by the calendar: a Clip t
 _Avoid_: Calendar day, folder date
 
 **Day Folder**:
-The folder holding one Recording Day's recordings, named by the folder prefix plus that Recording Day's date. Person Folders sit inside it, and the screen recording's Clips and any nameless Clips sit at its top level.
+The folder holding one Recording Day's recordings, named by the folder prefix plus that Recording Day's date. Person Folders sit inside it while they hold work; a person's finished day file sits at its top level, beside the screen recording's Clips and any nameless Clips.
 _Avoid_: Date folder, daily folder
 
 **Daily Cleanup**:
-The end-of-day run that closes every Clip of one Recording Day properly, turns each person's Clips into that day's one file (re-encoding and merging several, or closing a single one), tidies that person's folder, and writes the day note. The automator runs it after the day's recording session ends, and it can also be run by hand. It is never a space-maker: it recycles Originals but frees nothing until the bin is emptied.
+The end-of-day run that closes every Clip of one Recording Day properly, turns each person's Clips into that day's one file (re-encoding and merging several, or closing a single one), moves that file to the top of the Day Folder, sends the Clips and the emptied folder to the Windows recycle bin, and writes the day note. A day it could not finish is left exactly as it was. The automator runs it after the day's recording session ends, and it can also be run by hand. It is never a space-maker: it recycles Originals but frees nothing until the bin is emptied.
 _Avoid_: Cleanup pass, post-processing
 
-**Merged Clip**:
-The one file a person's Recording Day ends with: all of that person's Clips for the day, in order, carrying the creation time of the first Clip. Several Clips have their picture re-encoded to one fixed format and are joined, so a day whose stream settings changed mid-day still ends with one uniform file rather than one per run. The format is 720p in the day's own orientation — wide (1280×720) or portrait (720×1280) — chosen by comparing the first Clip's picture width against its height, and a picture whose proportions do not match the box is fitted inside it with black bars rather than stretched. A single-Clip day keeps its picture untouched and only has its sound treated, unless that Clip is portrait, in which case its picture is rebuilt into the portrait format; either way it takes the same name shape.
+**Merged Clip** (the day file):
+The one file a person's Recording Day ends with: all of that person's Clips for the day, in order, carrying the creation time of the first Clip, and named `<Clean Name>_<YYYYMMDD>_<HHMMSS>.mp4`. Several Clips have their picture re-encoded to one fixed format and are joined, so a day whose stream settings changed mid-day still ends with one uniform file rather than one per run. The format is 720p in the day's own orientation — wide (1280×720) or portrait (720×1280) — chosen by comparing the first Clip's picture width against its height, and a picture whose proportions do not match the box is fitted inside it with black bars rather than stretched. A single-Clip day keeps its picture untouched and only has its sound treated, unless that Clip is portrait, in which case its picture is rebuilt into the portrait format; either way it takes the same name shape. Its length is its pictures' length; its sound ends with its pictures, and sound recorded after the last picture is not in it. When it has passed every check it is moved out of the person's folder to the **top of that Recording Day's Day Folder**, where it sits beside the screen Clips, and the day note names it there. It is the sign that the person's day is finished. A healed day file carries no marker in its name; the day note records what was repaired.
 _Avoid_: Combined file, daily video
 
 **Original Clip**:
-A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful merge, and after a one-Clip day is closed, it goes to the Windows recycle bin.
+A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful day — whether clean or healed — and after a one-Clip day is closed, it goes to the Windows recycle bin; so does the person's folder once it is empty. A Clip that could not be read, or that could not be moved to the bin, stays exactly where it lies and is named in the day note.
 _Avoid_: Raw file, source file
 
 **Fixed Copy**:
-The temporary, properly closed file the Daily Cleanup writes under a temporary name and verifies before it takes the day file's real name. It is the cleanup's own scratch, hard-deleted or renamed away once it passes, and never the only copy of anything.
+The temporary, properly closed file the Daily Cleanup writes under a temporary name and verifies before it takes the day file's real name. It is the cleanup's own scratch, hard-deleted or renamed away once it passes, and never the only copy of anything. Compared with its Original's count measured the same way the copy was made.
 _Avoid_: Working file, temp clip
+
+**Unit**:
+One whole Clip, or one piece of a Clip that had to be cut into pieces. The healing ladder admits or drops units; a day is assembled from the units it admits.
+_Avoid_: segment, chunk, part
+
+**Healthy Clip**:
+A Clip whose ordinary read decoded with zero failures. It never enters the healing ladder.
+_Avoid_: good Clip, clean file
+
+**Damaged Clip**:
+A Clip that fails its ordinary read. It is healed, never refused.
+_Avoid_: corrupt file, broken recording
+
+**Healing ladder**:
+The fixed, finite list of repair rungs a Clip is taken through. Every rung is tried at most once per Clip; the last rung is "drop".
+_Avoid_: repair loop, retry chain
+
+**Salvaged Piece**:
+A clean piece cut out of a Damaged Clip, admitted to a day as a Unit. Distinct from Salvage scratch, which is everything the ladder writes and throws away; a Salvaged Piece is an input to the day and is named in the day note.
+_Avoid_: recovered part, fragment
+
+**Salvage scratch**:
+Anything the healing ladder writes (pieces, rebuilds, re-encodes). It is the cleanup's own scratch, carries the existing temporary prefix, and may be hard-deleted once the day file passes — the same rule the Fixed Copy already has. Original Clips are never hard-deleted and never moved by healing.
+_Avoid_: waste files, leftovers
+
+**Missing Time**:
+Picture time the healing ladder dropped because it was damaged, measured as the recorded span of each dropped piece, never as the difference between two file lengths. It never counts a tail that ended because the recorder died — nothing after that moment ever existed.
+_Avoid_: lost time, gap
+
+**Group File**:
+One intermediate file the merge writes for a group of Clips before the day file exists; the cleanup's own scratch, never the only copy of anything. Deliberately not called a "piece": a Unit is an input, a Group File is a product.
+_Avoid_: piece, part file
+
+**Healed Day**:
+A day whose day file contains at least one unit that came from a Damaged Clip, or that lost at least one Clip as `LOST`. A day whose Clips were all healthy is a clean day.
+_Avoid_: repaired day, salvaged day
+
+**Done Day**:
+A day whose day file passed every check: every piece in it passed its own check, its picture count is exactly the sum of those pieces' counts, its length lies within the sound frames its groups add, its sound ends with its pictures, it can be read under its final name, the picture time it keeps is at least half the day's recorded span, and its own numbers add up. Nothing else keys "done" — not which rungs ran, not whether the day was healed, not how many Clips it came from. It is the day whose file is promoted to the top of the Day Folder.
+_Avoid_: finished day, complete day
+
+**Day File Promotion**:
+The last step of a finished person's day: the day file is moved from the person's folder to the top of the Recording Day's Day Folder, proved readable there, recorded in the day note, and only then are the Original Clips and the emptied Person Folder sent to the Windows recycle bin. Nothing is sent to the bin unless the move and the read-back both succeeded, and a folder that still holds any file is never sent.
+_Avoid_: Export, upload, archive
 

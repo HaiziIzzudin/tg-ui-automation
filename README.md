@@ -12,13 +12,13 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
 - **Persistent Monitoring**: Continuously checks if Telegram is running and restarts the setup sequence if it crashes or closes.
 - **Click Retry Ladder**: If the secondary window disappears while Telegram is still running, the click sequence is retried up to a configurable limit before recovery.
 - **Advanced Error Recovery**: If the retry ladder is exhausted or the secondary window is not found, the script kills Telegram and waits a configurable cooldown before retrying.
-- **Resolution & Rotation Enforcement**: Checks the screen resolution and rotation every cycle and fixes them automatically — the screen is turned to Rotation 0 (horizontal) first, the resolution is set there, then the screen is turned to the configured rotation (via `rotate-screen` and the bundled `SetResolution.exe`).
+- **Screen Fix (optional enforcement)**: Checks the screen resolution and rotation every cycle and fixes them automatically — the screen is turned to Rotation 0 (horizontal) first, the resolution is set there, then the screen is turned to the configured rotation (via `rotate-screen` and the bundled `SetResolution.exe`). One switch, `SCREEN_FIX_ENABLED`, turns the whole of it off (see "Screen Fix" below).
 - **Dry Run (`--dry-run`)**: Rehearsal mode — everything runs for real up to the second click, then the program stops itself with a summary; the third click and all secondary-window work are skipped.
 - **Display Scaling Compensation**: All configured sizes and coordinates are measured in 100% scaling pixels and converted to real pixels at runtime (see "About pixel targeting").
 - **Secure Configuration**: Uses a `.env` file for sensitive window titles and all tunable settings.
 - **Time Ranges (Schedule)**: Optionally limit when Telegram runs to day/time ranges defined in a `schedule.json` file (see "Schedule" below).
 - **Stream Recording (optional)**: Records a live stream straight to disk while the automator runs — plus around the clock for the "long-living" mode or only during the schedule's hours (see "Recording" below).
-- **Daily Folders and Cleanup (optional)**: Every recording lands in a folder named for its day, and an end-of-day program closes that day's files, turns each person's Clips into one uniform file, and reports what it did (see "Daily Cleanup" below).
+- **Daily Folders and Cleanup (optional)**: Every recording lands in a folder named for its day, and an end-of-day program closes that day's files, turns each person's Clips into one uniform file at the top of the day's folder, and reports what it did (see "Daily Cleanup" below).
 - **Broadcasting (optional)**: Sends this whole screen live through OBS Studio, starting and stopping the stream itself and following the Schedule (see "Broadcasting" below).
 
 ## Prerequisites
@@ -60,18 +60,63 @@ A rehearsal mode to watch the automator work without the second-window part:
 python main.py --dry-run
 ```
 
-- The screen check runs for real — the same turn-to-horizontal, set-size, turn-back fix as a normal run.
+- The Screen Fix runs for real, unless `SCREEN_FIX_ENABLED` is off — the same turn-to-horizontal, set-size, turn-back correction as a normal run.
 - If Telegram is already running it is closed first, then launched fresh, resized, and the first two clicks of the Click Sequence are performed for real.
 - The third click is skipped on purpose — it is the click that opens the secondary window — and no secondary-window work, click retry, or recovery ever runs.
 - When the rehearsal finishes the program stops itself with a summary; Telegram is left open for inspection.
 - Outside the allowed hours nothing is rehearsed and the program stops with a message. (It behaves exactly like a normal run there: any running Telegram is closed.)
+
+## Screen Fix
+
+**What it is.** The Screen Fix is the per-cycle guard that keeps this machine's screen at `SCREEN_RESOLUTION` and `SCREEN_ROTATION`, and puts your own screen settings back when the run ends. It is on by default, so a setup that never touches the setting behaves exactly as before.
+
+**Every cycle.** The Screen Fix reads the screen's Rotation and size. When both already match the settings it changes nothing and says nothing above debug level. When either is off it corrects the screen with three moves in a fixed order:
+
+1. turn the screen to Rotation 0 (horizontal) and check it;
+2. set the configured size there — and only when the size is not already right once the screen is horizontal;
+3. turn the screen to the configured Rotation and check it.
+
+The order is not negotiable: a sideways screen offers no horizontal mode, so a size set while the screen is sideways can never match, and the resolution tool's own orientation option is broken. The rotation library does the turning; the resolution tool only ever sets a size.
+
+Each move gets at most two attempts, each checked by reading the screen back. A failed first turn ends the fix for that cycle — the size is never set on a screen that is not verified horizontal. A failed size move never blocks the final turn, so the screen always finishes at the configured Rotation when the turns work. Whatever is still wrong is retried on the next cycle.
+
+**The size move never asks for a size blind.** After the turn to Rotation 0 is checked, the size is read from Windows. When it already equals the configured width and height, the resolution tool is not run at all and the refresh rate the screen holds is left exactly as it is — on the way in as well as on the way out, so putting the launch size back can no longer drop the refresh rate. Otherwise the tool's full mode list is read once, and the choice comes from what that list offers: only rows with the configured width and height and no rotation marker take part, 32-bit rows win, and among equals the highest refresh rate wins. If the list offers no such row, nothing is set this cycle, one warning names the display, and the final turn still runs. Otherwise the tool is asked once for exactly that mode — width, height, refresh rate and bit depth as read, with no orientation flag. Its answer is judged by its words, never by its exit code (the tool exits `0` whether it worked or not), and the settled size is read back from Windows. A refusal, an unreadable answer or a disagreeing read-back gets one more attempt; a second failure ends the size move for the cycle and the next cycle retries. The refresh rate is never corrected, only preserved.
+
+**The switch.** `SCREEN_FIX_ENABLED` is the one setting. It is on by default, and off means the automator leaves the screen alone completely: it does not check the screen each cycle, it does not read the screen's Launch Arrangement at startup, and it does not put anything back when the run ends. Everything else — the allowed hours, Telegram, the windows and clicks, recording, broadcasting, the List Recorder — behaves the same either way. It is read once at startup and is not re-read, like every other switch.
+
+At startup the automator prints exactly one line about the switch, in place of the line that used to report your screen settings at launch:
+
+```
+Screen Fix switch: off. The screen is left exactly as it is: nothing is adjusted, and nothing is put back when this run ends.
+```
+
+```
+Screen Fix switch: on. The screen is enforced at 1920x1080 with Rotation 0 deg, and put back the way it was found when this run ends.
+```
+
+The two numbers come from `SCREEN_RESOLUTION` and `SCREEN_ROTATION`. With the switch on, a second line reports what the screen was at launch. With the switch off, that line never appears, because nothing was read.
+
+**What an unmanaged screen means.** With the switch off, the screen is unmanaged: nothing corrects it per cycle and nothing puts it back. The rest of the run still has to work on it, and this is exactly what each part does.
+
+- **What is left running.** Nothing else changes: the allowed hours, Telegram, the click sequence and click retry, the secondary window, recording, broadcasting and the List Recorder all behave exactly as they do with the switch on. The automator looks at the screen once, at startup, and only to say whether it already matches the settings. No other part of the run asks the screen about anything.
+- **The secondary window's clamp.** After the click sequence the secondary window is moved to `SECOND_WINDOW_POS` and sized to `SECOND_WINDOW_SIZE`, but never larger than the screen in front of it: a requested width or height bigger than the screen's is cut down to the screen's, with one warning naming both pairs. The screen measured there is the screen as Windows reports it at that moment, already in the shape it is really in — rotation included — so the clamp needs no setting to decide anything, and it works the same with the switch on or off, at any rotation. A setup at rotation 90 or 270 therefore stops being allowed to push that window past the screen's edge; every other setup sees exactly what it saw before. The clamp only ever makes a window smaller, never raises, and never touches the screen.
+- **The clicks do not depend on the screen.** Every click target is an offset from the Telegram window's top-left corner, and that window is put back at its fixed 800x600 size before every click run, whichever way the switch points. The clicks land in the same places on any screen at any rotation.
+- **Nothing else looks at the screen.** Recording, the List Recorder, the Daily Cleanup and the schedule never ask about the screen's size or rotation. The one visible consequence outside the windows is the outgoing broadcast picture, described in "Broadcasting" below.
+
+With the switch off the automator reads the screen once at startup and compares it with `SCREEN_RESOLUTION` and `SCREEN_ROTATION` (width and height swapped when `SCREEN_ROTATION` is 90 or 270, exactly as the fix compares them). When the screen already matches, the log says nothing beyond the switch's own line. When it does not, one line names both — once per run, never in a cycle, and never at all when the reading itself fails:
+
+```
+Screen Fix switch: off. This screen is 1200x1920 at Rotation 90 deg; the settings say 1920x1200 at Rotation 0 deg. The screen is left as it is.
+```
+
+With the switch on that line is never printed: the fix corrects the screen instead and reports a mismatch with its own warning.
 
 ## Schedule (`schedule.json`)
 The automator normally runs 24/7. Optionally, place a `schedule.json` file next to the app to restrict when Telegram runs. If the file is **absent**, the automator behaves exactly as always (24/7).
 
 The automator itself is the time keeper - it never exits on its own. Outside the allowed time ranges it stops Telegram (the secondary window closes with it), then quietly waits and starts Telegram again by itself when the next time range begins. Only you stop the automator (Ctrl+C). While suspended, it also stops enforcing resolution and rotation - the machine is fully yours.
 
-**Your screen comes back when you stop it.** At start the automator reads your screen's rotation and size, before it changes anything. When the run ends (Ctrl+C, or a dry run finishing), it puts exactly that back - so the machine is left as you found it.
+**Your screen comes back when you stop it.** At start the automator reads your screen's rotation and size, before it changes anything. When the run ends (Ctrl+C, or a dry run finishing), it puts exactly that back - so the machine is left as you found it. That promise belongs to the Screen Fix, so it holds with `SCREEN_FIX_ENABLED` on, which is the default; with the switch off nothing is read and nothing is put back (see "Screen Fix" above).
 
 Format: day keys mapped to a list of time ranges. Day keys are day names (`mon`…`sun`, case-insensitive), day spans (`mon-fri`, may wrap the week, e.g. `sat-mon`), or `all` (every day). Ranges are `HH:MM-HH:MM`, optionally with seconds (`HH:MM:SS-HH:MM:SS`); both ends of one range must use the same precision. Ranges may cross midnight — the part after midnight belongs to the day the range started on. The range start counts as inside, the end counts as outside. Overlapping ranges simply add up.
 
@@ -94,7 +139,7 @@ Notes:
 - Use `example.schedule.json` as a starting point.
 
 ## Recording (optional)
-The automator can record a live stream to disk while it looks after the windows. Recording runs on the same computer as the automator and is independent of Telegram and the target window: recovery, click retry, shutdown, and the screen fix never interrupt it. One stream address; the files land in a Day Folder inside one save folder (see "Daily Cleanup" below for the folder layout).
+The automator can record a live stream to disk while it looks after the windows. Recording runs on the same computer as the automator and is independent of Telegram and the target window: recovery, click retry, shutdown, and the Screen Fix never interrupt it. One stream address; the files land in a Day Folder inside one save folder (see "Daily Cleanup" below for the folder layout).
 
 One setting picks the mode. There are two modes plus off:
 
@@ -139,9 +184,9 @@ The old `ffmpeg_cmd.ps1` PowerShell script stays in the repository as a manual b
 
 ## Daily Cleanup (optional)
 
-Every recording lands in a **Day Folder** named for its day — `<FOLDER_PREFIX>-<YYYYMMDD>`, or just the date when the prefix is empty. Inside it, the screen recording's files sit at the top level, each listed person's files sit in a folder of their own named after them, and a note called `cleanup-day.txt` records what the cleanup has handled. The day a file belongs to comes from `schedule.json` when the file started inside a Time Range that began the day before: a Clip at 01:30 in a 22:00–06:00 range belongs to yesterday's folder.
+Every recording lands in a **Day Folder** named for its day — `<FOLDER_PREFIX>-<YYYYMMDD>`, or just the date when the prefix is empty. Inside it, the screen recording's files sit at the top level, each listed person's files sit in a folder of their own named after them while that person's day is still open, and a note called `cleanup-day.txt` records what the cleanup has handled. When a person's day is finished, that day's one file is moved to the top of the Day Folder, beside the screen files, and the emptied folder goes to the recycle bin. The day a file belongs to comes from `schedule.json` when the file started inside a Time Range that began the day before: a Clip at 01:30 in a 22:00–06:00 range belongs to yesterday's folder.
 
-The automator hands one finished day to `daily_cleanup.py` and never waits on it (see "Recording" above for when that happens). The same program also runs by hand, with no automator, no Schedule and no settings beyond the one below.
+The automator hands one finished day to `daily_cleanup.py` and never waits on it (see "Recording" above for when that happens). The same program also runs by hand, with no automator, no Schedule and no other settings than the two below.
 
 ### Running it by hand
 
@@ -151,7 +196,7 @@ The automator hands one finished day to `daily_cleanup.py` and never waits on it
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-The cleanup needs `send2trash` (it sends Originals to the recycle bin) and `ffmpeg` somewhere on the PATH. If you already ran `pip install -r requirements.txt` for the automator, this is done.
+The cleanup needs `send2trash` (it sends Originals to the recycle bin), `ffmpeg` somewhere on the PATH, and the bundled `tools\untrunc\` folder, the small program that rebuilds a broken picture index. If you already ran `pip install -r requirements.txt` for the automator, the first two are done, and the third is part of this repository.
 
 **2. Find the Day Folder.** It sits inside your `RECORDINGS_DIR` and is named after the day, for example:
 
@@ -164,6 +209,8 @@ D:\Videos\Recordings-20261201\
         20260105_231500.mp4      <- the screen recording's own files
 ```
 
+A day that is already finished looks different: `Anna_20260105_231500.mp4` sits there at the top with the screen files, beside each other person's own day file (its clock part is that person's first start time), and the folders are gone — in the recycle bin, not deleted.
+
 The name must end in eight digits — the day being cleaned. That name is the only thing you point the program at; it reads everything else from the folder itself.
 
 **3. Ask first, change nothing** (optional but recommended the first time):
@@ -172,7 +219,7 @@ The name must end in eight digits — the day being cleaned. That name is the on
 .\venv\Scripts\python.exe daily_cleanup.py --check-cleanup "D:\Videos\Recordings-20261201\Clips-20260105"
 ```
 
-It reports the recording tool, the recycle helper, and whether the folder accepts a file. Without the folder it still checks the first two. `--check` is the short form. This never changes anything.
+It reports the recording tool, the index-rebuild program, the recycle helper, and whether the folder accepts a file. The index-rebuild line is one of two answers — `Index rebuild tool: ready. It rebuilt a test Clip from its test reference.` or a `not ready` line naming the path or the setting to fix — because a real short job is run, never a version check. Without the folder it still checks the rest. `--check` is the short form. This never changes anything.
 
 **4. Clean the day:**
 
@@ -205,21 +252,21 @@ The last line is the pass-or-fail sentence, identical to the one written in the 
 
 In PowerShell you can read it with `$LASTEXITCODE` straight after the command.
 
-A stopped run always says why, and always leaves the note without its complete line. The usual causes are a person still recording past the two-hour wait, not enough disk room, or a file the recording tool cannot open. Fix the cause, then run the same command again.
+A stopped run always says why, and always leaves the note without its complete line. The usual causes are a person still recording past the two-hour wait, not enough disk room, a file the recording tool cannot open, or an index-rebuild program that cannot be started or cannot rebuild a test Clip. Fix the cause, then run the same command again.
 
-**What it does to one day.** Every Clip is closed properly. A person with several Clips gets them re-encoded to one fixed format — 720p in the Clip's own orientation (1280×720 for a wide recording, 720×1280 for a portrait one), letterboxed so nothing is stretched, 30 frames per second, AAC stereo sound — and joined into exactly one file for the day, named like a Clip with the day's first start time. A person with a single Clip keeps its picture untouched and only gets its sound treated, unless the Clip is portrait: then its picture is rebuilt into the portrait format so the day's file matches every other day's. Each person's folder ends holding that day's file and nothing else.
+**What it does to one day.** Every Clip is closed properly. A person with several Clips gets them re-encoded to one fixed format — 720p in the Clip's own orientation (1280×720 for a wide recording, 720×1280 for a portrait one), letterboxed so nothing is stretched, 30 frames per second, AAC stereo sound — and joined into exactly one file for the day, named `<name>_<YYYYMMDD>_<HHMMSS>.mp4` with the day's first start time. A person with a single Clip keeps its picture untouched and only gets its sound treated, unless the Clip is portrait: then its picture is rebuilt into the portrait format so the day's file matches every other day's. A Clip that will not open is repaired first, not refused: its picture index is rebuilt from a healthy Clip of the same day where one exists, and where it does not, only the part that can still be read is kept and the note says what was dropped. Whatever it had to repair, the day ends the same way — the one file is moved out of the person's folder to the **top of the Day Folder**, opened and decoded again where it now sits, named in the day note, and only then do the Originals and the emptied folder go to the Windows **recycle bin**. A folder that still holds a file — an Original that would not recycle, a Clip that could not be read, a file that fits no recording's name — stays where it is and is named in the note.
 
-**Nothing is ever destroyed.** The finished file is written under a temporary name, decoded, and compared with the Clips that went into it; only after that check passes do the Originals go to the Windows **recycle bin** and the file take its real name. A failed check removes only the half-written output and leaves every original in place. The one hard deletion is the cleanup's own scratch. If a single Original cannot be recycled, the day's file still keeps its name and the report names the file that stayed behind.
+**Nothing is ever destroyed.** Nothing leaves a person's folder until the day file has passed every check and is proved again at its new home: the file is written under a temporary name, decoded and compared with the Clips that went into it, then moved (not copied) to the top of the Day Folder, opened and decoded a second time with the same numbers, and recorded in the day note. Only after that do the Originals go to the bin one by one, and last the folder itself — sent only when nothing is left inside it. A failure at any step before that leaves every Original whole in the folder and reports the day unfinished; a file that failed after the move goes back inside the folder under the temporary name, where the next run clears it. The one hard deletion is the cleanup's own scratch. If a single Original cannot be recycled, the day's file keeps its name, the folder stays, and the report names the file that stayed behind.
 
 **It never frees space.** Recycling does not empty the bin, so a cleaned day still costs its bytes twice until you empty it, and a merge needs room for the originals, the working copies, and the result. Empty the recycle bin yourself when space gets tight; the cleanup never does.
 
-**It refuses a day it cannot afford.** Before touching anything it asks for twice the real size of that day's Clips and keeps the recording warning level clear, so recording always wins. Not enough room means the day is left exactly as it was, reported, and finished later by hand once space is free. If the disk fills during a run, it stops at once and removes only its own half-written file; people already finished stay finished.
+**It refuses a day it cannot afford.** Before touching anything it asks for twice the real size of that day's Clips and keeps the recording warning level clear, so recording always wins. A damaged Clip needs a second copy while it is repaired, so once the read-only look at a person's Clips has named the damaged ones, the same question is asked again with that extra room added: twice their Clips, plus the real size of exactly the Clips that will get a copy. That look writes nothing, so a refusal there costs nothing either. Not enough room means the day is left exactly as it was, reported, and finished later by hand once space is free, and the run stops there rather than filling the disk with the next person's work. If the disk fills during a run, it stops at once and removes only its own half-written file; people already finished stay finished.
 
 **A person still recording is waited for, not interrupted.** A file whose size is still changing is never touched. The cleanup waits up to two hours for it to settle, then stops, reports, and leaves the day unfinished.
 
 **Where to read it.** `cleanup.log` beside the program, rotating at 5 MB with 5 kept copies, mirrored to the console — and a short summary block kept forever inside the day's own note. An automatic failure is one log line only: nothing pops up, so a day that failed is found by reading the log or by its note having no complete line. The hand run prints the same summary and ends with a clear pass or fail.
 
-It needs the `send2trash` package (`pip install send2trash`), and a recording tool it finds the same way the List Recorder does (`STREAMS_FFMPEG_PATH`). `--check-cleanup` reports either one missing, and does not touch a single Clip. Given a Day Folder too, it also proves that folder accepts a file by creating one tiny file and removing it.
+It needs the `send2trash` package (`pip install send2trash`), a recording tool it finds the same way the List Recorder does (`STREAMS_FFMPEG_PATH`), and the index-rebuild program (`STREAMS_UNTRUNC_PATH`). That last one ships with the automator: the default is the `tools\untrunc\` folder beside the program, a bare name is looked up on the system path, a full path is used as given, and an empty or absent value means that default — never `off`, because every Clip has to be repairable. `--check-cleanup` reports any of them missing, and does not touch a single Clip. Given a Day Folder too, it also proves that folder accepts a file by creating one tiny file and removing it.
 
 **Moving old recordings (one-off).** A separate program puts recordings written before Day Folders existed into the new layout. Point it at the whole old save folder:
 
@@ -236,7 +283,7 @@ The automator can send **this whole screen** out to a stream site through OBS St
 
 **The one switch.** `BROADCAST_ENABLED` is the only control. It is off by default, and off means: OBS is not opened by the automator, nothing is recorded from the stream address (see Recording above — there is no outgoing stream to record), and any stream already running is stopped and OBS closed, once, so nothing is left sending your screen out. List Recordings are never affected.
 
-**It follows the Schedule.** Inside an allowed period the stream goes live at the first check — *before* the windows are placed, by choice, so a viewer may watch the desktop, the setup clicks, or a recovery happen. The screen fix runs first, so a resolution or rotation change never shows up in the middle of a live picture. When the period ends, the stream is stopped and OBS is left open and idle for the next period; when you press Ctrl+C, the stream is stopped and OBS is closed. With no `schedule.json`, every moment is allowed, so it broadcasts around the clock.
+**It follows the Schedule.** Inside an allowed period the stream goes live at the first check — *before* the windows are placed, by choice, so a viewer may watch the desktop, the setup clicks, or a recovery happen. The Screen Fix runs first, with `SCREEN_FIX_ENABLED` on, so a resolution or rotation change never shows up in the middle of a live picture. With that switch off the screen keeps whatever shape it happens to have and the picture follows it live: a screen of another shape is fitted into OBS's own canvas — scaled down, given black bars, or cropped at an edge, whichever way OBS is set up, and a rotation made during the run appears live. The automator never inspects the picture, never restarts a stream because of the screen, and says nothing beyond the one startup line. The fix then belongs in OBS: set its canvas to the screen's real shape, or fit the source inside the canvas that is there. When the period ends, the stream is stopped and OBS is left open and idle for the next period; when you press Ctrl+C, the stream is stopped and OBS is closed. With no `schedule.json`, every moment is allowed, so it broadcasts around the clock.
 
 **What must already be true inside OBS.** The automator presses two buttons OBS already has, and nothing more. Before you switch broadcasting on, OBS itself must have:
 - its WebSocket server turned on;
@@ -323,7 +370,7 @@ The nine settings (all optional, see `example.env`):
 
 It also reads `RECORDINGS_DIR`, `FOLDER_PREFIX` and `LOG_LEVEL`, exactly as the automator does. Those three are the only shared values.
 
-**Where Clips land.** Inside `RECORDINGS_DIR`, in a Day Folder named for the Clip's Recording Day, every person gets a folder of their own named exactly after them, and all their Clips for that day go in it. A List Recording is named after the person first, then its day and start: `Clips-20261025\Alif_Naim\Alif_Naim_20261025_143000.mp4` is the person `Alif Naim`, starting on 2026-10-25 at 14:30:00, in their own folder inside that day's Day Folder. The shape is the Clean Name, an underscore, a four-digit year, month, day, underscore, hour, minute, second, then `.mp4`, and the date is the Clip's Recording Day — so a Clip starting just after midnight inside a range that began yesterday carries yesterday's date and sits in yesterday's folder. In the Clean Name, spaces become underscores and the characters Windows refuses in a file name become underscores; two people whose names end up the same get `_2`, `_3`, and so on, and their folders get the same name as their Clips. The folder is made when the person's first recording of the day starts; if it cannot be made, the start fails honestly, is logged and retried, and never falls back to writing at the top level. A Person Folder is never deleted, and Clips recorded before Day Folders existed stay flat where they are until the one-off move puts them right. The leading name is what tells the two kinds of file apart: a List Recording starts with the person's name, the automator's own files start with the year, e.g. `20261019_140000.mp4`, and those sit at the top of the Day Folder, not in a person's folder.
+**Where Clips land.** Inside `RECORDINGS_DIR`, in a Day Folder named for the Clip's Recording Day, every person gets a folder of their own named exactly after them, and all their Clips for that day go in it. A List Recording is named after the person first, then its day and start: `Clips-20261025\Alif_Naim\Alif_Naim_20261025_143000.mp4` is the person `Alif Naim`, starting on 2026-10-25 at 14:30:00, in their own folder inside that day's Day Folder. The shape is the Clean Name, an underscore, a four-digit year, month, day, underscore, hour, minute, second, then `.mp4`, and the date is the Clip's Recording Day — so a Clip starting just after midnight inside a range that began yesterday carries yesterday's date and sits in yesterday's folder. In the Clean Name, spaces become underscores and the characters Windows refuses in a file name become underscores; two people whose names end up the same get `_2`, `_3`, and so on, and their folders get the same name as their Clips. The folder is made when the person's first recording of the day starts; if it cannot be made, the start fails honestly, is logged and retried, and never falls back to writing at the top level. A Person Folder is made once and used for the whole day: the Daily Cleanup later moves that person's day file to the top of the Day Folder and sends the emptied folder to the recycle bin (see "Daily Cleanup" above). Clips recorded before Day Folders existed stay flat where they are until the one-off move puts them right. The leading name is what tells the two kinds of file apart: a List Recording starts with the person's name, the automator's own files start with the year, e.g. `20261019_140000.mp4`, and those sit at the top of the Day Folder, not in a person's folder.
 
 **Files roll every 15 minutes.** One file covers one stretch of one person's stream. When it reaches `STREAMS_CLIP_SECONDS` (15 minutes by default) the recorder closes it and starts the next one, each file playable on its own. The source only makes a clean cut point about every 30 seconds, so a file may run a few seconds over or under the length you set.
 
@@ -349,6 +396,7 @@ All settings are optional and fall back to sensible defaults (see `example.env`)
 | `SECOND_WINDOW_TITLE` | `secondWindowTitle` | Exact title of the secondary window to control. |
 | `SCREEN_RESOLUTION` | `1920x1080` | Expected screen resolution, enforced every cycle. |
 | `SCREEN_ROTATION` | `0` | Expected screen rotation in degrees: `0`, `90`, `180`, or `270`. |
+| `SCREEN_FIX_ENABLED` | `true` | Are the screen's Rotation and size enforced? On: the screen is checked every cycle and corrected to `SCREEN_RESOLUTION` and `SCREEN_ROTATION`, then put back the way it was found when the run ends. Off: the screen is never checked, set or put back, and one line at startup says whether this screen already matches the settings. Accepts `true/false`, `1/0`, `yes/no`, `on/off`, any case. |
 | `CLICK_POINTS` | `44,240;207,119;755,113` | Semicolon-separated `x,y` click targets inside the Telegram window, in 100% scaling pixels. |
 | `SECOND_WINDOW_SIZE` | `1280x1032` | Secondary window size as `WxH`, or `maximized` to maximize it. |
 | `SECOND_WINDOW_POS` | `0,0` | Secondary window position as `x,y`. |
@@ -360,7 +408,7 @@ All settings are optional and fall back to sensible defaults (see `example.env`)
 
 The twelve recording settings are listed in "Recording" above, the nine List Recording settings in "List Recording" above, and the five broadcasting settings in "Broadcasting" above.
 
-**If the Telegram program is missing.** When the file `TELEGRAM_PATH` names is not there — or when the default location is empty too — the automator keeps running and says so once, but it does no window work at all: no launching Telegram, no Click Sequence or Click Retry, no resizing, restoring, or activating its window, no Target Window work, and no Recovery. The screen fix and broadcasting carry on, the automator's own recording and the List Recorder are untouched, and the check repeats every few seconds, so putting the file back resumes everything by itself. The log speaks once when the file goes missing and once when it comes back.
+**If the Telegram program is missing.** When the file `TELEGRAM_PATH` names is not there — or when the default location is empty too — the automator keeps running and says so once, but it does no window work at all: no launching Telegram, no Click Sequence or Click Retry, no resizing, restoring, or activating its window, no Target Window work, and no Recovery. The Screen Fix and broadcasting carry on, the automator's own recording and the List Recorder are untouched, and the check repeats every few seconds, so putting the file back resumes everything by itself. The log speaks once when the file goes missing and once when it comes back.
 
 ## The click and the window
 
@@ -396,7 +444,7 @@ The script logs the scale factor and the real pixel positions it clicks, so you 
 ## How it Works
 1. **Schedule Gate** (optional): If `schedule.json` exists and the current time is outside all allowed ranges, stops Telegram (if running), skips all other work this cycle (no screen enforcement), and waits for the next range. Everything below is skipped while suspended.
 2. **Detection**: Checks the Windows process list for the program named by `TELEGRAM_PATH` — the usual `Telegram.exe` install unless you changed it. While that file is missing, all window work is refused and everything else carries on.
-3. **Screen Guard**: Every cycle, compares actual rotation and resolution against `SCREEN_ROTATION` / `SCREEN_RESOLUTION`. When either is off, it fixes both in one pass — turn the screen to Rotation 0 (horizontal), set the resolution there, then turn the screen to the configured rotation. Each move is verified by reading the screen back and retried up to two times. If the first turn fails, the resolution step is skipped that cycle (the resolution is never set on a sideways screen); if the resolution step fails, the screen still finishes at the configured rotation; whatever is still off is retried next cycle.
+3. **Screen Fix**: Every cycle, compares actual rotation and resolution against `SCREEN_ROTATION` / `SCREEN_RESOLUTION`. When either is off, it fixes both in one pass — turn the screen to Rotation 0 (horizontal), set the resolution there, then turn the screen to the configured rotation. Each move is verified by reading the screen back and retried up to two times. If the first turn fails, the resolution step is skipped that cycle (the resolution is never set on a sideways screen); if the resolution step fails, the screen still finishes at the configured rotation; whatever is still off is retried next cycle. All of this is skipped entirely while `SCREEN_FIX_ENABLED` is off (see "Screen Fix" above).
 4. **Setup**: Launches Telegram, resizes it to its fixed 800x600 working size, and clicks the configured `CLICK_POINTS` inside. A window that comes up minimized to the tray is brought back on screen first.
 5. **Adjustment**: Moves and resizes the secondary window specified in your `.env` (or maximizes it).
 6. **Monitoring**: Stays active:
@@ -410,7 +458,8 @@ Microsoft Windows with a 1080p (100% scaling) monitor as primary monitor.
 ## Troubleshooting
 - **Coordinates**: Click coordinates are measured at 100% scaling; the script compensates for other scaling factors automatically. See "About pixel targeting" above.
 - **Window Titles**: The first Telegram window is found by the exact title in `PRIMARY_WINDOW_TITLE` (default `Telegram`). The secondary window title in `SECOND_WINDOW_TITLE` must be exactly as it appears in the taskbar.
-- **Resolution/Rotation keep changing**: Check `SCREEN_RESOLUTION` and `SCREEN_ROTATION` in `.env`; the script enforces these values every cycle and logs mismatches to `telegram_monitor.log`.
+- **Resolution/Rotation keep changing**: Check `SCREEN_RESOLUTION` and `SCREEN_ROTATION` in `.env`; the Screen Fix enforces these values every cycle and logs mismatches to `telegram_monitor.log`. If the changing is your own doing and you want it kept, turn `SCREEN_FIX_ENABLED` off: the automator then leaves the screen alone — no per-cycle correction and no putting anything back — and says once, at startup, whether the screen matches the settings.
+- **`Size tool refused: Couldn't find a matching Display Mode.`**: the resolution tool does not match a size alone. It matches five fields at once — width, height, refresh rate, bit depth and orientation — and whatever it is not told is assumed: 60 Hz, 32-bit, orientation 0. The Screen Fix reads the tool's own mode list first and asks only for a row that list offers, so this line means the wanted size is not offered on the display that was asked. It never talks to any display but the Windows **main** display, which is the usual cause: the size may belong to another screen. Make the screen meant here the main display in Windows settings. The line is a warning, not a failure: the screen still finishes at the configured rotation, the cycle retries, and a log with many of them means the size can never be set rather than that something crashed. Escape sequences are stripped, and only the tool's words decide — its exit code is always `0`.
 - **`Windows would not switch focus; carrying on.`**: normal and harmless. It appears under `WINDOW_RAISE_MODE=force`, when the force attempt itself was refused: the window did not come forward, so the click sequence carries on anyway. Nothing is broken and nothing needs doing. Under the default `quiet` the front is never asked for, so the line cannot appear at all.
 - **The old "fake error" (`0 - The operation completed successfully` in your older logs)**: it is gone, and it never meant a failed click. It was the window helper reporting "the front was refused": Windows leaves no error number when it declines to switch focus, so the library printed the empty slot, which Windows words as "the operation completed successfully". The run used to give up on that; now the refusal is one plain note and the clicks carry on. Nothing to fix.
 - **Clicks land on the wrong thing**: the click target is not on top of Telegram. Either something sits over it, so the click reaches that instead, or the coordinate lies outside the Telegram window altogether. The automator uncovers what it can by briefly putting Telegram above the other windows, and says so when a target cannot be cleared (`A click target is covered by another window and could not be uncovered.`). Close or move whatever is over the window, recheck the Click Target against the 800x600 working size, and check the run preconditions above: an elevated Telegram, a locked screen, or a disconnected remote-desktop session drops clicks silently, with nothing in the log at all.
