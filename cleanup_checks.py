@@ -740,7 +740,9 @@ def check_salvaged_piece(measurement: PieceMeasurement) -> CheckResult:
 # D1-D7: the finished day file
 # ---------------------------------------------------------------------------
 
-def check_day_file(measurement: DayMeasurement) -> CheckResult:
+def check_day_file(
+    measurement: DayMeasurement, *, coverage_floor: float = COVERAGE_FLOOR
+) -> CheckResult:
     """Judge the finished day file.
 
     * **D1** every piece in it passed its own check.
@@ -754,8 +756,10 @@ def check_day_file(measurement: DayMeasurement) -> CheckResult:
       frame after them, or one picture frame before them for a day joined from
       converted copies (measured: 12.0 ms on the example day).
     * **D5** it can be read under its final name.
-    * **D6** the picture time it keeps is at least half the day's recorded span.
-      This is a floor: it is not widable.
+    * **D6** the picture time it keeps is at least *coverage_floor* of the day's
+      recorded span. The floor is half by default, and it is not wivable; a
+      caller that has decided to build a thin day passes a lower one, because the
+      day is then reported for what it holds rather than refused.
     * **D7** its own numbers add up — what it keeps, plus what is missing, plus the
       ends where the recorder stopped, equals the day's recorded span, to within
       one picture frame for each Clip.
@@ -825,9 +829,9 @@ def check_day_file(measurement: DayMeasurement) -> CheckResult:
     # 30. Only the sound rule (D4) bounds it past its pictures, and it does so
     # exactly as it does for a merged day.
 
-    if measurement.recorded_seconds > 0:
+    if measurement.recorded_seconds > 0 and coverage_floor > 0.0:
         kept_gap = measurement.kept_seconds / measurement.recorded_seconds
-        if kept_gap < COVERAGE_FLOOR:
+        if kept_gap < coverage_floor:
             failures.append("D6")
             reasons.append(
                 f"it keeps {measurement.kept_seconds:.2f} seconds of the day's "

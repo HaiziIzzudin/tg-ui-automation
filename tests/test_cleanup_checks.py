@@ -720,6 +720,17 @@ class TestTheDayFile:
         assert not result.passed
         assert result.failed == "D6"
 
+    def test_the_floor_can_be_lowered_by_a_caller_that_builds_a_short_day(self):
+        # A caller that has decided to build a thin day asks for no floor, so the
+        # same numbers that fail above pass, and only the floor has changed.
+        thin = self.day(kept_seconds=7.0, missing_seconds=8.0)
+
+        assert not cleanup_checks.check_day_file(thin).passed
+        result = cleanup_checks.check_day_file(thin, coverage_floor=0.0)
+
+        assert result.passed
+        assert "D6" not in result.failures
+
     def test_the_days_own_numbers_must_add_up(self):
         # Kept + missing + dead tails must equal the recorded span. Here it adds
         # up to 14 seconds against a 15-second day: one second is unaccounted.

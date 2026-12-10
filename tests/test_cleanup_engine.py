@@ -724,6 +724,7 @@ def make_engine(
     index_check=None,
     rebuild_runner=None,
     empty_clips="drop",
+    thin_days="keep-going",
 ):
     """Build the engine with every boundary faked.
 
@@ -739,7 +740,9 @@ def make_engine(
     ``rebuild_runner`` is the process boundary the rebuild itself goes through, so
     a test scripts it through the same fake tool. ``empty_clips`` is the variant
     switch: ``drop`` (live) leaves a Clip that holds nothing out of the day, and
-    ``keep`` rides it into the day file as it always did.
+    ``keep`` rides it into the day file as it always did. ``thin_days`` is the
+    other one: ``keep-going`` (live) builds a day that keeps less than half from
+    what was kept, and ``refuse-thin`` is the old half-the-span rule.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -769,6 +772,7 @@ def make_engine(
         disk_warn_bytes=disk_warn_bytes,
         disk_stop_bytes=disk_stop_bytes,
         empty_clips=empty_clips,
+        thin_days=thin_days,
     )
 
 
@@ -3877,19 +3881,21 @@ class TestKeepGoingPastAFailedPerson:
     """One person's failure is reported and skipped; the rest of the day goes on."""
 
     def _failed_person(self, day_folder, tool):
-        """Make a person whose day cannot be built: neither Clip will open.
+        """Make a person whose day a machine fault stops.
 
-        A damaged Clip is healed rather than refused, so the one way a person's
-        step still cannot finish here is a day with nothing to build from: both
-        Clips are unopenable, so the ladder admits no unit and gives up without
-        writing a day file.
+        A damaged Clip is healed rather than refused, and a day with nothing to
+        build from is settled rather than failed, so the one way a person's step
+        still ends here is a fault: the index-rebuild tool that passed its
+        startup check can no longer be started, which stops the day with every
+        Clip untouched. A healthy Clip sits beside the broken one, because the
+        reference search must succeed before the tool is really asked.
         """
         person = day_folder / "A_Life"
         person.mkdir()
         good = write_clip(person, "A_Life_260105_230000.mp4", tool)
         broken = write_clip(person, "A_Life_260105_233000.mp4", tool)
-        del tool.media[str(good)]
         del tool.media[str(broken)]
+        tool.rebuilds[str(broken)] = REBUILD_VANISHES
         return person, good, broken
 
     def _good_person(self, day_folder, tool, name, clock_part):
@@ -3929,12 +3935,12 @@ class TestKeepGoingPastAFailedPerson:
         assert len(result.summary.unfinished) == 1
         sentence = result.summary.unfinished[0]
         assert sentence.startswith("A_Life:")
-        assert "nothing in A_Life's Clips could be read" in sentence
+        assert "the index rebuild tool stopped answering" in sentence
         # The note keeps the same sentence, and says the day is not complete.
         block = " ".join(summary_block(day_folder))
         assert "Unfinished:     A_Life:" in block
         assert "Day complete:   NO" in block
-        assert "A_Life was left unfinished" in block
+        assert "A_Life's day was left unfinished" in block
         assert "complete=no" in summary_payloads(day_folder)[0]
         assert not any(
             line.startswith("COMPLETE") for line in note_lines(day_folder)
