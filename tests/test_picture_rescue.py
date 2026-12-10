@@ -28,6 +28,7 @@ from cleanup_engine import (
     BLACK_PICTURE_NOTE,
     DAY_NOTE_NAME,
     EXIT_COMPLETE,
+    EXIT_STOPPED,
     NOTE_BLACK,
     NOTE_EMPTY,
     NOTE_LOST,
@@ -429,6 +430,43 @@ class TestThePicturelessDayFileSwitch:
         # The rescued sound is still named nowhere as a black picture, because
         # this day file carries none.
         assert black_lines(day_folder) == []
+
+    def test_a_sound_only_day_is_judged_by_the_shared_sound_end_rule(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A sound cut 60 ms short of the length the Clips' sound really fills is
+        # a fault by the one sound-end rule every other day file obeys. A check
+        # keeping its own wider band would have waved it through.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_voice_clip(person, "Alif_260105_231500.mp4", tool)
+        expected = round(67.63 * clip_normalizer.TARGET_FRAME_RATE) / (
+            clip_normalizer.TARGET_FRAME_RATE
+        )
+        real = tool.__call__
+
+        def sound_ends_short(command):
+            outcome = real(command)
+            written = command[-1]
+            if (
+                outcome.return_code == 0
+                and written in tool.media
+                and tool.media[written][0] == 0
+            ):
+                tool.sound_ends[written] = expected - 0.06
+            return outcome
+
+        result = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            pictureless_day_file="sound-only",
+            runner=sound_ends_short,
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert not (day_folder / "Alif_20260105_231500.mp4").exists()
 
     def test_a_mixed_day_is_unaffected_by_the_switch(
         self, day_folder, tool, bin_folder, clock

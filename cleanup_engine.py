@@ -373,10 +373,6 @@ NOTE_LOST = "LOST"
 # read it, whether or not that run then manages to build the day file, and read
 # back by this same release.
 NOTE_EMPTY = "EMPTY"
-# A day with no unit at all: every Clip was settled, so there is no day file to
-# build and the Originals are kept. It is the person's finished mark when no day
-# file exists; it is deliberately not a done mark, because it names no file.
-NOTE_SETTLED = "SETTLED"
 # The one bookkeeping kind: it says a machine fault stopped the work before
 # anything was decided, so a later run may try again, without limit. It is
 # written and read in this same release, because a kind the note reader does not
@@ -398,7 +394,6 @@ NOTE_KINDS = (
     NOTE_SALVAGED,
     NOTE_LOST,
     NOTE_EMPTY,
-    NOTE_SETTLED,
     NOTE_ATTEMPT,
 )
 
@@ -2348,18 +2343,6 @@ class HealedPerson:
         """Return the Missing Time this person's healing leaves, in seconds."""
         return sum(clip.missing_seconds for clip in self.clips)
 
-    @property
-    def empty_originals(self) -> Tuple[str, ...]:
-        """Return the relative paths of the Clips that were left out as Empty.
-
-        An Empty Clip holds nothing, so it is in no unit — but its Original is
-        still a file in the Person Folder, and it goes to the recycle bin with the
-        day's other Originals so the folder can end empty. The path is kept
-        relative, the way the note names it; the day folder is what turns it back
-        into a full path at the moment of recycling.
-        """
-        return tuple(clip.relative for clip in self.clips if clip.empty)
-
 
 @dataclass
 class CopyBatch:
@@ -2537,6 +2520,28 @@ class SettledDayReport:
         return (
             f"{self.person} - " + "; ".join(clauses) + ". Settled: " + SETTLED_DAY_NOTE
         )
+
+
+@dataclass
+class PersonDay:
+    """One person's counts while the summary block is being built.
+
+    The four healing counts and the byte verdicts are read from the note's own
+    records, so this is a running tally rather than a second source of truth:
+    ``damaged`` counts rebuilt and salvaged Clips, ``missing_seconds`` their
+    Missing Time, ``lost`` the Clips nothing could be read from, ``rescued`` the
+    Clips a black picture was built for, and ``dropped`` the Clips that held
+    nothing. ``verdicts`` counts the two byte verdicts (``LOST``, ``EMPTY``),
+    which is what says whether every Clip of the day was decided.
+    """
+
+    person: str
+    damaged: int = 0
+    missing_seconds: float = 0.0
+    lost: int = 0
+    rescued: int = 0
+    dropped: int = 0
+    verdicts: int = 0
 
 
 @dataclass(frozen=True)
@@ -3011,6 +3016,10 @@ class DayCleanup:
         # inside one run, so no ladder can restart itself.
         self._people_visited: set = set()
         self._ladder_steps: Dict[str, ClipSteps] = {}
+        # The people whose day this run settled: finished, with no day file and
+        # nothing left to do. The report reads it from here, never from a note
+        # mark, so a day built by a later run is never still called settled.
+        self._settled_people: set = set()
         # The numbers each file's own decode already reported in this run, keyed
         # by its absolute path, and the lengths its headers declared. A settled
         # file does not change, so a question already answered (the Original
@@ -3208,6 +3217,10 @@ class DayCleanup:
         # ladder once; both guards start empty on every run.
         self._people_visited = set()
         self._ladder_steps = {}
+        # The people whose day this run settled — finished with no day file. The
+        # report reads this run's own survey, never a mark in the note, so a day
+        # built later is never still called settled.
+        self._settled_people: set = set()
 
         bad_input = self._bad_input_reason()
         if bad_input is not None:
@@ -4085,7 +4098,9 @@ class DayCleanup:
         for original in expectation.silenced:
             self._note_silence_fill(original)
 
-        recycled, remaining = self._recycle_originals(tuple(pending))
+        recycled, remaining = self._recycle_originals(
+            tuple(pending) + self._empty_originals_for(person_name)
+        )
         for relative in recycled:
             self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
         for relative, error in remaining:
@@ -4520,12 +4535,11 @@ class DayCleanup:
         # and each failure is named as still on disk, because a count that says
         # "nothing was recycled" when some were would be a lie no hand run can
         # undo. An Empty Clip's Original goes with them: it is the only copy of
-        # nothing, and the Person Folder has to be able to end empty.
+        # nothing, and the Person Folder has to be able to end empty. Those are
+        # read from the note, not from this run's survey, so a Clip an earlier run
+        # named Empty in a day that never passed is still disposed of here.
         recycled, remaining = self._recycle_originals(
-            healed.originals
-            + tuple(
-                self._path_of(relative) for relative in healed.empty_originals
-            )
+            healed.originals + self._empty_originals_for(person_name)
         )
         for relative in recycled:
             self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
@@ -6245,14 +6259,14 @@ class DayCleanup:
         nothing left to do, the person counts as finished, and every Original is
         kept exactly where it lies. One plain line says so, in the note and in the
         run's trail, so a human reading either surface learns the same thing.
+
+        Nothing about that ending is written as a note mark: the ``EMPTY`` and
+        ``LOST`` lines already say why every Clip was settled, and a settled
+        sentence in the note would outlive the day itself. A later run that finds
+        a real Clip builds a real day, and a note mark could never be taken back.
         """
         logger.info(f"{person_name}: {SETTLED_DAY_NOTE}.")
-        if self._note is not None:
-            self._note.append_once(
-                NoteRecord(
-                    NOTE_SETTLED, path=person_name, detail=SETTLED_DAY_NOTE
-                )
-            )
+        self._settled_people.add(person_name.casefold())
         return PersonResult(person=person_name, settled=True)
 
     def _note_attempts(
@@ -6399,7 +6413,7 @@ class DayCleanup:
             )
             if problem is None:
                 issue = self._verify_sound_only_day(
-                    temporary_path, expected_seconds, len(copies)
+                    temporary_path, expected_seconds
                 )
                 if issue is not None:
                     problem = Failure(plain=issue)
@@ -6429,20 +6443,22 @@ class DayCleanup:
             record_kind,
             record_detail,
             lambda path: self._verify_sound_only_day(
-                path, expected_seconds, len(units)
+                path, expected_seconds
             ),
             built_pictures=False,
         )
 
     def _verify_sound_only_day(
-        self, path: str, expected_seconds: float, copies: int
+        self, path: str, expected_seconds: float
     ) -> Optional[str]:
         """Return why a sound-only day file is not whole, or ``None``.
 
         A file with no picture is judged on the one thing it claims: its sound.
         It must decode cleanly, hold something, and end at the length the Clips'
-        sound really fills, within the accepted picture-time band plus one sound
-        frame for each copy the join put together.
+        sound really fills. That last rule is the shared sound-end rule every day
+        file obeys, called here rather than restated: the sound was written
+        through the encoder, so it earns the same one-picture-frame early
+        allowance a re-encoded picture does.
         """
         import cleanup_checks
 
@@ -6453,15 +6469,13 @@ class DayCleanup:
             return "the day's file holds sound the recording tool could not decode"
         if not reading.usable:
             return "the day's file holds no sound at all"
-        allowance = (
-            cleanup_checks.PICTURE_TIME_TOLERANCE_SECONDS
-            + cleanup_checks.SOUND_END_FLAG_SECONDS * copies
+        passed, reason, _note = cleanup_checks.judge_sound_end(
+            reading.seconds,
+            expected_seconds,
+            cleanup_checks.COPY_SOUND_EARLY_SECONDS,
         )
-        if abs(reading.seconds - expected_seconds) > allowance:
-            return (
-                f"the day's file holds {reading.seconds:.2f} seconds of sound "
-                f"where the Clips hold {expected_seconds:.2f}"
-            )
+        if not passed:
+            return f"the day's file {reason}"
         return None
 
     def _finish_single_unit(
@@ -7589,6 +7603,27 @@ class DayCleanup:
             return None
         return self._day_problem(verdict)
 
+    def _empty_originals_for(self, person_name: str) -> Tuple[str, ...]:
+        """Return the Clips this person's Empty verdicts name, still on disk.
+
+        An ``EMPTY`` line is written the moment the verdict is reached, which can
+        happen in a run whose day file never passes. The recycling therefore asks
+        the note — the one record of truth — rather than this run's own survey, so
+        a Clip named in an earlier run is still disposed of by the run that
+        finally builds the day. A Clip already gone is not named twice.
+        """
+        if self._note is None:
+            return ()
+        prefix = person_name.casefold() + "/"
+        found: List[str] = []
+        for record in self._note.records(NOTE_EMPTY):
+            if not record.path or not record.path.casefold().startswith(prefix):
+                continue
+            path = self._path_of(record.path)
+            if os.path.isfile(path):
+                found.append(path)
+        return tuple(found)
+
     def _recycle_originals(
         self, originals: Sequence[str]
     ) -> Tuple[List[str], List[Tuple[str, str]]]:
@@ -7941,7 +7976,7 @@ class DayCleanup:
         note = self._note
         skips = list(self._skip_details(note))
         skipped = note.count(NOTE_SKIPPED) if note else 0
-        healed_reports, left_out, settled = self._day_reports(note)
+        healed_reports, left_out, settled = self._day_reports(note, layout)
 
         return DaySummary(
             day=layout.day,
@@ -7976,7 +8011,7 @@ class DayCleanup:
         )
 
     def _day_reports(
-        self, note: Optional[DayNote]
+        self, note: Optional[DayNote], layout: DayLayout
     ) -> Tuple[
         Tuple[HealedDayReport, ...],
         Tuple[LeftOutReport, ...],
@@ -7986,40 +8021,36 @@ class DayCleanup:
 
         The three answers are exclusive, so no person is ever given two verdicts:
 
-        * a person the note settled gets the settled sentence, whatever their
-          Clips' records say — they produced no day file, so nothing about them
-          may speak of one;
-        * a person whose day file is at the top is healed when the ladder touched,
+        * a person with a day file at the top is healed when the ladder touched,
           lost or rescued a Clip, and "left out" when the only event was a Clip
           that held nothing;
-        * a person with neither a day file nor a settled mark is not reported
-          here at all: they are unfinished, and their Clips are on disk.
+        * a person with no day file whose Clips were all settled — by this run, or
+          by an earlier one whose sound and picture reads decided them — gets the
+          settled sentence;
+        * anyone else is not reported here at all: they are unfinished, and their
+          Clips are on disk.
 
-        Every count is read back from the note's own records, so a resumed run
-        reports the whole day and the note stays the one record of truth.
+        Settled is read from the run's own survey and from the Clips themselves,
+        never from a mark in the note: a day built by a later run must never still
+        be reported as settled, and a sentence in the note would outlive the day it
+        described. Every count is read back from the note's own records, so a
+        resumed run reports the whole day and the note stays the one record of
+        truth.
         """
         if note is None:
             return (), (), ()
 
-        people: Dict[str, List] = {}
+        people: Dict[str, PersonDay] = {}
         order: List[str] = []
-        settled_names = {
-            record.path.casefold(): record.path
-            for record in note.records(NOTE_SETTLED)
-            if record.path
-        }
 
-        def entry_for(person: str) -> List:
+        def entry_for(person: str) -> "PersonDay":
             key = person.casefold()
             found = people.get(key)
             if found is None:
-                found = [person, 0, 0.0, 0, 0, 0]
+                found = PersonDay(person=person)
                 people[key] = found
                 order.append(key)
             return found
-
-        for key, person in settled_names.items():
-            entry_for(person)
 
         for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST, NOTE_BLACK, NOTE_EMPTY):
             for record in note.records(kind):
@@ -8028,42 +8059,71 @@ class DayCleanup:
                     continue
                 entry = entry_for(person)
                 if kind in (NOTE_REBUILT, NOTE_SALVAGED):
-                    entry[1] += 1
+                    entry.damaged += 1
                     if kind == NOTE_SALVAGED:
-                        entry[2] += spoken_seconds_value(record.detail)
+                        entry.missing_seconds += spoken_seconds_value(record.detail)
                 elif kind == NOTE_LOST:
-                    entry[3] += 1
+                    entry.lost += 1
+                    entry.verdicts += 1
                 elif kind == NOTE_BLACK:
-                    entry[4] += 1
+                    entry.rescued += 1
                 elif kind == NOTE_EMPTY:
-                    entry[5] += 1
+                    entry.dropped += 1
+                    entry.verdicts += 1
 
         healed: List[HealedDayReport] = []
         left_out: List[LeftOutReport] = []
         settled: List[SettledDayReport] = []
         for key in order:
-            person, damaged, missing, lost, rescued, dropped = people[key]
-            if key in settled_names:
+            entry = people[key]
+            if self._named_day_file_for(entry.person) is not None:
+                if entry.damaged or entry.lost or entry.rescued:
+                    healed.append(
+                        HealedDayReport(
+                            person=entry.person,
+                            damaged=entry.damaged,
+                            missing_seconds=entry.missing_seconds,
+                            lost=entry.lost,
+                            rescued=entry.rescued,
+                            dropped=entry.dropped,
+                        )
+                    )
+                elif entry.dropped:
+                    left_out.append(
+                        LeftOutReport(person=entry.person, dropped=entry.dropped)
+                    )
+                continue
+            if self._settled_without_a_day_file(entry, layout):
                 settled.append(
-                    SettledDayReport(person=person, lost=lost, dropped=dropped)
-                )
-                continue
-            if self._named_day_file_for(person) is None:
-                continue
-            if damaged or lost or rescued:
-                healed.append(
-                    HealedDayReport(
-                        person=person,
-                        damaged=damaged,
-                        missing_seconds=missing,
-                        lost=lost,
-                        rescued=rescued,
-                        dropped=dropped,
+                    SettledDayReport(
+                        person=entry.person,
+                        lost=entry.lost,
+                        dropped=entry.dropped,
                     )
                 )
-            elif dropped:
-                left_out.append(LeftOutReport(person=person, dropped=dropped))
         return tuple(healed), tuple(left_out), tuple(settled)
+
+    def _settled_without_a_day_file(
+        self, entry: "PersonDay", layout: DayLayout
+    ) -> bool:
+        """True when this person's day is finished with no day file at all.
+
+        That is the settled ending: every Clip was decided (Empty or Lost), so
+        there is nothing to build and nothing still waiting. A person this run
+        settled is one; so is a person an earlier run settled, whose Clips all
+        carry a byte verdict and none of which is still waiting. A day file
+        always wins: a day that has one is never called settled.
+        """
+        if entry.person.casefold() in self._settled_people:
+            return True
+        if entry.verdicts == 0:
+            return False
+        waiting = [
+            clip
+            for clip in layout.clips.get(entry.person, ())
+            if not self._is_handled(clip.path)
+        ]
+        return not waiting
 
     def _skip_details(self, note: Optional[DayNote]) -> List[str]:
         """Return one sentence per skipped file, quoted from the note's own line.

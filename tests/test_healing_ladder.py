@@ -543,7 +543,9 @@ class TestAFamilyAClipIsDroppedWhole:
         assert result.summary.unfinished == ()
         assert note_kinds(day_folder, LOST_LINE) != []
         assert note_kinds(day_folder, SALVAGED_LINE) == []
-        assert any(
+        # Settled is read from the Clips the run decided, never written as a mark.
+        assert result.summary.settled == 1
+        assert not any(
             line.startswith("SETTLED") for line in note_lines(day_folder)
         )
 
