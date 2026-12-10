@@ -150,8 +150,10 @@ class TestTheFourKindsOfTopLevelFile:
         assert promoted.read_bytes() == b"already fixed"
         assert unrecorded.read_bytes() == b"not ours"
         # The recorded day file is one finished person; the unrecorded one is one
-        # person this run did not finish; the screen Clip is neither.
-        assert "2 (1 finished, 1 stopped)" in only_line(day_folder, "People:")
+        # person this run never gave a verdict on, so they are not called stopped:
+        # the line counts the finished and leaves the rest uncounted, and the file
+        # itself is named as left where it is.
+        assert only_line(day_folder, "People:") == "People:         2 (1 finished)"
         # Only the nameless Clip is a screen Clip, so a promoted day file is
         # never reported as one.
         assert only_line(day_folder, "screen Clips left untouched:") == (

@@ -3286,7 +3286,7 @@ class TestThePassOrFailEnding:
         assert result.exit_code == EXIT_STOPPED
         assert "Day complete:   NO" in result.ending_line()
         assert "not enough room for the whole day" in result.ending_line()
-        assert "run the cleanup by hand" in result.ending_line().lower()
+        assert "run the cleanup again" in result.ending_line().lower()
 
 
 class TestDiskGate:

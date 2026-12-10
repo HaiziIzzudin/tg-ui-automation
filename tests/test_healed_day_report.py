@@ -231,10 +231,11 @@ class TestTheSentences:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         block = summary_block(day_folder)
+        # A Clip nothing could be read from is lost, not damaged: the two are
+        # counted apart, so the sentence only carries the loss.
         assert (
-            "Healed:         Alif - 1 Clip was damaged; nothing is missing from "
-            "her day file; 1 Clip could not be read at all, so her day file does "
-            "not contain it"
+            "Healed:         Alif - nothing is missing from her day file; 1 Clip "
+            "could not be read at all, so her day file does not contain it"
         ) in block
         payload = summary_payloads(day_folder)[0]
         assert payload.endswith(

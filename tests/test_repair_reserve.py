@@ -371,7 +371,7 @@ class TestARefusalKeepsEverything:
         # The day note's pass-or-fail line, word for word.
         assert result.summary.complete_line() == (
             "Day complete:   NO - not enough disk room to repair Ana's damaged "
-            "Clips. Run the cleanup by hand once the cause is fixed."
+            "Clips. Run the cleanup again once the cause is fixed."
         )
         assert result.ending_line() == result.summary.complete_line()
 

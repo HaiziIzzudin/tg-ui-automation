@@ -374,9 +374,11 @@ class TestTheBlackKind:
         assert NOTE_BLACK not in cleanup_engine._DONE_KINDS
 
     def test_the_sentence_is_the_one_the_design_pins(self):
+        # The final wording ticket 08 fixed: the sentence names the Clip it sits
+        # beside, and the day file the rescue really wrote.
         assert BLACK_PICTURE_NOTE == (
-            "no picture was ever recorded in it, so the day file carries a "
-            "black picture in its place"
+            "no picture was ever recorded in this Clip, so the day file carries "
+            "a black picture in its place"
         )
 
 

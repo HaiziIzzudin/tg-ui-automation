@@ -257,17 +257,20 @@ BUILT_SILENCE_NOTE = (
 )
 
 # How the note names a Clip that holds nothing that was ever recorded. One plain
-# sentence, in the same voice as the other per-file details. Every surface that
-# speaks of such a Clip says this, so the sentence lives here alone.
+# sentence, in the same voice as the other per-file details, and one place only.
+# It names no day and no day file, because such a Clip is left out of a day that
+# may never be built at all: it is simply left out, and nothing is missing.
 EMPTY_CLIP_NOTE = (
-    "nothing was ever recorded in this Clip, so it was left out of the day"
+    "nothing was ever recorded in this Clip, so it was left out, and nothing is "
+    "missing because of it"
 )
 
 # How the note declares the picture a rescued Clip's day carries in place of a
 # picture that could never be kept. It mirrors the built-silence sentence: the
-# black picture is built at the kept sound's own length.
+# black picture is built at the kept sound's own length. It is written only when
+# a day file is really built, so "the day file" always exists when it is read.
 BLACK_PICTURE_NOTE = (
-    "no picture was ever recorded in it, so the day file carries a black "
+    "no picture was ever recorded in this Clip, so the day file carries a black "
     "picture in its place"
 )
 
@@ -639,12 +642,20 @@ RECORDING_STOPPED_SAID = (
 # The healed block's own labels, padded like the rest of the summary's table.
 HEALED_DAYS_LABEL = "Healed days:    "
 HEALED_PERSON_LABEL = "Healed:         "
+# A day that produced no day file is settled, not healed: the label says which,
+# and the sentence under it says the day is finished with its Originals kept.
+SETTLED_DAYS_LABEL = "Settled days:   "
+SETTLED_PERSON_LABEL = "Settled:        "
+# A Clip that held nothing, left out of a day file that was built. It is not a
+# healing, so it is listed apart from the healed block.
+LEFT_OUT_LABEL = "Left out:       "
 DAY_FILES_AT_TOP_LABEL = "Day files at the top: "
 
-# The one sentence that tells a human what a failed day needs. It is shared by
-# the note's summary block and the hand run's last line, so both surfaces say the
-# same thing and a person learns one wording.
-NOT_COMPLETE_ACTION = "Run the cleanup by hand once the cause is fixed"
+# The one instruction a run gives when a machine is at fault. It is the only
+# ending that may ask for another run: a verdict about Clips is final, so its
+# own sentence states the fact and stops. It is shared by the note's summary
+# block and the hand run's last line, so both surfaces say the same thing.
+MACHINE_FAULT_ACTION = "Run the cleanup again once the cause is fixed"
 
 # A failed step is always said in two parts: one plain sentence a person can act
 # on, then the tool's own words as a labelled detail. The label is spelled out so
@@ -893,8 +904,8 @@ SALVAGED_REASON = "only the readable parts could be kept; {spoken} of it is miss
 # like an unfinished sentence, and "nothing is missing" is the plain truth.
 SALVAGED_WHOLE_REASON = "only the readable parts could be kept; no part of it is missing"
 LOST_REASON = (
-    "nothing in it could be read, so it was left untouched and the day file does "
-    "not contain it"
+    "nothing in it could be read, so it was left untouched and nothing of it is "
+    "in the day"
 )
 
 # How the note declares a Clip whose picture index was rebuilt at R4. It is a done
@@ -1847,8 +1858,8 @@ class NoteRecord:
         if kind not in NOTE_KINDS:
             raise NoteError(
                 f"The day note has a line this program does not understand: "
-                f"'{line.rstrip()}'. Fix or remove that line, then run the "
-                f"cleanup again."
+                f"'{line.rstrip()}'. Fix or remove that line; this note cannot be "
+                f"read until it is fixed."
             )
 
         rest = rest.strip()
@@ -2140,6 +2151,11 @@ class PersonResult:
     the day was settled — nothing in it was ever recorded, or nothing in it could
     be read — so there is nothing left to do and every Original stays exactly
     where it lies. Such a person counts as finished, not unfinished.
+
+    ``machine_fault`` says the person was left because a machine stopped working
+    — the tool gone or silent, the disk too full, the Clip still being written —
+    rather than because a verdict about their Clips was reached. It is what lets
+    the day's pass-or-fail line ask for another run only where that would help.
     """
 
     person: str
@@ -2149,13 +2165,23 @@ class PersonResult:
     stopped: str = ""
     action: str = ""
     settled: bool = False
+    machine_fault: bool = False
 
     @classmethod
     def failed(
-        cls, person: str, reason: str, *, refuses_run: bool = False
+        cls,
+        person: str,
+        reason: str,
+        *,
+        refuses_run: bool = False,
+        machine_fault: bool = False,
     ) -> "PersonResult":
         return cls(
-            person=person, handled=False, reason=reason, refuses_run=refuses_run
+            person=person,
+            handled=False,
+            reason=reason,
+            refuses_run=refuses_run,
+            machine_fault=machine_fault,
         )
 
     @classmethod
@@ -2169,6 +2195,7 @@ class PersonResult:
                 f"was left unfinished"
             ),
             action=REBUILD_TOOL_GONE_ACTION,
+            machine_fault=True,
         )
 
     @classmethod
@@ -2183,6 +2210,7 @@ class PersonResult:
             handled=False,
             reason=tool_watchdog.TOOL_WENT_SILENT_SENTENCE,
             stopped=tool_watchdog.TOOL_WENT_SILENT_SENTENCE,
+            machine_fault=True,
         )
 
 
@@ -2385,40 +2413,116 @@ class HealedDayReport:
     """One healed person's day, in the words the summary block uses.
 
     ``damaged`` is how many of the person's Clips the ladder had to touch,
-    ``missing_seconds`` is the Missing Time their day file does not hold and
-    ``lost`` is how many Clips nothing in could be read. Every figure is read
-    back from the note's own healing records, so a resumed run reports the whole
-    day and the note stays the one record of truth.
+    ``missing_seconds`` is the Missing Time their day file does not hold,
+    ``lost`` is how many Clips nothing in could be read, ``rescued`` is how many
+    Clips a black picture was built for, and ``dropped`` is how many Clips that
+    held nothing were left out of the day. Every figure is read back from the
+    note's own records, so a resumed run reports the whole day and the note
+    stays the one record of truth.
+
+    A report only ever exists for a person whose day file is at the top: that is
+    what lets the sentence say "her day file" without lying. A person with no day
+    file is settled by :class:`SettledDayReport`, never healed.
 
     The sentence is built here rather than at each surface, so the note, the
     console and any later reader say the same plain words.
     """
 
     person: str
-    damaged: int
-    missing_seconds: float
-    lost: int
+    damaged: int = 0
+    missing_seconds: float = 0.0
+    lost: int = 0
+    rescued: int = 0
+    dropped: int = 0
 
     def sentence(self) -> str:
         """Return the one sentence a human reads about this person's day."""
-        damage = (
-            f"{self.damaged} {clip_word(self.damaged)} "
-            f"{'was' if self.damaged == 1 else 'were'} damaged"
-        )
+        clauses: List[str] = []
+        if self.damaged:
+            clauses.append(
+                f"{self.damaged} {clip_word(self.damaged)} "
+                f"{'was' if self.damaged == 1 else 'were'} damaged"
+            )
         if self.missing_seconds > 0.0:
-            missing = (
+            clauses.append(
                 f"{spoken_seconds(self.missing_seconds)} is missing from her day file"
             )
         else:
-            missing = "nothing is missing from her day file"
-        text = f"{self.person} - {damage}; {missing}"
+            clauses.append("nothing is missing from her day file")
         if self.lost:
-            text += (
-                f"; {self.lost} {clip_word(self.lost)} could not be read at all, "
+            clauses.append(
+                f"{self.lost} {clip_word(self.lost)} could not be read at all, "
                 f"so her day file does not contain "
                 f"{'it' if self.lost == 1 else 'them'}"
             )
-        return text
+        if self.rescued:
+            clauses.append(
+                f"{self.rescued} {clip_word(self.rescued)}: no picture was ever "
+                f"recorded in {'it' if self.rescued == 1 else 'them'}, so the day "
+                f"file carries a black picture in its place"
+            )
+        if self.dropped:
+            clauses.append(
+                f"{self.dropped} {clip_word(self.dropped)}: nothing was ever "
+                f"recorded in {'it' if self.dropped == 1 else 'them'}, so "
+                f"{'it was' if self.dropped == 1 else 'they were'} left out of the day"
+            )
+        return f"{self.person} - " + "; ".join(clauses)
+
+
+@dataclass(frozen=True)
+class SettledDayReport:
+    """One settled person's day: finished, with no day file at all.
+
+    ``lost`` and ``dropped`` are read from the note's own ``LOST`` and ``EMPTY``
+    records, so the sentence says what was in the Clips and what was done with
+    it. The ending itself is the note's one settled sentence, quoted here
+    unchanged, so the note and the summary cannot drift apart.
+    """
+
+    person: str
+    lost: int = 0
+    dropped: int = 0
+
+    def sentence(self) -> str:
+        """Return the one sentence a human reads about this person's day."""
+        clauses: List[str] = []
+        if self.lost:
+            clauses.append(
+                f"{self.lost} {clip_word(self.lost)} could not be read at all"
+            )
+        if self.dropped:
+            clauses.append(
+                f"{self.dropped} {clip_word(self.dropped)}: nothing was ever "
+                f"recorded in {'it' if self.dropped == 1 else 'them'}"
+            )
+        if not clauses:
+            clauses.append("nothing in it could be read")
+        return (
+            f"{self.person} - " + "; ".join(clauses) + ". Settled: " + SETTLED_DAY_NOTE
+        )
+
+
+@dataclass(frozen=True)
+class LeftOutReport:
+    """One person's day that was built, with a Clip that held nothing left out.
+
+    A Clip that held nothing is not healing, so it is said apart from the healed
+    block. The sentence carries the count and the client's own words: nothing was
+    ever recorded in it.
+    """
+
+    person: str
+    dropped: int
+
+    def sentence(self) -> str:
+        """Return the one sentence a human reads about this person's day."""
+        return (
+            f"{self.person} - {self.dropped} {clip_word(self.dropped)}: nothing "
+            f"was ever recorded in "
+            f"{'it' if self.dropped == 1 else 'them'}, so "
+            f"{'it was' if self.dropped == 1 else 'they were'} left out of the day"
+        )
 
 
 @dataclass(frozen=True)
@@ -2470,7 +2574,14 @@ class DaySummary:
     resumed run reports the whole day rather than only its own work.
     ``promoted`` is how many finished day files sit at the top of the Day Folder.
     ``healed_days`` carries one plain sentence per healed person, already worded,
-    so every surface that prints the summary says the same thing.
+    so every surface that prints the summary says the same thing. ``settled`` and
+    ``settled_days`` are the same for the days that produced nothing: they are
+    said as settled, never as healed. ``left_out`` names the days that were built
+    with a Clip that held nothing left out.
+
+    ``machine_fault`` says whether the run stopped because a machine is at fault
+    rather than because a verdict about Clips was reached. It is the one thing
+    that decides whether the pass-or-fail line may ask for the cleanup again.
     """
 
     day: Optional[datetime.date]
@@ -2486,6 +2597,9 @@ class DaySummary:
     lost: int = 0
     promoted: int = 0
     healed_days: Tuple[str, ...] = ()
+    settled: int = 0
+    settled_days: Tuple[str, ...] = ()
+    left_out: Tuple[str, ...] = ()
     reminder: str = ""
     skips: Tuple[str, ...] = ()
     left_behind: Tuple[str, ...] = ()
@@ -2493,6 +2607,7 @@ class DaySummary:
     stopped: str = ""
     unfinished: Tuple[str, ...] = ()
     action: str = ""
+    machine_fault: bool = False
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -2530,11 +2645,12 @@ class DaySummary:
         ``Unfinished:`` line per person whose step failed (with that step's own
         reason), whether the day completed, the empty-the-recycle-bin reminder
         when space was tight, the single screen-Clip count, the accepted limit of
-        every recording, and the healed block: how many days were healed, one
-        plain sentence per healed person, how many day files sit at the top, and
-        the footnote that says what a healed day file holds. Both the note and
-        the console render these exact sentences, which is why the console's
-        messages never repeat the unfinished lines.
+        every recording, and the day block: how many days were healed, one plain
+        sentence per healed person, one per day with a Clip left out, how many
+        days were settled, one sentence per settled person, how many day files sit
+        at the top, and the footnote that says what a healed day file holds. Both
+        the note and the console render these exact sentences, which is why the
+        console's messages never repeat the unfinished lines.
         """
         day_text = self.day.isoformat() if self.day else "unknown"
         lines: List[str] = [
@@ -2548,6 +2664,11 @@ class DaySummary:
         ]
         for item in self.healed_days:
             lines.append(f"{HEALED_PERSON_LABEL}{item}")
+        for item in self.left_out:
+            lines.append(f"{LEFT_OUT_LABEL}{item}")
+        lines.append(f"{SETTLED_DAYS_LABEL}{self.settled}")
+        for item in self.settled_days:
+            lines.append(f"{SETTLED_PERSON_LABEL}{item}")
         lines.append(f"screen Clips left untouched: {self.screen_clips}")
         lines.append(f"{DAY_FILES_AT_TOP_LABEL}{self.promoted}")
         for item in self.left_behind:
@@ -2565,18 +2686,26 @@ class DaySummary:
         """Return the people count, with how many finished and how many stopped.
 
         The split is what the decision ticket's worked example shows, and it is
-        the number a human wants: three people, two done, one still waiting.
-        Without a finished count the plain total is the honest answer.
+        the number a human wants: three people, two done, one still waiting. The
+        stopped count is read from the unfinished list, never compiled beside it,
+        so the two surfaces can never disagree. A run that was refused before it
+        reached a person stops no one: the line then says how many finished and
+        leaves the rest uncounted, rather than inventing a verdict for them.
         """
+        stopped = len(self.unfinished)
         if self.people_finished is None:
-            return f"People:         {self.people}"
-        stopped = max(self.people - self.people_finished, 0)
-        if not stopped:
+            finished = self.people - stopped
+        else:
+            finished = self.people_finished
+        finished = max(0, min(finished, self.people - stopped))
+        if stopped:
+            return (
+                f"People:         {self.people} ({finished} finished, "
+                f"{stopped} stopped)"
+            )
+        if finished == self.people:
             return f"People:         {self.people} (all finished)"
-        return (
-            f"People:         {self.people} ({self.people_finished} finished, "
-            f"{stopped} stopped)"
-        )
+        return f"People:         {self.people} ({finished} finished)"
 
     def skipped_line(self) -> str:
         """Return the skip count with every reason after it, or the bare count."""
@@ -2588,17 +2717,24 @@ class DaySummary:
         """Return the pass-or-fail line, worded as the note and the console use it.
 
         A stopped run names its own reason when it has one, so a folder read
-        months later still says why the day never finished. The sentence never
-        runs past a line or two, because the detail is already in the skip list
-        and the left-behind list above it.
+        months later still says why the day never finished. Only a machine fault
+        adds the one instruction that may ask for another run; a verdict about
+        Clips states its reason and stops, because a later run would decide the
+        same thing again.
         """
-        action = self.action or NOT_COMPLETE_ACTION
+        action = self.action or (
+            MACHINE_FAULT_ACTION if self.machine_fault else ""
+        )
         if self.complete:
             return "Day complete:   yes"
         if self.stopped:
             reason = self.stopped.rstrip(".")
-            return f"Day complete:   NO - {reason}. {action}."
-        return f"Day complete:   NO - {action}."
+            if action:
+                return f"Day complete:   NO - {reason}. {action}."
+            return f"Day complete:   NO - {reason}."
+        if action:
+            return f"Day complete:   NO - {action}."
+        return "Day complete:   NO"
 
 
 @dataclass(frozen=True)
@@ -2620,19 +2756,29 @@ class DayResult:
         It is the note's own pass-or-fail sentence, character for character, so
         the console and the folder teach one wording rather than two. A run whose
         summary does not already carry a cause names its reason between the label
-        and the action; a real run's summary always does, because the block states
-        why it stopped.
+        and the instruction; a real run's summary always does, because the block
+        states why it stopped. Only a machine fault adds the instruction that may
+        ask for another run, and a run with no summary at all never started, so
+        it states its reason and stops.
         """
-        if self.summary is not None:
-            line = self.summary.complete_line()
+        summary = self.summary
+        if summary is not None:
+            line = summary.complete_line()
         else:
             line = self._complete_word()
             if not self.completed:
-                line += f" - {NOT_COMPLETE_ACTION}"
+                line += " - the run never started"
 
         reason = self.reason.rstrip(".")
-        if not self.completed and reason and reason not in line:
-            line = f"{self._complete_word()} - {reason}. {NOT_COMPLETE_ACTION}"
+        if not self.completed and summary is not None:
+            if reason and reason not in line:
+                line = f"{self._complete_word()} - {reason}"
+                if summary.action:
+                    line += f". {summary.action}"
+                elif summary.machine_fault:
+                    line += f". {MACHINE_FAULT_ACTION}"
+        elif not self.completed and reason and reason not in line:
+            line = f"{self._complete_word()} - {reason}"
         # The note's block is a table and carries no full stop; the console's last
         # line is a sentence and does. Both still say exactly the same words.
         return line if line.endswith(".") else line + "."
@@ -3089,9 +3235,9 @@ class DayCleanup:
                 reason="a file in the day is still growing",
                 messages=(
                     f"These files are still growing, so the day is still being "
-                    f"recorded and nothing was touched: {listing}. Run the "
-                    f"cleanup again once recording has stopped.",
+                    f"recorded and nothing was touched: {listing}.",
                 ),
+                machine_fault=True,
             )
 
         # The ladder's own leftovers are swept before the room is weighed, not
@@ -3114,6 +3260,7 @@ class DayCleanup:
                 reason="not enough room for the whole day",
                 messages=(day_room_problem,),
                 problem="the day was refused because there is not enough disk room",
+                machine_fault=True,
             )
 
         # Only now is anything written: a Clip that is not in the note reopens a
@@ -3178,6 +3325,7 @@ class DayCleanup:
                     messages=(gate_problem,),
                     problem=f"not enough disk room for {person}'s day",
                     unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
                 )
             result = self.finish_person(person, clip_paths)
             if not result.handled:
@@ -3197,6 +3345,7 @@ class DayCleanup:
                         ),
                         messages=(result.reason,),
                         unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
                     )
                 # One person's failure no longer halts the day: the step kept
                 # every Original and every scratch piece and wrote no done mark,
@@ -3220,6 +3369,7 @@ class DayCleanup:
                             f"{person} was not finished because the disk filled"
                         ),
                         unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
                     )
                 left.append(result)
                 logger.error(
@@ -3243,6 +3393,7 @@ class DayCleanup:
                     reason="the disk filled after a person's day was finished",
                     messages=(below_floor,),
                     unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
                 )
 
         if left:
@@ -3272,6 +3423,7 @@ class DayCleanup:
                     unfinished=self._unfinished_lines(left),
                     action=stopped.action,
                     always_report=True,
+                    machine_fault=True,
                 )
             reason = self._unfinished_reason(left)
             return self._stopped(
@@ -3280,6 +3432,7 @@ class DayCleanup:
                 messages=(),
                 unfinished=self._unfinished_lines(left),
                 always_report=True,
+                machine_fault=any(item.machine_fault for item in left),
             )
 
         summary = self._summarise(layout, complete=True)
@@ -3503,6 +3656,7 @@ class DayCleanup:
                     person_name,
                     f"still recording after {int(self._max_wait_seconds)} seconds "
                     f"({listing}); the Clip was not touched",
+                    machine_fault=True,
                 )
 
         scratch: List[str] = []
@@ -3522,7 +3676,7 @@ class DayCleanup:
                 # here, as a refusal at the door always does; its own summary
                 # says why.
                 return PersonResult.failed(
-                    person_name, room_problem, refuses_run=True
+                    person_name, room_problem, refuses_run=True, machine_fault=True
                 )
 
             healed = self._from_survey(person_name, survey, scratch)
@@ -3608,7 +3762,9 @@ class DayCleanup:
                 f"it was"
             )
             logger.error(f"{person_name}: {reason}. {error}.")
-            return PersonResult.failed(person_name, reason)
+            return PersonResult.failed(
+                person_name, reason, machine_fault=True
+            )
         finally:
             # The ladder's pieces and re-encodes are scratch: whatever the ending,
             # none of them is left behind, and no Original was ever one of them.
@@ -7391,8 +7547,7 @@ class DayCleanup:
         sentence = say_plainly(plain, detail)
         message = (
             f"{sentence}. The {originals} Original(s) are exactly where they lie, "
-            f"the ladder's scratch was cleared, and nothing will be tried again "
-            f"until the cleanup is run by hand"
+            f"and the ladder's scratch was cleared"
         )
         if final_path:
             # The note's own line already names the file, so its detail does not
@@ -7651,6 +7806,7 @@ class DayCleanup:
         problem: str = "",
         unfinished: Sequence[str] = (),
         action: str = "",
+        machine_fault: bool = False,
     ) -> DaySummary:
         """Return the day's numbers and the reasons behind them, from the note.
 
@@ -7661,17 +7817,24 @@ class DayCleanup:
         produces — a finished day, a refused one, one stopped mid-run — carries it
         whenever this run found the drive tight.
 
+        The healing block is split by what really exists: a person with a day file
+        at the top is healed or has a Clip left out of it, and a person the note
+        settled is said as settled, never as healed. That is what keeps "her day
+        file" off a day that has none.
+
         *problem* is the run's own stopping reason, kept apart from the skip list
         because it is about the run rather than about one file: a day refused for
         disk room skips nothing, yet still has to say why it stopped. *unfinished*
         names each person whose step failed and is passed through unchanged.
         *action* is the instruction the pass-or-fail line ends with, for the one
-        ending whose next step is not the usual one.
+        ending whose next step is not the usual one. *machine_fault* says the
+        stopping cause is a machine, which is the only case that may ask for
+        another run.
         """
         note = self._note
         skips = list(self._skip_details(note))
         skipped = note.count(NOTE_SKIPPED) if note else 0
-        healed_reports = self._healed_reports(note)
+        healed_reports, left_out, settled = self._day_reports(note)
 
         return DaySummary(
             day=layout.day,
@@ -7686,9 +7849,15 @@ class DayCleanup:
             missing_seconds=sum(
                 report.missing_seconds for report in healed_reports
             ),
-            lost=sum(report.lost for report in healed_reports),
+            # Every Clip nothing could be read from is counted, whether its day
+            # file was built or its day was settled: the machine line says how
+            # much the day lost, not how much one block of sentences mentions.
+            lost=note.count(NOTE_LOST) if note else 0,
             promoted=len(self._promoted_day_files_at_top()),
             healed_days=tuple(report.sentence() for report in healed_reports),
+            settled=len(settled),
+            settled_days=tuple(report.sentence() for report in settled),
+            left_out=tuple(report.sentence() for report in left_out),
             reminder=EMPTY_RECYCLE_BIN_REMINDER if self._space_was_tight else "",
             skips=tuple(skips),
             left_behind=self._left_behind(layout),
@@ -7696,50 +7865,98 @@ class DayCleanup:
             stopped="" if complete else problem,
             unfinished=tuple(unfinished),
             action="" if complete else action,
+            machine_fault=bool(machine_fault) and not complete,
         )
 
-    def _healed_reports(
+    def _day_reports(
         self, note: Optional[DayNote]
-    ) -> Tuple[HealedDayReport, ...]:
-        """Return one report per person whose day the note says was healed.
+    ) -> Tuple[
+        Tuple[HealedDayReport, ...],
+        Tuple[LeftOutReport, ...],
+        Tuple[SettledDayReport, ...],
+    ]:
+        """Return each person's day, split into healed, left-out and settled.
 
-        The three healing kinds are done marks: a Clip the ladder finished with
-        is never healed again, so the note is the whole of what this day's
-        healing was, across however many runs it took. A person is counted once;
-        *damaged* counts every Clip the ladder had to touch, *missing* is what
-        their ``SALVAGED`` lines say the day does not hold, and *lost* is how many
-        Clips nothing could be read from.
+        The three answers are exclusive, so no person is ever given two verdicts:
+
+        * a person the note settled gets the settled sentence, whatever their
+          Clips' records say — they produced no day file, so nothing about them
+          may speak of one;
+        * a person whose day file is at the top is healed when the ladder touched,
+          lost or rescued a Clip, and "left out" when the only event was a Clip
+          that held nothing;
+        * a person with neither a day file nor a settled mark is not reported
+          here at all: they are unfinished, and their Clips are on disk.
+
+        Every count is read back from the note's own records, so a resumed run
+        reports the whole day and the note stays the one record of truth.
         """
         if note is None:
-            return ()
+            return (), (), ()
 
         people: Dict[str, List] = {}
         order: List[str] = []
-        for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST):
+        settled_names = {
+            record.path.casefold(): record.path
+            for record in note.records(NOTE_SETTLED)
+            if record.path
+        }
+
+        def entry_for(person: str) -> List:
+            key = person.casefold()
+            found = people.get(key)
+            if found is None:
+                found = [person, 0, 0.0, 0, 0, 0]
+                people[key] = found
+                order.append(key)
+            return found
+
+        for key, person in settled_names.items():
+            entry_for(person)
+
+        for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST, NOTE_BLACK, NOTE_EMPTY):
             for record in note.records(kind):
                 person = record.path.split("/", 1)[0] if record.path else ""
                 if not person:
                     continue
-                key = person.casefold()
-                entry = people.get(key)
-                if entry is None:
-                    entry = [person, 0, 0.0, 0]
-                    people[key] = entry
-                    order.append(key)
-                entry[1] += 1
-                if kind == NOTE_LOST:
+                entry = entry_for(person)
+                if kind in (NOTE_REBUILT, NOTE_SALVAGED):
+                    entry[1] += 1
+                    if kind == NOTE_SALVAGED:
+                        entry[2] += spoken_seconds_value(record.detail)
+                elif kind == NOTE_LOST:
                     entry[3] += 1
-                elif kind == NOTE_SALVAGED:
-                    entry[2] += spoken_seconds_value(record.detail)
-        return tuple(
-            HealedDayReport(
-                person=people[key][0],
-                damaged=people[key][1],
-                missing_seconds=people[key][2],
-                lost=people[key][3],
-            )
-            for key in order
-        )
+                elif kind == NOTE_BLACK:
+                    entry[4] += 1
+                elif kind == NOTE_EMPTY:
+                    entry[5] += 1
+
+        healed: List[HealedDayReport] = []
+        left_out: List[LeftOutReport] = []
+        settled: List[SettledDayReport] = []
+        for key in order:
+            person, damaged, missing, lost, rescued, dropped = people[key]
+            if key in settled_names:
+                settled.append(
+                    SettledDayReport(person=person, lost=lost, dropped=dropped)
+                )
+                continue
+            if self._named_day_file_for(person) is None:
+                continue
+            if damaged or lost or rescued:
+                healed.append(
+                    HealedDayReport(
+                        person=person,
+                        damaged=damaged,
+                        missing_seconds=missing,
+                        lost=lost,
+                        rescued=rescued,
+                        dropped=dropped,
+                    )
+                )
+            elif dropped:
+                left_out.append(LeftOutReport(person=person, dropped=dropped))
+        return tuple(healed), tuple(left_out), tuple(settled)
 
     def _skip_details(self, note: Optional[DayNote]) -> List[str]:
         """Return one sentence per skipped file, quoted from the note's own line.
@@ -7879,6 +8096,7 @@ class DayCleanup:
         unfinished: Sequence[str] = (),
         action: str = "",
         always_report: bool = False,
+        machine_fault: bool = False,
     ) -> DayResult:
         """Return a stopped run's result, and report in the note when work was done.
 
@@ -7894,7 +8112,9 @@ class DayCleanup:
         and the day note says why", so that reason is written even when the run
         changed nothing else. *unfinished* carries the sentence for every person
         whose step failed. *action* is the instruction the pass-or-fail line ends
-        with, when the ending has its own.
+        with, when the ending has its own. *machine_fault* says whether this
+        ending is a machine that stopped working rather than a verdict about
+        Clips; only such an ending may ask for another run.
         """
         summary = self._summarise(
             layout,
@@ -7902,6 +8122,7 @@ class DayCleanup:
             problem=problem or reason,
             unfinished=unfinished,
             action=action,
+            machine_fault=machine_fault,
         )
         if self._note is not None and (
             always_report
