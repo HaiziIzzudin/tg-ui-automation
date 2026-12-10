@@ -725,6 +725,7 @@ def make_engine(
     rebuild_runner=None,
     empty_clips="drop",
     stray_day_file="adopt",
+    leftover_originals="finish",
 ):
     """Build the engine with every boundary faked.
 
@@ -743,7 +744,9 @@ def make_engine(
     ``keep`` rides it into the day file as it always did. ``stray_day_file`` is the
     variant switch for a day file the note does not name: ``adopt`` (live) proves
     and records it, and ``park-and-rebuild`` moves it aside and builds the day
-    again from the Originals.
+    again from the Originals. ``leftover_originals`` is the variant switch for the
+    Clips a crash left after the record: ``finish`` (live) proves them against the
+    day file at the top and recycles them, and ``report-only`` touches nothing.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -774,6 +777,7 @@ def make_engine(
         disk_stop_bytes=disk_stop_bytes,
         empty_clips=empty_clips,
         stray_day_file=stray_day_file,
+        leftover_originals=leftover_originals,
     )
 
 
