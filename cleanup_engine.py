@@ -336,12 +336,17 @@ NOTE_SALVAGED = "SALVAGED"
 NOTE_LOST = "LOST"
 # A Clip that holds nothing that was ever recorded. It is settled at the health
 # read — there is nothing in it to heal — so this mark is written in the run that
-# built the day file without it, and read back by this same release.
+# read it, whether or not that run then manages to build the day file, and read
+# back by this same release.
 NOTE_EMPTY = "EMPTY"
-# The one bookkeeping kind: it says a run healed a Clip and left it unmarked, so
-# the Clip has spent one of its two lifetime attempts. It is written and read in
-# this same release, because a kind the note reader does not know makes the whole
-# note unreadable by design.
+# A day with no unit at all: every Clip was settled, so there is no day file to
+# build and the Originals are kept. It is the person's finished mark when no day
+# file exists; it is deliberately not a done mark, because it names no file.
+NOTE_SETTLED = "SETTLED"
+# The one bookkeeping kind: it says a machine fault stopped the work before
+# anything was decided, so a later run may try again, without limit. It is
+# written and read in this same release, because a kind the note reader does not
+# know makes the whole note unreadable by design.
 NOTE_ATTEMPT = "ATTEMPT"
 
 NOTE_KINDS = (
@@ -358,6 +363,7 @@ NOTE_KINDS = (
     NOTE_SALVAGED,
     NOTE_LOST,
     NOTE_EMPTY,
+    NOTE_SETTLED,
     NOTE_ATTEMPT,
 )
 
@@ -374,10 +380,12 @@ NOTE_KINDS = (
 # and REBUILT name a Clip whose parts are in the day; LOST names a Clip nothing
 # could be read from, which is left exactly where it lies; EMPTY names a Clip
 # that held nothing to begin with, which is left out of the day and recycled
-# with it. A healing mark is only written once the day file has taken its real
-# name, so a day that gave up writes none and a later run is still free to try
-# again — and that is exactly what the ATTEMPT kind is for: it records the spent
-# attempt without ever standing in for a finished Clip.
+# with it. A verdict about bytes is final in the run that reaches it, so LOST and
+# EMPTY are written there and then, even if that run later fails to build the
+# day file. SALVAGED and REBUILT still wait for the day file to take its real
+# name, because their parts really are in it. ATTEMPT is not a done mark and not
+# a count: it says only that a machine fault decided nothing, so a later run may
+# try again.
 _DONE_KINDS = (
     NOTE_FIXED,
     NOTE_MERGED,
@@ -863,16 +871,32 @@ REBUILT_REASON = (
     "its picture index was rebuilt from another Clip of the same recording"
 )
 
-# How the note records that a run healed a Clip and left it unmarked, because the
-# day gave up before a mark could be written. It is deliberately **not** a done
-# mark: it is the run's own record that this Clip has spent one of the two ladder
-# attempts it is allowed over its whole life, so a later run knows it is on the
-# final attempt. One record is enough — the count the rule needs is "none yet" or
-# "one already".
+# How the note records that a machine fault — the tool gone, the disk below its
+# floor, a Clip still recording, a tool run that fell silent — stopped the work
+# before anything about the Clip was decided. It is deliberately **not** a done
+# mark and it is never counted: a fault may be retried without limit, so the line
+# is the plain report a human reads, written once however many runs are stopped
+# the same way.
 ATTEMPT_REASON = (
-    "a run healed it and the day did not finish, so it has had one of its two "
-    "attempts; a later run may try once more"
+    "a machine fault stopped the work before anything was decided; a later run "
+    "may try again"
 )
+
+# What a day with no unit at all says, in the note and in the run's trail. Every
+# Clip in it was settled — empty, or nothing in it could be read — so no day file
+# can be built and the day is finished rather than unfinished: there is nothing
+# left to do, and every Original stays exactly where it lies.
+SETTLED_DAY_NOTE = (
+    "no day file can be built; the Originals are kept exactly where they lie"
+)
+
+# The two answers of the `thin-days` switch: `keep-going` is the live behaviour
+# and builds the day from whatever was kept, saying how much that is;
+# `refuse-thin` is what every earlier release did and gives up on a day keeping
+# less than half of its recorded span.
+THIN_DAYS_KEEP = "keep-going"
+THIN_DAYS_REFUSE = "refuse-thin"
+THIN_DAYS_VALUES = (THIN_DAYS_KEEP, THIN_DAYS_REFUSE)
 
 # The five sentences the index-rebuild rung says per Clip, word for word as the
 # shared design gives them. Each is the tail of one log line; the head is always
@@ -2061,6 +2085,11 @@ class PersonResult:
     a machine fault rather than a verdict on the Clips: the index-rebuild tool
     that passed its startup check and then stopped answering. ``reason`` stays
     the plain sentence the ``Unfinished:`` line quotes.
+
+    ``settled`` is the ending that is finished without a day file: every Clip in
+    the day was settled — nothing in it was ever recorded, or nothing in it could
+    be read — so there is nothing left to do and every Original stays exactly
+    where it lies. Such a person counts as finished, not unfinished.
     """
 
     person: str
@@ -2069,6 +2098,7 @@ class PersonResult:
     refuses_run: bool = False
     stopped: str = ""
     action: str = ""
+    settled: bool = False
 
     @classmethod
     def failed(
@@ -2615,6 +2645,7 @@ class DayCleanup:
         disk_warn_bytes: int = DISK_WARN_BYTES,
         disk_stop_bytes: int = DISK_STOP_BYTES,
         empty_clips: str = EMPTY_CLIPS_DROP,
+        thin_days: str = THIN_DAYS_KEEP,
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
@@ -2679,6 +2710,15 @@ class DayCleanup:
             EMPTY_CLIPS_KEEP
             if str(empty_clips).strip().lower() == EMPTY_CLIPS_KEEP
             else EMPTY_CLIPS_DROP
+        )
+        # The `thin-days` switch, in the same shape: `keep-going` (live) builds
+        # the day from whatever was kept and says how much that is, and
+        # `refuse-thin` is the half-the-span rule every earlier release had. An
+        # unknown word means the live answer.
+        self.thin_days = (
+            THIN_DAYS_REFUSE
+            if str(thin_days).strip().lower() == THIN_DAYS_REFUSE
+            else THIN_DAYS_KEEP
         )
         # The `stray-day-file` switch, as a keyword for the same reason: `adopt`
         # (live) proves a file at the top the note does not name and records it;
@@ -3311,7 +3351,8 @@ class DayCleanup:
            (:meth:`_from_survey`);
         5. the day's path follows the number of admitted units, never the number
            of Original Clips: one unit takes the one-Clip path, two or more take
-           the merge path, none gives up without writing a day file;
+           the merge path, and none settles the day (no day file, every Original
+           kept, the person finished);
         6. a built day file is promoted — moved to the top of the Day Folder and
            proved there (:meth:`_promote_day_file`, whose first step refuses the
            person before anything is built when the name is taken), and its
@@ -3363,6 +3404,10 @@ class DayCleanup:
                 listing = ", ".join(
                     self._relative(path) for path in outcome.growing
                 )
+                # A Clip still being written is a machine that has not stopped,
+                # not a verdict on anything: the note says the work may be tried
+                # again, and no Clip is judged.
+                self._note_attempts(person_name, pending)
                 return PersonResult.failed(
                     person_name,
                     f"still recording after {int(self._max_wait_seconds)} seconds "
@@ -3372,10 +3417,6 @@ class DayCleanup:
         scratch: List[str] = []
         promoted: Optional[PromotedDay] = None
         healed: Optional[HealedPerson] = None
-        attempted = self._clips_already_attempted(pending)
-        # A machine fault that ends the day decides nothing about the Clips, so it
-        # must not spend one of their lifetime attempts either.
-        spends_attempts = True
         try:
             # The survey is the ladder's read-only opening: R0 on every waiting
             # Clip, R1 on every Clip that failed R0. Nothing is written, so the
@@ -3386,28 +3427,29 @@ class DayCleanup:
             if room_problem is not None:
                 # A refusal for the repair reserve keeps everything: the survey
                 # wrote nothing, so every Original is still exactly where it
-                # lies. The run stops here, as a room refusal always does.
+                # lies, and the day note is not touched either. The run stops
+                # here, as a refusal at the door always does; its own summary
+                # says why.
                 return PersonResult.failed(
                     person_name, room_problem, refuses_run=True
                 )
 
             healed = self._from_survey(person_name, survey, scratch)
-            # A Clip that yields nothing on its second and final attempt ends with
-            # a mark, which is what stops a hand run from trying it forever.
-            self._mark_final_attempt_losses(person_name, healed, attempted)
+            # A verdict about bytes is final in the run that reaches it: a Clip
+            # that holds nothing, and one nothing could be read from, are both
+            # settled here and now, so no later run ever works them again.
+            self._note_byte_verdicts(healed)
 
             if not healed.units:
-                reason = (
-                    f"nothing in {person_name}'s Clips could be read, so the day "
-                    f"was left unfinished"
-                )
-                logger.error(f"{person_name}: {reason}.")
-                return PersonResult.failed(person_name, reason)
+                # Every Clip was settled, so no day file can be built. That is
+                # not a give-up: there is nothing left to do, so the person's
+                # day is finished and every Original stays exactly where it lies.
+                return self._settle_day(person_name)
 
-            # The second give-up condition: the day's material is the ladder's to
-            # judge, and a day that keeps less than half of what was recorded is
-            # not a day worth writing. Nothing has been built yet, so nothing has
-            # to be undone.
+            # The day's material is the ladder's to judge. `refuse-thin` is the
+            # old answer (a day keeping less than half its recorded span is not
+            # written); the live answer builds it and says how much it keeps, so
+            # that judgement lives in one place, :meth:`_coverage_problem`.
             coverage = self._coverage_problem(person_name, healed)
             if coverage is not None:
                 logger.error(f"{person_name}: {coverage}.")
@@ -3425,9 +3467,10 @@ class DayCleanup:
         except IndexRebuildToolGone:
             # The tool answered its startup check and cannot be started now. The
             # person's day stops where it is: no day file, no done mark, every
-            # Original exactly where it lies, and none of its Clips spends one of
-            # its two lifetime attempts. Every other person's day carries on.
-            spends_attempts = False
+            # Original exactly where it lies. The note says a machine fault
+            # stopped the work, so a later run may try again. Every other
+            # person's day carries on.
+            self._note_attempts(person_name, pending)
             vanished = PersonResult.stopped_by_index_tool(person_name)
             logger.error(
                 f"{person_name}: {vanished.stopped}; everything was kept and "
@@ -3439,7 +3482,7 @@ class DayCleanup:
             # fault, not a verdict on the Clips: the half-written file is already
             # gone, no done mark is written, no verdict about any Clip's bytes is
             # recorded, and a later run may try the whole job again.
-            spends_attempts = False
+            self._note_attempts(person_name, pending)
             silent = PersonResult.stopped_by_silent_tool(person_name)
             logger.error(
                 f"{person_name}: {silent.stopped}; everything was kept and "
@@ -3450,7 +3493,7 @@ class DayCleanup:
             # The guard stopped a ladder that would otherwise keep going. That is
             # a fault in this program, not a verdict on the Clips: everything is
             # kept, nothing is marked, and the day is left unfinished.
-            spends_attempts = False
+            self._note_attempts(person_name, pending)
             reason = (
                 f"the ladder ran out of steps without deciding one of "
                 f"{person_name}'s Clips, so the day was left unfinished"
@@ -3458,15 +3501,6 @@ class DayCleanup:
             logger.error(f"{person_name}: {reason}. {error}.")
             return PersonResult.failed(person_name, reason)
         finally:
-            # A run that healed a Clip and did not mark it still spent the
-            # attempt, so the note says so before the step ends. The Clips
-            # themselves, and everything else on disk, are never touched by this.
-            if spends_attempts and healed is not None:
-                self._attempt(
-                    "recording the day's ladder attempts in the note",
-                    lambda: self._note_attempts(person_name, healed),
-                    None,
-                )
             # The ladder's pieces and re-encodes are scratch: whatever the ending,
             # none of them is left behind, and no Original was ever one of them.
             self._remove_scratch(scratch)
@@ -4231,8 +4265,14 @@ class DayCleanup:
         """Return the give-up sentence when the day keeps less than half of it.
 
         This is check D6 in plain words: the picture time the day keeps is
-        compared with the day's own recorded span, and a day below half of what
-        was recorded is given up rather than written as a shadow of itself.
+        compared with the day's own recorded span. The switch decides what
+        happens when the day is below half:
+
+        * ``keep-going`` (live) builds the day from whatever was kept and says how
+          much that is — a short day is still the day's recording, and the note's
+          salvaged lines and the summary's Missing Time already name the rest;
+        * ``refuse-thin`` is the rule every earlier release had: a day below half
+          is not written at all, and the sentence returned here gives it up.
 
         The recorded span is each Clip's kept picture time plus the Missing Time
         its own header declared. A Clip whose header declares nothing is not
@@ -4256,6 +4296,16 @@ class DayCleanup:
             logger.debug(
                 f"{person_name}: the day keeps {spoken_seconds(kept)} of the "
                 f"{spoken_seconds(recorded)} recorded, which is at least half."
+            )
+            return None
+        if self.thin_days != THIN_DAYS_REFUSE:
+            # The live answer: the day is built from what was kept, and the run
+            # says how much of the recording that is, so a human reads the short
+            # day rather than a refusal.
+            logger.info(
+                f"{person_name}: the day keeps {spoken_seconds(kept)} of the "
+                f"{spoken_seconds(recorded)} recorded, which is less than half; it "
+                f"is built from what was kept."
             )
             return None
         logger.info(
@@ -5373,31 +5423,21 @@ class DayCleanup:
         """Write the note records one healed person's Clips earned.
 
         Called only once the day file has taken its real name, so a day that gave
-        up marks nothing and a later run is still free to heal those Clips. The
-        records are the note's own table, in the wording the design pins: a
+        up marks nothing here and a later run is still free to heal those Clips.
+        The records are the note's own table, in the wording the design pins: a
         rebuilt Clip says its index was rebuilt against another Clip of the same
-        recording, a salvaged Clip names its Missing Time, a lost Clip says plainly
-        that the day does not contain it, an Empty Clip says nothing was ever
-        recorded in it, and built silence is declared beside them. All these marks
-        are done marks, so a later run never retries those Clips.
+        recording, a salvaged Clip names its Missing Time, and built silence is
+        declared beside them. All these marks are done marks, so a later run never
+        retries those Clips.
+
+        The two byte verdicts are not written here: `LOST` and `EMPTY` are final
+        in the run that reached them and are written there and then, by
+        :meth:`_note_byte_verdicts`. A Clip that carries one is skipped here.
         """
         for clip in healed.clips:
-            if clip.empty:
-                # The fourth shape: the Clip holds nothing that was ever recorded,
-                # so the day file does not contain it. The mark is a done mark, and
-                # it is written only here — once the day file has taken its real
-                # name — so a day that gave up leaves the Clip free to be read
-                # again.
-                self._note.append_once(
-                    NoteRecord(
-                        NOTE_EMPTY, path=clip.relative, detail=EMPTY_CLIP_NOTE
-                    )
-                )
-                continue
-            if clip.lost:
-                self._note.append_once(
-                    NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
-                )
+            if clip.empty or clip.lost:
+                # Both were settled when the ladder decided them, whether or not
+                # the day file was ever built.
                 continue
             if clip.rebuilt:
                 self._note.append_once(
@@ -5425,85 +5465,82 @@ class DayCleanup:
                     )
                 )
 
-    def _attempts_so_far(self, relative: str) -> int:
-        """Return how many lifetime attempts the note already records for a Clip."""
+    def _note_byte_verdicts(self, healed: HealedPerson) -> None:
+        """Write the two verdicts that decide a Clip's whole life, right here.
+
+        A verdict about bytes is final in the run that reaches it. A Clip that
+        holds nothing that was ever recorded, and one nothing could be read from,
+        are both settled at the moment the ladder says so — whatever happens to
+        the day file afterwards — so these two marks are written here and never
+        deferred to a later run. They are done marks, so no later run works those
+        Clips again, and no second attempt at them exists.
+
+        Neither mark is a claim that anything entered the day: an Empty Clip was
+        never in it, and a lost Clip is left exactly where it lies.
+        """
         if self._note is None:
-            return 0
-        wanted = relative.casefold()
-        return sum(
-            1
-            for record in self._note.records(NOTE_ATTEMPT)
-            if record.path.casefold() == wanted
-        )
-
-    def _clips_already_attempted(self, pending: Sequence[str]) -> set:
-        """Return the Clips this day has already spent one ladder attempt on.
-
-        The note is the record of truth, so a resumed run reads the attempts the
-        same way it reads the marks: nothing is kept beside it in memory.
-        """
-        found = set()
-        for path in pending:
-            relative = self._relative(path)
-            if self._attempts_so_far(relative) >= 1:
-                found.add(relative.casefold())
-        return found
-
-    def _mark_final_attempt_losses(
-        self, person_name: str, healed: HealedPerson, attempted: set
-    ) -> None:
-        """End a Clip that failed its second and final attempt with a LOST mark.
-
-        A Clip that yields nothing is normally left unmarked, so a hand run may try
-        again. The last attempt is different: the rule allows two attempts over a
-        Clip's whole life and ends it with a mark either way, so a Clip the note
-        already shows one attempt for, and which admits nothing this time, is
-        marked LOST here. That mark is a done mark: no later run tries it again,
-        and the Clip itself is left exactly where it lies.
-        """
+            return
         for clip in healed.clips:
-            if not clip.lost or self._note is None:
-                continue
-            if clip.relative.casefold() not in attempted:
-                continue
+            if clip.empty:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_EMPTY, path=clip.relative, detail=EMPTY_CLIP_NOTE
+                    )
+                )
+            elif clip.lost:
+                self._note.append_once(
+                    NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
+                )
+
+    def _settle_day(self, person_name: str) -> PersonResult:
+        """Finish a day with no unit at all, without a day file.
+
+        Every Clip was settled, so there is nothing to join and no file to write.
+        That is an ending, not a give-up: the day is finished because there is
+        nothing left to do, the person counts as finished, and every Original is
+        kept exactly where it lies. One plain line says so, in the note and in the
+        run's trail, so a human reading either surface learns the same thing.
+        """
+        logger.info(f"{person_name}: {SETTLED_DAY_NOTE}.")
+        if self._note is not None:
             self._note.append_once(
-                NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
+                NoteRecord(
+                    NOTE_SETTLED, path=person_name, detail=SETTLED_DAY_NOTE
+                )
             )
-            logger.info(
-                f'{person_name}: "{os.path.basename(clip.relative)}" has now had '
-                f"both of its attempts and nothing in it could be read, so it is "
-                f"marked lost and no later run tries it again."
-            )
+        return PersonResult(person=person_name, settled=True)
 
-    def _note_attempts(self, person_name: str, healed: HealedPerson) -> None:
-        """Record one spent ladder attempt for every Clip left unmarked.
+    def _note_attempts(
+        self, person_name: str, pending: Sequence[str]
+    ) -> None:
+        """Record that a machine fault stopped the work before it decided.
 
-        Called as the person's step ends, whatever the ending, because the attempt
-        is a fact the step really spent. A Clip that carries a done mark needs no
-        record — the mark says everything — and one record is enough for the rule,
-        which only asks whether a Clip has been tried yet. The Clips themselves are
-        never touched: this writes one bookkeeping line in the day note and
-        nothing else.
+        Only a machine fault reaches this: a tool that has gone, a disk below its
+        floor, a Clip still being written, a tool run that fell silent. No verdict
+        about any Clip's bytes is written, because none was reached, and the line
+        is one that may be retried without limit — it is never counted, so a later
+        run is as free as the first. A Clip that already carries a done mark needs
+        no line: its own mark says everything.
+
+        The line is written once however many runs the same fault stops, so a day
+        that fails the same way every night does not grow a line per run.
         """
         if self._note is None:
             return
         handled = self._note.handled_paths()
-        for clip in healed.clips:
-            if not (clip.cut or clip.rebuilt or clip.lost):
+        for path in pending:
+            relative = self._relative(path)
+            if relative.casefold() in handled:
                 continue
-            if clip.relative.casefold() in handled:
-                continue
-            if self._attempts_so_far(clip.relative) >= 1:
-                continue
-            self._note.append(
+            self._note.append_once(
                 NoteRecord(
-                    NOTE_ATTEMPT, path=clip.relative, detail=ATTEMPT_REASON
+                    NOTE_ATTEMPT, path=relative, detail=ATTEMPT_REASON
                 )
             )
             logger.info(
-                f'{person_name}: "{os.path.basename(clip.relative)}" was healed '
-                f"and left unmarked, so it has spent one of its two attempts; a "
-                f"later run may try once more."
+                f'{person_name}: "{os.path.basename(path)}" was not decided, '
+                f"because a machine fault stopped the work; a later run may try "
+                f"again."
             )
 
     @staticmethod
@@ -5677,6 +5714,21 @@ class DayCleanup:
             return "units"
         return "pieces" if True in pieces else "Clips"
 
+    def _coverage_floor(self) -> float:
+        """Return the share of the recorded span a day file must keep to pass.
+
+        The `thin-days` switch owns this rule in both places it is asked: before
+        anything is built (:meth:`_coverage_problem`) and in the built file's own
+        check. `refuse-thin` keeps the old floor of half the recorded span;
+        `keep-going` (live) sets no floor at all, because a thin day is built and
+        reported rather than refused.
+        """
+        import cleanup_checks
+
+        if self.thin_days == THIN_DAYS_REFUSE:
+            return cleanup_checks.COVERAGE_FLOOR
+        return 0.0
+
     def _verify_against_original(
         self,
         source_path: str,
@@ -5735,7 +5787,9 @@ class DayCleanup:
             return self._copy_problem(verdict)
 
         day = self._day_measurement_from_copy(measured, accounting)
-        day_verdict = cleanup_checks.check_day_file(day)
+        day_verdict = cleanup_checks.check_day_file(
+            day, coverage_floor=self._coverage_floor()
+        )
         if day_verdict.passed:
             self._note_accepted_band(day_verdict, output_path)
             return None
@@ -6626,7 +6680,9 @@ class DayCleanup:
             final_name=output_path,
             merged=True,
         )
-        verdict = cleanup_checks.check_day_file(measured)
+        verdict = cleanup_checks.check_day_file(
+            measured, coverage_floor=self._coverage_floor()
+        )
         if verdict.passed:
             self._note_accepted_band(verdict, output_path)
             return None
@@ -6640,17 +6696,19 @@ class DayCleanup:
 
         The promotion recycles the Clips :attr:`HealedPerson.originals` names, so a
         Clip whose copy never entered the day must not be in that answer: its
-        Original is left exactly where it lies for a later run. The clipped view
-        is used only for what the day really holds — recording and recycling —
-        while the day's own accounting still reads the whole day and counts the
-        dropped copy's length as Missing Time.
+        Original is left exactly where it lies for a later run. An Empty Clip is
+        not a unit and cannot be dropped, so it is kept here: its Original goes to
+        the bin with the day's other Originals, which is what lets the folder end
+        empty. The clipped view is used only for what the day really holds —
+        recording and recycling — while the day's own accounting still reads the
+        whole day and counts the dropped copy's length as Missing Time.
         """
         standing = tuple(survivors)
         kept = {id(unit) for unit in standing}
         clips = []
         for clip in healed.clips:
             units = tuple(unit for unit in clip.units if id(unit) in kept)
-            if not units:
+            if not units and not clip.empty:
                 continue
             clips.append(
                 HealedClip(
@@ -6661,6 +6719,7 @@ class DayCleanup:
                     lost=clip.lost,
                     silence_built=clip.silence_built,
                     rebuilt=clip.rebuilt,
+                    empty=clip.empty,
                 )
             )
         return HealedPerson(units=standing, clips=tuple(clips))

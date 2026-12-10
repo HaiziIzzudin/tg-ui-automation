@@ -207,6 +207,7 @@ def run_hand_run(day_folder: str) -> int:
         disk_warn_bytes=rule.warn_bytes,
         disk_stop_bytes=rule.stop_bytes,
         empty_clips=empty_clips_from_settings(),
+        thin_days=thin_days_from_settings(),
         stray_day_file=stray_day_file_from_settings(),
     )
     result = engine.run()
@@ -238,6 +239,20 @@ def empty_clips_from_settings() -> str:
     return config.parse_empty_clips(
         os.getenv("CLEANUP_EMPTY_CLIPS", config.DEFAULT_EMPTY_CLIPS),
         config.DEFAULT_EMPTY_CLIPS,
+    )
+
+
+def thin_days_from_settings() -> str:
+    """Return what to do with a day keeping less than half of its recording.
+
+    The default is ``keep-going``: the day is built from whatever was kept, and
+    the run says how much of the recording that is. ``CLEANUP_THIN_DAYS=refuse-thin``
+    restores the half-the-span rule every earlier release had, with no rebuild. An
+    unknown word warns once and means the default, exactly as every other setting.
+    """
+    return config.parse_thin_days(
+        os.getenv("CLEANUP_THIN_DAYS", config.DEFAULT_THIN_DAYS),
+        config.DEFAULT_THIN_DAYS,
     )
 
 

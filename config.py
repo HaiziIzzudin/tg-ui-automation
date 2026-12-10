@@ -21,6 +21,13 @@ _VALID_EMPTY_CLIPS = ("drop", "keep")
 
 DEFAULT_EMPTY_CLIPS = "drop"
 
+# What the Daily Cleanup does with a thin day — a day keeping less than half of
+# its recorded span: `keep-going` builds it from what was kept, and `refuse-thin`
+# is the half-the-span rule every earlier release had.
+_VALID_THIN_DAYS = ("keep-going", "refuse-thin")
+
+DEFAULT_THIN_DAYS = "keep-going"
+
 # What the Daily Cleanup does with a day file at the top of a Day Folder that the
 # day note does not name: `adopt` proves it against the Clips still in the folder
 # and records it, `park-and-rebuild` moves it aside as scratch and builds the day
@@ -211,6 +218,32 @@ def parse_empty_clips(value: str, default: str = DEFAULT_EMPTY_CLIPS) -> str:
         accepted = ", ".join(f"'{m}'" for m in _VALID_EMPTY_CLIPS)
         logger.warning(
             f"Invalid CLEANUP_EMPTY_CLIPS '{value}': accepted values are "
+            f"{accepted}. Using default {default}."
+        )
+        return default
+    return answer
+
+
+def parse_thin_days(value: str, default: str = DEFAULT_THIN_DAYS) -> str:
+    """Parse what the Daily Cleanup does with a day keeping less than half.
+
+    ``keep-going`` (the live answer) builds the day from whatever was kept and
+    says how much that is; ``refuse-thin`` is the half-the-span rule every
+    earlier release had, and leaves such a day unwritten. An unknown or empty
+    word warns once naming the setting and the accepted words, then falls back to
+    *default*.
+    """
+    try:
+        answer = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(
+            f"Invalid CLEANUP_THIN_DAYS '{value}': {e}. Using default {default}."
+        )
+        return default
+    if answer not in _VALID_THIN_DAYS:
+        accepted = ", ".join(f"'{m}'" for m in _VALID_THIN_DAYS)
+        logger.warning(
+            f"Invalid CLEANUP_THIN_DAYS '{value}': accepted values are "
             f"{accepted}. Using default {default}."
         )
         return default
@@ -568,6 +601,12 @@ class Config:
         self.empty_clips = parse_empty_clips(
             os.getenv("CLEANUP_EMPTY_CLIPS", DEFAULT_EMPTY_CLIPS),
             DEFAULT_EMPTY_CLIPS,
+        )
+        # What the Daily Cleanup does with a day keeping less than half of its
+        # recorded span. Read once at startup, like the other cleanup settings.
+        self.thin_days = parse_thin_days(
+            os.getenv("CLEANUP_THIN_DAYS", DEFAULT_THIN_DAYS),
+            DEFAULT_THIN_DAYS,
         )
         # What the Daily Cleanup does with a day file at the top of a Day Folder
         # that the day note does not name. Read once at startup, like the cleanup

@@ -343,8 +343,17 @@ def test_a_silent_run_leaves_the_person_unfinished_and_marks_nothing(tmp_path):
     assert tool_watchdog.TOOL_WENT_SILENT_SENTENCE in (
         result.summary.complete_line()
     )
-    # Nothing was finished and nothing was marked: no done mark, and no verdict
-    # about the Clip's bytes.
+    # Nothing was finished and no verdict was written. The one line the note gains
+    # is the ATTEMPT sentence, which says exactly that: a machine fault stopped the
+    # work before anything was decided.
+    attempts = [
+        line
+        for line in note_lines(day_folder)
+        if line.split(None, 1)
+        and line.split(None, 1)[0] == cleanup_engine.NOTE_ATTEMPT
+    ]
+    assert len(attempts) == 1
+    assert cleanup_engine.ATTEMPT_REASON in attempts[0]
     marks = [
         line
         for line in note_lines(day_folder)
@@ -355,7 +364,9 @@ def test_a_silent_run_leaves_the_person_unfinished_and_marks_nothing(tmp_path):
             cleanup_engine.NOTE_MERGED,
             cleanup_engine.NOTE_RECYCLED,
             cleanup_engine.NOTE_UNREADABLE,
-            cleanup_engine.NOTE_ATTEMPT,
+            cleanup_engine.NOTE_LOST,
+            cleanup_engine.NOTE_EMPTY,
+            cleanup_engine.NOTE_SETTLED,
         )
     ]
     assert marks == []
