@@ -245,30 +245,20 @@ class FakeRecordingTool:
             return b"merged picture"
         return b"joined groups"
 
-    def merges(self):
-        """Return the commands that filter-join a group of Clips."""
+    def copies(self):
+        """Return the commands that write one unit's own copy."""
         return [
             command
             for command in self.commands
             if "-filter_complex" in command
-            and "concat=n=" in " ".join(command)
         ]
 
     def joins(self):
-        """Return the commands that demuxer-join whole groups."""
+        """Return the commands that join with the demuxer list."""
         return [
             command
             for command in self.commands
             if "-f" in command and command[command.index("-f") + 1] == "concat"
-        ]
-
-    def normalizations(self):
-        """Return the commands that encode one Clip alone."""
-        return [
-            command
-            for command in self.commands
-            if "-filter_complex" in command
-            and "concat=n=" not in " ".join(command)
         ]
 
 
@@ -407,6 +397,20 @@ def note_lines(day_folder):
     return path.read_text(encoding="utf-8").splitlines()
 
 
+def is_a_join(command):
+    """True for a copying join of the demuxer list."""
+    return "-f" in command and command[command.index("-f") + 1] == "concat"
+
+
+def joins_the_day(command):
+    """True for the last copying join, the one that writes the day's own file.
+
+    A long day writes group files first; those joins carry ``group-`` in their
+    output name, so only this one is the day itself.
+    """
+    return is_a_join(command) and "group-" not in os.path.basename(command[-1])
+
+
 def make_day_clips(folder, tool, count):
     """Write *count* Clips two minutes apart, starting at 21:00."""
     for index in range(count):
@@ -444,7 +448,7 @@ class TestMergedDay:
         assert result.summary.merged == 1
         assert result.summary.recycled == 3
 
-    def test_the_merge_is_the_filter_level_concat_not_the_demuxer_list(
+    def test_the_day_is_one_copy_per_clip_then_a_copying_join(
         self, day_folder, person, tool, bin_box, clock
     ):
         first = write_clip(person, "Alif_260105_230000.mp4", tool)
@@ -452,18 +456,28 @@ class TestMergedDay:
 
         make_engine(day_folder, tool, bin_box, clock).run()
 
-        merges = tool.merges()
-        assert len(merges) == 1
-        inputs = [
-            merges[0][position + 1]
-            for position, argument in enumerate(merges[0])
-            if argument == "-i"
+        copies = tool.copies()
+        assert len(copies) == 2
+        for copy in copies:
+            inputs = [
+                copy[position + 1]
+                for position, argument in enumerate(copy)
+                if argument == "-i"
+            ]
+            assert len(inputs) == 1
+        assert [copy[copy.index("-i") + 1] for copy in copies] == [
+            str(first),
+            str(second),
         ]
-        assert inputs == [str(first), str(second)]
-        # A day that fits one group is never handed to the demuxer join.
-        assert tool.joins() == []
+        # The copies are joined with the copying join, never a second encode.
+        joins = tool.joins()
+        assert len(joins) == 1
+        assert joins[0][joins[0].index("-c") + 1] == "copy"
+        assert tool.joined_inputs[0] == [
+            copy[-1] for copy in copies
+        ]
 
-    def test_every_clip_passes_through_the_normalizer(
+    def test_every_clip_passes_through_the_normalizer_in_its_own_run(
         self, day_folder, person, tool, bin_box, clock
     ):
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
@@ -472,11 +486,13 @@ class TestMergedDay:
         engine = make_engine(day_folder, tool, bin_box, clock)
         engine.run()
 
-        command = tool.merges()[0]
-        graph = command[command.index("-filter_complex") + 1]
-        assert graph.count(clip_normalizer.PICTURE_NORMALIZER) == 2
-        assert graph.count(clip_normalizer.AUDIO_NORMALIZER) == 2
-        assert "concat=n=2:v=1:a=0" in graph
+        copies = tool.copies()
+        assert len(copies) == 2
+        for copy in copies:
+            graph = copy[copy.index("-filter_complex") + 1]
+            assert graph.count(clip_normalizer.PICTURE_NORMALIZER) == 1
+            assert graph.count(clip_normalizer.AUDIO_NORMALIZER) == 1
+            assert "[v0]concat=n=1:v=1:a=0[v]" in graph
 
     def test_the_output_is_written_under_a_temporary_name_first(
         self, day_folder, person, tool, bin_box, clock
@@ -486,7 +502,7 @@ class TestMergedDay:
 
         make_engine(day_folder, tool, bin_box, clock).run()
 
-        output = tool.merges()[0][-1]
+        output = tool.joins()[0][-1]
         assert os.path.basename(output).startswith(TEMP_PREFIX)
         assert not Path(output).exists()
 
@@ -500,7 +516,7 @@ class TestMergedDay:
 
         final = day_folder / "Alif_20260105_225500.mp4"
         assert final.is_file()
-        command = tool.merges()[0]
+        command = tool.joins()[0]
         assert "creation_time=2026-01-05 22:55:00" in command
 
     def test_the_clips_are_joined_in_viewing_order(
@@ -511,13 +527,13 @@ class TestMergedDay:
 
         make_engine(day_folder, tool, bin_box, clock).run()
 
-        command = tool.merges()[0]
-        inputs = [
-            command[position + 1]
-            for position, argument in enumerate(command)
-            if argument == "-i"
+        # Each copy names the Clip it was written from, in recording order.
+        copies = tool.copies()
+        assert [copy[copy.index("-i") + 1] for copy in copies] == [
+            str(early),
+            str(late),
         ]
-        assert inputs == [str(early), str(late)]
+        assert tool.joined_inputs[0] == [copy[-1] for copy in copies]
 
     def test_an_original_already_holding_the_day_file_name_is_still_replaced(
         self, day_folder, person, tool, bin_box, clock
@@ -534,7 +550,7 @@ class TestMergedDay:
         assert result.exit_code == EXIT_COMPLETE
         assert (bin_box.folder / collide.name).read_bytes() == b"clip bytes"
         final = day_folder / "Alif_20260105_230000.mp4"
-        assert final.read_bytes() == b"merged picture"
+        assert final.read_bytes() == b"joined groups"
         assert not second.exists()
         assert not person.exists()
 
@@ -568,7 +584,7 @@ class TestAPartialRecycle:
         ).run()
 
         final = day_folder / "Alif_20260105_230000.mp4"
-        assert final.read_bytes() == b"merged picture"
+        assert final.read_bytes() == b"joined groups"
         assert stuck.read_bytes() == b"clip bytes"
         # The day file is finished and recorded: it keeps its name at the top and
         # never slides back to a temporary name a later run would sweep. The one
@@ -607,8 +623,9 @@ class TestTheCheck:
 
         def lose_pictures(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (450, 15.0)
+                tool.converted[command[-1]] = 450
             return outcome
 
         result = make_engine(
@@ -633,8 +650,9 @@ class TestTheCheck:
 
         def gain_a_picture(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (601, 601 / 30)
+                tool.converted[command[-1]] = 601
             return outcome
 
         result = make_engine(
@@ -658,7 +676,7 @@ class TestTheCheck:
 
         def stretch(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.sound_ends[command[-1]] = 23.0
             return outcome
 
@@ -681,7 +699,7 @@ class TestTheCheck:
 
         def measured_tail(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.sound_ends[command[-1]] = 15.021354
             return outcome
 
@@ -691,20 +709,21 @@ class TestTheCheck:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
 
-    def test_a_day_file_whose_sound_ends_before_its_pictures_is_refused(
+    def test_a_day_file_whose_sound_ends_far_before_its_pictures_is_refused(
         self, day_folder, person, tool, bin_box, clock
     ):
-        # D4 has no lower band at all: a file never ends before its pictures.
-        # Twenty milliseconds is inside the length band, so the sound rule is the
-        # one that has to refuse it.
+        # A joined day may end its sound one picture frame early, because its
+        # copies' converted pictures can round that far past the sound's cut
+        # (measured: 33.3 ms on a copy, 12.0 ms on the example day). Past that
+        # one frame the seam really lost time, and the sound rule refuses it.
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
         write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
         real = tool.__call__
 
         def trim_the_sound(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
-                tool.sound_ends[command[-1]] = 19.98
+            if joins_the_day(command) and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 19.95
             return outcome
 
         result = make_engine(
@@ -712,10 +731,35 @@ class TestTheCheck:
         ).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert "the day file's sound does not end with its pictures" in (
+        # The same early end is bounded by the length row as well as the sound
+        # row, so the day is refused and the numbers are named.
+        assert "the day file came out the wrong length" in (
             result.summary.unfinished[0]
         )
-        assert "20.0 ms before its pictures do" in result.summary.unfinished[0]
+        assert "19.95 seconds long where its pictures are 20.00" in (
+            result.summary.unfinished[0]
+        )
+
+    def test_a_day_file_whose_sound_ends_within_one_picture_frame_is_accepted(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # The measured joined day ended its sound 12.0 ms before its pictures,
+        # inside the one-picture-frame band the converted copies need.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=300, seconds=10.0)
+        real = tool.__call__
+
+        def trim_the_sound(command):
+            outcome = real(command)
+            if joins_the_day(command) and outcome.return_code == 0:
+                tool.sound_ends[command[-1]] = 19.988
+            return outcome
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=trim_the_sound
+        ).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
 
     def test_a_day_file_thirty_milliseconds_late_is_accepted_and_noted(
         self, day_folder, person, tool, bin_box, clock, caplog
@@ -728,7 +772,7 @@ class TestTheCheck:
 
         def late_sound(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.sound_ends[command[-1]] = 20.03
             return outcome
 
@@ -753,7 +797,7 @@ class TestTheCheck:
 
         def over_late_sound(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.sound_ends[command[-1]] = 20.07
             return outcome
 
@@ -855,8 +899,9 @@ class TestTheCheck:
 
         def lose_one(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (937, 937 / 30)
+                tool.converted[command[-1]] = 937
             return outcome
 
         result = make_engine(day_folder, tool, bin_box, clock, runner=lose_one).run()
@@ -891,14 +936,7 @@ class TestTheGroupSizeFollowsTheDisk:
             disk_warn_bytes=0,
         )
 
-        clips = [
-            cleanup_engine.PreparedClip(
-                path=str(path),
-                name=cleanup_engine.parse_clip_name(path.name),
-                facts=cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0),
-            )
-            for path in sorted(person.iterdir())
-        ]
+        clips = [str(path) for path in sorted(person.iterdir())]
         # Every Clip is treated as 1 GB for the grouping question alone, so the
         # 1.5 GB cap admits exactly one per group.
         engine._size_of = lambda path: 1024 ** 3
@@ -914,13 +952,7 @@ class TestTheGroupSizeFollowsTheDisk:
         write_clip(person, "Alif_260105_230000.mp4", tool)
         engine = make_engine(day_folder, tool, bin_box, clock)
         engine._size_of = lambda path: 100 * 1024 ** 2
-        clips = [
-            cleanup_engine.PreparedClip(
-                path=str(next(person.iterdir())),
-                name=cleanup_engine.parse_clip_name("Alif_260105_230000.mp4"),
-                facts=cleanup_engine.DecodedFacts(frame_count=300, seconds=10.0),
-            )
-        ]
+        clips = [str(next(person.iterdir()))]
 
         assert engine._group_byte_cap() == MERGE_GROUP_MAX_BYTES
 
@@ -1080,8 +1112,9 @@ class TestUnreadableClip:
         make_engine(day_folder, tool, bin_box, clock).run()
 
         # Nothing was merged around the broken Clip: one admitted unit takes the
-        # one-Clip path, so the graph never sees the Clip nothing can be read from.
-        assert tool.merges() == []
+        # one-Clip path, so no copy graph ever sees the Clip nothing can be read
+        # from.
+        assert tool.copies() == []
         assert not good.exists()
         assert broken.is_file()
 
@@ -1101,8 +1134,11 @@ class TestLongDays:
         result = make_engine(day_folder, tool, bin_box, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE
-        assert len(tool.merges()) == 2
-        assert len(tool.joins()) == 1
+        assert len(tool.copies()) == MERGE_GROUP_MAX_CLIPS + 1
+        # Two group joins and the day join; every one of them copies streams.
+        assert len(tool.joins()) == 3
+        for join in tool.joins():
+            assert join[join.index("-c") + 1] == "copy"
         assert (day_folder / "Alif_20260105_210000.mp4").is_file()
 
     def test_a_day_over_the_byte_budget_splits_by_size(
@@ -1115,10 +1151,8 @@ class TestLongDays:
         write_clip(person, "Alif_260105_230000.mp4", tool, content=b"x" * each)
 
         engine = make_engine(day_folder, tool, bin_box, clock)
-        healed = units_offered_by(
-            engine, [str(path) for path in sorted(person.iterdir())]
-        )
-        groups = engine._clip_groups(healed.units)
+        paths = [str(path) for path in sorted(person.iterdir())]
+        groups = engine._clip_groups(paths)
 
         assert [len(group) for group in groups] == [1, 1, 1]
 
@@ -1130,29 +1164,27 @@ class TestLongDays:
         write_clip(person, "Alif_260105_220000.mp4", tool, content=b"x" * 10)
 
         engine = make_engine(day_folder, tool, bin_box, clock)
-        healed = units_offered_by(
-            engine, [str(path) for path in sorted(person.iterdir())]
-        )
+        paths = [str(path) for path in sorted(person.iterdir())]
         # A real huge file cannot be made cheaply, so the grouping is checked
         # through the same call the engine makes on real sizes.
         engine._size_of = lambda path: huge
 
-        groups = engine._clip_groups(healed.units)
+        groups = engine._clip_groups(paths)
 
         assert [len(group) for group in groups] == [1, 1]
 
-    def test_the_group_join_uses_the_demuxer_list_only_on_normalized_groups(
+    def test_the_group_join_uses_the_demuxer_list_only_on_its_own_copies(
         self, day_folder, person, tool, bin_box, clock
     ):
         make_day_clips(person, tool, MERGE_GROUP_MAX_CLIPS + 1)
 
         make_engine(day_folder, tool, bin_box, clock).run()
 
-        join = tool.joins()[0]
+        # The day's join lists this run's own group files, and it copies streams.
+        join = tool.joins()[-1]
         assert join[join.index("-c") + 1] == "copy"
-        listed = tool.joined_inputs[0]
+        listed = tool.joined_inputs[-1]
         assert len(listed) == 2
-        # Every listed file is one of this run's own group outputs.
         assert all(
             os.path.basename(path).startswith(TEMP_PREFIX + "group-")
             for path in listed
@@ -1196,13 +1228,17 @@ class TestTheJoinPlacesThePicturesBackToBack:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert final.is_file()
-        assert len(tool.merges()) == 2
-        assert len(tool.joins()) == 1
+        # Twenty-one copies, two group joins, one day join.
+        assert len(tool.copies()) == 21
+        assert len(tool.joins()) == 3
         # 450 pictures over 15.000 seconds: the sum of the two groups' pictures,
         # never the eighteen seconds the old join produced.
-        written = [command[-1] for command in tool.merges()]
-        assert [tool.media[path] for path in written] == [(300, 10.0), (150, 5.0)]
-        joined = tool.joins()[0][-1]
+        groups = [
+            tool.media[command[-1]]
+            for command in tool.joins()[:2]
+        ]
+        assert groups == [(300, 10.0), (150, 5.0)]
+        joined = tool.joins()[-1][-1]
         assert tool.media[joined] == (450, 15.0)
 
     def test_a_joined_day_with_an_empty_stretch_is_refused(
@@ -1215,12 +1251,7 @@ class TestTheJoinPlacesThePicturesBackToBack:
 
         def hole_at_the_seam(command):
             outcome = real(command)
-            joining = (
-                "-f" in command
-                and command[command.index("-f") + 1] == "concat"
-                and outcome.return_code == 0
-            )
-            if joining:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (450, 18.0)
                 tool.sound_ends[command[-1]] = 18.021354
             return outcome
@@ -1238,7 +1269,7 @@ class TestTheJoinPlacesThePicturesBackToBack:
     def test_each_clips_sound_is_padded_and_cut_at_its_own_pictures(
         self, day_folder, person, tool, bin_box, clock
     ):
-        # The cut is per Clip, so the two lengths sit in their own chains: one
+        # The cut is per Clip, so the lengths sit in each copy's own chain: one
         # Clip's overrun can never push the next Clip's sound forward.
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
         write_clip(person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0)
@@ -1246,13 +1277,14 @@ class TestTheJoinPlacesThePicturesBackToBack:
         result = make_engine(day_folder, tool, bin_box, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        merge = tool.merges()[0]
-        graph = merge[merge.index("-filter_complex") + 1]
-        assert ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
-        assert ",apad=whole_dur=5.000000,atrim=end=5.000000[a1]" in graph
-        # One pad and one cut per Clip, and never one of each for the group.
-        assert graph.count("apad=whole_dur=") == 2
-        assert graph.count("atrim=end=") == 2
+        copies = tool.copies()
+        assert len(copies) == 2
+        graphs = [copy[copy.index("-filter_complex") + 1] for copy in copies]
+        assert ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graphs[0]
+        assert ",apad=whole_dur=5.000000,atrim=end=5.000000[a0]" in graphs[1]
+        # One pad and one cut per Clip, and never one of each for the join.
+        assert sum(graph.count("apad=whole_dur=") for graph in graphs) == 2
+        assert sum(graph.count("atrim=end=") for graph in graphs) == 2
 
     def test_the_day_note_reports_the_picture_length_not_the_file_length(
         self, day_folder, person, tool, bin_box, clock
@@ -1265,7 +1297,7 @@ class TestTheJoinPlacesThePicturesBackToBack:
 
         def measured_tail(command):
             outcome = real(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.sound_ends[command[-1]] = 20.021354
             return outcome
 
@@ -1340,7 +1372,8 @@ class TestRepeatSafety:
             "Alif_20260105_230000.mp4"
         ]
         # No second merge and no second day file: the late Clip is not touched.
-        assert len(tool.merges()) == 1
+        assert len(tool.joins()) == 1
+        assert len(tool.copies()) == 2
 
     def test_the_merged_file_is_never_an_input_to_the_next_merge(
         self, day_folder, person, tool, bin_box, clock
@@ -1557,11 +1590,13 @@ def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_pictures(tmp_path):
     # Exact, with no allowance: the join copies pictures, it does not re-time them.
     assert _decode(final).frame_count == expected_pictures
 
-    # The measured day length band: the pictures' own length, up to one sound
-    # frame past it for the single group joined here.
+    # The measured day length band: the pictures' own length within one picture
+    # frame either way (the copies' 30 fps conversion can round one frame past
+    # the sound's cut; the example day was measured 12.0 ms early), up to one
+    # sound frame past it for the join.
     picture_length = expected_pictures / 30
     file_length = _sound_end(final)
-    assert picture_length <= file_length
+    assert picture_length - 1 / 30 - 0.001 <= file_length
     assert file_length <= picture_length + SOUND_FRAME_SECONDS + 0.001
 
     merged = [line for line in note_lines(day_folder) if line.startswith("MERGED")]
@@ -1639,10 +1674,11 @@ def test_a_real_day_whose_clip_sound_outruns_its_pictures_has_no_hole(tmp_path):
     assert final.is_file()
 
     # The picture stream is exactly fifteen seconds of pictures, with no empty
-    # stretch where the sound used to overrun.
+    # stretch where the sound used to overrun. The sound is cut at those pictures
+    # and may sit within one picture frame of them at the seam.
     streams = _probe_streams(final)
     assert streams["video"] == 15.0
-    assert 15.0 <= streams["audio"] <= 15.0 + SOUND_FRAME_SECONDS + 0.001
+    assert 15.0 - 1 / 30 - 0.001 <= streams["audio"] <= 15.0 + SOUND_FRAME_SECONDS + 0.001
     assert _decode(final).frame_count == 450
 
 

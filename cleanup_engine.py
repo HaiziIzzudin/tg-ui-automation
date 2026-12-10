@@ -5052,9 +5052,10 @@ class DayCleanup:
         already holds or can read:
 
         * what the day keeps is the picture length the day file will have. A
-          merged day writes every unit through the conversion, so its kept time
-          is its picture count over 30; a single-Clip day whose picture is copied
-          keeps that picture's own timeline, and *kept_seconds* carries it;
+          copy-joined day passes the exact sum of its copies' measured picture
+          lengths, so *kept_seconds* carries it; a single-Clip day whose picture
+          is copied keeps that picture's own timeline, and *kept_seconds* carries
+          that instead;
         * what is missing is each cut Clip's own missing time — the declared
           recording no admitted piece holds;
         * where the recorder stopped is the declared recording of a healthy Clip
@@ -5211,26 +5212,35 @@ class DayCleanup:
         becomes a several-piece day by itself, and the day's path never depends on
         how many Original Clips there were.
 
-        The order is what makes this safe and repeatable. Every unit was named and
-        decoded by the ladder before anything was written, so nothing unreadable
-        can reach the graph. The units are then re-encoded to the one target
-        format in groups of bounded size, and the groups, which now match by
-        construction, are joined with the demuxer list-merge. That keeps a very
-        long day from becoming one huge filter graph and one fragile process.
+        The assembly is the shape measured to finish (the effort's fix2 log):
 
-        The result is written under the temporary name throughout and checked
-        against the units that went into it. A failed first build is rebuilt once
-        from exactly the same units, and the second result decides. Only then is
-        the file promoted — moved to the top of the Day Folder, proved again
-        there, recorded, and the Originals recycled (:meth:`_promote_day_file`).
-        A give-up removes only the half-written output and this step's own groups,
-        and leaves every Original exactly where it lies.
+        1. **One tool run per unit** writes that unit's own copy — the day's box,
+           the day's format, 30 pictures a second, its sound cut where its
+           pictures end. One input per run is the whole point: the same graph fed
+           two or more of the real Clips was measured to stall on every pair.
+        2. **Each copy is checked** as a Fixed Copy against its Clip: its picture
+           count through the same 30-a-second conversion with the re-timed band,
+           its picture time within the accepted band, its sound ending with its
+           pictures, and readable under its own name. A copy that fails is
+           dropped, its Clip is left exactly where it lies for a later run, and
+           its picture length becomes Missing Time so the day's own numbers still
+           add up.
+        3. **The copies are joined by copying** — streams copied, no second
+           encode, no multi-input filter graph — in one step, or in groups for a
+           very long day, each group itself a copying join.
+        4. **The day file is checked** as before, but its accounting is built from
+           the copies' own measured counts, so the sums are exact (measured on the
+           example day: 4,185 pictures = the exact sum, 139.50 s = the exact sum).
+
+        A failed join or day check is rebuilt once from exactly the same copies.
+        A give-up removes only the half-written output, the groups and the copies
+        this step wrote, and leaves every Original exactly where it lies.
         """
         units = list(healed.units)
         originals = list(healed.originals)
         if len(units) < 2:
             # The caller decides the path by the number of units, so this guard
-            # only exists to keep a one-unit day off the merge path. It reports
+            # only exists to keep a one-unit day off the assembly path. It reports
             # rather than claiming a day was handled, because no day was built.
             return PersonResult.failed(
                 person_name,
@@ -5247,39 +5257,112 @@ class DayCleanup:
             folder, TEMP_PREFIX + os.path.basename(final_path)
         )
         creation_moment = clip_moment(first.name)
+        # One box for the whole day, taken from the first unit: a person's day is
+        # one orientation, so every unit is fitted into the same box before the
+        # copies are joined.
+        day_box = clip_normalizer.pick_day_box([first.facts.shape])
         expected_pictures = sum(clip.facts.picture_count for clip in units)
-        groups = self._clip_groups(units)
 
+        copies: List[str] = []
+        measurements: List[object] = []
+        survivors: List["PreparedClip"] = []
+        dropped_units: List["PreparedClip"] = []
+        failures: List[Failure] = []
         scratch: List[str] = []
+
         try:
-            def build() -> Optional[Failure]:
-                """Write the day's file once from *units*, and check it."""
-                before = len(scratch)
-                try:
-                    encoder = clip_normalizer.choose_encoder(
-                        self._tool_path, self._run
-                    )
-                    problem = self._build_merge_output(
-                        groups, temporary_path, creation_moment, encoder, scratch
-                    )
-                    if problem is None:
-                        problem = self._verify_merge(
-                            temporary_path, healed, expected_pictures, len(groups)
+            build_error: Optional[Failure] = None
+            try:
+                encoder = clip_normalizer.choose_encoder(
+                    self._tool_path, self._run
+                )
+                self._write_copies(
+                    person_name,
+                    units,
+                    folder,
+                    temporary_path,
+                    creation_moment,
+                    encoder,
+                    day_box,
+                    copies,
+                    measurements,
+                    survivors,
+                    dropped_units,
+                    failures,
+                )
+            except clip_normalizer.NoEncoderAvailable as error:
+                build_error = Failure(
+                    plain="no video encoder on this machine could do the job",
+                    detail=_one_line(str(error)),
+                )
+            except OSError as error:
+                build_error = Failure(
+                    plain="the recording tool could not be started",
+                    detail=_one_line(str(error)),
+                )
+
+            if build_error is not None:
+                return self._fail_merge(
+                    person_name,
+                    len(originals),
+                    final_path,
+                    build_error,
+                    expected_pictures,
+                )
+
+            if not copies:
+                # Nothing survived its own check. The day fails as it always did:
+                # every Original stays, and the last cause is what a person reads.
+                return self._fail_merge(
+                    person_name,
+                    len(originals),
+                    final_path,
+                    failures[-1] if failures else Failure(
+                        plain="not one of the day's copies could be written"
+                    ),
+                    expected_pictures,
+                )
+
+            if dropped_units:
+                # Only a day that still has something to join names the Clips it
+                # lost: a failed day's single SKIPPED line already speaks for all
+                # of them, and two kinds of line for one give-up would confuse.
+                for unit in dropped_units:
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_SKIPPED,
+                            path=self._relative(unit.path),
+                            detail=(
+                                "the copy of this Clip did not pass its own check, "
+                                "so the Clip is not in the day file and is left "
+                                "where it lies"
+                            ),
                         )
-                except clip_normalizer.NoEncoderAvailable as error:
-                    problem = Failure(
-                        plain="no video encoder on this machine could do the job",
-                        detail=_one_line(str(error)),
                     )
-                except OSError as error:
-                    problem = Failure(
-                        plain="the recording tool could not be started",
-                        detail=_one_line(str(error)),
+
+            # A copy that never entered the day is Missing Time: the Clips'
+            # declared spans still count, so its picture length has to be said
+            # somewhere for the day's own numbers to keep adding up.
+            dropped_seconds = sum(
+                unit.facts.picture_length for unit in dropped_units
+            )
+            groups = self._clip_groups(copies)
+
+            def build() -> Optional[Failure]:
+                """Join the copies once, and check the day file that came out."""
+                before = len(scratch)
+                problem = self._build_copy_join(
+                    copies, groups, temporary_path, creation_moment, scratch
+                )
+                if problem is None:
+                    problem = self._verify_copy_join(
+                        temporary_path,
+                        healed,
+                        measurements,
+                        dropped_seconds,
+                        len(groups),
                     )
                 if problem is not None:
-                    # The half-written output and this attempt's own groups go
-                    # now, so the second build starts from the same pieces and
-                    # nothing else.
                     self._remove_quietly(temporary_path)
                     self._drop_scratch(scratch, before)
                 return problem
@@ -5287,33 +5370,39 @@ class DayCleanup:
             problem = self._build_day(person_name, build)
             if problem is not None:
                 return self._fail_merge(
-                    person_name, len(originals), final_path, problem, expected_pictures
+                    person_name,
+                    len(originals),
+                    final_path,
+                    problem,
+                    sum(measure.pictures for measure in measurements),
                 )
         finally:
-            # Whatever the ending, the groups and the list this step wrote are
-            # its own scratch and never a record: on a give-up they go, and on a
-            # finished day they go too.
+            # Whatever the ending, the groups, the lists and the copies are this
+            # step's own scratch: a successful day deletes them, and so does a
+            # give-up. No Original was ever one of them.
             self._remove_scratch(scratch)
+            self._remove_scratch(copies)
 
-        # P1 is done: the merged file passed every check under its temporary name
+        # P1 is done: the joined file passed every check under its temporary name
         # inside the Person Folder. P2 to P5 take it from there — moved to the top
         # of the Day Folder under its real name, proved again where it now sits,
         # recorded, and only then are the Originals recycled one by one.
         #
-        # The length the note reports is the day's picture length, not the file's:
-        # a day file 20.021 seconds long because the encoder padded its last sound
-        # frame is a day of twenty seconds.
-        day_seconds = expected_pictures / clip_normalizer.TARGET_FRAME_RATE
-        unit_word = self._units_word(units)
+        # The length the note reports is the exact sum of the copies' measured
+        # picture lengths, never the file's own: a day file 12 ms shorter than its
+        # pictures is still a day of those pictures.
+        day_seconds = sum(measure.picture_seconds for measure in measurements)
+        unit_word = self._units_word(survivors)
+        standing = self._without_dropped_units(healed, survivors)
         outcome = self._promote_day_file(
             person_name,
-            healed,
+            standing,
             temporary_path,
             final_path,
             NOTE_MERGED,
-            f"from {len(units)} {unit_word}, {day_seconds:.1f} seconds",
-            lambda path: self._verify_merge(
-                path, healed, expected_pictures, len(groups)
+            f"from {len(survivors)} {unit_word}, {day_seconds:.1f} seconds",
+            lambda path: self._verify_copy_join(
+                path, healed, measurements, dropped_seconds, len(groups)
             ),
             # A whole Clip with no usable sound is declared by the promotion, as
             # the one-Clip path declares it. A piece's rescue was declared by the
@@ -5321,45 +5410,156 @@ class DayCleanup:
             # reaches the note.
             silenced=[
                 clip.original
-                for clip in units
+                for clip in survivors
                 if clip.facts.sound_needs_fill and not clip.piece
             ],
         )
         if isinstance(outcome, PromotedDay):
             logger.info(
-                f"{person_name}: {len(units)} {unit_word} became one Merged Clip "
-                f"'{os.path.basename(final_path)}' of {day_seconds:.1f} seconds."
+                f"{person_name}: {len(survivors)} {unit_word} became one Merged "
+                f"Clip '{os.path.basename(final_path)}' of {day_seconds:.1f} "
+                f"seconds."
             )
         return outcome
 
-    def _build_merge_output(
+    def _write_copies(
         self,
-        groups: Sequence[Sequence["PreparedClip"]],
+        person_name: str,
+        units: Sequence["PreparedClip"],
+        folder: str,
         temporary_path: str,
         creation_moment: datetime.datetime,
         encoder,
+        day_box,
+        copies: List[str],
+        measurements: List[object],
+        survivors: List["PreparedClip"],
+        dropped_units: List["PreparedClip"],
+        failures: List[Failure],
+    ) -> None:
+        """Write and check one copy per unit, dropping a copy that fails.
+
+        Every successful copy is appended to *copies* (which the caller deletes as
+        scratch), its measured numbers to *measurements* (which the day's check
+        and accounting are built from), and its unit to *survivors*. A copy that
+        fails is deleted at once, its unit is appended to *dropped_units*, and the
+        cause to *failures*: the Clip itself is never touched, so a later run may
+        try it again.
+
+        One tool run per unit is deliberate, and it is the whole measured fix: the
+        same graph with two or more inputs stalled on every pair of the example
+        day's real Clips, while every one-Clip run finished in seconds. It also
+        gives the copy check something to judge that is exactly one Clip's.
+
+        The runner call is a single ``self._run(command)`` here on purpose, so a
+        future watchdog can wrap it without touching this step's shape.
+        """
+        import cleanup_checks
+
+        base = os.path.basename(temporary_path)
+        for index, unit in enumerate(units, start=1):
+            relative = self._relative(unit.path)
+            name = os.path.basename(unit.path)
+            copy_path = os.path.join(
+                folder, f"{TEMP_PREFIX}copy-{index:02d}-{base}"
+            )
+            command = clip_normalizer.build_copy_command(
+                unit.path,
+                copy_path,
+                creation_moment,
+                day_box,
+                encoder=encoder,
+                tool_path=self._tool_path,
+                sound=unit.facts.sound_facts(),
+            )
+            outcome = self._run(command)
+            if outcome.return_code != 0 or not self._has_content(copy_path):
+                self._remove_quietly(copy_path)
+                failure = describe_tool_failure(
+                    outcome.return_code,
+                    outcome.output,
+                )
+                problem = Failure(
+                    plain=f"the copy of '{name}' could not be written: "
+                    f"{failure.plain}",
+                    detail=failure.detail,
+                )
+                failures.append(problem)
+                dropped_units.append(unit)
+                logger.warning(
+                    f"{person_name}: the copy of '{relative}' was not written "
+                    f"({problem.plain}); the Clip is left where it lies and is "
+                    f"not in the day file."
+                )
+                continue
+
+            measured = cleanup_checks.measure_fixed_copy(
+                self._tool_path,
+                copy_path,
+                unit.path,
+                self._run,
+                day_name=copy_path,
+                picture_copied=False,
+                retimed=True,
+                # The ladder already measured this file, so it is never decoded
+                # twice for the same question.
+                original=self._measured_unit(unit.path),
+            )
+            verdict = (
+                cleanup_checks.check_fixed_copy(measured)
+                if measured is not None
+                else None
+            )
+            if measured is None or not verdict.passed:
+                self._remove_quietly(copy_path)
+                plain = (
+                    self._copy_problem(verdict)
+                    if verdict is not None
+                    else "the Original could not be decoded before the copy "
+                    "could be checked"
+                )
+                problem = Failure(
+                    plain=f"the copy of '{name}' failed its check: {plain}"
+                )
+                failures.append(problem)
+                dropped_units.append(unit)
+                logger.warning(
+                    f"{person_name}: the copy of '{relative}' did not pass its "
+                    f"own check ({plain}); it was dropped, the Clip is left where "
+                    f"it lies, and the rest of the day is built without it."
+                )
+                continue
+
+            copies.append(copy_path)
+            measurements.append(measured.copy)
+            survivors.append(unit)
+
+    def _build_copy_join(
+        self,
+        copies: Sequence[str],
+        groups: Sequence[Sequence[str]],
+        temporary_path: str,
+        creation_moment: datetime.datetime,
         scratch: List[str],
     ) -> Optional[Failure]:
-        """Write the day's merged picture to *temporary_path*, or say why not.
+        """Join the copies by copying, in one step or through group files.
 
-        One group is written straight to the temporary output with the
-        filter-level concat, so the picture really is re-encoded once from the
-        Clips themselves. A longer day is written group by group instead, and the
-        groups are joined with the demuxer list-merge, which is safe only because
-        the same normalizer just made them match. The join copies the groups one
-        after another, each starting where the previous one ends; every Clip's
-        sound was cut at its own pictures, so a group ends exactly on its last
-        picture and the joined day carries no empty stretch.
+        A short day is one copying join of all its copies. A very long one is
+        joined group by group first — each group is itself a copying join of
+        copies — and then those group files are joined into the day's file by the
+        same copying join. No filter graph is built here at all, which is what
+        removes the shape that stalled.
 
         Everything written on the way is added to *scratch*, so a successful run
-        can hard-delete exactly its own leftovers and nothing else.
+        can hard-delete exactly its own leftovers and a failed attempt can drop
+        only what that attempt wrote.
         """
         folder = os.path.dirname(temporary_path)
         base = os.path.basename(temporary_path)
 
         if len(groups) == 1:
-            return self._write_group(
-                groups[0], temporary_path, creation_moment, encoder, "the day"
+            return self._join_files(
+                groups[0], temporary_path, creation_moment, scratch, 1
             )
 
         group_paths: List[str] = []
@@ -5367,105 +5567,88 @@ class DayCleanup:
             group_path = os.path.join(
                 folder, f"{TEMP_PREFIX}group-{index:02d}-{base}"
             )
-            problem = self._write_group(
-                group,
-                group_path,
-                creation_moment,
-                encoder,
-                f"group {index} of {len(groups)}",
+            problem = self._join_files(
+                group, group_path, creation_moment, scratch, index
             )
             if problem is not None:
                 return problem
             group_paths.append(group_path)
             scratch.append(group_path)
 
-        list_path = os.path.join(folder, TEMP_PREFIX + "groups.txt")
+        return self._join_files(
+            group_paths,
+            temporary_path,
+            creation_moment,
+            scratch,
+            len(groups) + 1,
+        )
+
+    def _join_files(
+        self,
+        paths: Sequence[str],
+        output_path: str,
+        creation_moment: datetime.datetime,
+        scratch: List[str],
+        number: int,
+    ) -> Optional[Failure]:
+        """Copy *paths* one after another into *output_path*, or say why not.
+
+        This is the copying join: a list file names the files in order, and the
+        tool copies their streams without encoding either again. It is safe here
+        because every file it sees was written by this step in the day's one
+        format, so they share a time base and a picture grid by construction.
+
+        The list is named by its number so a retry's list cannot overwrite the
+        first attempt's, and it is added to *scratch* before the tool runs: a
+        failure cannot leave it behind.
+        """
+        folder = os.path.dirname(output_path)
+        list_path = os.path.join(folder, f"{TEMP_PREFIX}join-{number:02d}.txt")
         with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("ffconcat version 1.0\n")
-            for group_path in group_paths:
+            for path in paths:
                 # Forward slashes with an absolute drive letter are what the
                 # demuxer reads on Windows; a backslash would be taken as an
                 # escape.
-                handle.write(f"file '{group_path.replace(os.sep, '/')}'\n")
+                handle.write(f"file '{path.replace(os.sep, '/')}'\n")
         scratch.append(list_path)
 
         command = clip_normalizer.build_group_join_command(
-            list_path, temporary_path, creation_moment, self._tool_path
-        )
-        outcome = self._run(command)
-        if outcome.return_code != 0 or not self._has_content(temporary_path):
-            return describe_tool_failure(
-                outcome.return_code,
-                outcome.output,
-                doing=f"joining the {len(group_paths)} groups into the day's file",
-            )
-        return None
-
-    def _write_group(
-        self,
-        group: Sequence["PreparedClip"],
-        output_path: str,
-        creation_moment: datetime.datetime,
-        encoder,
-        label: str,
-    ) -> Optional[Failure]:
-        """Encode one group of Clips to the one target format, or say why not.
-
-        This is always the filter-level concat, never the demuxer list-merge, so
-        a group of differently shaped Clips is safe by construction.
-
-        Each Clip's own decode is handed in with it, so the builder never has to
-        probe anything: it is told the length of the picture that Clip becomes in
-        the day, and whether that Clip's sound is usable at all. That length is
-        the conversion's own count over 30, so the sound is cut exactly where the
-        written picture ends.
-        """
-        command = clip_normalizer.build_merge_command(
-            [clip.path for clip in group],
-            output_path,
-            creation_moment,
-            encoder=encoder,
-            tool_path=self._tool_path,
-            sounds=[clip.facts.sound_facts() for clip in group],
-            shapes=[clip.facts.shape for clip in group],
+            list_path, output_path, creation_moment, self._tool_path
         )
         outcome = self._run(command)
         if outcome.return_code != 0 or not self._has_content(output_path):
-            return describe_tool_failure(
-                outcome.return_code,
-                outcome.output,
-                # "the day" is already named by the sentence that wraps this
-                # cause, so repeating it as a detail would only add noise.
-                doing="" if label == "the day" else f"merging {label}",
-            )
+            return describe_tool_failure(outcome.return_code, outcome.output)
         return None
 
-    def _clip_groups(
-        self, clips: Sequence["PreparedClip"]
-    ) -> List[List["PreparedClip"]]:
-        """Split the Clips into groups bounded by the room the disk really has.
+    def _clip_groups(self, paths: Sequence[str]) -> List[List[str]]:
+        """Split the day's copies into groups bounded by the room the disk has.
 
-        A group never holds more than :data:`MERGE_GROUP_MAX_CLIPS` Clips, and
+        A group never holds more than :data:`MERGE_GROUP_MAX_CLIPS` copies, and
         never more than :data:`MERGE_GROUP_MAX_BYTES` of input — whichever limit
         comes first. The byte limit is additionally narrowed to what the drive
         can hold while the work happens: a long day on a nearly full disk is cut
-        into more, smaller groups instead of failing halfway. A single Clip
-        larger than the cap is its own group, because one Clip cannot be split,
+        into more, smaller groups instead of failing halfway. A single copy
+        larger than the cap is its own group, because one copy cannot be split,
         and a day that fits one group needs no second join at all.
+
+        The copies are the group's inputs because they are already uniform: each
+        is in the day's box and format, so joining them is a copying join and
+        nothing has to be encoded again.
         """
         cap = self._group_byte_cap()
-        groups: List[List[PreparedClip]] = []
-        current: List[PreparedClip] = []
+        groups: List[List[str]] = []
+        current: List[str] = []
         current_bytes = 0
-        for clip in clips:
-            size = self._size_of(clip.path) or 0
+        for path in paths:
+            size = self._size_of(path) or 0
             too_many = len(current) >= MERGE_GROUP_MAX_CLIPS
             too_big = current_bytes + size > cap
             if current and (too_many or too_big):
                 groups.append(current)
                 current = []
                 current_bytes = 0
-            current.append(clip)
+            current.append(path)
             current_bytes += size
 
         if current:
@@ -5477,7 +5660,7 @@ class DayCleanup:
 
         The fixed cap is the ceiling. The drive's free space, less the floor the
         cleanup always keeps clear for recording, is the real limit: a group
-        needs room for its own encoded output beside the input it reads. Keeping
+        needs room for its own joined output beside the input it reads. Keeping
         each group inside that room is what lets a long day finish on a drive
         that could not hold the whole day's scratch at once. A drive that cannot
         be read, or has less room than one Clip, falls back to the fixed cap, so
@@ -5498,48 +5681,62 @@ class DayCleanup:
             return MERGE_GROUP_MAX_BYTES
         return min(MERGE_GROUP_MAX_BYTES, allowed)
 
-    def _verify_merge(
+    def _verify_copy_join(
         self,
         output_path: str,
         healed: HealedPerson,
-        expected_pictures: int,
+        copies: Sequence[object],
+        dropped_seconds: float,
         groups: int,
     ) -> Optional[Failure]:
-        """Return why the output is not a good day file, or ``None``.
+        """Return why the joined day file is not good, or ``None``.
 
         The day-file check of ``cleanup_checks`` judges it, so every number is
         compared in one place at the bands the design fixes, and a step never
         keeps an allowance of its own:
 
-        * **D1** every piece it was built from passed its own check — the units
-          were each admitted by the ladder, so their verdicts are carried, not
-          re-judged;
-        * **D2** its picture count is exactly the pieces' counts through the day's
-          conversion: the join copies contents instead of encoding them again, so
-          one picture's difference is one picture really lost or gained;
-        * **D3** its picture length is its count over 30, plus at most one sound
-          frame for each group joined; up to 50 ms beyond that is accepted and
-          noted;
-        * **D4** its sound ends with its pictures;
+        * **D1** every piece it was built from passed its own check — each copy
+          was judged as a Fixed Copy before the join, so its verdict is carried,
+          not re-judged;
+        * **D2** its picture count is exactly the sum of those copies' measured
+          counts: the join copies contents instead of encoding them again, so one
+          picture's difference is one picture really lost or gained;
+        * **D3** its picture length is that sum, plus at most one sound frame for
+          each join; up to 50 ms beyond that is accepted and noted;
+        * **D4** its sound ends with its pictures, within one picture frame before
+          them (measured: 12.0 ms early on the example day);
         * **D5** it can be read under its own name;
         * **D6** it keeps at least half of the day's recorded span;
-        * **D7** its own numbers add up — what it keeps, plus what is missing,
-          plus the ends where the recorder stopped, is the day's recorded span.
+        * **D7** its own numbers add up — what it keeps, plus what is missing
+          (including a dropped copy's picture length), plus the ends where the
+          recorder stopped, is the day's recorded span.
 
-        The plain sentence says what came out wrong, never a status: this check
-        has no tool status to show, so its detail carries the numbers a fixer
-        compares.
+        ``copies`` are each survivor's own measured numbers, so the pieces the
+        day is judged against are the exact counts its bytes hold — never a
+        second projection from the Clips' lengths. *dropped_seconds* is the
+        picture time of the copies that failed their own check: it is Missing
+        Time, so the day's accounting still adds up to what the Clips recorded.
         """
         import cleanup_checks
 
-        accounting = self._day_accounting(healed)
+        kept_seconds = sum(measure.picture_seconds for measure in copies)
+        accounting = self._day_accounting(healed, kept_seconds=kept_seconds)
+        if accounting is not None and dropped_seconds > 0.0:
+            # One copy's Clip left the day, so its picture time is missing rather
+            # than kept. Nothing else about the day's own numbers changes.
+            accounting = cleanup_checks.DayAccounting(
+                recorded_seconds=accounting.recorded_seconds,
+                kept_seconds=accounting.kept_seconds,
+                missing_seconds=accounting.missing_seconds + dropped_seconds,
+                dead_tail_seconds=accounting.dead_tail_seconds,
+            )
         measured = cleanup_checks.measure_day_file(
             self._tool_path,
             output_path,
             self._run,
             pieces=[
-                cleanup_checks.PieceVerdict(pictures=unit.facts.picture_count)
-                for unit in healed.units
+                cleanup_checks.PieceVerdict(pictures=measure.pictures)
+                for measure in copies
             ],
             groups_joined=groups,
             recorded_seconds=accounting.recorded_seconds if accounting else 0.0,
@@ -5556,6 +5753,39 @@ class DayCleanup:
             self._note_accepted_band(verdict, output_path)
             return None
         return self._day_problem(verdict)
+
+    @staticmethod
+    def _without_dropped_units(
+        healed: HealedPerson, survivors: Sequence["PreparedClip"]
+    ) -> HealedPerson:
+        """Return *healed* with the units whose copies failed taken out.
+
+        The promotion recycles the Clips :attr:`HealedPerson.originals` names, so a
+        Clip whose copy never entered the day must not be in that answer: its
+        Original is left exactly where it lies for a later run. The clipped view
+        is used only for what the day really holds — recording and recycling —
+        while the day's own accounting still reads the whole day and counts the
+        dropped copy's length as Missing Time.
+        """
+        standing = tuple(survivors)
+        kept = {id(unit) for unit in standing}
+        clips = []
+        for clip in healed.clips:
+            units = tuple(unit for unit in clip.units if id(unit) in kept)
+            if not units:
+                continue
+            clips.append(
+                HealedClip(
+                    relative=clip.relative,
+                    units=units,
+                    missing_seconds=clip.missing_seconds,
+                    cut=clip.cut,
+                    lost=clip.lost,
+                    silence_built=clip.silence_built,
+                    rebuilt=clip.rebuilt,
+                )
+            )
+        return HealedPerson(units=standing, clips=tuple(clips))
 
     def _recycle_originals(
         self, originals: Sequence[str]

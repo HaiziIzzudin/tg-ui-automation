@@ -54,7 +54,7 @@ def is_a_day_build(command):
     if not name.startswith(TEMP_PREFIX):
         return False
     rest = name[len(TEMP_PREFIX):]
-    if rest.startswith(("piece-", "silent-", "rebuilt-", "group-")):
+    if rest.startswith(("piece-", "silent-", "rebuilt-", "group-", "copy-")):
         return False
     parts = rest.split("_")
     if len(parts) < 3:

@@ -210,7 +210,7 @@ class TestTheFinishedDay:
 
         assert result.exit_code == EXIT_COMPLETE
         final = day_file(day_folder, "Alif_20260105_230000.mp4")
-        assert final.read_bytes() == b"merged picture"
+        assert final.read_bytes() == b"joined groups"
         assert note_kinds(day_folder, MERGED_LINE) == [
             "MERGED    Alif_20260105_230000.mp4  from 2 Clips, 20.0 seconds"
         ]

@@ -313,11 +313,13 @@ class TestAFamilyBClipIsCutAndSalvaged:
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        merging = tool.merge_commands()
-        assert len(merging) == 1
+        # Each admitted piece is written by its own copy run, in recording order.
+        copies = tool.merge_commands()
+        assert len(copies) == 2
         inputs = [
-            merging[0][position + 1]
-            for position, argument in enumerate(merging[0])
+            copy[position + 1]
+            for copy in copies
+            for position, argument in enumerate(copy)
             if argument == "-i"
         ]
         names = [os.path.basename(path) for path in inputs]
