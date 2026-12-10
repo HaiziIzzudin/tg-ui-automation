@@ -328,8 +328,9 @@ class TestNoTrashBeforeTheProof:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_STOPPED
-        # Nothing was built, recycled or trashed, and the blocking file is named.
-        assert tool.commands == []
+        # The file is opened to be proved, but nothing was built, recycled or
+        # trashed, and the file the proof refused is named.
+        assert tool.single_clip_commands() == []
         assert bin_names(bin_folder) == []
         assert source.read_bytes() == b"clip bytes"
         assert intruder.read_bytes() == b"someone else's file"

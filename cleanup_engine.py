@@ -292,6 +292,15 @@ EMPTY_CLIPS_DROP = "drop"
 EMPTY_CLIPS_KEEP = "keep"
 EMPTY_CLIPS_VALUES = (EMPTY_CLIPS_DROP, EMPTY_CLIPS_KEEP)
 
+# The two answers of the `stray-day-file` switch. `adopt` is the live behaviour:
+# a file at the top the note does not name is proved against the Clips still in
+# the Person Folder and, when it passes, recorded as the day. `park-and-rebuild`
+# moves it aside as this program's own scratch and builds the day again from the
+# Originals.
+STRAY_DAY_FILE_ADOPT = "adopt"
+STRAY_DAY_FILE_PARK = "park-and-rebuild"
+STRAY_DAY_FILE_VALUES = (STRAY_DAY_FILE_ADOPT, STRAY_DAY_FILE_PARK)
+
 # The one filter chain the picture-content read runs. Two detectors in one pass,
 # because both answers are about the same decoded picture: `blackdetect` reports
 # every black stretch, and `freezedetect` reports whether the picture ever
@@ -944,10 +953,28 @@ DAY_FILE_ALREADY_AT_TOP_SHORT = (
 # The four ways a promotion can fail before the file has proved itself at its new
 # home. Each is one plain sentence with a part in the middle, and each leaves
 # every Original whole inside the Person Folder.
+#
+# A file the note does not name is proved before it is ever called an intruder.
+# When the proof fails, the sentence states the two facts a human needs — which
+# file, and why it was not recorded — and never hands the tool's own job to the
+# person.
 DAY_FILE_BLOCKED_SAID = (
-    "a file this run did not write is in the way at the top of the day folder: "
-    '"{name}". Her folder is exactly as it was, so move or remove that file and '
-    "run the cleanup again"
+    'a file this run did not write is at the top of the day folder: "{name}", '
+    "and it was not recorded as her day file, because {reason}. Her folder is "
+    "exactly as it was"
+)
+# A file the note does not name that proves against the Clips: the crash window
+# between the move and its record heals in this run.
+DAY_FILE_ADOPTED_SAID = (
+    '{person}: the day file "{name}" was already at the top of the day folder and '
+    "matches her Clips exactly, so it is recorded as her day."
+)
+# The other answer of the setting: the file is this program's scratch now, and
+# the day is built again from the Originals.
+DAY_FILE_PARKED_SAID = (
+    '{person}: the file "{name}" at the top of the day folder is not in the day '
+    "note, so it was moved aside as scratch and her day is built again from her "
+    "Clips."
 )
 DAY_FILE_APPEARED_SAID = (
     'the name "{name}" was taken while the day file was being moved, so the move '
@@ -2214,6 +2241,51 @@ class PromotedDay:
 
 
 @dataclass(frozen=True)
+class DayFileExpectation:
+    """What a day file at the top would have to hold, measured from her Clips.
+
+    ``pieces`` are the picture counts the day file must add up to, each measured
+    through the day's own conversion, with an Empty Clip left out and a Clip that
+    held no picture counted as the black picture the day carries in its place.
+
+    ``name`` is the name this day would write, ``contributing`` is how many Clips
+    really went into it (the same number decides whether the day reads as a
+    single-Clip day or a merged one), ``silenced`` names the Clips whose sound the
+    day had to fill with silence, and ``empties`` names the Clips that hold
+    nothing — left out of the sum, but named once in the note when the files are
+    recycled. An adopted day therefore says the same things a built one would.
+
+    ``problem`` is the plain sentence that stopped the sum being measured — a
+    Clip that could not be read whole, or no Clip that holds anything at all. An
+    expectation with a problem is never compared with anything.
+    """
+
+    name: str = ""
+    pieces: Tuple[object, ...] = ()
+    contributing: int = 0
+    silenced: Tuple[str, ...] = ()
+    empties: Tuple[str, ...] = ()
+    problem: str = ""
+
+    @property
+    def measured(self) -> bool:
+        """True when the Clips added up to a sum a file can be proved against."""
+        return not self.problem and bool(self.pieces)
+
+    @property
+    def seconds(self) -> float:
+        """Return the picture time of the sum, which is the day file's length."""
+        return sum(
+            piece.pictures for piece in self.pieces
+        ) / clip_normalizer.TARGET_FRAME_RATE
+
+    @property
+    def merged(self) -> bool:
+        """True when the day is judged as a re-encoded, several-Clip day."""
+        return self.contributing != 1
+
+
+@dataclass(frozen=True)
 class HealedDayReport:
     """One healed person's day, in the words the summary block uses.
 
@@ -2543,6 +2615,7 @@ class DayCleanup:
         disk_warn_bytes: int = DISK_WARN_BYTES,
         disk_stop_bytes: int = DISK_STOP_BYTES,
         empty_clips: str = EMPTY_CLIPS_DROP,
+        stray_day_file: str = STRAY_DAY_FILE_ADOPT,
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
@@ -2606,6 +2679,15 @@ class DayCleanup:
             EMPTY_CLIPS_KEEP
             if str(empty_clips).strip().lower() == EMPTY_CLIPS_KEEP
             else EMPTY_CLIPS_DROP
+        )
+        # The `stray-day-file` switch, as a keyword for the same reason: `adopt`
+        # (live) proves a file at the top the note does not name and records it;
+        # `park-and-rebuild` moves it aside as scratch and builds the day again
+        # from the Originals. An unknown word means the live answer.
+        self.stray_day_file = (
+            STRAY_DAY_FILE_PARK
+            if str(stray_day_file).strip().lower() == STRAY_DAY_FILE_PARK
+            else STRAY_DAY_FILE_ADOPT
         )
 
         self._note: Optional[DayNote] = None
@@ -3546,11 +3628,15 @@ class DayCleanup:
           second batch of Clips). Nothing is built, touched or lost, and the
           person counts as finished.
         * a person-part file is at the top and **the note does not name it** — the
-          person is left exactly as found, nothing is built, recycled or sent to
-          the bin, and the run names the file in the way. This is also the guard
-          that stops a crash between the move and its record from producing a
-          second day file: the unrecorded first one blocks the second. Moving the
-          file away lifts the block.
+          crash window between the move and its record. The file is proved
+          against the Clips still in the folder: its name must be exactly the name
+          this day would write, and its picture count, its length and its sound
+          end must be the Clips' own (:meth:`_adopt_stray_day_file`). A file that
+          passes is adopted — recorded as the day, with the Originals recycled and
+          the emptied folder disposed of — and the person counts as finished. A
+          file that fails any step is left exactly as found and named, and the run
+          states the facts. The other answer of the setting moves the file aside
+          as scratch and lets the day be built again from the Originals.
 
         ``None`` means the name is free and the day may be built.
         """
@@ -3562,25 +3648,298 @@ class DayCleanup:
         if not pending:
             return None
 
-        # A person-part file the note does not name is one this run did not write.
-        # It is never trusted as done and it blocks a second day file for this
-        # person, whether it carries the exact name the new file would take or
-        # any other clock: the day was maybe handed over once without the record
-        # that proves it, and a second file beside it would be a second truth.
         intruder = self._unrecorded_day_file_for(person_name)
         if intruder is None:
             return None
 
-        reason = DAY_FILE_BLOCKED_SAID.format(
-            person=person_name, name=os.path.basename(intruder)
+        if self.stray_day_file == STRAY_DAY_FILE_PARK:
+            if self._park_stray_day_file(person_name, intruder):
+                return None
+            return self._block_stray_day_file(
+                person_name,
+                intruder,
+                "it could not be moved aside as scratch",
+            )
+        return self._adopt_stray_day_file(person_name, intruder, pending)
+
+    # ------------------------------------------------------------------
+    # D5: a day file at the top the note does not name, proved and adopted
+    # ------------------------------------------------------------------
+
+    def _adopt_stray_day_file(
+        self, person_name: str, stray: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Prove the file at the top, and adopt it only when every step agrees.
+
+        The name is answered first, as the cheapest fact and the one that makes a
+        second truth impossible: a file whose own clock is not the clock this day
+        would write is not this day's file, and it is left exactly as it is. Only
+        then are the Clips measured, and the file is judged by the one day-file
+        check every other day file passes (:func:`cleanup_checks.prove_day_file`),
+        against the same sum the build would have written.
+
+        Adoption writes the note's done mark for the file where it sits, names any
+        Empty Clip whose Original is about to go, declares a silence fill the day
+        had to make, recycles the Originals one by one, and disposes of the
+        emptied folder. The file itself is never moved, deleted or renamed.
+        """
+        import cleanup_checks
+
+        wanted = self._day_file_name_for(person_name, pending)
+        found = os.path.basename(stray)
+        if wanted and found.casefold() != wanted.casefold():
+            return self._block_stray_day_file(
+                person_name,
+                stray,
+                f'its name is not the name this day would write, "{wanted}"',
+            )
+
+        expectation = self._day_file_expectation(person_name, pending)
+        if not expectation.measured:
+            return self._block_stray_day_file(
+                person_name,
+                stray,
+                expectation.problem or "her Clips do not add up to a day file",
+            )
+
+        proof = cleanup_checks.prove_day_file(
+            self._tool_path,
+            stray,
+            expectation.pieces,
+            self._run,
+            expected_name=wanted,
+            merged=expectation.merged,
+            # A long day is joined in groups, and each join may add one sound
+            # frame. The Clips are the only bound this proof has without the
+            # build's own measurements, so the same grouping cap applies.
+            groups_joined=max(
+                1, -(-len(expectation.pieces) // MERGE_GROUP_MAX_CLIPS)
+            ),
         )
-        logger.error(f"{person_name}: {reason}.")
-        self._note.append_once(
-            NoteRecord(
-                NOTE_SKIPPED, path=self._relative(intruder), detail=reason
+        if not proof.passed:
+            return self._block_stray_day_file(person_name, stray, proof.reason)
+
+        self._note_stray_day(person_name, expectation, stray)
+        recycled, remaining = self._recycle_originals(tuple(pending))
+        for relative in recycled:
+            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+        for relative, error in remaining:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=relative,
+                    detail=(
+                        f"it could not be moved to the recycle bin ({error}), so "
+                        f"it is still on disk"
+                    ),
+                )
+            )
+        promoted = PromotedDay(
+            person=person_name,
+            person_folder=os.path.dirname(pending[0]),
+            day_file=stray,
+        )
+        return self._dispose_person_folder(promoted)
+
+    def _note_stray_day(
+        self, person_name: str, expectation: "DayFileExpectation", stray: str
+    ) -> None:
+        """Write the records an adopted day file earns, and say what happened.
+
+        The done mark is the same two kinds a built day writes: ``FIXED`` for a
+        single-Clip day and ``MERGED`` for a several-Clip one. The detail says the
+        file was already at the top, because that is what a human reading the note
+        needs to know about how the day was recorded.
+        """
+        logger.info(
+            DAY_FILE_ADOPTED_SAID.format(
+                person=person_name, name=os.path.basename(stray)
             )
         )
-        return PersonResult.failed(person_name, reason)
+        single = expectation.contributing == 1
+        kind = NOTE_FIXED if single else NOTE_MERGED
+        unit_word = (
+            "single-clip"
+            if single
+            else f"from {expectation.contributing} Clips"
+        )
+        detail = (
+            f"{unit_word}, {expectation.seconds:.1f} seconds, adopted at the top "
+            f"of the day folder"
+        )
+        self._note.append(NoteRecord(kind, path=self._relative(stray), detail=detail))
+        for relative in expectation.empties:
+            self._note.append_once(
+                NoteRecord(NOTE_EMPTY, path=relative, detail=EMPTY_CLIP_NOTE)
+            )
+        for original in expectation.silenced:
+            self._note_silence_fill(original)
+
+    def _day_file_name_for(
+        self, person_name: str, clip_paths: Sequence[str]
+    ) -> str:
+        """Return the name this day would write, from the Clips' own order.
+
+        A day file's clock is its first unit's start, so this is the earliest
+        Clip's own moment. The names alone answer it: nothing is read here, which
+        is what lets a file with another clock be refused before any decode. A
+        Clip that yields no unit cannot be told apart without reading it, so a day
+        whose earliest Clip is an Empty Clip is not adopted — the file is left as
+        found, and the next run builds the day the ordinary way.
+        """
+        named = [
+            name
+            for name in (
+                parse_clip_name(os.path.basename(path)) for path in clip_paths
+            )
+            if name is not None
+        ]
+        if not named:
+            return ""
+        named.sort(key=clip_moment)
+        return day_file_name(person_name, named[0])
+
+    def _day_file_expectation(
+        self, person_name: str, clip_paths: Sequence[str]
+    ) -> "DayFileExpectation":
+        """Measure the Clips into the sum a day file would have to hold.
+
+        This is the build's own accounting, asked without building: one piece per
+        Clip that really goes into the day, its count through the day's own
+        conversion, an Empty Clip left out (it yields no unit), and a Clip that
+        held no picture at all counted as the black picture the day carries in
+        its place, at the sound's own length (the picture rescue).
+
+        A Clip that is damaged, or whose sound bytes are garbage, stops the sum:
+        such a Clip's day is built from salvaged pieces or not at all, and their
+        counts are never the Clip's own. Nothing is guessed — the file at the top
+        is then left exactly as found.
+        """
+        import cleanup_checks
+
+        wanted = self._day_file_name_for(person_name, clip_paths)
+        ordered = sorted(clip_paths, key=self._clip_order_key)
+        pieces: List[object] = []
+        silenced: List[str] = []
+        empties: List[str] = []
+        contributing = 0
+
+        for path in ordered:
+            name = os.path.basename(path)
+            relative = self._relative(path)
+            measured = self._measured_unit(path)
+
+            if measured is not None and measured.damaged:
+                return DayFileExpectation(
+                    name=wanted,
+                    problem=f'"{name}" could not be read whole in her folder',
+                )
+            if self._is_empty_clip(path, measured):
+                empties.append(relative)
+                continue
+            if measured is not None and measured.pictures > 0:
+                if measured.sound == cleanup_checks.SOUND_BROKEN:
+                    return DayFileExpectation(
+                        name=wanted,
+                        problem=f'"{name}" has sound that could not be decoded',
+                    )
+                pieces.append(
+                    cleanup_checks.PieceVerdict(pictures=measured.pictures)
+                )
+                contributing += 1
+                if measured.sound == cleanup_checks.SOUND_ABSENT:
+                    silenced.append(path)
+                continue
+
+            # No picture read at all. A picture stream that is there is damage;
+            # a Clip with no picture stream and real sound is the picture rescue,
+            # and the day carries a black picture of that sound's length.
+            if measured is None and "Video" in self._stream_kinds(path):
+                return DayFileExpectation(
+                    name=wanted,
+                    problem=f'"{name}" could not be read whole in her folder',
+                )
+            reading = self._sound_reading(path)
+            if reading is None or not reading.usable:
+                return DayFileExpectation(
+                    name=wanted,
+                    problem=f'"{name}" holds nothing a picture could be built from',
+                )
+            reached = int(
+                round(reading.seconds * clip_normalizer.TARGET_FRAME_RATE)
+            )
+            if reached <= 0:
+                return DayFileExpectation(
+                    name=wanted,
+                    problem=f'"{name}" holds nothing a picture could be built from',
+                )
+            pieces.append(cleanup_checks.PieceVerdict(pictures=reached))
+            contributing += 1
+
+        if not pieces:
+            return DayFileExpectation(
+                name=wanted,
+                problem=(
+                    "her Clips hold nothing that was ever recorded, so no day "
+                    "file could have been built from them"
+                ),
+            )
+        return DayFileExpectation(
+            name=wanted,
+            pieces=tuple(pieces),
+            contributing=contributing,
+            silenced=tuple(silenced),
+            empties=tuple(empties),
+        )
+
+    def _park_stray_day_file(self, person_name: str, stray: str) -> bool:
+        """Move the unrecorded file aside as scratch, so the day can be rebuilt.
+
+        The other answer of the setting. The file is renamed under the cleanup's
+        own temporary prefix at the top of the Day Folder, which is where this
+        program's scratch already lives and where a later run sweeps it; the name
+        it held is free again, so the day is built from the Originals exactly as
+        it would have been. ``False`` means the rename was refused and the person
+        must be left as found.
+        """
+        parked = os.path.join(
+            self._day_folder, TEMP_PREFIX + os.path.basename(stray)
+        )
+        try:
+            os.replace(stray, parked)
+        except OSError as error:
+            logger.error(
+                f'{person_name}: the file "{os.path.basename(stray)}" could not '
+                f"be moved aside ({_one_line(str(error))})."
+            )
+            return False
+        logger.info(
+            DAY_FILE_PARKED_SAID.format(
+                person=person_name, name=os.path.basename(stray)
+            )
+        )
+        return True
+
+    def _block_stray_day_file(
+        self, person_name: str, stray: str, reason: str
+    ) -> PersonResult:
+        """Leave the file exactly as found and say the two facts that explain it."""
+        sentence = DAY_FILE_BLOCKED_SAID.format(
+            person=person_name,
+            name=os.path.basename(stray),
+            reason=reason,
+        )
+        return self._promotion_failed(
+            person_name, sentence, self._relative(stray)
+        )
+
+    @staticmethod
+    def _clip_order_key(path: str):
+        """Return the moment a Clip's name says it started, for the day's order."""
+        name = parse_clip_name(os.path.basename(path))
+        if name is None:
+            return datetime.datetime.max
+        return clip_moment(name)
 
     def _promote_day_file(
         self,
