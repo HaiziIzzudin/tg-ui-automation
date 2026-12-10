@@ -765,6 +765,7 @@ def make_engine(
     rebuild_runner=None,
     empty_clips="drop",
     pictureless_day_file="black",
+    stray_day_file="adopt",
 ):
     """Build the engine with every boundary faked.
 
@@ -780,7 +781,13 @@ def make_engine(
     ``rebuild_runner`` is the process boundary the rebuild itself goes through, so
     a test scripts it through the same fake tool. ``empty_clips`` is the variant
     switch: ``drop`` (live) leaves a Clip that holds nothing out of the day, and
-    ``keep`` rides it into the day file as it always did.
+    ``keep`` rides it into the day file as it always did. ``stray_day_file`` is the
+    variant switch for a day file the note does not name: ``adopt`` (live) proves
+    and records it, and ``park-and-rebuild`` moves it aside and builds the day
+    again from the Originals. ``pictureless_day_file`` is the switch for a day
+    whose Clips hold no picture at all: ``black`` (live) builds a black picture
+    under the real sound, and ``sound-only`` delivers a file with sound and no
+    picture.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -811,6 +818,7 @@ def make_engine(
         disk_stop_bytes=disk_stop_bytes,
         empty_clips=empty_clips,
         pictureless_day_file=pictureless_day_file,
+        stray_day_file=stray_day_file,
     )
 
 

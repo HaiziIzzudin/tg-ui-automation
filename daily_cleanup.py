@@ -208,6 +208,7 @@ def run_hand_run(day_folder: str) -> int:
         disk_stop_bytes=rule.stop_bytes,
         empty_clips=empty_clips_from_settings(),
         pictureless_day_file=pictureless_day_file_from_settings(),
+        stray_day_file=stray_day_file_from_settings(),
     )
     result = engine.run()
     print_result(result)
@@ -256,6 +257,21 @@ def pictureless_day_file_from_settings() -> str:
             config.DEFAULT_PICTURELESS_DAY_FILE,
         ),
         config.DEFAULT_PICTURELESS_DAY_FILE,
+    )
+
+
+def stray_day_file_from_settings() -> str:
+    """Return what to do with a day file the day note does not name.
+
+    The default is ``adopt``: the file is proved against the Clips still in the
+    Person Folder and, when it passes, recorded as the day. Setting
+    ``CLEANUP_STRAY_DAY_FILE=park-and-rebuild`` moves it aside as scratch and
+    builds the day again from the Originals. An unknown word warns once and means
+    the default, exactly as every other setting does.
+    """
+    return config.parse_stray_day_file(
+        os.getenv("CLEANUP_STRAY_DAY_FILE", config.DEFAULT_STRAY_DAY_FILE),
+        config.DEFAULT_STRAY_DAY_FILE,
     )
 
 

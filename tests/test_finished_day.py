@@ -187,17 +187,20 @@ class TestTheFinishedDayIsPlaceAndRecord:
         self, day_folder, tool, bin_folder, clock
     ):
         # The note names the file inside the Person Folder, not at the top, so
-        # the top-level file of that name is a file this run did not write.
+        # the top-level file of that name is a file this run did not write. It is
+        # proved like any other unrecorded file; this one cannot be read, so it is
+        # left exactly where it is and the day stays unfinished.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, CLIP_NAME, tool)
-        intruder = write_clip(day_folder, DAY_FILE_NAME, tool)
+        # Written but never taught to the fake tool: nothing can read it.
+        intruder = write_clip(day_folder, DAY_FILE_NAME)
         write_note(day_folder, recorded_day_file("Alif/" + DAY_FILE_NAME))
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert tool.commands == []
+        assert tool.single_clip_commands() == []
         assert source.read_bytes() == b"clip bytes"
         assert intruder.read_bytes() == b"clip bytes"
         assert DAY_FILE_NAME in result.summary.unfinished[0]

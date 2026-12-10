@@ -28,6 +28,14 @@ _VALID_PICTURELESS_DAY_FILE = ("black", "sound-only")
 
 DEFAULT_PICTURELESS_DAY_FILE = "black"
 
+# What the Daily Cleanup does with a day file at the top of a Day Folder that the
+# day note does not name: `adopt` proves it against the Clips still in the folder
+# and records it, `park-and-rebuild` moves it aside as scratch and builds the day
+# again from the Originals.
+_VALID_STRAY_DAY_FILE = ("adopt", "park-and-rebuild")
+
+DEFAULT_STRAY_DAY_FILE = "adopt"
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
@@ -238,6 +246,35 @@ def parse_pictureless_day_file(
         accepted = ", ".join(f"'{m}'" for m in _VALID_PICTURELESS_DAY_FILE)
         logger.warning(
             f"Invalid CLEANUP_PICTURELESS_DAY_FILE '{value}': accepted values are "
+            f"{accepted}. Using default {default}."
+        )
+        return default
+    return answer
+
+
+def parse_stray_day_file(
+    value: str, default: str = DEFAULT_STRAY_DAY_FILE
+) -> str:
+    """Parse what the Daily Cleanup does with a day file the note does not name.
+
+    ``adopt`` (the live answer) proves such a file against the Clips still in the
+    Person Folder and records it as the day; ``park-and-rebuild`` moves it aside
+    as scratch and builds the day again from the Originals. An unknown or empty
+    word warns once naming the setting and the accepted words, then falls back to
+    *default*.
+    """
+    try:
+        answer = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(
+            f"Invalid CLEANUP_STRAY_DAY_FILE '{value}': {e}. Using default "
+            f"{default}."
+        )
+        return default
+    if answer not in _VALID_STRAY_DAY_FILE:
+        accepted = ", ".join(f"'{m}'" for m in _VALID_STRAY_DAY_FILE)
+        logger.warning(
+            f"Invalid CLEANUP_STRAY_DAY_FILE '{value}': accepted values are "
             f"{accepted}. Using default {default}."
         )
         return default
@@ -572,6 +609,13 @@ class Config:
                 "CLEANUP_PICTURELESS_DAY_FILE", DEFAULT_PICTURELESS_DAY_FILE
             ),
             DEFAULT_PICTURELESS_DAY_FILE,
+        )
+        # What the Daily Cleanup does with a day file at the top of a Day Folder
+        # that the day note does not name. Read once at startup, like the cleanup
+        # time.
+        self.stray_day_file = parse_stray_day_file(
+            os.getenv("CLEANUP_STRAY_DAY_FILE", DEFAULT_STRAY_DAY_FILE),
+            DEFAULT_STRAY_DAY_FILE,
         )
         self.broadcast_enabled = parse_bool(
             os.getenv("BROADCAST_ENABLED", "false"),
