@@ -237,6 +237,12 @@ class FakeRecordingTool:
         if command[-1] == "-":
             return clip_normalizer.CommandOutcome(0, "")
 
+        # A Picture Rescue builds a black picture from a synthetic source and
+        # keeps the Clip's real sound. It is answered from the colour string
+        # itself: the box, the rate and the length are all written there.
+        if self._builds_a_black_picture(command):
+            return self._black_picture(command)
+
         sources = self._sources_of(command)
         if sources is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
@@ -500,19 +506,53 @@ class FakeRecordingTool:
             f"out_time_ms=N/A\nprogress=end\n",
         )
 
+    @staticmethod
+    def _builds_a_black_picture(command):
+        """True for the Picture Rescue's black-picture build."""
+        text = " ".join(command)
+        return (
+            "color=c=black" in text
+            and command[-1] != "-"
+            and command.count("-i") == 2
+        )
+
+    def _black_picture(self, command):
+        """Answer a black-picture build: its box, its rate and its length."""
+        source = next(
+            argument
+            for argument in command
+            if argument.startswith("color=c=black")
+        )
+        size = source.split("s=")[1].split(":")[0]
+        width, height = (int(part) for part in size.split("x"))
+        length = float(source.split("d=")[1].split(":")[0])
+        frames = int(round(length * clip_normalizer.TARGET_FRAME_RATE))
+        output = command[-1]
+        Path(output).write_bytes(b"black picture")
+        self.media[output] = (frames, length)
+        self.converted[output] = frames
+        self.sound_ends[output] = length
+        self.shapes[output] = clip_normalizer.PictureShape(width, height)
+        return clip_normalizer.CommandOutcome(0, "")
+
     def _sources_of(self, command):
         """Return the inputs a command reads, following a concat list if any.
 
-        A synthetic silent source (``anullsrc``) is not a file and carries no
-        picture, so it is dropped here: it can neither be opened nor add frames,
-        exactly as a real silent stream adds no picture to the output.
+        A synthetic source (``anullsrc``, ``color``) is not a file and carries no
+        picture of its own, so it is dropped here: it can neither be opened nor
+        add frames, exactly as a real synthetic stream adds no picture to the
+        output.
         """
         inputs = [
             command[position + 1]
             for position, argument in enumerate(command)
             if argument == "-i"
         ]
-        inputs = [path for path in inputs if not path.startswith("anullsrc=")]
+        inputs = [
+            path
+            for path in inputs
+            if not path.startswith("anullsrc=") and not path.startswith("color=")
+        ]
         if not inputs:
             return None
         if "concat" in command:
@@ -724,6 +764,7 @@ def make_engine(
     index_check=None,
     rebuild_runner=None,
     empty_clips="drop",
+    pictureless_day_file="black",
 ):
     """Build the engine with every boundary faked.
 
@@ -769,6 +810,7 @@ def make_engine(
         disk_warn_bytes=disk_warn_bytes,
         disk_stop_bytes=disk_stop_bytes,
         empty_clips=empty_clips,
+        pictureless_day_file=pictureless_day_file,
     )
 
 
