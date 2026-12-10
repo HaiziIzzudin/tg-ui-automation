@@ -319,7 +319,10 @@ class TestHandRun:
                     return cleanup_engine.clip_normalizer.CommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
                     )
-                Path(command[-1]).write_bytes(b"fixed")
+                # A read that writes nothing ends its command with the null
+                # sink; only a real output path is a file this fake writes.
+                if command[-1] != "-":
+                    Path(command[-1]).write_bytes(b"fixed")
                 return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
 
         original = daily_cleanup.DayCleanup
@@ -437,7 +440,10 @@ class TestHandRun:
                     return cleanup_engine.clip_normalizer.CommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
                     )
-                Path(command[-1]).write_bytes(b"fixed")
+                # A read that writes nothing ends its command with the null
+                # sink; only a real output path is a file this fake writes.
+                if command[-1] != "-":
+                    Path(command[-1]).write_bytes(b"fixed")
                 return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
 
         original = daily_cleanup.DayCleanup

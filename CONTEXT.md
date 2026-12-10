@@ -286,6 +286,10 @@ _Avoid_: waste files, leftovers
 Picture time the healing ladder dropped because it was damaged, measured as the recorded span of each dropped piece, never as the difference between two file lengths. It never counts a tail that ended because the recorder died — nothing after that moment ever existed.
 _Avoid_: lost time, gap
 
+**Empty Clip**:
+A Clip holding nothing that was ever recorded: a picture that is black and never changes, over silence. It is answered at the health read and never healed, it is never in a day file, and its length is never Missing Time, because nothing was ever there. Named once in the day note, its file is recycled with the day's other Originals once the day file has passed.
+_Avoid_: empty file, blank Clip, placeholder Clip
+
 **Group File**:
 One intermediate file the merge writes for a group of Clips before the day file exists; the cleanup's own scratch, never the only copy of anything. Deliberately not called a "piece": a Unit is an input, a Group File is a product.
 _Avoid_: piece, part file

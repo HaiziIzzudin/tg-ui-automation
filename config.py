@@ -15,6 +15,12 @@ _VALID_RECORD_MODES = ("off", "long-living", "follow-schedule")
 # mouse click lands on the topmost window and needs no front at all.
 _VALID_RAISE_MODES = ("quiet", "force")
 
+# What the Daily Cleanup does with a Clip holding nothing that was ever recorded:
+# `drop` leaves it out of the day, `keep` rides it into the day as it always did.
+_VALID_EMPTY_CLIPS = ("drop", "keep")
+
+DEFAULT_EMPTY_CLIPS = "drop"
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
@@ -176,6 +182,31 @@ def parse_record_mode(value: str, default: str = "off") -> str:
         )
         return default
     return mode
+
+
+def parse_empty_clips(value: str, default: str = DEFAULT_EMPTY_CLIPS) -> str:
+    """Parse what the Daily Cleanup does with a Clip that holds nothing.
+
+    ``drop`` (the live answer) leaves such a Clip out of the day file; ``keep``
+    is the behaviour every earlier release had and rides it into the day as a
+    unit. An unknown or empty word warns once naming the setting and the accepted
+    words, then falls back to *default*.
+    """
+    try:
+        answer = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(
+            f"Invalid CLEANUP_EMPTY_CLIPS '{value}': {e}. Using default {default}."
+        )
+        return default
+    if answer not in _VALID_EMPTY_CLIPS:
+        accepted = ", ".join(f"'{m}'" for m in _VALID_EMPTY_CLIPS)
+        logger.warning(
+            f"Invalid CLEANUP_EMPTY_CLIPS '{value}': accepted values are "
+            f"{accepted}. Using default {default}."
+        )
+        return default
+    return answer
 
 
 def parse_raise_mode(value: str, default: str = "quiet") -> str:
@@ -494,6 +525,12 @@ class Config:
             os.getenv("CLEANUP_TIME", "04:00"),
             DEFAULT_CLEANUP_TIME,
             "CLEANUP_TIME",
+        )
+        # What the Daily Cleanup does with a Clip that holds nothing that was ever
+        # recorded. Read once at startup, like the cleanup time.
+        self.empty_clips = parse_empty_clips(
+            os.getenv("CLEANUP_EMPTY_CLIPS", DEFAULT_EMPTY_CLIPS),
+            DEFAULT_EMPTY_CLIPS,
         )
         self.broadcast_enabled = parse_bool(
             os.getenv("BROADCAST_ENABLED", "false"),
