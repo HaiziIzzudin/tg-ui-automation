@@ -639,6 +639,9 @@ class TestTheLadderNeverTouchesWhatItShouldNot:
         person.mkdir()
         source = write_clip(person, "Alif_260105_231500.mp4", tool)
         tool.damaged_clips.add(str(source))
+        # Nothing in it is readable at all: its sound is corrupt too, so it is no
+        # Picture Rescue — a rescue keeps real sound, and this Clip has none.
+        tool.sounds[str(source)] = SOUND_CORRUPT
 
         def explode(command):
             if "-err_detect" in command or (

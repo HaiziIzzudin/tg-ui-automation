@@ -31,6 +31,7 @@ from cleanup_engine import (
 
 from test_cleanup_engine import (  # noqa: F401  (fixtures travel with the imports)
     DAY_FOLDER_NAME,
+    SOUND_CORRUPT,
     FakeClock,
     FakeRecordingTool,
     make_engine,
@@ -596,6 +597,10 @@ class TestTheScratchLifecycle:
             pieces=[(150, 5.0), (150, 5.0)],
             damaged_pieces={0, 1},
         )
+        # Nothing in this Clip is readable at all, sound included: it is lost, not
+        # rescued. A Picture Rescue would keep the sound and leave a black unit
+        # beside the Original until the day is built.
+        tool.sounds[str(rotten)] = SOUND_CORRUPT
         seen = {}
 
         engine = make_engine(day_folder, tool, bin_folder, clock)

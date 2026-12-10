@@ -207,6 +207,7 @@ def run_hand_run(day_folder: str) -> int:
         disk_warn_bytes=rule.warn_bytes,
         disk_stop_bytes=rule.stop_bytes,
         empty_clips=empty_clips_from_settings(),
+        pictureless_day_file=pictureless_day_file_from_settings(),
         thin_days=thin_days_from_settings(),
         stray_day_file=stray_day_file_from_settings(),
     )
@@ -239,6 +240,24 @@ def empty_clips_from_settings() -> str:
     return config.parse_empty_clips(
         os.getenv("CLEANUP_EMPTY_CLIPS", config.DEFAULT_EMPTY_CLIPS),
         config.DEFAULT_EMPTY_CLIPS,
+    )
+
+
+def pictureless_day_file_from_settings() -> str:
+    """Return what a day with no picture at all is delivered as.
+
+    The default is ``black``: a black picture is built under the real sound, so
+    the day file always exists and always has pictures.
+    ``CLEANUP_PICTURELESS_DAY_FILE=sound-only`` delivers such a day as a file
+    with sound and no picture, inventing nothing. An unknown word warns once and
+    means the default, exactly as every other setting does.
+    """
+    return config.parse_pictureless_day_file(
+        os.getenv(
+            "CLEANUP_PICTURELESS_DAY_FILE",
+            config.DEFAULT_PICTURELESS_DAY_FILE,
+        ),
+        config.DEFAULT_PICTURELESS_DAY_FILE,
     )
 
 

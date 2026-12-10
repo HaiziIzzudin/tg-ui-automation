@@ -237,6 +237,12 @@ class FakeRecordingTool:
         if command[-1] == "-":
             return clip_normalizer.CommandOutcome(0, "")
 
+        # A Picture Rescue builds a black picture from a synthetic source and
+        # keeps the Clip's real sound. It is answered from the colour string
+        # itself: the box, the rate and the length are all written there.
+        if self._builds_a_black_picture(command):
+            return self._black_picture(command)
+
         sources = self._sources_of(command)
         if sources is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
@@ -500,19 +506,53 @@ class FakeRecordingTool:
             f"out_time_ms=N/A\nprogress=end\n",
         )
 
+    @staticmethod
+    def _builds_a_black_picture(command):
+        """True for the Picture Rescue's black-picture build."""
+        text = " ".join(command)
+        return (
+            "color=c=black" in text
+            and command[-1] != "-"
+            and command.count("-i") == 2
+        )
+
+    def _black_picture(self, command):
+        """Answer a black-picture build: its box, its rate and its length."""
+        source = next(
+            argument
+            for argument in command
+            if argument.startswith("color=c=black")
+        )
+        size = source.split("s=")[1].split(":")[0]
+        width, height = (int(part) for part in size.split("x"))
+        length = float(source.split("d=")[1].split(":")[0])
+        frames = int(round(length * clip_normalizer.TARGET_FRAME_RATE))
+        output = command[-1]
+        Path(output).write_bytes(b"black picture")
+        self.media[output] = (frames, length)
+        self.converted[output] = frames
+        self.sound_ends[output] = length
+        self.shapes[output] = clip_normalizer.PictureShape(width, height)
+        return clip_normalizer.CommandOutcome(0, "")
+
     def _sources_of(self, command):
         """Return the inputs a command reads, following a concat list if any.
 
-        A synthetic silent source (``anullsrc``) is not a file and carries no
-        picture, so it is dropped here: it can neither be opened nor add frames,
-        exactly as a real silent stream adds no picture to the output.
+        A synthetic source (``anullsrc``, ``color``) is not a file and carries no
+        picture of its own, so it is dropped here: it can neither be opened nor
+        add frames, exactly as a real synthetic stream adds no picture to the
+        output.
         """
         inputs = [
             command[position + 1]
             for position, argument in enumerate(command)
             if argument == "-i"
         ]
-        inputs = [path for path in inputs if not path.startswith("anullsrc=")]
+        inputs = [
+            path
+            for path in inputs
+            if not path.startswith("anullsrc=") and not path.startswith("color=")
+        ]
         if not inputs:
             return None
         if "concat" in command:
@@ -724,6 +764,7 @@ def make_engine(
     index_check=None,
     rebuild_runner=None,
     empty_clips="drop",
+    pictureless_day_file="black",
     thin_days="keep-going",
     stray_day_file="adopt",
 ):
@@ -741,12 +782,15 @@ def make_engine(
     ``rebuild_runner`` is the process boundary the rebuild itself goes through, so
     a test scripts it through the same fake tool. ``empty_clips`` is the variant
     switch: ``drop`` (live) leaves a Clip that holds nothing out of the day, and
-    ``keep`` rides it into the day file as it always did. ``thin_days`` is the
-    other one: ``keep-going`` (live) builds a day that keeps less than half from
-    what was kept, and ``refuse-thin`` is the old half-the-span rule.
-    ``stray_day_file`` is the variant switch for a day file the note does not
-    name: ``adopt`` (live) proves and records it, and ``park-and-rebuild`` moves
-    it aside and builds the day again from the Originals.
+    ``keep`` rides it into the day file as it always did. ``pictureless_day_file``
+    is the switch for a day whose Clips hold no picture at all: ``black`` (live)
+    builds a black picture under the real sound, and ``sound-only`` delivers a
+    file with sound and no picture. ``thin_days`` is the other one: ``keep-going``
+    (live) builds a day that keeps less than half from what was kept, and
+    ``refuse-thin`` is the old half-the-span rule. ``stray_day_file`` is the
+    variant switch for a day file the note does not name: ``adopt`` (live) proves
+    and records it, and ``park-and-rebuild`` moves it aside and builds the day
+    again from the Originals.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -776,6 +820,7 @@ def make_engine(
         disk_warn_bytes=disk_warn_bytes,
         disk_stop_bytes=disk_stop_bytes,
         empty_clips=empty_clips,
+        pictureless_day_file=pictureless_day_file,
         thin_days=thin_days,
         stray_day_file=stray_day_file,
     )

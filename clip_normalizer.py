@@ -553,6 +553,25 @@ def silent_sound_input(sound: SoundFacts) -> List[str]:
     ]
 
 
+def black_picture_input(picture_seconds: float, box: PictureShape) -> List[str]:
+    """Return the synthetic input a black picture is built from.
+
+    The box's own size, the day's rate, and a length on the day's own grid, so
+    the picture this source yields is exactly the count the day will hold. It is
+    the picture side's mirror of :func:`silent_sound_input`: a placeholder built
+    at the length of the material it stands beside, never a stretch of it.
+    """
+    frames = max(1, int(round(picture_seconds * TARGET_FRAME_RATE)))
+    length = frames / TARGET_FRAME_RATE
+    return [
+        "-f", "lavfi",
+        "-i", (
+            f"color=c=black:s={box.width}x{box.height}"
+            f":r={TARGET_FRAME_RATE}:d={length:.6f}"
+        ),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Command builders
 # ---------------------------------------------------------------------------
@@ -971,6 +990,91 @@ def build_silent_piece_command(
         "-c:a", TARGET_AUDIO_CODEC,
         "-b:a", TARGET_AUDIO_BITRATE,
         "-movflags", FINISHED_METADATA_FLAGS,
+        output_path,
+    ]
+
+
+def build_black_picture_command(
+    tool_path: str,
+    source_path: str,
+    output_path: str,
+    picture_seconds: float,
+    creation_time: datetime.datetime,
+    box: PictureShape,
+    encoder: Optional[Encoder] = None,
+    runner=None,
+) -> List[str]:
+    """Return the command that builds a black picture under a Clip's real sound.
+
+    This is the Picture Rescue: a Clip with real sound and no picture that can be
+    kept enters the day with a black picture in its place. It is the exact mirror
+    of :func:`build_silent_piece_command` - there, a clean picture is kept and
+    silence stands in for the sound; here, the real sound is kept and a black
+    picture stands in for the picture.
+
+    The black picture is built in *box* (the day's own box), at the day's rate,
+    and at the length of the kept sound rounded onto the day's picture grid, so
+    the sound is padded or cut to that same length. The result is an ordinary
+    unit: the caller checks it, and its copy joins the day like any other.
+    """
+    chosen = encoder or choose_encoder(tool_path, runner)
+    moment = format_creation_time(creation_time)
+    frames = max(1, int(round(picture_seconds * TARGET_FRAME_RATE)))
+    length = frames / TARGET_FRAME_RATE
+    sound = SoundFacts(picture_seconds=length, has_usable_sound=True)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        *black_picture_input(picture_seconds, box),
+        "-i", source_path,
+        "-filter_complex",
+        f"[0:v]{picture_chain(box)}[v];[1:a]{sound_chain(sound)}[a]",
+        "-map", "[v]",
+        "-map", "[a]",
+        *chosen.video_arguments(),
+        "-pix_fmt", TARGET_PIXEL_FORMAT,
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
+def build_sound_only_command(
+    source_path: str,
+    output_path: str,
+    picture_seconds: float,
+    creation_time: datetime.datetime,
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+) -> List[str]:
+    """Return the command that keeps one Clip's sound and no picture at all.
+
+    This is the `sound-only` answer of the pictureless-day switch: a day whose
+    Clips hold no picture is delivered as a file with sound only, inventing no
+    picture. The sound is loudness treated and laid at the length the day would
+    have given its black picture, so the day's own timeline is unchanged either
+    way. Nothing here names a picture stream, which is the whole point.
+    """
+    moment = format_creation_time(creation_time)
+    sound = SoundFacts(picture_seconds=picture_seconds, has_usable_sound=True)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-i", source_path,
+        "-map", "0:a:0",
+        "-vn",
+        "-af", sound_chain(sound),
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", FINISHED_METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
         output_path,
     ]
 

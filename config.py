@@ -28,6 +28,13 @@ _VALID_THIN_DAYS = ("keep-going", "refuse-thin")
 
 DEFAULT_THIN_DAYS = "keep-going"
 
+# What the Daily Cleanup delivers for a day whose Clips hold no picture at all:
+# `black` builds a black picture under the real sound, `sound-only` delivers a
+# file with sound and no picture.
+_VALID_PICTURELESS_DAY_FILE = ("black", "sound-only")
+
+DEFAULT_PICTURELESS_DAY_FILE = "black"
+
 # What the Daily Cleanup does with a day file at the top of a Day Folder that the
 # day note does not name: `adopt` proves it against the Clips still in the folder
 # and records it, `park-and-rebuild` moves it aside as scratch and builds the day
@@ -244,6 +251,34 @@ def parse_thin_days(value: str, default: str = DEFAULT_THIN_DAYS) -> str:
         accepted = ", ".join(f"'{m}'" for m in _VALID_THIN_DAYS)
         logger.warning(
             f"Invalid CLEANUP_THIN_DAYS '{value}': accepted values are "
+            f"{accepted}. Using default {default}."
+        )
+        return default
+    return answer
+
+
+def parse_pictureless_day_file(
+    value: str, default: str = DEFAULT_PICTURELESS_DAY_FILE
+) -> str:
+    """Parse what the Daily Cleanup delivers for a day with no picture at all.
+
+    ``black`` (the live answer) builds a black picture under the real sound;
+    ``sound-only`` delivers the day as a file with sound and no picture. An
+    unknown or empty word warns once naming the setting and the accepted words,
+    then falls back to *default*.
+    """
+    try:
+        answer = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(
+            f"Invalid CLEANUP_PICTURELESS_DAY_FILE '{value}': {e}. "
+            f"Using default {default}."
+        )
+        return default
+    if answer not in _VALID_PICTURELESS_DAY_FILE:
+        accepted = ", ".join(f"'{m}'" for m in _VALID_PICTURELESS_DAY_FILE)
+        logger.warning(
+            f"Invalid CLEANUP_PICTURELESS_DAY_FILE '{value}': accepted values are "
             f"{accepted}. Using default {default}."
         )
         return default
@@ -607,6 +642,14 @@ class Config:
         self.thin_days = parse_thin_days(
             os.getenv("CLEANUP_THIN_DAYS", DEFAULT_THIN_DAYS),
             DEFAULT_THIN_DAYS,
+        )
+        # What the Daily Cleanup delivers for a day whose Clips hold no picture.
+        # Read once at startup, like the other cleanup settings.
+        self.pictureless_day_file = parse_pictureless_day_file(
+            os.getenv(
+                "CLEANUP_PICTURELESS_DAY_FILE", DEFAULT_PICTURELESS_DAY_FILE
+            ),
+            DEFAULT_PICTURELESS_DAY_FILE,
         )
         # What the Daily Cleanup does with a day file at the top of a Day Folder
         # that the day note does not name. Read once at startup, like the cleanup

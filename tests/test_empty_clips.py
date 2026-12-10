@@ -107,6 +107,15 @@ def empty_lines(day_folder):
     return [line for line in note_lines(day_folder) if line.startswith(NOTE_EMPTY)]
 
 
+def black_lines(day_folder):
+    """Return every BLACK line the day note holds."""
+    return [
+        line
+        for line in note_lines(day_folder)
+        if line.startswith(cleanup_engine.NOTE_BLACK)
+    ]
+
+
 # ---------------------------------------------------------------------------
 # The two measured reads
 # ---------------------------------------------------------------------------
@@ -418,10 +427,15 @@ class TestRealMaterialIsNeverEmpty:
         write_clip(person, "Alif_260105_233000.mp4", tool)
 
         engine = make_engine(day_folder, tool, bin_folder, clock)
-        engine.run()
+        result = engine.run()
 
+        assert result.exit_code == EXIT_COMPLETE
         assert empty_lines(day_folder) == []
-        assert "R1" in engine.ladder_steps(voice)
+        # The rescue is answered at the health read, so the Clip never enters the
+        # ladder: its sound is kept and a black picture stands in for the picture
+        # that was never recorded.
+        assert engine.ladder_steps(voice) == ("R0",)
+        assert len(black_lines(day_folder)) == 1
 
 
 # ---------------------------------------------------------------------------
