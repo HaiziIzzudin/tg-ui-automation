@@ -490,8 +490,8 @@ class TestAFamilyAClipIsDroppedWhole:
         assert len(lost) == 1
         assert "Alif/Alif_260105_233000.mp4" in lost[0]
         assert lost[0].endswith(
-            "nothing in it could be read, so it was left untouched and the day "
-            "file does not contain it"
+            "nothing in it could be read, so it was left untouched and nothing "
+            "of it is in the day"
         )
         # The day file holds the good Clip alone, so it took the one-Clip path.
         assert result.summary.fixed == 1
@@ -1262,8 +1262,8 @@ class TestTheRebuiltIndex:
         lost = note_kinds(day_folder, LOST_LINE)
         assert len(lost) == 1
         assert lost[0].endswith(
-            "nothing in it could be read, so it was left untouched and the day "
-            "file does not contain it"
+            "nothing in it could be read, so it was left untouched and nothing "
+            "of it is in the day"
         )
         # No seconds anywhere on that line: a count, never a length.
         assert "s of it is missing" not in lost[0]
