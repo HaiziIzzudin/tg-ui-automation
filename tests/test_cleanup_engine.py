@@ -554,15 +554,21 @@ class FakeRecordingTool:
         return "volumedetect" in joined or "blackdetect" in joined
 
     def merge_commands(self):
-        """Return the commands that join a normalized group with the filter."""
+        """Return the commands that write one unit's own copy.
+
+        Every copy is a single-input filter graph in the day's box and format;
+        the copies are joined afterwards by the copying join, so a command that
+        mentions ``concat`` here is the measured single-input graph, not the old
+        multi-input merge.
+        """
         return [
             command
             for command in self.commands
-            if "-filter_complex" in command and "concat" in " ".join(command)
+            if "-filter_complex" in command
         ]
 
     def group_join_commands(self):
-        """Return the commands that join whole groups with the demuxer list."""
+        """Return the commands that join files with the demuxer list."""
         return [
             command
             for command in self.commands
@@ -828,6 +834,20 @@ def summary_block(day_folder):
         for line in note_lines(day_folder)
         if line.startswith("SUMMARY") and "=" not in line
     ]
+
+
+def joins_the_day(command):
+    """True for the copying join that writes the day's own file.
+
+    A long day writes group files first; those joins carry ``group-`` in their
+    output name, so only the last join — the one whose output is the day file's
+    temporary name — is the day itself.
+    """
+    return (
+        "-f" in command
+        and command[command.index("-f") + 1] == "concat"
+        and "group-" not in os.path.basename(command[-1])
+    )
 
 
 def snapshot(folder):
@@ -2243,21 +2263,20 @@ class TestPortraitDays:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        merging = [
-            command for command in tool.commands
-            if "concat=n=" in " ".join(command)
-        ]
-        assert merging
-        graph = merging[-1][merging[-1].index("-filter_complex") + 1]
-        assert graph.count("scale=720:1280") == 2
-        assert "scale=1280:720" not in graph
+        copies = tool.merge_commands()
+        assert len(copies) == 2
+        for copy in copies:
+            graph = copy[copy.index("-filter_complex") + 1]
+            assert "scale=720:1280" in graph
+            assert "scale=1280:720" not in graph
 
     def test_a_mixed_day_takes_the_first_clips_orientation(
         self, day_folder, tool, bin_folder, clock
     ):
         # One person's day is one file, so one box. The first Clip decides, and a
-        # later Clip of the other orientation is fitted into it - never turned on
-        # its side and never joined into a file of two different shapes.
+        # later Clip of the other orientation is fitted into the day's box before
+        # the copies are joined - never turned on its side and never joined into a
+        # file of two different shapes.
         person = day_folder / "Alif"
         person.mkdir()
         first = write_clip(person, "Alif_260105_230000.mp4", tool)
@@ -2268,12 +2287,12 @@ class TestPortraitDays:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        merging = [
-            command for command in tool.commands
-            if "concat=n=" in " ".join(command)
-        ]
-        graph = merging[-1][merging[-1].index("-filter_complex") + 1]
-        assert graph.count("scale=720:1280") == 2
+        copies = tool.merge_commands()
+        assert len(copies) == 2
+        for copy in copies:
+            graph = copy[copy.index("-filter_complex") + 1]
+            assert "scale=720:1280" in graph
+            assert "scale=1280:720" not in graph
 
     def test_a_rebuilt_portrait_copy_is_checked_against_the_conversions_count(
         self, day_folder, tool, bin_folder, clock
@@ -2413,22 +2432,31 @@ class TestSilenceFill:
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        command = tool.merge_commands()[0]
-        graph = command[command.index("-filter_complex") + 1]
+        copies = tool.merge_commands()
+        assert len(copies) == 2
+        silent_copy = next(
+            command for command in copies if "anullsrc" in " ".join(command)
+        )
+        graph = silent_copy[silent_copy.index("-filter_complex") + 1]
         inputs = [
-            command[position + 1]
-            for position, argument in enumerate(command)
+            silent_copy[position + 1]
+            for position, argument in enumerate(silent_copy)
             if argument == "-i"
         ]
         # The silent Clip's own sound is never read; a fresh silent source sized
         # to its 150 frames (5 seconds) stands in for it.
-        assert "[1:a]" not in graph
+        assert "[0:a]" not in graph
         assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=5.000000"
-        assert "[2:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a1]" in graph
+        assert "[1:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a0]" in graph
         # The healthy Clip keeps its own sound, padded up to its own picture and
         # cut there.
+        healthy_copy = next(
+            command for command in copies if "anullsrc" not in " ".join(command)
+        )
+        healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
         assert (
-            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
+            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]"
+            in healthy_graph
         )
 
     def test_the_merge_fills_a_25_fps_clip_to_its_real_picture_length(
@@ -2461,21 +2489,28 @@ class TestSilenceFill:
 
         # The check agrees with the fill: both use the conversion's own count.
         assert result.exit_code == EXIT_COMPLETE
-        command = tool.merge_commands()[0]
-        graph = command[command.index("-filter_complex") + 1]
+        copies = tool.merge_commands()
+        silent_copy = next(
+            command for command in copies if "anullsrc" in " ".join(command)
+        )
         inputs = [
-            command[position + 1]
-            for position, argument in enumerate(command)
+            silent_copy[position + 1]
+            for position, argument in enumerate(silent_copy)
             if argument == "-i"
         ]
-        # The healthy 25 fps Clip keeps its sound, padded up to the ten seconds
-        # the picture will really last and cut there.
-        assert (
-            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
-        )
         # The silent Clip's fill is ten seconds too, not the source decode's
         # 8.33 seconds.
         assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=10.000000"
+        # The healthy 25 fps Clip keeps its sound, padded up to the ten seconds
+        # the picture will really last and cut there.
+        healthy_copy = next(
+            command for command in copies if "anullsrc" not in " ".join(command)
+        )
+        healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
+        assert (
+            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]"
+            in healthy_graph
+        )
 
     def test_the_note_names_the_silent_clip_and_says_what_was_done(
         self, day_folder, tool, bin_folder, clock
@@ -2882,8 +2917,9 @@ class TestTheSummaryBlock:
 
         def lose_frames(command):
             outcome = original(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (100, 5.0)
+                tool.converted[command[-1]] = 100
             return outcome
 
         engine = make_engine(
@@ -3985,11 +4021,11 @@ class TestPlainFailureWording:
     )
 
     def _failing_merge(self, tool, status, words):
-        """Wrap the fake tool so the filter-level merge fails with *words*."""
+        """Wrap the fake tool so the day's copying join fails with *words*."""
         original = tool.__call__
 
         def run(command):
-            if "-filter_complex" in command and "concat=n=" in " ".join(command):
+            if joins_the_day(command):
                 Path(command[-1]).write_bytes(b"half written")
                 return clip_normalizer.CommandOutcome(status, words)
             return original(command)
@@ -4081,7 +4117,7 @@ class TestPlainFailureWording:
 
         def stretch(command):
             outcome = original(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.sound_ends[command[-1]] = 23.0
             return outcome
 
@@ -4111,8 +4147,9 @@ class TestPlainFailureWording:
 
         def lose_pictures(command):
             outcome = original(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (300, 10.0)
+                tool.converted[command[-1]] = 300
             return outcome
 
         result = make_engine(

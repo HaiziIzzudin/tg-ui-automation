@@ -1414,10 +1414,11 @@ class TestMeasuringTheOtherFiles:
         assert measured.original is original
         assert len(tool.commands) == 3
 
-    def test_a_day_file_is_counted_as_it_is_never_converted_again(self):
-        # A day file is compared with the sum of its pieces' counts, so its own
-        # count must be the count of the file, decoded once. Asking the day's
-        # conversion about the day file would convert it a second time.
+    def test_a_day_file_is_counted_through_the_days_conversion(self):
+        # The day is compared with the sum of its copies' converted counts, so it
+        # is asked the same conversion: a copying join's seam timestamps can hide
+        # pictures from a bare decode while every copy's picture is still there
+        # (measured: 3,782 bare against 3,786 converted, the exact copy sum).
         tool = FakeTool(pictures=(450, 15.0), sound=(0, 15_021_333))
 
         measured = cleanup_checks.measure_day_file(
@@ -1431,7 +1432,7 @@ class TestMeasuringTheOtherFiles:
         )
 
         assert measured.pictures == 450
-        assert not any("-vf" in command for command in tool.commands)
+        assert any("-vf" in command for command in tool.commands)
         assert cleanup_checks.check_day_file(measured).passed
 
     def test_a_day_file_that_cannot_be_read_is_answered_as_unreadable(self):

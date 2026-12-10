@@ -51,7 +51,8 @@ from clip_normalizer import (
     CommandOutcome,
     build_capability_command,
     build_encoder_probe_command,
-    build_merge_command,
+    build_copy_command,
+    build_group_join_command,
     build_normalize_command,
     build_single_clip_command,
     choose_encoder,
@@ -194,32 +195,42 @@ class TestPictureOrientation:
         assert pick_day_box([None]) == LANDSCAPE
         assert pick_day_box([None, PORTRAIT]) == PORTRAIT
 
-    def test_a_merge_asks_every_input_to_come_out_in_the_days_box(self):
-        command = build_merge_command(
-            ["a.mp4", "b.mp4"],
-            "out.mp4",
+    def test_a_copy_writes_its_picture_in_the_days_box(self):
+        command = build_copy_command(
+            "a.mp4",
+            "copy.mp4",
             MOMENT,
+            PORTRAIT,
             encoder=CPU_ENCODER,
-            shapes=[PORTRAIT, PORTRAIT],
-        )
-        graph = command[command.index("-filter_complex") + 1]
-        assert graph.count("scale=720:1280") == 2
-        assert "scale=1280:720" not in graph
-
-    def test_a_merge_without_shapes_is_the_wide_box_as_before(self):
-        command = build_merge_command(
-            ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
-        )
-        graph = command[command.index("-filter_complex") + 1]
-        assert graph.count("scale=1280:720") == 2
-
-    def test_the_somewhat_unusual_case_of_one_portrait_clip_is_still_the_portrait_box(self):
-        command = build_merge_command(
-            ["a.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER,
-            shapes=[PictureShape(1080, 1500)],
         )
         graph = command[command.index("-filter_complex") + 1]
         assert "scale=720:1280" in graph
+        assert "scale=1280:720" not in graph
+
+    def test_a_copy_without_a_measured_shape_still_gets_a_box(self):
+        # The day's box is decided by the caller from the first Clip; a day whose
+        # shape could not be read gets the wide box, as every command did before.
+        command = build_copy_command(
+            "a.mp4",
+            "copy.mp4",
+            MOMENT,
+            pick_day_box([None]),
+            encoder=CPU_ENCODER,
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        assert "scale=1280:720" in graph
+
+    def test_a_copy_of_one_clip_is_the_measured_single_input_graph(self):
+        command = build_copy_command(
+            "a.mp4", "copy.mp4", MOMENT, LANDSCAPE, encoder=CPU_ENCODER
+        )
+        graph = command[command.index("-filter_complex") + 1]
+        assert "[0:v]" + PICTURE_NORMALIZER + "[v0]" in graph
+        assert "[v0]concat=n=1:v=1:a=0[v]" in graph
+        assert "[a0]concat=n=1:v=0:a=1[a]" in graph
+        assert command.count("-i") == 1
+        # The copying join, not a filter graph, is what joins copies later.
+        assert "-f" not in command
 
     def test_a_portrait_close_rebuilds_the_picture_instead_of_copying_it(self):
         command = build_single_clip_command(
@@ -478,46 +489,27 @@ def test_the_merge_can_take_one_labelled_chain_per_input():
 
 
 # ---------------------------------------------------------------------------
-# The merged Clip command
+# The copy command
 # ---------------------------------------------------------------------------
 
-def test_the_merge_joins_normalized_clips_with_the_filter_not_the_list():
-    command = build_merge_command(
-        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
-    )
-    graph = argument_after(command, "-filter_complex")
-    assert "[0:v]" + PICTURE_NORMALIZER + "[v0]" in graph
-    assert "[1:v]" + PICTURE_NORMALIZER + "[v1]" in graph
-    assert "[v0][v1]concat=n=2:v=1:a=0[v]" in graph
-    assert "[a0][a1]concat=n=2:v=0:a=1[a]" in graph
-    # The demuxer list-merge is the unsafe path and must not appear.
-    assert "-f" not in command
-    assert "concat" not in argument_after(command, "-i")
-
-
-def test_the_merge_stamps_the_first_clips_creation_time():
-    command = build_merge_command(
-        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+def test_a_copy_stamps_the_clips_creation_time_and_asks_for_tags():
+    command = build_copy_command(
+        "a.mp4", "copy.mp4", MOMENT, LANDSCAPE, encoder=CPU_ENCODER
     )
     assert "creation_time=2024-01-05 12:00:00" in command
     assert "use_metadata_tags" in argument_after(command, "-movflags")
 
 
-def test_the_merge_takes_every_input_in_order():
-    command = build_merge_command(
-        ["a.mp4", "b.mp4", "c.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+def test_a_copy_reads_exactly_the_one_clip_it_was_given():
+    command = build_copy_command(
+        "a.mp4", "copy.mp4", MOMENT, LANDSCAPE, encoder=CPU_ENCODER
     )
     inputs = [
         command[position + 1]
         for position, argument in enumerate(command)
         if argument == "-i"
     ]
-    assert inputs == ["a.mp4", "b.mp4", "c.mp4"]
-
-
-def test_a_merge_with_no_clip_is_refused_plainly():
-    with pytest.raises(ValueError):
-        build_merge_command([], "out.mp4", MOMENT, encoder=CPU_ENCODER)
+    assert inputs == ["a.mp4"]
 
 
 # ---------------------------------------------------------------------------
@@ -580,18 +572,16 @@ def test_a_sound_that_is_not_usable_gets_no_stream_chain_and_a_sized_silent_inpu
     assert arguments[3] == "anullsrc=r=48000:cl=stereo:d=3.000000"
 
 
-def test_the_merge_of_a_silent_clip_splices_in_its_silence_and_keeps_the_concat():
-    sounds = [
-        clip_normalizer.SoundFacts(picture_seconds=10.0, has_usable_sound=True),
-        clip_normalizer.SoundFacts(picture_seconds=5.0, has_usable_sound=False),
-        clip_normalizer.SoundFacts(picture_seconds=10.0, has_usable_sound=True),
-    ]
-    command = build_merge_command(
-        ["a.mp4", "b.mp4", "c.mp4"],
-        "out.mp4",
+def test_a_copy_of_a_silent_clip_splices_in_its_silence():
+    command = build_copy_command(
+        "b.mp4",
+        "copy.mp4",
         MOMENT,
+        LANDSCAPE,
         encoder=CPU_ENCODER,
-        sounds=sounds,
+        sound=clip_normalizer.SoundFacts(
+            picture_seconds=5.0, has_usable_sound=False
+        ),
     )
     graph = argument_after(command, "-filter_complex")
     inputs = [
@@ -600,88 +590,59 @@ def test_the_merge_of_a_silent_clip_splices_in_its_silence_and_keeps_the_concat(
         if argument == "-i"
     ]
 
-    # The silent source is a fourth input appended after the three Clips, sized
-    # to the silent Clip's own picture.
-    assert inputs[:3] == ["a.mp4", "b.mp4", "c.mp4"]
-    assert inputs[3] == "anullsrc=r=48000:cl=stereo:d=5.000000"
-    # The silent Clip's own sound is never read; its silence is.
-    assert "[1:a]" not in graph
-    assert "[3:a]" + AUDIO_NORMALIZER + "[a1]" in graph
-    # Both healthy Clips are padded up to their own picture lengths and cut at
-    # them, so each Clip's sound ends where its pictures end.
-    assert (
-        "[0:a]" + AUDIO_NORMALIZER + ",apad=whole_dur=10.000000,"
-        "atrim=end=10.000000[a0]" in graph
-    )
-    assert (
-        "[2:a]" + AUDIO_NORMALIZER + ",apad=whole_dur=10.000000,"
-        "atrim=end=10.000000[a2]" in graph
-    )
-    # The join itself is unchanged, and still the filter, never the list. The
-    # only ``-f`` in the command belongs to the synthetic silent source.
-    assert "[v0][v1][v2]concat=n=3:v=1:a=0[v]" in graph
-    assert "[a0][a1][a2]concat=n=3:v=0:a=1[a]" in graph
+    # The silent source is a second input after the Clip, sized to that Clip's
+    # own picture.
+    assert inputs == ["b.mp4", "anullsrc=r=48000:cl=stereo:d=5.000000"]
+    # The Clip's own sound is never read; its silence is.
+    assert "[0:a]" not in graph
+    assert "[1:a]" + AUDIO_NORMALIZER + "[a0]" in graph
+    # The copy is still the measured single-input graph, never the list.
+    assert "[v0]concat=n=1:v=1:a=0[v]" in graph
+    assert "[a0]concat=n=1:v=0:a=1[a]" in graph
     assert "concat" not in argument_after(command, "-i")
-    assert command.count("-f") == 1
     assert argument_after(command, "-f") == "lavfi"
 
 
-def test_a_healthy_merge_cuts_every_clips_sound_at_its_own_pictures():
-    """Every Clip's sound is padded up to its pictures and then cut at them."""
-    sounds = [
-        clip_normalizer.SoundFacts(picture_seconds=5.0, has_usable_sound=True),
-        clip_normalizer.SoundFacts(picture_seconds=10.0, has_usable_sound=True),
-    ]
-    filled = build_merge_command(
-        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER, sounds=sounds
+def test_a_healthy_copy_cuts_its_sound_at_its_own_pictures():
+    """A copy's sound is padded up to its pictures and then cut at them."""
+    command = build_copy_command(
+        "a.mp4",
+        "copy.mp4",
+        MOMENT,
+        LANDSCAPE,
+        encoder=CPU_ENCODER,
+        sound=clip_normalizer.SoundFacts(
+            picture_seconds=10.0, has_usable_sound=True
+        ),
     )
-    graph = argument_after(filled, "-filter_complex")
-    assert "anullsrc" not in " ".join(filled)
-    assert "[v0][v1]concat=n=2:v=1:a=0[v]" in graph
-    assert "[a0][a1]concat=n=2:v=0:a=1[a]" in graph
-    # Per Clip, not per group: the pad and the cut sit in each input's own chain,
-    # so one Clip's overrun can never push the next Clip's sound forward.
-    assert graph.count("apad=whole_dur=") == 2
-    assert graph.count("atrim=end=") == 2
-    assert ",apad=whole_dur=5.000000,atrim=end=5.000000[a0]" in graph
-    assert ",apad=whole_dur=10.000000,atrim=end=10.000000[a1]" in graph
+    graph = argument_after(command, "-filter_complex")
+    assert "anullsrc" not in " ".join(command)
+    assert "[v0]concat=n=1:v=1:a=0[v]" in graph
+    assert "[a0]concat=n=1:v=0:a=1[a]" in graph
+    assert ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
 
 
-def test_a_merge_without_sound_facts_is_todays_graph_untouched():
+def test_a_copy_without_sound_facts_is_todays_graph_untouched():
     """A caller that knows nothing about sound gets the old command exactly."""
-    command = build_merge_command(
-        ["a.mp4", "b.mp4"], "out.mp4", MOMENT, encoder=CPU_ENCODER
+    command = build_copy_command(
+        "a.mp4", "copy.mp4", MOMENT, LANDSCAPE, encoder=CPU_ENCODER
     )
     graph = argument_after(command, "-filter_complex")
     assert "apad" not in graph
     assert "anullsrc" not in graph
+    assert "[0:a]" + AUDIO_NORMALIZER + "[a0]" in graph
 
 
 def test_a_chain_without_sound_facts_is_todays_chain_for_that_input():
     """The one chain owner must build today's shape when it has no facts.
 
-    The merge used to re-inline this chain for a caller with no facts, which
-    meant the graph had two places deciding what an input looks like. Omitting
-    the facts now reaches the same chain through the one owner, so the two
-    cannot drift apart.
+    A copy reaches the same chain through the one owner, so the graph has one
+    place deciding what an input looks like.
     """
     assert filter_chain_for_input(3) == (
         f"[3:v]{PICTURE_NORMALIZER}[v3];"
         f"[3:a]{AUDIO_NORMALIZER}[a3]"
     )
-
-
-def test_a_merge_with_the_wrong_number_of_sound_facts_is_refused_plainly():
-    with pytest.raises(ValueError):
-        build_merge_command(
-            ["a.mp4", "b.mp4"],
-            "out.mp4",
-            MOMENT,
-            encoder=CPU_ENCODER,
-            sounds=[
-                clip_normalizer.SoundFacts(picture_seconds=5.0, has_usable_sound=True)
-            ],
-        )
 
 
 def test_the_single_clip_close_pads_and_cuts_a_usable_sound_at_the_picture():
@@ -1016,28 +977,45 @@ def test_two_clips_of_different_shapes_come_out_with_identical_stream_settings()
 
 
 @needs_the_real_tools
-def test_normalized_clips_of_mixed_shapes_merge_into_one_file_of_the_right_length():
+def test_normalized_copies_of_mixed_shapes_join_into_one_file_of_the_right_length():
     with tempfile.TemporaryDirectory() as folder:
         first = os.path.join(folder, "a.mp4")
         second = os.path.join(folder, "b.mp4")
-        merged = os.path.join(folder, "merged.mp4")
+        first_copy = os.path.join(folder, "a-copy.mp4")
+        second_copy = os.path.join(folder, "b-copy.mp4")
+        joined = os.path.join(folder, "joined.mp4")
+        list_path = os.path.join(folder, "copies.txt")
         make_synthetic_clip(first, size="320x240", rate=25, seconds=1)
         make_synthetic_clip(second, size="640x360", rate=60, seconds=1)
 
         clip_normalizer.reset_encoder_cache()
         encoder = choose_encoder(FFMPEG)
+        # One tool run per Clip, each in the day's one box...
+        for source, copy in ((first, first_copy), (second, second_copy)):
+            subprocess.run(
+                build_copy_command(source, copy, MOMENT, LANDSCAPE, encoder=encoder),
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        # ...then the copies are joined with the copying join, no second encode.
+        with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("ffconcat version 1.0\n")
+            for copy in (first_copy, second_copy):
+                handle.write(f"file '{copy.replace(os.sep, '/')}'\n")
         subprocess.run(
-            build_merge_command([first, second], merged, MOMENT, encoder=encoder),
+            build_group_join_command(list_path, joined, MOMENT),
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
 
-        probed = probe_streams(merged)
+        probed = probe_streams(joined)
         picture = stream_of("video", probed)
         # Two one-second clips become roughly two seconds and roughly 60 frames.
-        # The point is that no frames vanish at the seam: a demuxer list-merge
-        # of these mismatched Clips would have dropped some silently.
+        # The point is that no frames vanish at the seam: a single filter graph
+        # fed these mismatched Clips was measured to stall, and the copies make
+        # them match by construction.
         assert picture["nb_read_frames"] is not None
         frames = int(picture["nb_read_frames"])
         assert 55 <= frames <= 65, frames

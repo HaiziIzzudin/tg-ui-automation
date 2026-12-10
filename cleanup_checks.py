@@ -23,8 +23,9 @@ their own numbers rather than on a video file:
 A few thin adapters run the tool and hand the numbers to those functions. Only
 two of them start a process: :func:`measure_file` (one Clip or one piece, counted
 twice — its own count and its count through the day's conversion) and
-:func:`measure_day_file` (the day file, counted **as it is**, because converting
-it a second time would compare it with something it is not).
+:func:`measure_day_file` (the finished day file, counted through the same
+conversion, because a copying join's seam timestamps can hide pictures from a bare
+decode while every copy's pictures are still there).
 :func:`measure_salvaged_piece` and :func:`measure_fixed_copy` are compositions of
 those two and run nothing of their own.
 :func:`measure_twice` is the rule that a failing check is measured once more and
@@ -78,6 +79,21 @@ SOUND_END_PASS_SECONDS = SOUND_FRAME_SECONDS
 # up to here the file is accepted and the note carries the number; above here it
 # is refused.
 SOUND_END_FLAG_SECONDS = cleanup_engine.SOUND_END_FLAG_SECONDS
+
+# How far a sound may end *before* its pictures in a file whose picture went
+# through the day's 30-a-second conversion: exactly one picture frame.
+#
+# The sound is cut at the length the picture really was, and the conversion lays
+# that picture on its own grid, which can round its end up by one frame. Every
+# one of the example day's four re-timed copies was measured ending its sound
+# 33.3 ms before its pictures — one picture frame (33,333.3 microseconds), plus
+# the one microsecond the tool's own whole-microsecond rounding of the two ends
+# can add (measured: 33,334 microseconds). A healthy Clip, whose sound was cut
+# at its own copied picture, is measured at zero. A joined day inherits the same
+# bound at its seam: the example day's joined file was measured 12.0 ms early.
+# Anything past one frame means the sound was not cut where the pictures are,
+# and is refused.
+COPY_SOUND_EARLY_SECONDS = PICTURE_FRAME_SECONDS + 1 / MICROSECONDS
 
 # The same two bounds in the unit a decode actually reports times in.
 SOUND_END_PASS_MICROSECONDS = int(SOUND_END_PASS_SECONDS * MICROSECONDS)
@@ -275,12 +291,12 @@ class DayMeasurement:
     """What the finished day file's own decodes reported, and how it was built.
 
     ``file_seconds`` is the file's own measured length: where a decode says its
-    sound ends, which after every Clip's sound is cut at its pictures *is* the
+    sound ends, which after every copy's sound is cut at its pictures *is* the
     file's length. ``picture_end_seconds`` is where the picture decode says its
-    picture timeline ends — the number the sound end is compared with, from a
-    decode of the same file, so the two compare like with like. Neither is ever
-    reported as a picture length: that is :attr:`picture_seconds`, the count over
-    30.
+    picture timeline ends — kept for a single-Clip day whose picture is copied.
+    A merged day's picture length is :attr:`picture_seconds` instead, its count
+    over 30, because the copying join's own seam timestamps may overlap. Neither
+    is ever reported as a picture length otherwise.
 
     ``pieces`` are the pieces the day was built from, each with the count it
     measured through the same conversion and whether it passed its own check, so
@@ -354,7 +370,7 @@ def _picture_tolerance(retimed: bool) -> int:
 
 
 def judge_sound_end(
-    sound_seconds: float, picture_end_seconds: float
+    sound_seconds: float, picture_end_seconds: float, early_seconds: float = 0.0
 ) -> Tuple[bool, str, str]:
     """Judge where a sound ends against where its pictures end.
 
@@ -370,11 +386,18 @@ def judge_sound_end(
     where measurement slop ends and a join fault begins. Past 50 ms the sound was
     not cut at the pictures, and the file is refused.
 
+    *early_seconds* is how far the sound may end before the pictures. It is zero
+    for a picture that was copied, whose sound was cut at that very picture. A
+    picture written through the day's conversion earns :data:`COPY_SOUND_EARLY_SECONDS`
+    instead, because the conversion can round the picture one frame past the
+    length the sound was cut at (measured: 33.3 ms on every example copy).
+
     The comparison is made in whole microseconds, the unit a decode reports its
     times in, so the last digit of a long second figure cannot decide a band.
     """
+    early = int(round(early_seconds * MICROSECONDS))
     excess = round((sound_seconds - picture_end_seconds) * MICROSECONDS)
-    if excess < 0:
+    if excess < -early:
         return (
             False,
             f"its sound ends {_milliseconds(-excess / MICROSECONDS)} before its "
@@ -406,12 +429,15 @@ def judge_sound_end(
 
 
 def _judge_sound(
-    measurement, row: str, failures: list, reasons: list, notes: list
+    measurement, row: str, failures: list, reasons: list, notes: list,
+    early_seconds: float = 0.0,
 ) -> None:
     """Judge one file's sound, appending its failure or its note to the lists.
 
     One body for the three files whose sound is judged the same way, so a Clip, a
-    Fixed Copy and a day file can never disagree about the band.
+    Fixed Copy and a day file can never disagree about the band. *early_seconds*
+    is passed straight to :func:`judge_sound_end`; it is zero unless the file's
+    picture went through the day's conversion.
     """
     if measurement.sound == SOUND_ABSENT:
         return
@@ -431,7 +457,9 @@ def _judge_sound(
         return
 
     ok, reason, note = judge_sound_end(
-        measurement.sound_seconds, measurement.recording_seconds
+        measurement.sound_seconds,
+        measurement.recording_seconds,
+        early_seconds,
     )
     if not ok:
         failures.append(row)
@@ -575,8 +603,9 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
       Original's count through the same conversion, when the picture was encoded
       again. The conversion itself rounds, so that is where the allowance sits.
     * **F3** its picture time is within 0.1 seconds of the Original's.
-    * **F4** its sound ends with its pictures, by the band
-      :func:`judge_sound_end` states.
+    * **F4** its sound ends with its pictures: within one sound frame after them,
+      or one picture frame before them when the picture was encoded again (a
+      re-timed picture may round one frame past the sound's cut).
     * **F5** it can be read under the day file's name.
     """
     failures = []
@@ -632,7 +661,16 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
             f"Original's runs {original_time:.2f}"
         )
 
-    _judge_sound(measurement.copy, "F4", failures, reasons, notes)
+    _judge_sound(
+        measurement.copy,
+        "F4",
+        failures,
+        reasons,
+        notes,
+        early_seconds=(
+            COPY_SOUND_EARLY_SECONDS if measurement.encoded_again else 0.0
+        ),
+    )
     return _verdict(failures, reasons, notes, measurement)
 
 
@@ -712,7 +750,9 @@ def check_day_file(measurement: DayMeasurement) -> CheckResult:
     * **D3** its picture length is its picture count divided by 30, plus at most
       21.333 ms for each group joined; up to 50 ms beyond that is accepted and
       noted, more than that fails.
-    * **D4** its sound ends with its pictures, by the same band.
+    * **D4** its sound ends with its pictures, by the same band: within one sound
+      frame after them, or one picture frame before them for a day joined from
+      converted copies (measured: 12.0 ms on the example day).
     * **D5** it can be read under its final name.
     * **D6** the picture time it keeps is at least half the day's recorded span.
       This is a floor: it is not widable.
@@ -813,8 +853,19 @@ def check_day_file(measurement: DayMeasurement) -> CheckResult:
         )
 
     if measurement.picture_end_seconds > 0:
+        # A merged day's pictures were written through the day's conversion, so
+        # their length is exactly their count over 30; the seam's own timestamps
+        # may overlap and are not a length. A single-Clip day's copied picture
+        # keeps its own timeline instead.
+        picture_end = (
+            measurement.picture_seconds
+            if measurement.merged
+            else measurement.picture_end_seconds
+        )
         ok, reason, note = judge_sound_end(
-            measurement.file_seconds, measurement.picture_end_seconds
+            measurement.file_seconds,
+            picture_end,
+            COPY_SOUND_EARLY_SECONDS if measurement.merged else 0.0,
         )
         if not ok:
             failures.append("D4")
@@ -1270,26 +1321,25 @@ def measure_day_file(
 ) -> DayMeasurement:
     """Decode the finished day file and hand it, with its own numbers, to the check.
 
-    The day file is counted **as it is**: no conversion is asked about it, because
-    its count is a count of the pictures it really holds. What it was built from,
-    how many groups were joined, and the day's own accounting all arrive as
-    arguments, because the caller is the one that knows them.
+    The day file is counted through the same 30-a-second conversion its copies
+    were written with. That is the count of pictures the file really holds: a
+    copying join lays whole copies back to back, and the demuxer's own timestamps
+    can overlap at a seam, so a bare decode can report fewer pictures while every
+    copy's picture is still there (measured on the example day: a bare decode of
+    one four-Clip day reported 3,782 pictures, its conversion 3,786 — the exact
+    sum of its copies). The conversion is what the day's claim is compared with.
+
+    What it was built from, how many groups were joined, and the day's own
+    accounting all arrive as arguments, because the caller is the one that knows
+    them.
 
     A file that cannot be read at all is answered as unreadable rather than as no
     measurement, so the day's own name rule has a measurement to speak about and a
     step can log one sentence either way.
     """
     run = runner or clip_normalizer.run_command
-    try:
-        outcome = run(
-            _armed(cleanup_engine.build_decoded_facts_command(tool_path, path))
-        )
-        own = cleanup_engine.parse_decoded_facts(outcome.output)
-    except Exception as error:  # a tool that cannot be started is not a crash
-        logger.warning(f"'{path}' could not be measured: {error}")
-        own = None
-
-    if own is None or own.frame_count <= 0:
+    unit = measure_file(tool_path, path, run)
+    if unit is None or unit.pictures <= 0:
         return DayMeasurement(
             pictures=0,
             file_seconds=0.0,
@@ -1306,17 +1356,21 @@ def measure_day_file(
             merged=merged,
         )
 
-    # The file's length is where its sound ends: every Clip's sound is cut at its
+    # The file's length is where its sound ends: every copy's sound is cut at its
     # pictures, so that is the file's own length and never the picture decode's
-    # progress end. A file with no sound is as long as its pictures.
-    file_seconds = _sound_end_seconds(tool_path, path, run)
-    if file_seconds is None:
-        file_seconds = own.seconds
+    # progress end. A file with no sound is as long as its pictures; a file whose
+    # sound bytes will not decode has no trustworthy length at all.
+    if unit.sound == SOUND_BROKEN:
+        file_seconds = 0.0
+    elif unit.sound == SOUND_KEPT and unit.sound_seconds > 0.0:
+        file_seconds = unit.sound_seconds
+    else:
+        file_seconds = unit.recording_seconds
 
     return DayMeasurement(
-        pictures=own.frame_count,
+        pictures=unit.pictures,
         file_seconds=file_seconds,
-        picture_end_seconds=own.seconds,
+        picture_end_seconds=unit.recording_seconds,
         pieces=tuple(pieces),
         groups_joined=groups_joined,
         recorded_seconds=recorded_seconds,
@@ -1325,16 +1379,6 @@ def measure_day_file(
         dead_tail_seconds=dead_tail_seconds,
         read_name=path,
         final_name=final_name or path,
+        readable=True,
         merged=merged,
     )
-
-
-def _sound_end_seconds(
-    tool_path: str, path: str, run: Callable
-) -> Optional[float]:
-    """Return where *path*'s sound ends, or ``None`` when it holds no sound."""
-    outcome = run(cleanup_engine.build_sound_facts_command(tool_path, path))
-    reading = cleanup_engine.parse_sound_reading(outcome.output, outcome.return_code)
-    if reading.seconds <= 0.0:
-        return None
-    return reading.seconds
