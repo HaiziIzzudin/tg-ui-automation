@@ -56,15 +56,17 @@ Person Folders still present plus the day files already at the top, so a day
 cleaned twice still reports every person it had.
 
 A person's several Clips become exactly one file for the day. Each Clip is
-re-encoded to the one target format and joined with the filter-level concat, so
-a day whose stream changed mid-day still ends uniform. Every Clip's sound is
-padded up to its pictures and cut there, so each Clip ends where its pictures end
-and a Clip's overrun can never stretch the day. Clips are batched into groups
-first (at most 4 GiB of input and at most 20 Clips per group), and the groups,
-which now match by construction, are joined with the demuxer list-merge, each
-starting where the previous one ended. That keeps a very long day from becoming
-one huge fragile filter graph. The day's file is written under the temporary name
-and decoded: its picture count must be exactly the sum of the Clips' own counts
+written by its own tool run into a copy in the one target format, and the
+verified copies are joined by the copying join, so a day whose stream changed
+mid-day still ends uniform. Every Clip's sound is padded up to its pictures and
+cut there, so each Clip ends where its pictures end and a Clip's overrun can
+never stretch the day. Copies are batched into groups first (at most 4 GiB of
+input and at most 20 copies per group), and the groups, which now match by
+construction, are joined by the same copying join, each starting where the
+previous one ended. One run per Clip is what keeps the tool from stalling: the
+old multi-input filter graph was measured to hang on every pair of real Clips.
+The day's file is written under the temporary name and decoded: its picture count
+must be exactly the sum of the copies' own measured counts
 through the same 30-frames-a-second conversion the day was written with, and its
 length must be its pictures' length plus at most one sound frame per group
 joined. Only then do the Originals go to the recycle bin and the file take its

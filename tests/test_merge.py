@@ -1,8 +1,8 @@
-"""Tests for the merge path: several Clips become exactly one Merged Clip.
+"""Tests for the assembly path: several Clips become exactly one Merged Clip.
 
-The fake recording tool answers every command shape the merge uses: an encoder
-trial writes nothing, a filter-level merge adds the frames and seconds of its
-inputs, and a demuxer list-join follows the list it is given. So every wiring
+The fake recording tool answers every command shape the assembly uses: an encoder
+trial writes nothing, one Clip's copy run adds that Clip's converted pictures and
+seconds, and a demuxer list-join follows the list it is given. So every wiring
 claim is checked without starting a process.
 
 One real test at the end starts the tool on synthetic Clips of two different
