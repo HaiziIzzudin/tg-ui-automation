@@ -725,6 +725,7 @@ def make_engine(
     rebuild_runner=None,
     empty_clips="drop",
     thin_days="keep-going",
+    stray_day_file="adopt",
 ):
     """Build the engine with every boundary faked.
 
@@ -743,6 +744,9 @@ def make_engine(
     ``keep`` rides it into the day file as it always did. ``thin_days`` is the
     other one: ``keep-going`` (live) builds a day that keeps less than half from
     what was kept, and ``refuse-thin`` is the old half-the-span rule.
+    ``stray_day_file`` is the variant switch for a day file the note does not
+    name: ``adopt`` (live) proves and records it, and ``park-and-rebuild`` moves
+    it aside and builds the day again from the Originals.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -773,6 +777,7 @@ def make_engine(
         disk_stop_bytes=disk_stop_bytes,
         empty_clips=empty_clips,
         thin_days=thin_days,
+        stray_day_file=stray_day_file,
     )
 
 

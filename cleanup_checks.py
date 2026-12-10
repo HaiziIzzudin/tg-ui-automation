@@ -28,6 +28,9 @@ conversion, because a copying join's seam timestamps can hide pictures from a ba
 decode while every copy's pictures are still there).
 :func:`measure_salvaged_piece` and :func:`measure_fixed_copy` are compositions of
 those two and run nothing of their own.
+:func:`prove_day_file` is the day-file measurement joined to
+:func:`check_day_file`, so a day file found at the top of a Day Folder is judged
+by the same rules whichever direction it is proved from.
 :func:`measure_twice` is the rule that a failing check is measured once more and
 the second measurement decides, and :func:`day_accounting` is the one arithmetic
 that makes a short day a good one.
@@ -47,6 +50,7 @@ Faults never raise. A measurement that could not be taken is a value that says
 what failed, so a step can log it and carry on.
 """
 
+import os
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -1385,4 +1389,102 @@ def measure_day_file(
         final_name=final_name or path,
         readable=True,
         merged=merged,
+    )
+
+
+# ---------------------------------------------------------------------------
+# A day file already at the top, proved against the Clips it should hold
+# ---------------------------------------------------------------------------
+# The one seam both directions of the proof share: a file at the top of a Day
+# Folder is judged against the pieces it should consist of. The adoption path
+# asks it of a file the note does not name, against the Clips still in the Person
+# Folder; the leftover-Originals path asks the same question of a file the note
+# already names, against the Clips still lying beside it. Neither direction adds
+# a comparison of its own: the count, the length and the sound-end rules are
+# :func:`check_day_file`'s.
+
+@dataclass(frozen=True)
+class DayFileProof:
+    """What one day file at the top of a Day Folder was proved against.
+
+    ``expected_name`` is the name this day would write, or an empty string when
+    the name is not part of the question (the leftover-Originals direction, where
+    the file is already recorded under its own name). Names compare casefolded,
+    because Windows would open either spelling.
+
+    ``verdict`` is :func:`check_day_file`'s own answer, so the picture count, the
+    length and the sound end are compared at the one place that owns their bands
+    and no caller keeps an allowance of its own. The day's own accounting (D6,
+    D7) is zeroed by this proof: what a day file at the top keeps and misses is
+    not knowable without building it again, and this proof is the alternative to
+    building it.
+    """
+
+    expected_name: str
+    day_file_name: str
+    verdict: CheckResult
+
+    @property
+    def name_matches(self) -> bool:
+        """True when the file carries the name this day would write."""
+        if not self.expected_name:
+            return True
+        return self.day_file_name.casefold() == self.expected_name.casefold()
+
+    @property
+    def passed(self) -> bool:
+        """True only when the name and every comparison agree."""
+        return self.name_matches and self.verdict.passed
+
+    @property
+    def reason(self) -> str:
+        """Return the first fact that stopped this file from being proved."""
+        if not self.name_matches:
+            return (
+                f"its name is not the name this day would write, "
+                f'"{self.expected_name}"'
+            )
+        return self.verdict.reason
+
+
+def prove_day_file(
+    tool_path: str,
+    day_file_path: str,
+    pieces: Sequence[PieceVerdict],
+    runner: Optional[Callable] = None,
+    *,
+    expected_name: str = "",
+    merged: bool = True,
+    groups_joined: int = 1,
+) -> DayFileProof:
+    """Decode a day file at the top and judge it against *pieces*.
+
+    ``pieces`` are the counts the day file has to hold, each one already measured
+    the way the build measures what it writes. The count is compared exactly
+    (D2), the length against that count over 30 plus the one sound frame each
+    join may add (D3), and the sound end against the pictures (D4); the file must
+    also be readable under its own name (D5). A file that is not readable at all
+    comes back as a failed proof carrying the check's own sentence, never as an
+    exception.
+
+    A file whose picture was copied keeps a count of its own, but the conversion
+    counts every picture the same way, so a piece's count through the day's
+    conversion is the day file's count too. The caller passes the counts the
+    build would have written, not a projection from a file length.
+    """
+    measured = measure_day_file(
+        tool_path,
+        day_file_path,
+        runner,
+        pieces=pieces,
+        groups_joined=groups_joined,
+        recorded_seconds=0.0,
+        kept_seconds=0.0,
+        final_name=day_file_path,
+        merged=merged,
+    )
+    return DayFileProof(
+        expected_name=expected_name,
+        day_file_name=os.path.basename(day_file_path),
+        verdict=check_day_file(measured),
     )
