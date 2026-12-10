@@ -341,9 +341,13 @@ class TestThePeopleCount:
         assert (day_folder / DAY_FILE_NAME).is_file()
         assert (person / CLIP_NAME).is_file()
 
-        twice = make_engine(day_folder, tool, bin_folder, clock).run()
+        twice = make_engine(
+            day_folder, tool, bin_folder, clock, leftover_originals="report-only"
+        ).run()
 
         assert twice.exit_code == EXIT_COMPLETE, twice.reason
+        # `report-only` keeps the folder and its Original exactly where they are,
+        # so the folder plus the day file is still one person, counted once.
         assert "1 (all finished)" in only_line(day_folder, "People:")
         assert (person / CLIP_NAME).read_bytes() == b"clip bytes"
 

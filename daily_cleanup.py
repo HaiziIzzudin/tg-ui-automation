@@ -210,6 +210,7 @@ def run_hand_run(day_folder: str) -> int:
         pictureless_day_file=pictureless_day_file_from_settings(),
         thin_days=thin_days_from_settings(),
         stray_day_file=stray_day_file_from_settings(),
+        leftover_originals=leftover_originals_from_settings(),
     )
     result = engine.run()
     print_result(result)
@@ -287,6 +288,23 @@ def stray_day_file_from_settings() -> str:
     return config.parse_stray_day_file(
         os.getenv("CLEANUP_STRAY_DAY_FILE", config.DEFAULT_STRAY_DAY_FILE),
         config.DEFAULT_STRAY_DAY_FILE,
+    )
+
+
+def leftover_originals_from_settings() -> str:
+    """Return what to do with Clips a crash left after the day file was recorded.
+
+    The default is ``finish``: the Clips still in the Person Folder are proved
+    against the day file already at the top and, when they add up to it, recycled
+    with the emptied folder disposed of. Setting
+    ``CLEANUP_LEFTOVER_ORIGINALS=report-only`` restores the behaviour every earlier
+    release had: the day is reported as finished and nothing is touched. An
+    unknown word warns once and means the default, exactly as every other setting
+    does.
+    """
+    return config.parse_leftover_originals(
+        os.getenv("CLEANUP_LEFTOVER_ORIGINALS", config.DEFAULT_LEFTOVER_ORIGINALS),
+        config.DEFAULT_LEFTOVER_ORIGINALS,
     )
 
 

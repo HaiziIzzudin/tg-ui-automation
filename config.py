@@ -43,6 +43,13 @@ _VALID_STRAY_DAY_FILE = ("adopt", "park-and-rebuild")
 
 DEFAULT_STRAY_DAY_FILE = "adopt"
 
+# What the Daily Cleanup does with the Clips a crash left in a Person Folder after
+# the day note recorded the day file: `finish` proves them against that file and
+# recycles them when they add up, `report-only` says they are left where they are.
+_VALID_LEFTOVER_ORIGINALS = ("finish", "report-only")
+
+DEFAULT_LEFTOVER_ORIGINALS = "finish"
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
@@ -308,6 +315,35 @@ def parse_stray_day_file(
         accepted = ", ".join(f"'{m}'" for m in _VALID_STRAY_DAY_FILE)
         logger.warning(
             f"Invalid CLEANUP_STRAY_DAY_FILE '{value}': accepted values are "
+            f"{accepted}. Using default {default}."
+        )
+        return default
+    return answer
+
+
+def parse_leftover_originals(
+    value: str, default: str = DEFAULT_LEFTOVER_ORIGINALS
+) -> str:
+    """Parse what the Daily Cleanup does with Clips left after the record.
+
+    ``finish`` (the live answer) proves them against the day file already at the
+    top of the Day Folder and recycles them, with the emptied folder disposed of,
+    when they add up to it; ``report-only`` is the behaviour every earlier release
+    had and touches nothing. An unknown or empty word warns once naming the
+    setting and the accepted words, then falls back to *default*.
+    """
+    try:
+        answer = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(
+            f"Invalid CLEANUP_LEFTOVER_ORIGINALS '{value}': {e}. Using default "
+            f"{default}."
+        )
+        return default
+    if answer not in _VALID_LEFTOVER_ORIGINALS:
+        accepted = ", ".join(f"'{m}'" for m in _VALID_LEFTOVER_ORIGINALS)
+        logger.warning(
+            f"Invalid CLEANUP_LEFTOVER_ORIGINALS '{value}': accepted values are "
             f"{accepted}. Using default {default}."
         )
         return default
@@ -657,6 +693,12 @@ class Config:
         self.stray_day_file = parse_stray_day_file(
             os.getenv("CLEANUP_STRAY_DAY_FILE", DEFAULT_STRAY_DAY_FILE),
             DEFAULT_STRAY_DAY_FILE,
+        )
+        # What the Daily Cleanup does with the Clips a crash left in a Person
+        # Folder after the day note recorded the day file. Read once at startup.
+        self.leftover_originals = parse_leftover_originals(
+            os.getenv("CLEANUP_LEFTOVER_ORIGINALS", DEFAULT_LEFTOVER_ORIGINALS),
+            DEFAULT_LEFTOVER_ORIGINALS,
         )
         self.broadcast_enabled = parse_bool(
             os.getenv("BROADCAST_ENABLED", "false"),
