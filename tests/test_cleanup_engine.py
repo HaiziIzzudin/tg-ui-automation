@@ -111,6 +111,13 @@ class FakeRecordingTool:
     file, or :data:`REBUILD_VANISHES` for one that can no longer be started at
     all. ``rebuild_references`` records the reference each rebuild was given, and
     ``rebuild_outputs`` the file it wrote.
+
+    ``blackness`` maps a path to what its picture really shows, as
+    ``(black_seconds, frozen_from_start)``. A Clip with no entry shows a picture
+    that is not black and changes, which is what a real recording is.
+    ``pictureless`` names the Clips whose header holds no picture stream at all.
+    ``peaks`` maps a path to the loudest moment of its sound in dB; a Clip with
+    no entry is a real recording's level.
     """
 
     def __init__(self):
@@ -120,6 +127,12 @@ class FakeRecordingTool:
         self.sounds = {}
         self.sound_ends = {}
         self.shapes = {}
+        # What a Clip holds that was ever recorded: how much of its picture is
+        # black and whether it ever changed, whether it has a picture at all, and
+        # how loud its sound gets.
+        self.blackness = {}
+        self.pictureless = set()
+        self.peaks = {}
         # The damaged shapes the ladder meets. ``damaged_clips`` is a path whose
         # armed picture decode finishes with the damage detector's status: every
         # picture it could read came out, and its own status says one could not.
@@ -198,6 +211,13 @@ class FakeRecordingTool:
         # command line: a healthy reference, a broken Clip, and -dst.
         if index_rebuild.QUIET_FLAG in command and "-dst" in command:
             return self._rebuild(command)
+
+        # The content probes: the two questions the Empty Clip test asks about a
+        # Clip's own picture and its own sound.
+        if "blackdetect" in " ".join(command):
+            return self._content_answer(command)
+        if "volumedetect" in " ".join(command):
+            return self._peak_answer(command)
 
         if "-progress" in command:
             return self._decode(command)
@@ -278,15 +298,69 @@ class FakeRecordingTool:
                 1, f"{source}: Invalid data found when processing input\n"
             )
         # The tool prints the length as hours, minutes and seconds, so a Clip
-        # longer than a minute reads the way the real header does.
+        # longer than a minute reads the way the real header does. The stream
+        # lines are printed too, because the header is also how a Clip's shapes
+        # are seen: a Clip written with no picture stream says so here.
         hours, rest = divmod(seconds, 3600.0)
         minutes, rest = divmod(rest, 60.0)
         stamp = f"{int(hours):02d}:{int(minutes):02d}:{rest:05.2f}"
+        streams = ""
+        if str(source) not in self.pictureless:
+            streams += (
+                "  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 852x480, "
+                "30 fps\n"
+            )
+        sound = self.sounds.get(str(source))
+        if sound is None or sound != SOUND_ABSENT:
+            streams += (
+                "  Stream #0:1[0x2](und): Audio: aac, 48000 Hz, stereo, fltp\n"
+            )
         return clip_normalizer.CommandOutcome(
             1,
             f"Input #0, mov, from '{source}':\n"
             f"  Duration: {stamp}, start: 0.000000, bitrate: 100 kb/s\n"
+            f"{streams}"
             f"At least one output file must be specified\n",
+        )
+
+    def _content_answer(self, command):
+        """Answer what the picture shows: its black stretches and its freezes.
+
+        The real tool prints one line per black stretch and one per freeze, and
+        nothing at all when the picture is neither black nor still. The answer
+        also carries a progress report, which is how the caller knows the decode
+        ran at all.
+        """
+        source = command[command.index("-i") + 1]
+        facts = self._lookup(self.media, source)
+        if facts is None or str(source) in self.pictureless:
+            return clip_normalizer.CommandOutcome(
+                1, f"Stream map '0:v:0' matches no streams.\n"
+            )
+        frames, seconds = facts
+        answer = f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
+        black = self._lookup(self.blackness, source)
+        if black is not None:
+            black_seconds, frozen_from_start = black
+            answer += (
+                f"black_start:0 black_end:{black_seconds:.6f} "
+                f"black_duration:{black_seconds:.6f}\n"
+            )
+            if frozen_from_start:
+                answer += "lavfi.freezedetect.freeze_start: 0\n"
+        return clip_normalizer.CommandOutcome(0, answer)
+
+    def _peak_answer(self, command):
+        """Answer the loudest moment of the sound, the way ``volumedetect`` does."""
+        source = command[command.index("-i") + 1]
+        peak = self._lookup(self.peaks, source)
+        if peak is None:
+            peak = -20.0
+        return clip_normalizer.CommandOutcome(
+            0,
+            f"n_samples: 0\n"
+            f"mean_volume: {peak:.1f} dB\n"
+            f"max_volume: {peak:.1f} dB\n",
         )
 
     def _rebuild(self, command):
@@ -459,17 +533,25 @@ class FakeRecordingTool:
         return sources
 
     def single_clip_commands(self):
-        """Return the commands that close a Clip (everything but the decodes).
+        """Return the commands that close a Clip (everything but the reads).
 
-        Asking a file for its own header is a read, not a closure: it carries no
-        ``-y`` and writes nothing, so it is told apart from the close here.
+        Asking a file for its own header, and asking it what its picture shows or
+        how loud its sound gets, are reads: they write nothing, so they are told
+        apart from the close here.
         """
         return [
             command
             for command in self.commands
             if "-progress" not in command
             and not self._asks_for_the_header(command)
+            and not self._asks_for_content(command)
         ]
+
+    @staticmethod
+    def _asks_for_content(command):
+        """True for the two Empty Clip content probes, which read and write nothing."""
+        joined = " ".join(command)
+        return "volumedetect" in joined or "blackdetect" in joined
 
     def merge_commands(self):
         """Return the commands that join a normalized group with the filter."""
@@ -635,6 +717,7 @@ def make_engine(
     untrunc_path=None,
     index_check=None,
     rebuild_runner=None,
+    empty_clips="drop",
 ):
     """Build the engine with every boundary faked.
 
@@ -648,7 +731,9 @@ def make_engine(
     ``index_check`` answers the index-rebuild startup check, and is ready by
     default: the real one starts the bundled program, which no unit test may do.
     ``rebuild_runner`` is the process boundary the rebuild itself goes through, so
-    a test scripts it through the same fake tool.
+    a test scripts it through the same fake tool. ``empty_clips`` is the variant
+    switch: ``drop`` (live) leaves a Clip that holds nothing out of the day, and
+    ``keep`` rides it into the day file as it always did.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -677,6 +762,7 @@ def make_engine(
         growth_check_seconds=0.0,
         disk_warn_bytes=disk_warn_bytes,
         disk_stop_bytes=disk_stop_bytes,
+        empty_clips=empty_clips,
     )
 
 
@@ -1355,8 +1441,9 @@ class TestSingleClipDay:
         # twice: once under its temporary name before the move and once at the top
         # under the day file's real name. Each of those reads the copy's picture,
         # its conversion and its sound, because the day's own sound rule is judged
-        # on the file itself. One header read answers the day's accounting.
-        assert len(tool.commands) == 11
+        # on the file itself. One header read answers the day's accounting, and one
+        # peak read answers "does this Clip's sound hold anything at all?".
+        assert len(tool.commands) == 12
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock

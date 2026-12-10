@@ -206,6 +206,7 @@ def run_hand_run(day_folder: str) -> int:
         untrunc_path=untrunc_path_from_settings(),
         disk_warn_bytes=rule.warn_bytes,
         disk_stop_bytes=rule.stop_bytes,
+        empty_clips=empty_clips_from_settings(),
     )
     result = engine.run()
     print_result(result)
@@ -222,6 +223,20 @@ def tool_path_from_settings() -> str:
     return config.parse_text(
         os.getenv("STREAMS_FFMPEG_PATH", streams_config.DEFAULT_FFMPEG_PATH),
         streams_config.DEFAULT_FFMPEG_PATH,
+    )
+
+
+def empty_clips_from_settings() -> str:
+    """Return what to do with a Clip that holds nothing that was ever recorded.
+
+    The default is ``drop``: the Clip is left out of the day and named in the day
+    note. ``CLEANUP_EMPTY_CLIPS=keep`` restores the behaviour every earlier
+    release had, with no rebuild. An unknown word warns once and means the
+    default, exactly as every other setting does.
+    """
+    return config.parse_empty_clips(
+        os.getenv("CLEANUP_EMPTY_CLIPS", config.DEFAULT_EMPTY_CLIPS),
+        config.DEFAULT_EMPTY_CLIPS,
     )
 
 

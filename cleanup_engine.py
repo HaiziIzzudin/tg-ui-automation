@@ -254,6 +254,51 @@ BUILT_SILENCE_NOTE = (
     "its sound would not decode, so the day file carries built silence in its place"
 )
 
+# How the note names a Clip that holds nothing that was ever recorded. One plain
+# sentence, in the same voice as the other per-file details. Every surface that
+# speaks of such a Clip says this, so the sentence lives here alone.
+EMPTY_CLIP_NOTE = (
+    "nothing was ever recorded in this Clip, so it was left out of the day"
+)
+
+# The Empty Clip test, in two halves. A Clip holds nothing only when its picture
+# shows nothing **and** its sound is silence:
+#
+#   * the picture holds nothing when no picture stream is there at all, or when
+#     at least this share of its own length is black and the picture never
+#     changed from its first frame;
+#   * the sound holds nothing when no sound stream is there at all, or when the
+#     loudest moment of it is at or below this level.
+#
+# Both figures were measured on the example day: the nine stubs are 99.7 % black
+# and peak at -91.0 dB, and the silent tail has no picture and peaks at -91.0 dB.
+# A real Clip's black tail (3.8 s of 40.7 s) and its peak (-51.1 dB) are nowhere
+# near either bound, which is what keeps real material in the day file.
+EMPTY_PICTURE_BLACK_SHARE = 0.95
+EMPTY_SOUND_PEAK_DB = -80.0
+# How late a freeze may begin and still count as "from the first frame". This is
+# measurement slop, not a content rule: the detectors report real seconds.
+EMPTY_FREEZE_START_SECONDS = 0.5
+# The shortest black stretch and freeze worth reporting, so one black frame
+# between two pictures is never read as a black picture.
+EMPTY_DETECT_SECONDS = 0.1
+
+# The two answers of the `empty-clips` switch: `drop` is the live behaviour, and
+# `keep` is what every day did before this release (such Clips ride into the day
+# file as units).
+EMPTY_CLIPS_DROP = "drop"
+EMPTY_CLIPS_KEEP = "keep"
+EMPTY_CLIPS_VALUES = (EMPTY_CLIPS_DROP, EMPTY_CLIPS_KEEP)
+
+# The one filter chain the picture-content read runs. Two detectors in one pass,
+# because both answers are about the same decoded picture: `blackdetect` reports
+# every black stretch, and `freezedetect` reports whether the picture ever
+# changed. Their thresholds are stated, never taken from the tool's defaults.
+PICTURE_CONTENT_FILTER = (
+    f"blackdetect=d={EMPTY_DETECT_SECONDS}:pix_th=0.10,"
+    f"freezedetect=n=-60dB:d={EMPTY_DETECT_SECONDS}"
+)
+
 # The note's record kinds, exactly as the shared design names them.
 NOTE_FIXED = "FIXED"
 NOTE_MERGED = "MERGED"
@@ -278,6 +323,10 @@ NOTE_COMPLETE = "COMPLETE"
 NOTE_REBUILT = "REBUILT"
 NOTE_SALVAGED = "SALVAGED"
 NOTE_LOST = "LOST"
+# A Clip that holds nothing that was ever recorded. It is settled at the health
+# read — there is nothing in it to heal — so this mark is written in the run that
+# built the day file without it, and read back by this same release.
+NOTE_EMPTY = "EMPTY"
 # The one bookkeeping kind: it says a run healed a Clip and left it unmarked, so
 # the Clip has spent one of its two lifetime attempts. It is written and read in
 # this same release, because a kind the note reader does not know makes the whole
@@ -297,6 +346,7 @@ NOTE_KINDS = (
     NOTE_REBUILT,
     NOTE_SALVAGED,
     NOTE_LOST,
+    NOTE_EMPTY,
     NOTE_ATTEMPT,
 )
 
@@ -308,14 +358,15 @@ NOTE_KINDS = (
 # only recovery there is). Those lines are written once, so retrying does not
 # grow the note.
 #
-# The three healing marks are done marks too, and for the same reason: a Clip the
+# The healing marks are done marks too, and for the same reason: a Clip the
 # ladder has finished with is never healed again, whatever its outcome. SALVAGED
 # and REBUILT name a Clip whose parts are in the day; LOST names a Clip nothing
-# could be read from, which is left exactly where it lies. A healing mark is only
-# written once the day file has taken its real name, so a day that gave up writes
-# none and a later run is still free to try again — and that is exactly what the
-# ATTEMPT kind is for: it records the spent attempt without ever standing in for a
-# finished Clip.
+# could be read from, which is left exactly where it lies; EMPTY names a Clip
+# that held nothing to begin with, which is left out of the day and recycled
+# with it. A healing mark is only written once the day file has taken its real
+# name, so a day that gave up writes none and a later run is still free to try
+# again — and that is exactly what the ATTEMPT kind is for: it records the spent
+# attempt without ever standing in for a finished Clip.
 _DONE_KINDS = (
     NOTE_FIXED,
     NOTE_MERGED,
@@ -323,6 +374,7 @@ _DONE_KINDS = (
     NOTE_REBUILT,
     NOTE_SALVAGED,
     NOTE_LOST,
+    NOTE_EMPTY,
 )
 
 # The width of the record kind column, so the note reads as a table.
@@ -1115,6 +1167,37 @@ class DecodedFacts:
         )
 
 
+@dataclass(frozen=True)
+class PictureContent:
+    """What one Clip's picture really shows: how much of it is black, and whether
+    it ever changed.
+
+    The two facts are the picture half of the Empty Clip test, and they are kept
+    apart because they answer two different questions: a mostly black picture
+    with a changing nose of grain is still a picture, and a frozen picture of a
+    room is still a picture. Only a picture that is black for (almost) all of its
+    length **and** frozen from its first frame holds nothing.
+    """
+
+    black_seconds: float
+    frozen_from_start: bool
+
+    def holds_nothing(self, length_seconds: float) -> bool:
+        """Return True when this picture shows nothing that was ever recorded.
+
+        *length_seconds* is the Clip's own picture timeline, which the black
+        share is taken against. A picture with no length to speak of is not
+        judged here: the caller only asks about a Clip whose picture really
+        decoded.
+        """
+        if length_seconds <= 0.0:
+            return False
+        return (
+            self.black_seconds >= EMPTY_PICTURE_BLACK_SHARE * length_seconds
+            and self.frozen_from_start
+        )
+
+
 def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
     """Return the command that decodes *path*'s picture and reports what it found.
 
@@ -1187,6 +1270,152 @@ def build_sound_facts_command(tool_path: str, path: str) -> List[str]:
         "-f", "null",
         "-",
     ]
+
+
+def build_picture_content_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that measures how much of *path*'s picture is black.
+
+    Two detectors, one pass: ``blackdetect`` reports every black stretch and
+    ``freezedetect`` reports whether the picture ever changed. Both answer in the
+    tool's own log, and the progress report proves the decode ran at all, which
+    is what keeps "the picture is not black" apart from "the picture was never
+    read". It runs only on a Clip whose sound has already been proved empty, so
+    the full picture decode is paid for only by a Clip that may hold nothing.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "info",
+        "-nostats",
+        "-progress", "pipe:1",
+        "-i", path,
+        "-map", "0:v:0",
+        "-vf", PICTURE_CONTENT_FILTER,
+        "-an",
+        "-f", "null",
+        "-",
+    ]
+
+
+# The two lines the content read is built from: one black stretch's length, and
+# one freeze's own start and end. The tool prints real seconds.
+_BLACK_SECONDS_PATTERN = re.compile(r"black_duration:\s*(\d+(?:\.\d+)?)")
+_FREEZE_PATTERN = re.compile(r"freeze_(start|end):\s*(-?\d+(?:\.\d+)?)")
+
+
+def parse_picture_content(
+    output: str, length_seconds: float
+) -> Optional[PictureContent]:
+    """Return what a picture-content report proved, or ``None`` when it proved nothing.
+
+    ``None`` is not "the picture is fine": it means the detectors never spoke, so
+    nothing may be concluded. A Clip whose picture could not be decoded at all
+    must never be called empty on the strength of a missing answer.
+
+    A freeze the tool reports no end for was still frozen when the picture ended,
+    which is exactly "frozen from its first frame" for a Clip that holds nothing.
+    A freeze that ended before the last picture is a picture that changed,
+    however black it was.
+    """
+    facts = parse_decoded_facts(output)
+    if facts is None or facts.frame_count <= 0:
+        return None
+
+    black_seconds = sum(
+        float(value) for value in _BLACK_SECONDS_PATTERN.findall(output)
+    )
+
+    freezing_from = None
+    freezes: List[Tuple[float, Optional[float]]] = []
+    for kind, value in _FREEZE_PATTERN.findall(output):
+        if kind == "start":
+            freezing_from = float(value)
+        elif freezing_from is not None:
+            freezes.append((freezing_from, float(value)))
+            freezing_from = None
+    if freezing_from is not None:
+        freezes.append((freezing_from, None))
+
+    frozen_from_start = any(
+        start <= EMPTY_FREEZE_START_SECONDS
+        and (end is None or end >= length_seconds - EMPTY_FREEZE_START_SECONDS)
+        for start, end in freezes
+    )
+    return PictureContent(
+        black_seconds=black_seconds, frozen_from_start=frozen_from_start
+    )
+
+
+def build_sound_peak_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that measures the loudest moment of *path*'s sound.
+
+    ``volumedetect`` answers in the tool's own log at the end of one pass, so the
+    sound is decoded and nothing is written. It runs only on a Clip whose sound
+    was just proved to exist and decode cleanly, which is why the map is not
+    optional here: a Clip with no sound stream is already answered by the
+    ordinary sound read, and asking this command about it would only fail.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "info",
+        "-nostats",
+        "-i", path,
+        "-map", "0:a:0",
+        "-vn",
+        "-af", "volumedetect",
+        "-f", "null",
+        "-",
+    ]
+
+
+_MAX_VOLUME_PATTERN = re.compile(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB")
+
+
+def parse_sound_peak(output: str) -> Optional[float]:
+    """Return the loudest moment of a sound in decibels, or ``None`` when it never spoke.
+
+    The last answer wins, because the tool prints one summary per pass. Digital
+    silence can read as ``-inf dB``, which is silence and is kept as such rather
+    than turned into a missing answer.
+    """
+    found = _MAX_VOLUME_PATTERN.findall(output)
+    if not found:
+        return None
+    text = found[-1]
+    if text.lstrip("-").startswith("inf"):
+        return float("-inf") if text.startswith("-") else float("inf")
+    return float(text)
+
+
+def peak_says_silence(peak_db: Optional[float]) -> bool:
+    """Return True when a measured peak is the sound of nothing at all.
+
+    An unmeasured peak is never silence: a Clip is never left out on the strength
+    of a question nobody answered.
+    """
+    return peak_db is not None and peak_db <= EMPTY_SOUND_PEAK_DB
+
+
+# One line of a file's own header, as the tool prints it:
+# ``Stream #0:0[0x1](und): Video: h264 ...``. The kind is the word after the
+# stream's own label, and that is all this reads.
+_STREAM_KIND_PATTERN = re.compile(
+    r"Stream #\d+:\d+(?:\[[^\]]*\])?(?:\([^)]*\))?:\s*([A-Za-z]+):"
+)
+
+
+def parse_stream_kinds(output: str) -> frozenset:
+    """Return the stream kinds a file's header names.
+
+    The header is the same read the declared span comes from, so the question
+    "which streams does this Clip hold" costs no decode. A file the tool could
+    not open answers with no kinds at all, which the caller reads as "nothing was
+    learned" rather than as "there is no picture".
+    """
+    return frozenset(_STREAM_KIND_PATTERN.findall(output))
 
 
 def parse_decoded_facts(output: str) -> Optional[DecodedFacts]:
@@ -1859,6 +2088,11 @@ class ClipSurvey:
     copy exists; that is what lets the room a damaged Clip needs be measured from
     the Clip itself, and a refusal at that point cost nothing.
 
+    ``empty`` says R0 answered the fourth shape: the Clip holds nothing that was
+    ever recorded, so it is settled there and then. An Empty Clip is not damaged
+    — nothing in it is broken — and it needs no second copy, which is why it asks
+    for no repair room.
+
     ``path``, ``relative`` and ``name`` travel with the answers so the half of
     the ladder that writes never has to look a Clip up a second time.
     """
@@ -1868,11 +2102,16 @@ class ClipSurvey:
     name: ClipName
     healthy: Optional[object] = None
     readable_seconds: Optional[float] = None
+    empty: bool = False
 
     @property
     def damaged(self) -> bool:
-        """True when this Clip has to be healed rather than used as it is."""
-        return self.healthy is None
+        """True when this Clip has to be healed rather than used as it is.
+
+        An Empty Clip is answered, not damaged: it is left out of the day and
+        never taken through a rung, so it asks for no repair room either.
+        """
+        return self.healthy is None and not self.empty
 
 
 @dataclass(frozen=True)
@@ -1888,6 +2127,11 @@ class HealedClip:
     verified, and ``silence_built`` says the sound rescue had to build silence for
     one of its pieces.
 
+    ``empty`` says the Clip holds nothing that was ever recorded: it yields no
+    unit, it is named once in the note, and it is no Missing Time at all, because
+    nothing in it ever existed to lose. Its Original is recycled with the day's
+    other Originals.
+
     Nothing is written to the note from here: a record describes a Clip, and only
     a day that really passes may mark it done.
     """
@@ -1899,6 +2143,7 @@ class HealedClip:
     lost: bool = False
     silence_built: bool = False
     rebuilt: bool = False
+    empty: bool = False
 
 
 @dataclass(frozen=True)
@@ -1932,6 +2177,18 @@ class HealedPerson:
     def missing_seconds(self) -> float:
         """Return the Missing Time this person's healing leaves, in seconds."""
         return sum(clip.missing_seconds for clip in self.clips)
+
+    @property
+    def empty_originals(self) -> Tuple[str, ...]:
+        """Return the relative paths of the Clips that were left out as Empty.
+
+        An Empty Clip holds nothing, so it is in no unit — but its Original is
+        still a file in the Person Folder, and it goes to the recycle bin with the
+        day's other Originals so the folder can end empty. The path is kept
+        relative, the way the note names it; the day folder is what turns it back
+        into a full path at the moment of recycling.
+        """
+        return tuple(clip.relative for clip in self.clips if clip.empty)
 
 
 @dataclass(frozen=True)
@@ -2283,6 +2540,7 @@ class DayCleanup:
         growth_check_seconds: float = GROWTH_CHECK_SECONDS,
         disk_warn_bytes: int = DISK_WARN_BYTES,
         disk_stop_bytes: int = DISK_STOP_BYTES,
+        empty_clips: str = EMPTY_CLIPS_DROP,
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
@@ -2337,6 +2595,15 @@ class DayCleanup:
         self._growth_check_seconds = growth_check_seconds
         self._disk_rule = DiskRule(
             warn_bytes=disk_warn_bytes, stop_bytes=disk_stop_bytes
+        )
+        # The `empty-clips` switch, as a keyword so a test can swap the answer
+        # without touching the environment: `drop` (live) leaves a Clip that holds
+        # nothing out of the day file, and `keep` is the behaviour every release
+        # before this one had. An unknown word means the live answer.
+        self.empty_clips = (
+            EMPTY_CLIPS_KEEP
+            if str(empty_clips).strip().lower() == EMPTY_CLIPS_KEEP
+            else EMPTY_CLIPS_DROP
         )
 
         self._note: Optional[DayNote] = None
@@ -3410,8 +3677,14 @@ class DayCleanup:
         # P5: the Originals, one by one. Each real success is recorded as it goes
         # and each failure is named as still on disk, because a count that says
         # "nothing was recycled" when some were would be a lie no hand run can
-        # undo.
-        recycled, remaining = self._recycle_originals(healed.originals)
+        # undo. An Empty Clip's Original goes with them: it is the only copy of
+        # nothing, and the Person Folder has to be able to end empty.
+        recycled, remaining = self._recycle_originals(
+            healed.originals
+            + tuple(
+                self._path_of(relative) for relative in healed.empty_originals
+            )
+        )
         for relative in recycled:
             self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
         for relative, error in remaining:
@@ -3754,6 +4027,19 @@ class DayCleanup:
         steps = self._steps_for(path, person_name)
         steps.enter(RUNG_HEALTH_READ)
         healthy = self._health_read(path)
+        if self._is_empty_clip(path, healthy):
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" holds nothing that '
+                f"was ever recorded, so it is left out of the day and its Original "
+                f"goes to the bin with the day's other Clips."
+            )
+            return ClipSurvey(
+                path=path,
+                relative=relative,
+                name=name,
+                healthy=healthy,
+                empty=True,
+            )
         if healthy is not None:
             return ClipSurvey(
                 path=path, relative=relative, name=name, healthy=healthy
@@ -3805,6 +4091,13 @@ class DayCleanup:
         """
         clips: List[HealedClip] = []
         for entry in survey:
+            if entry.empty:
+                # An Empty Clip is settled at the health read: it yields no unit,
+                # so the day file does not contain it, and the note names it once
+                # the day file has passed. Its Original is carried here so it can
+                # go to the bin with the day's other Originals.
+                clips.append(HealedClip(relative=entry.relative, empty=True))
+                continue
             if entry.healthy is not None:
                 # R0 is the whole cost of a healthy Clip: it never enters the ladder.
                 unit = PreparedClip(
@@ -3954,6 +4247,123 @@ class DayCleanup:
             if measured.sound == cleanup_checks.SOUND_BROKEN:
                 return None
         return measured
+
+    # ------------------------------------------------------------------
+    # The fourth answer: a Clip that holds nothing
+    # ------------------------------------------------------------------
+
+    def _is_empty_clip(self, path: str, measured) -> bool:
+        """Return True when the whole Clip holds nothing that was ever recorded.
+
+        This is R0's fourth answer, taken before any ladder rung and never for a
+        stretch of a Clip. A Clip is empty only when its picture is empty **and**
+        its sound is empty:
+
+        * the picture is empty when no picture stream is there at all, or when at
+          least 95 % of its own length is black and it is frozen from its first
+          frame (:meth:`_picture_holds_nothing`);
+        * the sound is empty when no sound stream is there at all, or when its
+          loudest moment is at or below -80 dB (:meth:`_sound_holds_nothing`).
+
+        *measured* is R0's answer, or ``None`` when the ordinary read produced no
+        picture. A Clip whose picture exists but will not decode is damaged, not
+        empty: damage belongs to the ladder, and only a Clip with no picture
+        stream at all is answered here without a picture read.
+
+        The sound's peak is asked for first, because a real Clip's peak is what
+        keeps it — and a full picture decode is then never paid for. A Clip that
+        holds nothing is the only one whose blackness is ever measured.
+        """
+        if self.empty_clips != EMPTY_CLIPS_DROP:
+            # The `keep` answer is the behaviour every earlier release had: such
+            # Clips are never named, never dropped, and ride into the day file.
+            return False
+
+        if measured is None:
+            if "Video" in self._stream_kinds(path):
+                # A picture is there and it would not decode: that is damage, and
+                # the ladder owns it.
+                return False
+            return self._sound_holds_nothing(path, None)
+
+        if not self._sound_holds_nothing(path, measured):
+            return False
+        return self._picture_holds_nothing(path, measured.recording_seconds)
+
+    def _sound_holds_nothing(self, path: str, measured) -> bool:
+        """Return True when *path*'s sound is silence, or there is none at all.
+
+        A sound whose bytes are corrupt is never called empty: it is a damaged
+        Clip's problem, and calling it "nothing was ever recorded" would hide real
+        rot. An answer nobody could measure is not silence either.
+        """
+        import cleanup_checks
+
+        if measured is None:
+            reading = self._sound_reading(path)
+            if reading is None or reading.broken:
+                return False
+            if not reading.usable:
+                return True
+        else:
+            if measured.sound == cleanup_checks.SOUND_BROKEN:
+                return False
+            if measured.sound == cleanup_checks.SOUND_ABSENT:
+                return True
+        return peak_says_silence(self._sound_peak(path))
+
+    def _picture_holds_nothing(self, path: str, length_seconds: float) -> bool:
+        """Return True when *path*'s picture is black and never changed."""
+        content = self._picture_content(path, length_seconds)
+        if content is None:
+            return False
+        return content.holds_nothing(length_seconds)
+
+    def _picture_content(
+        self, path: str, length_seconds: float
+    ) -> Optional[PictureContent]:
+        """Return what *path*'s picture shows, or ``None`` when it could not be read."""
+        outcome = self._attempt(
+            f"looking at what '{self._relative(path)}' shows",
+            lambda: self._run(build_picture_content_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            return None
+        return parse_picture_content(outcome.output, length_seconds)
+
+    def _sound_reading(self, path: str) -> Optional[SoundReading]:
+        """Return what *path*'s sound-only decode proves, or ``None`` on a fault."""
+        outcome = self._attempt(
+            f"reading '{self._relative(path)}' to hear whether it holds anything",
+            lambda: self._run(build_sound_facts_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            return None
+        return parse_sound_reading(outcome.output, outcome.return_code)
+
+    def _sound_peak(self, path: str) -> Optional[float]:
+        """Return the loudest moment of *path*'s sound in dB, or ``None``."""
+        outcome = self._attempt(
+            f"measuring how loud '{self._relative(path)}' gets",
+            lambda: self._run(build_sound_peak_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            return None
+        return parse_sound_peak(outcome.output)
+
+    def _stream_kinds(self, path: str) -> frozenset:
+        """Return the stream kinds *path*'s own header names."""
+        outcome = self._attempt(
+            f"asking '{self._relative(path)}' what streams it holds",
+            lambda: self._run(build_declared_span_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            return frozenset()
+        return parse_stream_kinds(outcome.output)
 
     def _remember_unit(self, path: str, measured) -> None:
         """Keep the numbers *path*'s own decode just reported, for this run."""
@@ -4606,11 +5016,23 @@ class DayCleanup:
         records are the note's own table, in the wording the design pins: a
         rebuilt Clip says its index was rebuilt against another Clip of the same
         recording, a salvaged Clip names its Missing Time, a lost Clip says plainly
-        that the day does not contain it, and built silence is declared beside
-        them. All three healing marks are done marks, so a later run never retries
-        those Clips.
+        that the day does not contain it, an Empty Clip says nothing was ever
+        recorded in it, and built silence is declared beside them. All these marks
+        are done marks, so a later run never retries those Clips.
         """
         for clip in healed.clips:
+            if clip.empty:
+                # The fourth shape: the Clip holds nothing that was ever recorded,
+                # so the day file does not contain it. The mark is a done mark, and
+                # it is written only here — once the day file has taken its real
+                # name — so a day that gave up leaves the Clip free to be read
+                # again.
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_EMPTY, path=clip.relative, detail=EMPTY_CLIP_NOTE
+                    )
+                )
+                continue
             if clip.lost:
                 self._note.append_once(
                     NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
@@ -5148,6 +5570,11 @@ class DayCleanup:
           that runs past its own picture timeline: nothing after that moment was
           ever written, so it is carried, never counted as missing.
 
+        An Empty Clip is skipped whole: it holds nothing that was ever recorded,
+        so it is in no unit, it is no Missing Time, and it is no place the
+        recorder stopped. Its own header's claim is never read, because a Clip
+        that recorded nothing cannot owe anything.
+
         ``None`` means the question cannot be answered honestly, and then it is
         not asked: a Clip that ended lost has no readable length at all (a LOST
         mark adds a count, never seconds), and a Clip whose own header declares
@@ -5159,6 +5586,8 @@ class DayCleanup:
         dead_tail = 0.0
         missing = 0.0
         for clip in healed.clips:
+            if clip.empty:
+                continue
             if clip.lost or not clip.units:
                 return None
             origin = clip.units[0].original
@@ -6269,6 +6698,15 @@ class DayCleanup:
     def _relative(self, path: str) -> str:
         """Return *path* relative to the Day Folder, with forward slashes."""
         return os.path.relpath(path, self._day_folder).replace(os.sep, "/")
+
+    def _path_of(self, relative: str) -> str:
+        """Return the full path a note record's own relative path names.
+
+        The note names every file relative to the Day Folder with forward
+        slashes; a record that names an Empty Clip's Original is turned back into
+        a real path here, at the one moment the file itself is needed.
+        """
+        return os.path.join(self._day_folder, *relative.split("/"))
 
     def _note_silence_fill(self, path: str) -> None:
         """Record that *path*'s sound was replaced by silence, once.
