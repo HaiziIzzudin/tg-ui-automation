@@ -405,11 +405,9 @@ class TestTheSetting:
         self, monkeypatch, day_folder, tool, bin_folder, clock
     ):
         monkeypatch.setenv("CLEANUP_LEFTOVER_ORIGINALS", "report-only")
-        assert (
-            daily_cleanup.leftover_originals_from_settings() == "report-only"
-        )
+        assert config.Config().leftover_originals == "report-only"
         monkeypatch.delenv("CLEANUP_LEFTOVER_ORIGINALS")
-        assert daily_cleanup.leftover_originals_from_settings() == "finish"
+        assert config.Config().leftover_originals == "finish"
 
         unknown = make_engine(
             day_folder, tool, bin_folder, clock, leftover_originals="sometimes"

@@ -3,8 +3,14 @@
 The tool prints its own progress while it works: ``out_time_us=`` moves forward
 with every picture it writes. That is the heartbeat this module listens to. A
 run whose reported time keeps advancing is left alone, however slow it is; a run
-that reports no new time for :data:`WATCHDOG_WINDOW_SECONDS` is stopped, because
-a run that has stopped writing will never write again.
+that reported time once and then reports no new time for
+:data:`WATCHDOG_WINDOW_SECONDS` is stopped, because a run that has stopped writing
+will never write again.
+
+The window only starts at the run's first heartbeat. A program that prints no
+progress line at all — the index-rebuild program is one — is never measured for
+silence and never stopped: silence is the absence of *new* reported time after
+the run said it was working, not the absence of any report.
 
 The window, the clock, the wait for the next line and the act of stopping the
 process are all parameters, so a test can prove both answers without waiting a
@@ -91,13 +97,19 @@ def watch_progress(
 
     The reported time only ever counts forward. A report that repeats the time
     already seen, or prints none at all, is silence; a report that moves is the
-    run still working, and it resets the window. When the window has passed with
-    no new time, ``stop`` is called, :class:`ToolWentSilent` is raised, and the
-    output read so far rides on the exception for the log.
+    run still working, and it resets the window. The window is not measured
+    before the first heartbeat, so a program that never reports progress is
+    never stopped. When the window has passed with no new time, ``stop`` is
+    called, :class:`ToolWentSilent` is raised, and the output read so far rides
+    on the exception for the log.
     """
     collected = []
     last_time: Optional[float] = None
-    last_advance = clock()
+    # The window only starts at the first heartbeat. A run that never reports a
+    # progress line is not measured for silence at all: silence is the *absence
+    # of new reported time* after the run said it was working, never the absence
+    # of any report, because a program that prints none is not by that fact dead.
+    last_advance: Optional[float] = None
 
     while True:
         event = read_event(poll_seconds)
@@ -111,7 +123,10 @@ def watch_progress(
             if reported is not None and (last_time is None or reported > last_time):
                 last_time = reported
                 last_advance = clock()
-        if clock() - last_advance >= window_seconds:
+        if (
+            last_advance is not None
+            and clock() - last_advance >= window_seconds
+        ):
             stop()
             raise ToolWentSilent(output="".join(collected))
 
@@ -119,13 +134,10 @@ def watch_progress(
 def _with_progress(command: Sequence[str]) -> list:
     """Return *command* with the progress report asked for, once.
 
-    A watched run needs the heartbeat, so the two flags are added when the
-    builder did not ask for them. Adding them here keeps every command builder
-    unaware of who watches it.
+    The flags themselves belong to :mod:`clip_normalizer`, which builds every
+    tool command; this module only asks for them, so a flag has one owner.
     """
-    if "-progress" in command:
-        return list(command)
-    return [command[0], "-nostats", "-progress", "pipe:1", *list(command[1:])]
+    return clip_normalizer.with_progress_report(command)
 
 
 def _start_process(command: Sequence[str]) -> subprocess.Popen:

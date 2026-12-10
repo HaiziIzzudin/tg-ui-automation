@@ -25,6 +25,7 @@ job, because only the caller knows which files it owns.
 """
 
 import datetime
+import os
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -95,6 +96,15 @@ def is_clip_name(file_name: str) -> bool:
     reading the name twice.
     """
     return read_clip_name(file_name) is not None
+
+
+def file_name_of(path: str) -> str:
+    """Return the last part of *path*: the name the file is known by.
+
+    The name rule lives with the names, so a check that has to compare a day
+    file's own name asks here instead of spelling its own split of a path.
+    """
+    return os.path.basename(path)
 
 
 def _reading_from(matched: "re.Match[str]") -> Optional[ClipName]:

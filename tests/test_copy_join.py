@@ -512,11 +512,45 @@ def test_the_copies_are_joined_by_copying_and_never_by_a_multi_input_graph(
             assert command.count("-i") == 1
 
 
-def test_each_copy_is_checked_against_its_clip_and_a_failing_one_is_dropped(
+def test_each_copy_is_checked_against_its_clip_and_a_failing_one_is_retried(
     day_folder, person, tool, bin_box, clock
 ):
-    kept = write_clip(person, "Alif_260105_230000.mp4", tool)
+    write_clip(person, "Alif_260105_230000.mp4", tool)
     write_clip(person, "Alif_260105_233000.mp4", tool)
+    write_clip(person, "Alif_260105_234500.mp4", tool)
+    real = tool.__call__
+    attempts = {"Alif_260105_233000.mp4": 0}
+
+    def lose_the_middle_copy_once(command):
+        outcome = real(command)
+        if "-filter_complex" in command and outcome.return_code == 0:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) in attempts:
+                attempts[os.path.basename(source)] += 1
+                if attempts[os.path.basename(source)] == 1:
+                    tool.media[command[-1]] = (1, 1 / 30)
+                    tool.converted[command[-1]] = 1
+        return outcome
+
+    result = make_engine(
+        day_folder, tool, bin_box, clock, runner=lose_the_middle_copy_once
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    day_file = day_folder / "Alif_20260105_230000.mp4"
+    assert day_file.is_file()
+    # The retry wrote the missing copy, so all three are in the day.
+    assert tool._lookup(tool.media, str(day_file)) == (900, 30.0)
+    # Its Clip went to the bin with the others: the day really holds it.
+    recycled = [os.path.basename(path) for path in bin_box.recycled]
+    assert "Alif_260105_233000.mp4" in recycled
+
+
+def test_a_copy_that_keeps_failing_leaves_the_day_unfinished_and_the_clip_reachable(
+    day_folder, person, tool, bin_box, clock
+):
+    write_clip(person, "Alif_260105_230000.mp4", tool)
+    dropped = write_clip(person, "Alif_260105_233000.mp4", tool)
     write_clip(person, "Alif_260105_234500.mp4", tool)
     real = tool.__call__
 
@@ -529,21 +563,30 @@ def test_each_copy_is_checked_against_its_clip_and_a_failing_one_is_dropped(
                 tool.converted[command[-1]] = 1
         return outcome
 
-    result = make_engine(
+    first = make_engine(
         day_folder, tool, bin_box, clock, runner=lose_the_middle_copy
     ).run()
 
-    assert result.exit_code == EXIT_COMPLETE, result.reason
-    day_file = day_folder / "Alif_20260105_230000.mp4"
-    assert day_file.is_file()
-    # The dropped Clip's copy never reaches the day: two copies of 300 remain.
-    assert tool._lookup(tool.media, str(day_file)) == (600, 20.0)
-    # Its Clip is left exactly where it lies, for a later run.
-    dropped = person / "Alif_260105_233000.mp4"
+    # The copy failed twice, so nothing was decided and no day file was written:
+    # the next run's ordinary path has to be able to heal that Clip.
+    assert first.exit_code == EXIT_STOPPED
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
     assert dropped.read_bytes() == b"clip bytes"
-    recycled = [os.path.basename(path) for path in bin_box.recycled]
-    assert "Alif_260105_233000.mp4" not in recycled
-    assert "Alif_260105_230000.mp4" in recycled
+    assert [
+        line for line in note_lines(day_folder)
+        if line.startswith(("FIXED", "MERGED", "RECYCLED", "LOST", "EMPTY"))
+    ] == []
+    assert bin_box.recycled == []
+
+    # The second run heals the Clip the ordinary way and builds the whole day.
+    second = make_engine(day_folder, tool, bin_box, clock).run()
+
+    assert second.exit_code == EXIT_COMPLETE, second.reason
+    day_file = day_folder / "Alif_20260105_230000.mp4"
+    assert tool._lookup(tool.media, str(day_file)) == (900, 30.0)
+    assert "Alif_260105_233000.mp4" in [
+        os.path.basename(path) for path in bin_box.recycled
+    ]
 
 
 def test_the_days_numbers_are_the_copies_own_measured_counts(

@@ -28,7 +28,6 @@ from cleanup_engine import (
     NOTE_ATTEMPT,
     NOTE_EMPTY,
     NOTE_LOST,
-    NOTE_SETTLED,
     SETTLED_DAY_NOTE,
     DayNote,
 )
@@ -46,6 +45,7 @@ from test_cleanup_engine import (
     write_clip,
 )
 from test_empty_clips import write_empty_clip
+from test_picture_rescue import write_voice_clip
 
 # The one sentence `ATTEMPT` carries, spelled here so a wording test cannot pass
 # by reading the implementation's own constant for the sentence it checks.
@@ -239,13 +239,12 @@ class TestADayWithNoUnitIsSettled:
         assert not list(day_folder.glob("Alif_2*.mp4"))
         assert result.summary.fixed == 0 and result.summary.merged == 0
         assert len(note_kinds(day_folder, NOTE_EMPTY)) == 2
-        # The one plain line is in the note and in the run's own trail.
-        settled = note_kinds(day_folder, NOTE_SETTLED)
-        assert len(settled) == 1
-        assert SETTLED_DAY_NOTE in settled[0]
+        # The one plain line is in the run's own trail and in the summary block.
         assert any(
             SETTLED_DAY_NOTE in record.getMessage() for record in caplog.records
         )
+        assert result.summary.settled == 1
+        assert SETTLED_DAY_NOTE in result.summary.settled_days[0]
         # The person counts as finished and the run never asks for another one.
         assert "(all finished)" in " ".join(note_lines(day_folder))
         assert result.summary.unfinished == ()
@@ -271,7 +270,8 @@ class TestADayWithNoUnitIsSettled:
         # The verdict is final in the run that decided it, and the day is done.
         lost = note_kinds(day_folder, NOTE_LOST)
         assert len(lost) == 1 and "Alif_260105_231500.mp4" in lost[0]
-        assert len(note_kinds(day_folder, NOTE_SETTLED)) == 1
+        assert result.summary.settled == 1
+        assert result.summary.fixed == 0 and result.summary.merged == 0
         assert broken.is_file()
         assert list(bin_folder.iterdir()) == []
         assert "cleanup again" not in every_word(day_folder)
@@ -289,21 +289,48 @@ class TestADayWithNoUnitIsSettled:
 
         assert again.exit_code == EXIT_COMPLETE
         assert tool.commands[before:] == []
-        assert len(note_kinds(day_folder, NOTE_SETTLED)) == 1
+        # Settled is read from the Clips themselves, so a resumed run still says
+        # it without any mark in the note.
+        assert again.summary.settled == 1
         assert stub.is_file()
 
-    def test_the_settled_kind_is_registered_and_is_not_a_done_mark(self, tmp_path):
-        note = tmp_path / DAY_NOTE_NAME
-        note.write_text(
-            f"{NOTE_SETTLED} Alif  {SETTLED_DAY_NOTE}\n", encoding="utf-8"
-        )
+    def test_the_note_carries_no_settled_mark(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # A settled sentence would outlive the day it described: a later real Clip
+        # would then be reported as settled while a day file exists. The note keeps
+        # only what was decided about the Clips.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_empty_clip(person, "Alif_260105_232000.mp4", tool)
+        make_engine(day_folder, tool, bin_folder, clock).run()
 
-        loaded = DayNote.load(str(tmp_path))
+        kinds = {
+            line.split(None, 1)[0]
+            for line in note_lines(day_folder)
+            if line.split(None, 1)
+        }
+        assert "SETTLED" not in kinds
+        assert NOTE_EMPTY in kinds
 
-        assert NOTE_SETTLED in cleanup_engine.NOTE_KINDS
-        assert NOTE_SETTLED not in cleanup_engine._DONE_KINDS
-        assert loaded.count(NOTE_SETTLED) == 1
-        assert loaded.handled_paths() == set()
+    def test_a_later_real_day_is_never_reported_settled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_empty_clip(person, "Alif_260105_230000.mp4", tool)
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.summary.settled == 1
+
+        write_clip(person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0)
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+        # A day with a day file is never settled, whatever an earlier run said.
+        assert second.summary.settled == 0
+        assert second.summary.settled_days == ()
+        assert SETTLED_DAY_NOTE not in "\n".join(second.summary.report_lines())
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +416,73 @@ class TestAVerdictIsFinalInItsOwnRun:
         assert len(empty) == 1 and EMPTY_CLIP_NOTE in empty[0]
         assert "Alif_260105_232000.mp4" in empty[0]
         assert stub.is_file()
+
+    def test_an_empty_verdict_survives_a_rescue_that_fails_later_in_the_run(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The Empty Clip is decided at the health read; the rescue of another
+        # Clip of the same person fails afterwards. The verdict already reached
+        # must be written anyway, because it is final in the run that decided it.
+        person = day_folder / "Alif"
+        person.mkdir()
+        stub = write_empty_clip(person, "Alif_260105_230000.mp4", tool)
+        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool)
+        real = tool.__call__
+
+        def rescue_fails(command):
+            if (
+                "color=c=black" in " ".join(command)
+                and command[-1] != "-"
+            ):
+                raise OSError("the recording tool could not be started")
+            return real(command)
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=rescue_fails
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        empty = note_kinds(day_folder, NOTE_EMPTY)
+        assert len(empty) == 1 and stub.name in empty[0]
+        assert stub.is_file()
+        assert voice.is_file()
+        # The rescue raised, so no black picture is claimed for that Clip.
+        assert note_kinds(day_folder, "BLACK") == []
+
+
+    def test_an_empty_clips_original_is_recycled_by_the_run_that_builds_the_day(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The Empty Clip is named (and so marked done) in a run whose day file
+        # never passes. A later run treats it as done, so the recycle has to come
+        # from the note, or that Original is stranded forever and the folder can
+        # never end empty.
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_231000.mp4", tool, frames=300, seconds=10.0)
+        stub = write_empty_clip(person, "Alif_260105_232000.mp4", tool)
+
+        failed = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=builds_failing_runner(tool),
+        ).run()
+        assert failed.exit_code == EXIT_STOPPED
+        assert len(note_kinds(day_folder, NOTE_EMPTY)) == 1
+        assert stub.is_file()
+        assert list(bin_folder.iterdir()) == []
+
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        assert (day_folder / "Alif_20260105_230000.mp4").is_file()
+        # The stranded Empty Original went with the day's other Originals, and
+        # the emptied folder followed it.
+        assert (bin_folder / stub.name).is_file()
+        assert not person.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -498,9 +592,7 @@ class TestTheThinDaysSetting:
         assert any("CLEANUP_THIN_DAYS" in line for line in caplog.text.splitlines())
 
     def test_the_hand_run_hands_its_setting_to_the_engine(self, monkeypatch):
-        import daily_cleanup
-
         monkeypatch.setenv("CLEANUP_THIN_DAYS", "refuse-thin")
-        assert daily_cleanup.thin_days_from_settings() == "refuse-thin"
+        assert config.Config().thin_days == "refuse-thin"
         monkeypatch.delenv("CLEANUP_THIN_DAYS")
-        assert daily_cleanup.thin_days_from_settings() == "keep-going"
+        assert config.Config().thin_days == "keep-going"

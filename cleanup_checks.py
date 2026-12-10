@@ -50,12 +50,13 @@ Faults never raise. A measurement that could not be taken is a value that says
 what failed, so a step can log it and carry on.
 """
 
-import os
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import cleanup_engine
+import clip_names
 import clip_normalizer
+import tool_watchdog
 
 logger = cleanup_engine.logger.getChild("checks")
 
@@ -1157,7 +1158,9 @@ def measure_file(
     decode is not ``None``: it is a fact carried in the answer, either as built
     silence (when the caller built one) or as broken sound, which the sound rule
     refuses. Faults never raise: a tool that cannot be started is answered the
-    same way as a file that cannot be read.
+    same way as a file that cannot be read. The one exception is the watched run
+    that fell silent: that is a machine fault the person's step must decide, so it
+    travels up untouched rather than being read as a damaged Clip.
     """
     run = runner or clip_normalizer.run_command
     try:
@@ -1185,6 +1188,8 @@ def measure_file(
         reading = cleanup_engine.parse_sound_reading(
             sound.output, sound.return_code
         )
+    except tool_watchdog.ToolWentSilent:
+        raise
     except Exception as error:  # a tool that cannot be started is not a crash
         logger.warning(f"'{path}' could not be measured: {error}")
         return None
@@ -1485,6 +1490,6 @@ def prove_day_file(
     )
     return DayFileProof(
         expected_name=expected_name,
-        day_file_name=os.path.basename(day_file_path),
+        day_file_name=clip_names.file_name_of(day_file_path),
         verdict=check_day_file(measured),
     )

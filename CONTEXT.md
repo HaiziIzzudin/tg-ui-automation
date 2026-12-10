@@ -303,7 +303,7 @@ A day with no day file because nothing in it was ever recorded or readable: ever
 _Avoid_: empty day, failed day, skipped day
 
 **Group File**:
-One intermediate file the merge writes for a group of Clips before the day file exists; the cleanup's own scratch, never the only copy of anything. Deliberately not called a "piece": a Unit is an input, a Group File is a product.
+One intermediate file the copying join writes for a group of **copies** before the day file exists; the cleanup's own scratch, never the only copy of anything. Groups are groups of copies, not of Clips: every Clip became a copy first, so a group is uniform by construction. Deliberately not called a "piece": a Unit is an input, a Group File is a product.
 _Avoid_: piece, part file
 
 **Healed Day**:
