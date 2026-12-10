@@ -161,6 +161,7 @@ import clip_normalizer
 import day_folders
 import index_rebuild
 import streams_config
+import tool_watchdog
 
 logger = logging.getLogger(__name__)
 
@@ -2061,6 +2062,20 @@ class PersonResult:
             action=REBUILD_TOOL_GONE_ACTION,
         )
 
+    @classmethod
+    def stopped_by_silent_tool(cls, person: str) -> "PersonResult":
+        """The tool was stopped for going silent: a machine fault, not a verdict.
+
+        Nothing was finished and nothing about the Clip's bytes was decided, so
+        the person stays unfinished and a later run may try the whole job again.
+        """
+        return cls(
+            person=person,
+            handled=False,
+            reason=tool_watchdog.TOOL_WENT_SILENT_SENTENCE,
+            stopped=tool_watchdog.TOOL_WENT_SILENT_SENTENCE,
+        )
+
 
 @dataclass(frozen=True)
 class ClipSurvey:
@@ -2493,6 +2508,8 @@ class DayCleanup:
     leaves it unfinished, never half-done by accident).
 
     Every boundary is a parameter: *runner* starts the recording tool,
+    *watch_runner* runs a long tool job under the watchdog (with
+    *watchdog_seconds* as the window it allows without new reported time),
     *capability_probe* answers whether that tool can do the work, *shape_reader*
     reads a picture's real size, *recycle* moves an Original to the recycle bin,
     *recycle_probe* says whether the recycle helper loads, *free_space_bytes* reads
@@ -2508,6 +2525,8 @@ class DayCleanup:
         index_check: Optional[Callable] = None,
         rebuild_runner: Optional[Callable] = None,
         runner: Optional[Callable] = None,
+        watch_runner: Optional[Callable] = None,
+        watchdog_seconds: float = tool_watchdog.WATCHDOG_WINDOW_SECONDS,
         shape_reader: Optional[Callable[[str, str], Optional[object]]] = None,
         capability_probe: Optional[Callable] = None,
         recycle: Optional[Callable[[str], None]] = None,
@@ -2528,6 +2547,19 @@ class DayCleanup:
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
         self._run = runner or clip_normalizer.run_command
         self._rebuild_run = rebuild_runner or self._run
+        self._watchdog_seconds = watchdog_seconds
+        # The seam every long tool run goes through. When no runner was supplied,
+        # the real one watches the tool's own progress lines, so a run that falls
+        # silent is stopped after the window. When a caller replaced the process
+        # boundary, that replacement stands for the watch too: there is no
+        # process left to read a heartbeat from. The delegation stays late-bound,
+        # so a test that swaps the runner after construction is still honoured.
+        if watch_runner is not None:
+            self._watch_run = watch_runner
+        elif runner is None:
+            self._watch_run = self._run_watched
+        else:
+            self._watch_run = lambda command: self._run(command)
         # Reading a picture's size needs the tool's raw bytes, not its text, so the
         # reader is its own injection. Tests replace it, so no test starts a tool
         # for its own bytes; the default is the real measurement.
@@ -2677,6 +2709,35 @@ class DayCleanup:
                 )
 
         return Readiness(ready=ready, lines=tuple(lines), problem=problem)
+
+    # ------------------------------------------------------------------
+    # The watched tool run
+    # ------------------------------------------------------------------
+
+    def _run_watched(self, command: Sequence[str]) -> clip_normalizer.CommandOutcome:
+        """Run one long tool job with its progress lines watched."""
+        return tool_watchdog.run_watched_command(
+            command,
+            window_seconds=self._watchdog_seconds,
+            clock=self._clock,
+        )
+
+    def _watch(
+        self, command: Sequence[str], *, discard: Sequence[str] = ()
+    ) -> clip_normalizer.CommandOutcome:
+        """Run one long tool job under the watch, discarding a stopped run's file.
+
+        A job stopped for silence wrote nothing that may stay: whatever
+        half-written file it left under its temporary name is removed here,
+        before the machine fault travels up to the person's step. Every file the
+        person had before the run is untouched.
+        """
+        try:
+            return self._watch_run(command)
+        except tool_watchdog.ToolWentSilent:
+            for path in discard:
+                self._remove_quietly(path)
+            raise
 
     def _bad_input_reason(self) -> Optional[str]:
         """Return one sentence when the day folder cannot be a Day Folder.
@@ -3289,6 +3350,18 @@ class DayCleanup:
                 f"nothing was marked."
             )
             return vanished
+        except tool_watchdog.ToolWentSilent:
+            # A long tool run stopped writing and was stopped. That is a machine
+            # fault, not a verdict on the Clips: the half-written file is already
+            # gone, no done mark is written, no verdict about any Clip's bytes is
+            # recorded, and a later run may try the whole job again.
+            spends_attempts = False
+            silent = PersonResult.stopped_by_silent_tool(person_name)
+            logger.error(
+                f"{person_name}: {silent.stopped}; everything was kept and "
+                f"nothing was marked."
+            )
+            return silent
         except LadderExhausted as error:
             # The guard stopped a ladder that would otherwise keep going. That is
             # a fault in this program, not a verdict on the Clips: everything is
@@ -4440,11 +4513,18 @@ class DayCleanup:
         """
         for stale in glob.glob(pattern.replace("%03d", "*")):
             self._remove_quietly(stale)
-        outcome = self._run(
-            clip_normalizer.build_piece_cut_command(
-                self._tool_path, path, pattern
+        try:
+            outcome = self._watch(
+                clip_normalizer.build_piece_cut_command(
+                    self._tool_path, path, pattern
+                )
             )
-        )
+        except tool_watchdog.ToolWentSilent:
+            # A stopped cut is not a result: any piece it left goes now, so the
+            # Original is the only file of this Clip that stays.
+            for partial in glob.glob(pattern.replace("%03d", "*")):
+                self._remove_quietly(partial)
+            raise
         written = [
             piece
             for piece in sorted(glob.glob(pattern.replace("%03d", "*")))
@@ -4571,13 +4651,14 @@ class DayCleanup:
         if base.startswith(TEMP_PREFIX):
             base = base[len(TEMP_PREFIX):]
         built_path = os.path.join(folder, f"{TEMP_PREFIX}silent-{base}")
-        outcome = self._run(
+        outcome = self._watch(
             clip_normalizer.build_silent_piece_command(
                 self._tool_path,
                 piece_path,
                 built_path,
                 numbers.recording_seconds,
-            )
+            ),
+            discard=(built_path,),
         )
         if outcome.return_code != 0 or not self._has_content(built_path):
             self._remove_quietly(built_path)
@@ -5076,11 +5157,17 @@ class DayCleanup:
         Two signals are deliberately let through: the index tool that can no
         longer be started, and a ladder that has used up its steps. Both end the
         person's day rather than being swallowed into "this one piece was
-        dropped", because a guard whose breach is hidden is not a guard.
+        dropped", because a guard whose breach is hidden is not a guard. The
+        watched run's silence is let through for the same reason: a stopped tool
+        is a machine fault, not a rung to move past.
         """
         try:
             return action()
-        except (IndexRebuildToolGone, LadderExhausted):
+        except (
+            IndexRebuildToolGone,
+            LadderExhausted,
+            tool_watchdog.ToolWentSilent,
+        ):
             raise
         except Exception as error:  # a broken tool is a fact, never a crash
             logger.warning(f"{what} failed ({error}); the ladder moves on.")
@@ -5160,7 +5247,7 @@ class DayCleanup:
 
         def build() -> Optional[Failure]:
             """Write the day's file once, under its temporary name, and check it."""
-            outcome = self._run(command)
+            outcome = self._watch(command, discard=(temporary_path,))
             if outcome.return_code != 0 or not self._has_content(temporary_path):
                 self._remove_quietly(temporary_path)
                 failure = describe_tool_failure(outcome.return_code, outcome.output)
@@ -5821,7 +5908,7 @@ class DayCleanup:
         command = clip_normalizer.build_group_join_command(
             list_path, temporary_path, creation_moment, self._tool_path
         )
-        outcome = self._run(command)
+        outcome = self._watch(command, discard=(temporary_path,))
         if outcome.return_code != 0 or not self._has_content(temporary_path):
             return describe_tool_failure(
                 outcome.return_code,
@@ -5858,7 +5945,7 @@ class DayCleanup:
             sounds=[clip.facts.sound_facts() for clip in group],
             shapes=[clip.facts.shape for clip in group],
         )
-        outcome = self._run(command)
+        outcome = self._watch(command, discard=(output_path,))
         if outcome.return_code != 0 or not self._has_content(output_path):
             return describe_tool_failure(
                 outcome.return_code,
