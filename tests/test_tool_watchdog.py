@@ -145,6 +145,36 @@ def test_the_window_is_the_one_it_was_given():
     assert run.stopped is True
 
 
+def test_a_run_that_never_reports_a_progress_line_is_never_stopped():
+    # A program that prints no heartbeat at all cannot be measured for silence.
+    # It may be slow, and stopping it would punish slowness: the window only
+    # starts once the first progress line arrives.
+    clock = FakeClock()
+    run = ScriptedRun(
+        clock,
+        [
+            "some log line\n",
+            "another log line\n",
+            tool_watchdog.IDLE,
+            tool_watchdog.IDLE,
+            tool_watchdog.IDLE,
+            tool_watchdog.IDLE,
+            tool_watchdog.IDLE,
+        ],
+        step=120.0,
+    )
+
+    output = tool_watchdog.watch_progress(
+        run.read_event,
+        window_seconds=120.0,
+        clock=clock.monotonic,
+        stop=run.stop,
+    )
+
+    assert run.stopped is False
+    assert "another log line" in output
+
+
 class FakeProcess:
     """A process that answers with a scripted stream of lines."""
 
@@ -305,17 +335,37 @@ def make_engine(day_folder, tool, clock, watch_runner):
 
 
 class SilentWatch:
-    """A watch that lets the tool write, then reports it went silent."""
+    """A watch that answers reads and copies, and lets the day file fall silent.
 
-    def __init__(self):
+    Only the run that writes the day file stops reporting; every other tool run
+    is answered by *read_tool*, and a copy's own file is written so the copy
+    check has something real to read. That is exactly how a real stalled build
+    looks: the reads and the copies finish, and the day's own run stops writing.
+    """
+
+    def __init__(self, read_tool, day_name):
+        self.read_tool = read_tool
+        self.day_name = day_name
         self.commands = []
+        self.writes = []
 
     def __call__(self, command):
         command = list(command)
         self.commands.append(command)
         output = command[-1]
-        Path(output).write_bytes(b"half-written day")
-        raise tool_watchdog.ToolWentSilent()
+        writes = not output.endswith("-") and cleanup_engine.TEMP_PREFIX in (
+            os.path.basename(output)
+        )
+        if writes and os.path.basename(output) == (
+            cleanup_engine.TEMP_PREFIX + self.day_name
+        ):
+            Path(output).write_bytes(b"half-written day")
+            self.writes.append(command)
+            raise tool_watchdog.ToolWentSilent()
+        if writes:
+            self.writes.append(command)
+            Path(output).write_bytes(b"copy picture")
+        return self.read_tool(command)
 
 
 def note_lines(day_folder):
@@ -333,7 +383,7 @@ def test_a_silent_run_leaves_the_person_unfinished_and_marks_nothing(tmp_path):
     clip = person / "Alif_20260105_100000.mp4"
     clip.write_bytes(b"clip bytes")
     clock = EnginelessClock()
-    watch = SilentWatch()
+    watch = SilentWatch(ReadOnlyTool(), "Alif_20260105_100000.mp4")
 
     result = make_engine(day_folder, ReadOnlyTool(), clock, watch).run()
 
@@ -366,7 +416,6 @@ def test_a_silent_run_leaves_the_person_unfinished_and_marks_nothing(tmp_path):
             cleanup_engine.NOTE_UNREADABLE,
             cleanup_engine.NOTE_LOST,
             cleanup_engine.NOTE_EMPTY,
-            cleanup_engine.NOTE_SETTLED,
         )
     ]
     assert marks == []
@@ -388,15 +437,23 @@ def test_a_two_clip_day_is_watched_at_its_merge(tmp_path):
     (person / "Alif_20260105_100000.mp4").write_bytes(b"first clip")
     (person / "Alif_20260105_100500.mp4").write_bytes(b"second clip")
     clock = EnginelessClock()
-    watch = SilentWatch()
+    watch = SilentWatch(ReadOnlyTool(), "Alif_20260105_100000.mp4")
 
     result = make_engine(day_folder, ReadOnlyTool(), clock, watch).run()
 
     assert result.exit_code == cleanup_engine.EXIT_STOPPED
-    # The long run that was stopped is the merge: the one build with a filter
-    # graph in it, never a read.
-    assert len(watch.commands) == 1
-    assert "-filter_complex" in watch.commands[0]
+    # The long run that was stopped is the merge: the demuxer join, never a read
+    # and never a copy's own run.
+    assert "-f" in watch.writes[-1]
+    assert watch.writes[-1][watch.writes[-1].index("-f") + 1] == "concat"
+    # The reads are watched too: the health read and the Empty test go through
+    # the same watch, because they decode whole Clips.
+    reads = [
+        command
+        for command in watch.commands
+        if "-progress" in command and command[-1] == "-"
+    ]
+    assert reads
 
 
 def test_a_stopped_job_may_be_tried_again(tmp_path):
@@ -406,12 +463,12 @@ def test_a_stopped_job_may_be_tried_again(tmp_path):
     person.mkdir()
     (person / "Alif_20260105_100000.mp4").write_bytes(b"clip bytes")
     clock = EnginelessClock()
-    watch = SilentWatch()
+    watch = SilentWatch(ReadOnlyTool(), "Alif_20260105_100000.mp4")
 
     make_engine(day_folder, ReadOnlyTool(), clock, watch).run()
     second = make_engine(day_folder, ReadOnlyTool(), clock, watch).run()
 
     # The second run reached the same long job again: a stopped run decided
     # nothing, so nothing about the Clip stopped a retry.
-    assert len(watch.commands) == 2
+    assert len(watch.writes) == 2
     assert second.exit_code == cleanup_engine.EXIT_STOPPED

@@ -32,10 +32,17 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import cleanup_engine
 import config
 from cleanup_engine import (
+    ATTEMPT_REASON,
     DAY_NOTE_NAME,
     EMPTY_CLIP_NOTE,
     EXIT_COMPLETE,
+    EXIT_STOPPED,
+    NOTE_ATTEMPT,
+    NOTE_BLACK,
     NOTE_EMPTY,
+    NOTE_FIXED,
+    NOTE_LOST,
+    NOTE_MERGED,
     DayNote,
 )
 
@@ -436,6 +443,166 @@ class TestRealMaterialIsNeverEmpty:
         # that was never recorded.
         assert engine.ladder_steps(voice) == ("R0",)
         assert len(black_lines(day_folder)) == 1
+
+
+# ---------------------------------------------------------------------------
+# A machine fault is never a content verdict
+# ---------------------------------------------------------------------------
+
+def failing_on(tool, clip_name, *, header=False, picture=False, peak=False):
+    """Return a runner that raises for one Clip's chosen readings.
+
+    The raise stands for a machine fault: the recording tool could not be
+    started, or it died, so the question was never answered. Every other reading
+    is the fake tool's own.
+    """
+    real = tool.__call__
+
+    def runner(command):
+        command = list(command)
+        text = " ".join(command)
+        source = ""
+        if "-i" in command:
+            source = command[command.index("-i") + 1]
+        same_clip = os.path.basename(str(source)) == clip_name
+        header_read = (
+            "-i" in command and "-progress" not in command and command[-1] != "-"
+        )
+        if same_clip and header and header_read:
+            raise OSError("the recording tool could not be started")
+        if same_clip and picture and "blackdetect" in text:
+            raise OSError("the recording tool died while reading the picture")
+        if same_clip and peak and "volumedetect" in text:
+            raise OSError("the recording tool died while reading the sound")
+        return real(command)
+
+    return runner
+
+
+class TestAMachineFaultIsNeverAContentVerdict:
+    """A reading nobody could take decides nothing: no Empty, no rescue, no Lost."""
+
+    def test_a_failed_stream_read_is_no_verdict_and_the_clip_is_kept(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        # A pictureless Clip over digital silence: the shape the Empty test would
+        # have called Empty if a failed stream read counted as "no picture".
+        clip = write_empty_clip(
+            person,
+            "Alif_260105_232000.mp4",
+            tool,
+            frames=0,
+            seconds=33.29,
+            picture=False,
+        )
+
+        result = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=failing_on(tool, clip.name, header=True),
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert not empty_lines(day_folder)
+        assert not [line for line in note_lines(day_folder)
+                    if line.startswith(NOTE_LOST)]
+        assert not black_lines(day_folder)
+        assert not [line for line in note_lines(day_folder)
+                    if line.startswith((NOTE_FIXED, NOTE_MERGED))]
+        # It is a machine fault: unnamed for later, nothing marked done, file kept.
+        attempts = [line for line in note_lines(day_folder)
+                    if line.startswith(NOTE_ATTEMPT)]
+        assert len(attempts) == 1 and ATTEMPT_REASON in attempts[0]
+        assert clip.is_file()
+        assert result.summary.unfinished
+
+    def test_a_picture_voice_clip_is_never_rescued_on_a_failed_stream_read(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        clip = write_empty_clip(
+            person,
+            "Alif_260105_231500.mp4",
+            tool,
+            frames=0,
+            seconds=67.63,
+            peak_db=0.0,
+            picture=False,
+        )
+
+        result = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=failing_on(tool, clip.name, header=True),
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        # No black picture was invented for it: a rescue needs a real answer.
+        assert not black_lines(day_folder)
+        assert not [line for line in note_lines(day_folder)
+                    if line.startswith((NOTE_EMPTY, NOTE_LOST))]
+        assert clip.is_file()
+
+    def test_a_failed_picture_probe_is_no_verdict_at_all(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        stub = write_empty_clip(person, "Alif_260105_232000.mp4", tool)
+
+        result = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=failing_on(tool, stub.name, picture=True),
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert not empty_lines(day_folder)
+        assert not [line for line in note_lines(day_folder)
+                    if line.startswith((NOTE_LOST, NOTE_BLACK))]
+        assert stub.is_file()
+        assert result.summary.unfinished
+
+    def test_the_fault_decides_nothing_so_a_later_run_takes_the_clip(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        clip = write_empty_clip(
+            person,
+            "Alif_260105_232000.mp4",
+            tool,
+            frames=0,
+            seconds=33.29,
+            picture=False,
+        )
+
+        make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            runner=failing_on(tool, clip.name, header=True),
+        ).run()
+        # The machine answers again: the Clip is read and settled Empty, and the
+        # day finishes as any all-empty day does.
+        again = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert again.exit_code == EXIT_COMPLETE, again.reason
+        assert len(empty_lines(day_folder)) == 1
+        assert (
+            len([line for line in note_lines(day_folder)
+                 if line.startswith(NOTE_ATTEMPT)]) == 1
+        )
 
 
 # ---------------------------------------------------------------------------

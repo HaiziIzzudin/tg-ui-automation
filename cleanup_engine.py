@@ -155,7 +155,7 @@ import os
 import re
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import clip_names
@@ -1701,6 +1701,18 @@ class PictureRescueFailed(Exception):
     """
 
 
+class ClipUnreadable(Exception):
+    """Raised when a probe a verdict depends on could not be answered at all.
+
+    This is the third answer beside "it holds something" and "it holds nothing":
+    nothing was learned, because the recording tool could not be started or died
+    before it answered. It is a machine fault, never a verdict, so it never
+    produces an Empty Clip, a Picture Rescue, or a lost Clip: the person's day is
+    left unfinished, nothing is marked done, every file stays where it lies, and
+    a later run asks the same questions again.
+    """
+
+
 # The rungs of one Clip's ladder, named exactly as the design names them.
 RUNG_HEALTH_READ = "R0"
 RUNG_TOLERANT_READ = "R1"
@@ -1728,6 +1740,12 @@ MAX_CLIP_STEPS = 7
 # the one that decides, and a rebuild never heals a Clip again — the pieces are
 # exactly the ones the first build had, so a piece a check threw out stays out.
 MAX_DAY_BUILDS = 2
+
+# At most two writes of one unit's copy: the first, and one more when its check
+# refused what came out. A transient fault is often gone by the second run; a
+# copy that fails both is never dropped into a finished day, because that day
+# file could never contain it and a later run could never heal it.
+MAX_COPY_ATTEMPTS = 2
 
 
 class ClipSteps:
@@ -2343,6 +2361,24 @@ class HealedPerson:
         return tuple(clip.relative for clip in self.clips if clip.empty)
 
 
+@dataclass
+class CopyBatch:
+    """The copies one several-unit day has written, and what became of them.
+
+    Three lists grow together, one entry per unit that passed its own check: the
+    copy's path (the caller deletes it as scratch), the numbers its decode
+    reported (the day's check and accounting are built from them), and the unit
+    behind it. ``failure`` is set only when a copy failed its check twice; the
+    caller then gives the day up instead of joining a day that is missing a Clip
+    it can never heal afterwards.
+    """
+
+    copies: List[str] = field(default_factory=list)
+    measurements: List[object] = field(default_factory=list)
+    survivors: List["PreparedClip"] = field(default_factory=list)
+    failure: Optional["Failure"] = None
+
+
 @dataclass(frozen=True)
 class PromotedDay:
     """A day file that has passed every check and is at the top of its Day Folder.
@@ -2865,6 +2901,9 @@ class DayCleanup:
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
         self._run = runner or clip_normalizer.run_command
+        # The index-rebuild program prints no progress at all, so the watchdog has
+        # no heartbeat to listen to and must never judge it. It stays on the plain
+        # boundary, deliberately, while every video-tool run is watched.
         self._rebuild_run = rebuild_runner or self._run
         self._watchdog_seconds = watchdog_seconds
         # The seam every long tool run goes through. When no runner was supplied,
@@ -3680,10 +3719,6 @@ class DayCleanup:
                 )
 
             healed = self._from_survey(person_name, survey, scratch)
-            # A verdict about bytes is final in the run that reaches it: a Clip
-            # that holds nothing, and one nothing could be read from, are both
-            # settled here and now, so no later run ever works them again.
-            self._note_byte_verdicts(healed)
 
             if not healed.units:
                 # Every Clip was settled, so no day file can be built. That is
@@ -3762,6 +3797,21 @@ class DayCleanup:
                 f"it was"
             )
             logger.error(f"{person_name}: {reason}. {error}.")
+            return PersonResult.failed(
+                person_name, reason, machine_fault=True
+            )
+        except ClipUnreadable as error:
+            # A question a verdict depends on was never answered: the tool could
+            # not be started, or it died before it read the Clip. That is a
+            # machine fault, so nothing is decided and nothing is marked; the
+            # note says the Clip may be tried again, and a later run asks the
+            # same questions.
+            self._note_attempts(person_name, pending)
+            reason = str(error)
+            logger.error(
+                f"{person_name}: {reason}. Everything was kept, nothing was "
+                f"marked, and a later run may read it again."
+            )
             return PersonResult.failed(
                 person_name, reason, machine_fault=True
             )
@@ -4006,15 +4056,13 @@ class DayCleanup:
             self._tool_path,
             day_file,
             expectation.pieces,
-            self._run,
+            self._watch,
             expected_name="",
             merged=expectation.merged,
             # A long day is joined in groups, and each join may add one sound
             # frame. The Clips are the only bound this proof has without the
             # build's own measurements, so the same grouping cap applies.
-            groups_joined=max(
-                1, -(-len(expectation.pieces) // MERGE_GROUP_MAX_CLIPS)
-            ),
+            groups_joined=self._groups_joined(len(expectation.pieces)),
         )
         if not proof.passed:
             self._say_already_at_the_top(person_name, day_file, pending)
@@ -4081,13 +4129,19 @@ class DayCleanup:
         """
         import cleanup_checks
 
-        wanted = self._day_file_name_for(person_name, pending)
         found = os.path.basename(stray)
-        if wanted and found.casefold() != wanted.casefold():
+        plausible = {
+            day_file_name(person_name, name).casefold()
+            for name in (
+                parse_clip_name(os.path.basename(path)) for path in pending
+            )
+            if name is not None
+        }
+        if found.casefold() not in plausible:
             return self._block_stray_day_file(
                 person_name,
                 stray,
-                f'its name is not the name this day would write, "{wanted}"',
+                "its name is not a name any of her Clips would give this day",
             )
 
         expectation = self._day_file_expectation(person_name, pending)
@@ -4097,20 +4151,28 @@ class DayCleanup:
                 stray,
                 expectation.problem or "her Clips do not add up to a day file",
             )
+        # The name the build really writes is its first unit's, so an Empty Clip
+        # at the front can never have given the day its name. The cheap answer
+        # above only proved the name fits some Clip; this is the exact rule.
+        if found.casefold() != expectation.name.casefold():
+            return self._block_stray_day_file(
+                person_name,
+                stray,
+                f'its name is not the name this day would write, '
+                f'"{expectation.name}"',
+            )
 
         proof = cleanup_checks.prove_day_file(
             self._tool_path,
             stray,
             expectation.pieces,
-            self._run,
-            expected_name=wanted,
+            self._watch,
+            expected_name=expectation.name,
             merged=expectation.merged,
             # A long day is joined in groups, and each join may add one sound
             # frame. The Clips are the only bound this proof has without the
             # build's own measurements, so the same grouping cap applies.
-            groups_joined=max(
-                1, -(-len(expectation.pieces) // MERGE_GROUP_MAX_CLIPS)
-            ),
+            groups_joined=self._groups_joined(len(expectation.pieces)),
         )
         if not proof.passed:
             return self._block_stray_day_file(person_name, stray, proof.reason)
@@ -4171,30 +4233,6 @@ class DayCleanup:
         for original in expectation.silenced:
             self._note_silence_fill(original)
 
-    def _day_file_name_for(
-        self, person_name: str, clip_paths: Sequence[str]
-    ) -> str:
-        """Return the name this day would write, from the Clips' own order.
-
-        A day file's clock is its first unit's start, so this is the earliest
-        Clip's own moment. The names alone answer it: nothing is read here, which
-        is what lets a file with another clock be refused before any decode. A
-        Clip that yields no unit cannot be told apart without reading it, so a day
-        whose earliest Clip is an Empty Clip is not adopted — the file is left as
-        found, and the next run builds the day the ordinary way.
-        """
-        named = [
-            name
-            for name in (
-                parse_clip_name(os.path.basename(path)) for path in clip_paths
-            )
-            if name is not None
-        ]
-        if not named:
-            return ""
-        named.sort(key=clip_moment)
-        return day_file_name(person_name, named[0])
-
     def _day_file_expectation(
         self, person_name: str, clip_paths: Sequence[str]
     ) -> "DayFileExpectation":
@@ -4206,71 +4244,104 @@ class DayCleanup:
         held no picture at all counted as the black picture the day carries in
         its place, at the sound's own length (the picture rescue).
 
+        The name comes from the same rule the build uses: the day is named after
+        its **first unit**, so it is the first Clip that really contributes one,
+        in recording order — an Empty Clip yields no unit and so can never name
+        the day.
+
         A Clip that is damaged, or whose sound bytes are garbage, stops the sum:
         such a Clip's day is built from salvaged pieces or not at all, and their
         counts are never the Clip's own. Nothing is guessed — the file at the top
-        is then left exactly as found.
+        is then left exactly as found. A question the tool could not answer is
+        the same: no sum is invented from a reading nobody took.
         """
         import cleanup_checks
 
-        wanted = self._day_file_name_for(person_name, clip_paths)
         ordered = sorted(clip_paths, key=self._clip_order_key)
         pieces: List[object] = []
         silenced: List[str] = []
         empties: List[str] = []
         contributing = 0
+        wanted = ""
 
-        for path in ordered:
-            name = os.path.basename(path)
-            relative = self._relative(path)
-            measured = self._measured_unit(path)
+        try:
+            for path in ordered:
+                file_name = os.path.basename(path)
+                relative = self._relative(path)
+                measured = self._measured_unit(path)
 
-            if measured is not None and measured.damaged:
-                return DayFileExpectation(
-                    name=wanted,
-                    problem=f'"{name}" could not be read whole in her folder',
-                )
-            if self._is_empty_clip(path, measured):
-                empties.append(relative)
-                continue
-            if measured is not None and measured.pictures > 0:
-                if measured.sound == cleanup_checks.SOUND_BROKEN:
+                if measured is not None and measured.damaged:
                     return DayFileExpectation(
                         name=wanted,
-                        problem=f'"{name}" has sound that could not be decoded',
+                        problem=f'"{file_name}" could not be read whole in her folder',
                     )
-                pieces.append(
-                    cleanup_checks.PieceVerdict(pictures=measured.pictures)
-                )
-                contributing += 1
-                if measured.sound == cleanup_checks.SOUND_ABSENT:
-                    silenced.append(path)
-                continue
+                if self._is_empty_clip(path, measured):
+                    empties.append(relative)
+                    continue
+                if measured is not None and measured.pictures > 0:
+                    if measured.sound == cleanup_checks.SOUND_BROKEN:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=f'"{file_name}" has sound that could not be decoded',
+                        )
+                    pieces.append(
+                        cleanup_checks.PieceVerdict(pictures=measured.pictures)
+                    )
+                else:
+                    # No picture read at all. A picture stream that is there is
+                    # damage; a Clip with no picture stream and real sound is the
+                    # picture rescue, and the day carries a black picture of that
+                    # sound's length.
+                    kinds = self._stream_kinds(path)
+                    if kinds is None:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" could not say what streams it '
+                                f"holds in her folder"
+                            ),
+                        )
+                    if "Video" in kinds:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=f'"{file_name}" could not be read whole in her folder',
+                        )
+                    reading = self._sound_reading(path)
+                    if reading is None:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=f'"{file_name}" could not be read in her folder',
+                        )
+                    if not reading.usable:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" holds nothing a picture could be '
+                                f"built from"
+                            ),
+                        )
+                    reached = int(
+                        round(reading.seconds * clip_normalizer.TARGET_FRAME_RATE)
+                    )
+                    if reached <= 0:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" holds nothing a picture could be '
+                                f"built from"
+                            ),
+                        )
+                    pieces.append(cleanup_checks.PieceVerdict(pictures=reached))
 
-            # No picture read at all. A picture stream that is there is damage;
-            # a Clip with no picture stream and real sound is the picture rescue,
-            # and the day carries a black picture of that sound's length.
-            if measured is None and "Video" in self._stream_kinds(path):
-                return DayFileExpectation(
-                    name=wanted,
-                    problem=f'"{name}" could not be read whole in her folder',
-                )
-            reading = self._sound_reading(path)
-            if reading is None or not reading.usable:
-                return DayFileExpectation(
-                    name=wanted,
-                    problem=f'"{name}" holds nothing a picture could be built from',
-                )
-            reached = int(
-                round(reading.seconds * clip_normalizer.TARGET_FRAME_RATE)
-            )
-            if reached <= 0:
-                return DayFileExpectation(
-                    name=wanted,
-                    problem=f'"{name}" holds nothing a picture could be built from',
-                )
-            pieces.append(cleanup_checks.PieceVerdict(pictures=reached))
-            contributing += 1
+                contributing += 1
+                if not wanted:
+                    wanted = day_file_name(
+                        person_name, parse_clip_name(file_name)
+                    )
+                if measured is not None and measured.sound == cleanup_checks.SOUND_ABSENT:
+                    silenced.append(path)
+        except ClipUnreadable as error:
+            return DayFileExpectation(name=wanted, problem=str(error))
 
         if not pieces:
             return DayFileExpectation(
@@ -4820,6 +4891,9 @@ class DayCleanup:
                 f"was ever recorded, so it is left out of the day and its Original "
                 f"goes to the bin with the day's other Clips."
             )
+            # The verdict is final in the run that reached it: it is written now,
+            # so a later step of this person failing can never undo it.
+            self._note_byte_verdict(relative, NOTE_EMPTY)
             return ClipSurvey(
                 path=path,
                 relative=relative,
@@ -5013,6 +5087,7 @@ class DayCleanup:
                 if rescue is not None:
                     return rescue
                 self._steps_for(path).enter(RUNG_DROP)
+                self._note_byte_verdict(relative, NOTE_LOST)
             return rebuilt
 
         # The rebuild was spent without an answer, so whatever it wrote is a copy
@@ -5051,6 +5126,7 @@ class DayCleanup:
                 f"salvaged; it is left untouched and the day file does not "
                 f"contain it."
             )
+            self._note_byte_verdict(relative, NOTE_LOST)
             return HealedClip(relative=relative, cut=True, lost=True)
 
         # Missing Time is what the container declared as recorded, less what the
@@ -5167,7 +5243,7 @@ class DayCleanup:
         scratch.append(built_path)
         verdict = cleanup_checks.measure_twice(
             lambda: cleanup_checks.measure_file(
-                self._tool_path, built_path, self._run
+                self._tool_path, built_path, self._watch
             ),
             cleanup_checks.check_unit,
         )
@@ -5207,6 +5283,10 @@ class DayCleanup:
         detection fires, when no picture came out at all, or when its sound bytes
         are garbage.
 
+        A read the tool never answered is not damage: it is the unknown answer, so
+        :class:`ClipUnreadable` is raised and the person's day stops before any
+        verdict is reached. Only an answer that really came back is judged here.
+
         The agreement rows (a picture count against its own recording time) are
         deliberately **not** applied here. Those families — a picture laid on a
         different frame grid, a length that drifts by a fraction of a second —
@@ -5216,13 +5296,30 @@ class DayCleanup:
         """
         import cleanup_checks
 
+        faults: List[str] = []
+
+        def watched(command):
+            """Run one read; remember a tool that could not answer it."""
+            try:
+                return self._watch_run(command)
+            except tool_watchdog.ToolWentSilent:
+                raise
+            except Exception as error:  # a machine fault, remembered below
+                faults.append(_one_line(str(error)))
+                raise
+
         measured = self._attempt(
             f"reading '{self._relative(path)}' to see whether it is whole",
             lambda: cleanup_checks.measure_file(
-                self._tool_path, path, self._run
+                self._tool_path, path, watched
             ),
             None,
         )
+        if measured is None and faults:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be read when the run asked "
+                f"whether it holds anything, so nothing was decided about it"
+            )
         if measured is not None:
             self._remember_unit(path, measured)
             if measured.damaged or measured.decode_failures:
@@ -5258,6 +5355,9 @@ class DayCleanup:
         The sound's peak is asked for first, because a real Clip's peak is what
         keeps it — and a full picture decode is then never paid for. A Clip that
         holds nothing is the only one whose blackness is ever measured.
+
+        A probe that could not be answered raises :class:`ClipUnreadable`: the
+        question was never put, so no answer about the Clip may be invented.
         """
         if self.empty_clips != EMPTY_CLIPS_DROP:
             # The `keep` answer is the behaviour every earlier release had: such
@@ -5265,7 +5365,13 @@ class DayCleanup:
             return False
 
         if measured is None:
-            if "Video" in self._stream_kinds(path):
+            kinds = self._stream_kinds(path)
+            if kinds is None:
+                raise ClipUnreadable(
+                    f"'{self._relative(path)}' could not say what streams it "
+                    f"holds, so the run could not tell whether a picture is there"
+                )
+            if "Video" in kinds:
                 # A picture is there and it would not decode: that is damage, and
                 # the ladder owns it.
                 return False
@@ -5280,13 +5386,21 @@ class DayCleanup:
 
         A sound whose bytes are corrupt is never called empty: it is a damaged
         Clip's problem, and calling it "nothing was ever recorded" would hide real
-        rot. An answer nobody could measure is not silence either.
+        rot. An answer nobody could measure is not silence either: a failed read
+        raises :class:`ClipUnreadable`, and a peak the sound probe never reported
+        means silence cannot be decided, so the answer is "not silence" and no
+        Clip is ever left out on a question nobody answered.
         """
         import cleanup_checks
 
         if measured is None:
             reading = self._sound_reading(path)
-            if reading is None or reading.broken:
+            if reading is None:
+                raise ClipUnreadable(
+                    f"'{self._relative(path)}' could not be decoded for its "
+                    f"sound, so the run could not tell silence from a fault"
+                )
+            if reading.broken:
                 return False
             if not reading.usable:
                 return True
@@ -5315,11 +5429,18 @@ class DayCleanup:
           is: a healthy unit, or damage;
         * damage keeps its own rung, because a cut may still keep some pictures,
           and the rescue is offered only when the ladder ends in a drop;
-        * an answer nobody could take is never read as "no picture".
+        * an answer nobody could take is never read as "no picture", so a failed
+          stream read or a failed sound read raises :class:`ClipUnreadable`.
         """
         if measured is not None:
             return None
-        if "Video" in self._stream_kinds(path):
+        kinds = self._stream_kinds(path)
+        if kinds is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not say what streams it holds, "
+                f"so the run could not tell a pictureless Clip from a fault"
+            )
+        if "Video" in kinds:
             stored = self._measured_unit(path)
             if stored is None or stored.damaged or stored.pictures > 0:
                 return None
@@ -5330,10 +5451,16 @@ class DayCleanup:
 
         Real sound is the sound decode's own proof: it ended cleanly and produced
         more than nothing. Corrupt bytes are never real sound, and neither is an
-        empty track — those belong to the ladder and to the Empty Clip test.
+        empty track — those belong to the ladder and to the Empty Clip test. A
+        sound read the tool never answered raises :class:`ClipUnreadable`.
         """
         reading = self._sound_reading(path)
-        if reading is None or not reading.usable:
+        if reading is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be decoded for its sound, so "
+                f"the run could not tell real sound from a fault"
+            )
+        if not reading.usable:
             return None
         return reading.seconds
 
@@ -5343,18 +5470,23 @@ class DayCleanup:
         """Return what *path*'s picture shows, or ``None`` when it could not be read."""
         outcome = self._attempt(
             f"looking at what '{self._relative(path)}' shows",
-            lambda: self._run(build_picture_content_command(self._tool_path, path)),
+            lambda: self._watch_run(
+                build_picture_content_command(self._tool_path, path)
+            ),
             None,
         )
         if outcome is None:
-            return None
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be decoded for what its "
+                f"picture shows, so the run could not tell black from a fault"
+            )
         return parse_picture_content(outcome.output, length_seconds)
 
     def _sound_reading(self, path: str) -> Optional[SoundReading]:
         """Return what *path*'s sound-only decode proves, or ``None`` on a fault."""
         outcome = self._attempt(
             f"reading '{self._relative(path)}' to hear whether it holds anything",
-            lambda: self._run(build_sound_facts_command(self._tool_path, path)),
+            lambda: self._watch_run(build_sound_facts_command(self._tool_path, path)),
             None,
         )
         if outcome is None:
@@ -5365,22 +5497,32 @@ class DayCleanup:
         """Return the loudest moment of *path*'s sound in dB, or ``None``."""
         outcome = self._attempt(
             f"measuring how loud '{self._relative(path)}' gets",
-            lambda: self._run(build_sound_peak_command(self._tool_path, path)),
+            lambda: self._watch_run(build_sound_peak_command(self._tool_path, path)),
             None,
         )
         if outcome is None:
-            return None
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be decoded for how loud it "
+                f"gets, so the run could not tell silence from a fault"
+            )
         return parse_sound_peak(outcome.output)
 
-    def _stream_kinds(self, path: str) -> frozenset:
-        """Return the stream kinds *path*'s own header names."""
+    def _stream_kinds(self, path: str) -> Optional[frozenset]:
+        """Return the stream kinds *path*'s own header names, or ``None`` on a fault.
+
+        ``None`` is the unknown answer: the header read could not be run at all,
+        so nothing was learned about the streams. It is never read as "there is no
+        picture": that would turn a machine fault into a verdict about the Clip.
+        An empty set is a real answer — the tool opened the file and named no
+        streams — and the ladder owns such a Clip.
+        """
         outcome = self._attempt(
             f"asking '{self._relative(path)}' what streams it holds",
             lambda: self._run(build_declared_span_command(self._tool_path, path)),
             None,
         )
         if outcome is None:
-            return frozenset()
+            return None
         return parse_stream_kinds(outcome.output)
 
     def _remember_unit(self, path: str, measured) -> None:
@@ -5404,7 +5546,7 @@ class DayCleanup:
         measured = self._attempt(
             f"reading '{self._relative(path)}' before judging the copy",
             lambda: cleanup_checks.measure_file(
-                self._tool_path, path, self._run
+                self._tool_path, path, self._watch
             ),
             None,
         )
@@ -5621,7 +5763,7 @@ class DayCleanup:
         import cleanup_checks
 
         measured = cleanup_checks.measure_file(
-            self._tool_path, piece_path, self._run
+            self._tool_path, piece_path, self._watch
         )
         if measured is None:
             return None
@@ -5706,7 +5848,7 @@ class DayCleanup:
         import cleanup_checks
 
         measured = cleanup_checks.measure_file(
-            self._tool_path, piece_path, self._run
+            self._tool_path, piece_path, self._watch
         )
         if measured is not None:
             facts = self._facts_from_measurement(piece_path, measured)
@@ -5841,7 +5983,7 @@ class DayCleanup:
             measured = self._attempt(
                 f"verifying the rebuilt index of '{relative}'",
                 lambda: cleanup_checks.measure_file(
-                    self._tool_path, output, self._run
+                    self._tool_path, output, self._watch
                 ),
                 None,
             )
@@ -6077,32 +6219,23 @@ class DayCleanup:
                     )
                 )
 
-    def _note_byte_verdicts(self, healed: HealedPerson) -> None:
-        """Write the two verdicts that decide a Clip's whole life, right here.
+    def _note_byte_verdict(self, relative: str, kind: str) -> None:
+        """Write the one verdict about a Clip's bytes, the moment it is reached.
 
         A verdict about bytes is final in the run that reaches it. A Clip that
         holds nothing that was ever recorded, and one nothing could be read from,
         are both settled at the moment the ladder says so — whatever happens to
-        the day file afterwards — so these two marks are written here and never
-        deferred to a later run. They are done marks, so no later run works those
-        Clips again, and no second attempt at them exists.
+        the day file afterwards — so this mark is written right there and never
+        deferred to a later run. It is a done mark, so no later run works that
+        Clip again, and no second attempt at it exists.
 
         Neither mark is a claim that anything entered the day: an Empty Clip was
         never in it, and a lost Clip is left exactly where it lies.
         """
         if self._note is None:
             return
-        for clip in healed.clips:
-            if clip.empty:
-                self._note.append_once(
-                    NoteRecord(
-                        NOTE_EMPTY, path=clip.relative, detail=EMPTY_CLIP_NOTE
-                    )
-                )
-            elif clip.lost:
-                self._note.append_once(
-                    NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
-                )
+        detail = EMPTY_CLIP_NOTE if kind == NOTE_EMPTY else LOST_REASON
+        self._note.append_once(NoteRecord(kind, path=relative, detail=detail))
 
     def _settle_day(self, person_name: str) -> PersonResult:
         """Finish a day with no unit at all, without a day file.
@@ -6169,13 +6302,16 @@ class DayCleanup:
         person's day rather than being swallowed into "this one piece was
         dropped", because a guard whose breach is hidden is not a guard. The
         watched run's silence is let through for the same reason: a stopped tool
-        is a machine fault, not a rung to move past.
+        is a machine fault, not a rung to move past. The unknown answer is let
+        through too: a probe nobody could answer decides nothing, so it can never
+        become a verdict about a Clip.
         """
         try:
             return action()
         except (
             IndexRebuildToolGone,
             LadderExhausted,
+            ClipUnreadable,
             tool_watchdog.ToolWentSilent,
         ):
             raise
@@ -6528,7 +6664,7 @@ class DayCleanup:
             self._tool_path,
             output_path,
             source_path,
-            self._run,
+            self._watch,
             day_name=output_path,
             picture_copied=not reshaped,
             retimed=reshaped,
@@ -6909,10 +7045,12 @@ class DayCleanup:
         2. **Each copy is checked** as a Fixed Copy against its Clip: its picture
            count through the same 30-a-second conversion with the re-timed band,
            its picture time within the accepted band, its sound ending with its
-           pictures, and readable under its own name. A copy that fails is
-           dropped, its Clip is left exactly where it lies for a later run, and
-           its picture length becomes Missing Time so the day's own numbers still
-           add up.
+           pictures, and readable under its own name. A copy that fails is written
+           once more, and a copy that fails again gives the day up: no day file is
+           written, no Clip is marked done, and every Original stays exactly where
+           it lies, so the next run heals that Clip the ordinary way. Dropping it
+           from a finished day would leave it unreachable forever, because that
+           day file never contains it and the leftover proof can never add up.
         3. **The copies are joined by copying** — streams copied, no second
            encode, no multi-input filter graph — in one step, or in groups for a
            very long day, each group itself a copying join.
@@ -6951,11 +7089,7 @@ class DayCleanup:
         day_box = clip_normalizer.pick_day_box([first.facts.shape])
         expected_pictures = sum(clip.facts.picture_count for clip in units)
 
-        copies: List[str] = []
-        measurements: List[object] = []
-        survivors: List["PreparedClip"] = []
-        dropped_units: List["PreparedClip"] = []
-        failures: List[Failure] = []
+        batch = CopyBatch()
         scratch: List[str] = []
 
         try:
@@ -6972,11 +7106,7 @@ class DayCleanup:
                     creation_moment,
                     encoder,
                     day_box,
-                    copies,
-                    measurements,
-                    survivors,
-                    dropped_units,
-                    failures,
+                    batch,
                 )
             except clip_normalizer.NoEncoderAvailable as error:
                 build_error = Failure(
@@ -6998,56 +7128,41 @@ class DayCleanup:
                     expected_pictures,
                 )
 
-            if not copies:
-                # Nothing survived its own check. The day fails as it always did:
-                # every Original stays, and the last cause is what a person reads.
+            if batch.failure is not None:
+                # A copy failed its own check twice. Nothing is dropped and
+                # nothing is marked: the day is given up with every Original
+                # exactly where it lies, which is the one state a later run's
+                # ordinary path can pick the Clip up from.
                 return self._fail_merge(
                     person_name,
                     len(originals),
                     final_path,
-                    failures[-1] if failures else Failure(
-                        plain="not one of the day's copies could be written"
-                    ),
+                    batch.failure,
+                    sum(measure.pictures for measure in batch.measurements),
+                )
+
+            if not batch.copies:
+                return self._fail_merge(
+                    person_name,
+                    len(originals),
+                    final_path,
+                    Failure(plain="not one of the day's copies could be written"),
                     expected_pictures,
                 )
 
-            if dropped_units:
-                # Only a day that still has something to join names the Clips it
-                # lost: a failed day's single SKIPPED line already speaks for all
-                # of them, and two kinds of line for one give-up would confuse.
-                for unit in dropped_units:
-                    self._note.append_once(
-                        NoteRecord(
-                            NOTE_SKIPPED,
-                            path=self._relative(unit.path),
-                            detail=(
-                                "the copy of this Clip did not pass its own check, "
-                                "so the Clip is not in the day file and is left "
-                                "where it lies"
-                            ),
-                        )
-                    )
-
-            # A copy that never entered the day is Missing Time: the Clips'
-            # declared spans still count, so its picture length has to be said
-            # somewhere for the day's own numbers to keep adding up.
-            dropped_seconds = sum(
-                unit.facts.picture_length for unit in dropped_units
-            )
-            groups = self._clip_groups(copies)
+            groups = self._clip_groups(batch.copies)
 
             def build() -> Optional[Failure]:
                 """Join the copies once, and check the day file that came out."""
                 before = len(scratch)
                 problem = self._build_copy_join(
-                    copies, groups, temporary_path, creation_moment, scratch
+                    batch.copies, groups, temporary_path, creation_moment, scratch
                 )
                 if problem is None:
                     problem = self._verify_copy_join(
                         temporary_path,
                         healed,
-                        measurements,
-                        dropped_seconds,
+                        batch.measurements,
                         len(groups),
                     )
                 if problem is not None:
@@ -7062,14 +7177,14 @@ class DayCleanup:
                     len(originals),
                     final_path,
                     problem,
-                    sum(measure.pictures for measure in measurements),
+                    sum(measure.pictures for measure in batch.measurements),
                 )
         finally:
             # Whatever the ending, the groups, the lists and the copies are this
             # step's own scratch: a successful day deletes them, and so does a
             # give-up. No Original was ever one of them.
             self._remove_scratch(scratch)
-            self._remove_scratch(copies)
+            self._remove_scratch(batch.copies)
 
         # P1 is done: the joined file passed every check under its temporary name
         # inside the Person Folder. P2 to P5 take it from there — moved to the top
@@ -7079,18 +7194,19 @@ class DayCleanup:
         # The length the note reports is the exact sum of the copies' measured
         # picture lengths, never the file's own: a day file 12 ms shorter than its
         # pictures is still a day of those pictures.
-        day_seconds = sum(measure.picture_seconds for measure in measurements)
-        unit_word = self._units_word(survivors)
-        standing = self._without_dropped_units(healed, survivors)
+        day_seconds = sum(
+            measure.picture_seconds for measure in batch.measurements
+        )
+        unit_word = self._units_word(batch.survivors)
         outcome = self._promote_day_file(
             person_name,
-            standing,
+            healed,
             temporary_path,
             final_path,
             NOTE_MERGED,
-            f"from {len(survivors)} {unit_word}, {day_seconds:.1f} seconds",
+            f"from {len(batch.survivors)} {unit_word}, {day_seconds:.1f} seconds",
             lambda path: self._verify_copy_join(
-                path, healed, measurements, dropped_seconds, len(groups)
+                path, healed, batch.measurements, len(groups)
             ),
             # A whole Clip with no usable sound is declared by the promotion, as
             # the one-Clip path declares it. A piece's rescue was declared by the
@@ -7098,15 +7214,15 @@ class DayCleanup:
             # reaches the note.
             silenced=[
                 clip.original
-                for clip in survivors
+                for clip in batch.survivors
                 if clip.facts.sound_needs_fill and not clip.piece
             ],
         )
         if isinstance(outcome, PromotedDay):
             logger.info(
-                f"{person_name}: {len(survivors)} {unit_word} became one Merged "
-                f"Clip '{os.path.basename(final_path)}' of {day_seconds:.1f} "
-                f"seconds."
+                f"{person_name}: {len(batch.survivors)} {unit_word} became one "
+                f"Merged Clip '{os.path.basename(final_path)}' of "
+                f"{day_seconds:.1f} seconds."
             )
         return outcome
 
@@ -7119,20 +7235,21 @@ class DayCleanup:
         creation_moment: datetime.datetime,
         encoder,
         day_box,
-        copies: List[str],
-        measurements: List[object],
-        survivors: List["PreparedClip"],
-        dropped_units: List["PreparedClip"],
-        failures: List[Failure],
+        batch: "CopyBatch",
     ) -> None:
-        """Write and check one copy per unit, dropping a copy that fails.
+        """Write and check one copy per unit, trying a failing copy once more.
 
-        Every successful copy is appended to *copies* (which the caller deletes as
-        scratch), its measured numbers to *measurements* (which the day's check
-        and accounting are built from), and its unit to *survivors*. A copy that
-        fails is deleted at once, its unit is appended to *dropped_units*, and the
-        cause to *failures*: the Clip itself is never touched, so a later run may
-        try it again.
+        Every successful copy is appended to :attr:`CopyBatch.copies` (which the
+        caller deletes as scratch), its measured numbers to
+        :attr:`CopyBatch.measurements` (which the day's check and accounting are
+        built from), and its unit to :attr:`CopyBatch.survivors`.
+
+        A copy that fails is deleted at once and written once more. A copy that
+        fails its check again stops the writing and its cause is left in
+        :attr:`CopyBatch.failure`: the unit's Clip is never touched, and the
+        caller gives the day up, so the next run's ordinary path heals that Clip
+        rather than leaving it behind a finished day file that can never
+        contain it.
 
         One tool run per unit is deliberate, and it is the whole measured fix: the
         same graph with two or more inputs stalled on every pair of the example
@@ -7161,67 +7278,94 @@ class DayCleanup:
                 tool_path=self._tool_path,
                 sound=unit.facts.sound_facts(),
             )
-            outcome = self._watch(command, discard=(copy_path,))
-            if outcome.return_code != 0 or not self._has_content(copy_path):
-                self._remove_quietly(copy_path)
-                failure = describe_tool_failure(
-                    outcome.return_code,
-                    outcome.output,
+
+            problem: Optional[Failure] = None
+            measured = None
+            for attempt in range(1, MAX_COPY_ATTEMPTS + 1):
+                outcome = self._watch(command, discard=(copy_path,))
+                problem, measured = self._copy_result(
+                    cleanup_checks, outcome, copy_path, unit, name
                 )
-                problem = Failure(
+                if problem is None:
+                    break
+                self._remove_quietly(copy_path)
+                if attempt < MAX_COPY_ATTEMPTS:
+                    logger.warning(
+                        f"{person_name}: the copy of '{relative}' did not pass "
+                        f"({problem.plain}); it is written once more."
+                    )
+            if problem is not None:
+                # The Clip is never touched and no day file is written, so the
+                # next run's ordinary path can heal it. Dropping it from a
+                # finished day would hide it behind a day file that can never
+                # contain it.
+                logger.warning(
+                    f"{person_name}: the copy of '{relative}' failed twice "
+                    f"({problem.plain}); the day is left unfinished and the Clip "
+                    f"stays exactly where it lies."
+                )
+                batch.failure = problem
+                return
+            batch.copies.append(copy_path)
+            batch.measurements.append(measured)
+            batch.survivors.append(unit)
+
+    def _copy_result(
+        self,
+        cleanup_checks,
+        outcome,
+        copy_path: str,
+        unit: "PreparedClip",
+        name: str,
+    ) -> Tuple[Optional[Failure], Optional[object]]:
+        """Return why one written copy is not fit for the day, or ``None``.
+
+        A copy is judged as a Fixed Copy against its Clip, and its measured
+        numbers are handed back with the answer. The two faults a copy can have
+        are the tool refusing to write it and its own check refusing what it
+        wrote; both are reported in the same shape, because both mean the same
+        thing to the person reading the note.
+        """
+        if outcome.return_code != 0 or not self._has_content(copy_path):
+            failure = describe_tool_failure(outcome.return_code, outcome.output)
+            return (
+                Failure(
                     plain=f"the copy of '{name}' could not be written: "
                     f"{failure.plain}",
                     detail=failure.detail,
-                )
-                failures.append(problem)
-                dropped_units.append(unit)
-                logger.warning(
-                    f"{person_name}: the copy of '{relative}' was not written "
-                    f"({problem.plain}); the Clip is left where it lies and is "
-                    f"not in the day file."
-                )
-                continue
-
-            measured = cleanup_checks.measure_fixed_copy(
-                self._tool_path,
-                copy_path,
-                unit.path,
-                self._run,
-                day_name=copy_path,
-                picture_copied=False,
-                retimed=True,
-                # The ladder already measured this file, so it is never decoded
-                # twice for the same question.
-                original=self._measured_unit(unit.path),
+                ),
+                None,
             )
-            verdict = (
-                cleanup_checks.check_fixed_copy(measured)
-                if measured is not None
-                else None
-            )
-            if measured is None or not verdict.passed:
-                self._remove_quietly(copy_path)
-                plain = (
-                    self._copy_problem(verdict)
-                    if verdict is not None
-                    else "the Original could not be decoded before the copy "
-                    "could be checked"
-                )
-                problem = Failure(
-                    plain=f"the copy of '{name}' failed its check: {plain}"
-                )
-                failures.append(problem)
-                dropped_units.append(unit)
-                logger.warning(
-                    f"{person_name}: the copy of '{relative}' did not pass its "
-                    f"own check ({plain}); it was dropped, the Clip is left where "
-                    f"it lies, and the rest of the day is built without it."
-                )
-                continue
 
-            copies.append(copy_path)
-            measurements.append(measured.copy)
-            survivors.append(unit)
+        measured = cleanup_checks.measure_fixed_copy(
+            self._tool_path,
+            copy_path,
+            unit.path,
+            self._watch,
+            day_name=copy_path,
+            picture_copied=False,
+            retimed=True,
+            # The ladder already measured this file, so it is never decoded
+            # twice for the same question.
+            original=self._measured_unit(unit.path),
+        )
+        verdict = (
+            cleanup_checks.check_fixed_copy(measured)
+            if measured is not None
+            else None
+        )
+        if measured is None or not verdict.passed:
+            plain = (
+                self._copy_problem(verdict)
+                if verdict is not None
+                else "the Original could not be decoded before the copy could "
+                "be checked"
+            )
+            return (
+                Failure(plain=f"the copy of '{name}' failed its check: {plain}"),
+                None,
+            )
+        return None, measured.copy
 
     def _build_copy_join(
         self,
@@ -7310,6 +7454,17 @@ class DayCleanup:
             return describe_tool_failure(outcome.return_code, outcome.output)
         return None
 
+    @staticmethod
+    def _groups_joined(pieces: int) -> int:
+        """Return how many joins a day of *pieces* copies needs.
+
+        A day fits one join while its copies fit one group; every group beyond
+        the first adds one more join, which is what the sound band allows for.
+        One place owns this arithmetic, because the build and both proofs of a
+        day file at the top all have to allow the same number of sound frames.
+        """
+        return max(1, -(-pieces // MERGE_GROUP_MAX_CLIPS))
+
     def _clip_groups(self, paths: Sequence[str]) -> List[List[str]]:
         """Split the day's copies into groups bounded by the room the disk has.
 
@@ -7375,7 +7530,6 @@ class DayCleanup:
         output_path: str,
         healed: HealedPerson,
         copies: Sequence[object],
-        dropped_seconds: float,
         groups: int,
     ) -> Optional[Failure]:
         """Return why the joined day file is not good, or ``None``.
@@ -7396,33 +7550,23 @@ class DayCleanup:
           them (measured: 12.0 ms early on the example day);
         * **D5** it can be read under its own name;
         * **D6** it keeps at least half of the day's recorded span;
-        * **D7** its own numbers add up — what it keeps, plus what is missing
-          (including a dropped copy's picture length), plus the ends where the
-          recorder stopped, is the day's recorded span.
+        * **D7** its own numbers add up — what it keeps, plus what is missing,
+          plus the ends where the recorder stopped, is the day's recorded span.
 
         ``copies`` are each survivor's own measured numbers, so the pieces the
         day is judged against are the exact counts its bytes hold — never a
-        second projection from the Clips' lengths. *dropped_seconds* is the
-        picture time of the copies that failed their own check: it is Missing
-        Time, so the day's accounting still adds up to what the Clips recorded.
+        second projection from the Clips' lengths. Every unit of the day is in
+        the join: a copy that failed its check twice gives the whole day up, so
+        there is no dropped copy whose picture time has to be counted as missing.
         """
         import cleanup_checks
 
         kept_seconds = sum(measure.picture_seconds for measure in copies)
         accounting = self._day_accounting(healed, kept_seconds=kept_seconds)
-        if accounting is not None and dropped_seconds > 0.0:
-            # One copy's Clip left the day, so its picture time is missing rather
-            # than kept. Nothing else about the day's own numbers changes.
-            accounting = cleanup_checks.DayAccounting(
-                recorded_seconds=accounting.recorded_seconds,
-                kept_seconds=accounting.kept_seconds,
-                missing_seconds=accounting.missing_seconds + dropped_seconds,
-                dead_tail_seconds=accounting.dead_tail_seconds,
-            )
         measured = cleanup_checks.measure_day_file(
             self._tool_path,
             output_path,
-            self._run,
+            self._watch,
             pieces=[
                 cleanup_checks.PieceVerdict(pictures=measure.pictures)
                 for measure in copies
@@ -7444,43 +7588,6 @@ class DayCleanup:
             self._note_accepted_band(verdict, output_path)
             return None
         return self._day_problem(verdict)
-
-    @staticmethod
-    def _without_dropped_units(
-        healed: HealedPerson, survivors: Sequence["PreparedClip"]
-    ) -> HealedPerson:
-        """Return *healed* with the units whose copies failed taken out.
-
-        The promotion recycles the Clips :attr:`HealedPerson.originals` names, so a
-        Clip whose copy never entered the day must not be in that answer: its
-        Original is left exactly where it lies for a later run. An Empty Clip is
-        not a unit and cannot be dropped, so it is kept here: its Original goes to
-        the bin with the day's other Originals, which is what lets the folder end
-        empty. The clipped view is used only for what the day really holds —
-        recording and recycling — while the day's own accounting still reads the
-        whole day and counts the dropped copy's length as Missing Time.
-        """
-        standing = tuple(survivors)
-        kept = {id(unit) for unit in standing}
-        clips = []
-        for clip in healed.clips:
-            units = tuple(unit for unit in clip.units if id(unit) in kept)
-            if not units and not clip.empty:
-                continue
-            clips.append(
-                HealedClip(
-                    relative=clip.relative,
-                    units=units,
-                    missing_seconds=clip.missing_seconds,
-                    cut=clip.cut,
-                    lost=clip.lost,
-                    silence_built=clip.silence_built,
-                    rebuilt=clip.rebuilt,
-                    empty=clip.empty,
-                    picture_built=clip.picture_built,
-                )
-            )
-        return HealedPerson(units=standing, clips=tuple(clips))
 
     def _recycle_originals(
         self, originals: Sequence[str]

@@ -46,6 +46,7 @@ from test_cleanup_engine import (
     write_clip,
 )
 from test_empty_clips import write_empty_clip
+from test_picture_rescue import write_voice_clip
 
 # The one sentence `ATTEMPT` carries, spelled here so a wording test cannot pass
 # by reading the implementation's own constant for the sentence it checks.
@@ -389,6 +390,38 @@ class TestAVerdictIsFinalInItsOwnRun:
         assert len(empty) == 1 and EMPTY_CLIP_NOTE in empty[0]
         assert "Alif_260105_232000.mp4" in empty[0]
         assert stub.is_file()
+
+    def test_an_empty_verdict_survives_a_rescue_that_fails_later_in_the_run(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The Empty Clip is decided at the health read; the rescue of another
+        # Clip of the same person fails afterwards. The verdict already reached
+        # must be written anyway, because it is final in the run that decided it.
+        person = day_folder / "Alif"
+        person.mkdir()
+        stub = write_empty_clip(person, "Alif_260105_230000.mp4", tool)
+        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool)
+        real = tool.__call__
+
+        def rescue_fails(command):
+            if (
+                "color=c=black" in " ".join(command)
+                and command[-1] != "-"
+            ):
+                raise OSError("the recording tool could not be started")
+            return real(command)
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=rescue_fails
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        empty = note_kinds(day_folder, NOTE_EMPTY)
+        assert len(empty) == 1 and stub.name in empty[0]
+        assert stub.is_file()
+        assert voice.is_file()
+        # The rescue raised, so no black picture is claimed for that Clip.
+        assert note_kinds(day_folder, "BLACK") == []
 
 
 # ---------------------------------------------------------------------------

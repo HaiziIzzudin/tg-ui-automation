@@ -334,6 +334,20 @@ def has_content(path: str) -> bool:
         return False
 
 
+def with_progress_report(command: Sequence[str]) -> List[str]:
+    """Return *command* asking the tool for its progress report, once.
+
+    The report is the heartbeat the watchdog listens to, so a watched run needs
+    it. This module builds every tool command, so the two flags are owned here
+    and nowhere else: the watcher asks for the helper rather than knowing a flag.
+    A command whose builder already asked for its own report is left exactly as
+    it is.
+    """
+    if "-progress" in command:
+        return list(command)
+    return [command[0], "-nostats", "-progress", "pipe:1", *list(command[1:])]
+
+
 def remove_quietly(path: str) -> None:
     """Remove *path* if it is there, and never raise for a file already gone.
 

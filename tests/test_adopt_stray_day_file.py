@@ -233,6 +233,30 @@ class TestAProvedStrayDayFileIsAdopted:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert note_kinds(day_folder, FIXED_LINE)
 
+    def test_the_day_is_named_after_its_first_real_clip_not_an_empty_one(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The crash window's own file: the build names the day after its first
+        # unit, and an Empty Clip yields no unit, so the earliest Clip does not
+        # give the day its name. A file named the way the build really writes it
+        # must be adopted, never refused as "the wrong name".
+        person = day_folder / "Alif"
+        person.mkdir()
+        stub = write_empty_clip(
+            person, "Alif_260105_230000.mp4", tool, frames=399, seconds=13.3
+        )
+        write_clip(person, CLIP_NAME, tool, frames=300, seconds=10.0)
+        stray = put_day_file(day_folder, tool, frames=300, seconds=10.0)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert note_kinds(day_folder, FIXED_LINE)
+        assert note_kinds(day_folder, "SKIPPED") == []
+        assert stray.is_file()
+        assert stub.name in note_kinds(day_folder, EMPTY_LINE)[0]
+        assert bin_names(bin_folder) == sorted(["Alif", CLIP_NAME, stub.name])
+
 
 # ---------------------------------------------------------------------------
 # A file that does not prove is left exactly as found
@@ -262,7 +286,7 @@ class TestAFailingProofLeavesTheFileAlone:
         assert note_kinds(day_folder, FIXED_LINE) == []
         sentence = note_kinds(day_folder, "SKIPPED")[0]
         assert "Alif_20260105_101500.mp4" in sentence
-        assert "its name is not the name this day would write" in sentence
+        assert "its name is not a name any of her Clips would give this day" in sentence
         # The tool's job is never handed to the person: no "move it away" line.
         assert "move" not in note_text(day_folder).casefold()
         assert "move" not in caplog.text.casefold()
