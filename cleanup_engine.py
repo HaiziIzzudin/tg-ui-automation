@@ -301,6 +301,18 @@ STRAY_DAY_FILE_ADOPT = "adopt"
 STRAY_DAY_FILE_PARK = "park-and-rebuild"
 STRAY_DAY_FILE_VALUES = (STRAY_DAY_FILE_ADOPT, STRAY_DAY_FILE_PARK)
 
+# The two answers of the `leftover-originals` switch. `finish` is the live
+# behaviour: Clips left in a Person Folder after the note recorded the day file
+# are proved against that file and, when they add up to it, recycled with the
+# emptied folder disposed of. `report-only` is what every earlier release did:
+# report that the day file is already at the top and touch nothing.
+LEFTOVER_ORIGINALS_FINISH = "finish"
+LEFTOVER_ORIGINALS_REPORT = "report-only"
+LEFTOVER_ORIGINALS_VALUES = (
+    LEFTOVER_ORIGINALS_FINISH,
+    LEFTOVER_ORIGINALS_REPORT,
+)
+
 # The one filter chain the picture-content read runs. Two detectors in one pass,
 # because both answers are about the same decoded picture: `blackdetect` reports
 # every black stretch, and `freezedetect` reports whether the picture ever
@@ -975,6 +987,14 @@ DAY_FILE_PARKED_SAID = (
     '{person}: the file "{name}" at the top of the day folder is not in the day '
     "note, so it was moved aside as scratch and her day is built again from her "
     "Clips."
+)
+# The other crash window: the day file was recorded, but the Originals never
+# reached the bin. The Clips left in her folder are proved against that file and,
+# when they add up to it, recycled with the emptied folder disposed of.
+LEFTOVER_ORIGINALS_FINISHED_SAID = (
+    "{person}: the {count} {files} left in her folder add up to her day file "
+    "exactly, so they went to the recycle bin and the emptied folder followed "
+    "them."
 )
 DAY_FILE_APPEARED_SAID = (
     'the name "{name}" was taken while the day file was being moved, so the move '
@@ -2616,6 +2636,7 @@ class DayCleanup:
         disk_stop_bytes: int = DISK_STOP_BYTES,
         empty_clips: str = EMPTY_CLIPS_DROP,
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
+        leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
@@ -2688,6 +2709,17 @@ class DayCleanup:
             STRAY_DAY_FILE_PARK
             if str(stray_day_file).strip().lower() == STRAY_DAY_FILE_PARK
             else STRAY_DAY_FILE_ADOPT
+        )
+        # The `leftover-originals` switch, as a keyword for the same reason:
+        # `finish` (live) proves the Clips a crash left after the record against
+        # the day file at the top and recycles them when they add up;
+        # `report-only` is what every earlier release did. An unknown word means
+        # the live answer.
+        self.leftover_originals = (
+            LEFTOVER_ORIGINALS_REPORT
+            if str(leftover_originals).strip().lower()
+            == LEFTOVER_ORIGINALS_REPORT
+            else LEFTOVER_ORIGINALS_FINISH
         )
 
         self._note: Optional[DayNote] = None
@@ -3026,13 +3058,17 @@ class DayCleanup:
             if not pending_paths:
                 logger.info(f"{person}: every Clip is already in the day note.")
                 continue
-            # 3.4: the person's day file is already at the top of the Day Folder,
-            # so this is a second batch of Clips. The day was handed over once:
-            # nothing is built, recycled or promoted, and the run says so.
+            # 3.4 and D6: the person's day file is already at the top of the Day
+            # Folder, so the day was handed over once. A crash between the record
+            # and the recycling leaves the Clips that add up to it; those are
+            # recycled and the emptied folder disposed of. A second batch cannot
+            # add up to the finished file, so nothing is built and the run says
+            # what was left where it is.
             promoted = self._named_day_file_for(person)
             if promoted is not None:
-                self._say_already_at_the_top(person, promoted, pending_paths)
+                self._finish_leftover_originals(person, promoted, pending_paths)
                 continue
+
             logger.info(
                 f"{person}: {len(pending_paths)} Clip(s) to handle, "
                 f"{len(clip_paths)} Clip(s) in the folder."
@@ -3625,8 +3661,11 @@ class DayCleanup:
 
         * the person's day file is already at the top **and the note names it** —
           the day is finished (a crash between the record and the recycling, or a
-          second batch of Clips). Nothing is built, touched or lost, and the
-          person counts as finished.
+          second batch of Clips). The Clips still in the folder are proved against
+          that file (:meth:`_finish_leftover_originals`): the ones that add up to
+          it are recycled and the emptied folder disposed of; a second batch that
+          cannot add up is left where it is and named. Nothing is ever built, and
+          the person counts as finished either way.
         * a person-part file is at the top and **the note does not name it** — the
           crash window between the move and its record. The file is proved
           against the Clips still in the folder: its name must be exactly the name
@@ -3642,8 +3681,7 @@ class DayCleanup:
         """
         named = self._named_day_file_for(person_name)
         if named is not None:
-            self._say_already_at_the_top(person_name, named, pending)
-            return PersonResult(person=person_name)
+            return self._finish_leftover_originals(person_name, named, pending)
 
         if not pending:
             return None
@@ -3661,6 +3699,101 @@ class DayCleanup:
                 "it could not be moved aside as scratch",
             )
         return self._adopt_stray_day_file(person_name, intruder, pending)
+
+    # ------------------------------------------------------------------
+    # D6: Originals left after the record, proved and finished off
+    # ------------------------------------------------------------------
+
+    def _finish_leftover_originals(
+        self, person_name: str, day_file: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Prove the Clips a crash left behind against the recorded day file.
+
+        The note already holds this person's done mark and the day file is at the
+        top, so the only work left is the recycling the crash never reached. It is
+        done only when the Clips still in the folder add up to that file, by the
+        same day-file check every other day file passes
+        (:func:`cleanup_checks.prove_day_file`) and with the sides swapped: this
+        time the file at the top is the fixed thing and the Clips are measured
+        against it. No name is compared — the note's own record already says which
+        file is this day's.
+
+        A second batch of Clips cannot add up to a day file that is already
+        finished, and neither can a length, sound end or Clip the proof cannot
+        read. Any such failure leaves every file exactly as found and names the
+        Clips in the note, which is what every earlier release did. The day file
+        itself is only ever read: it is never written, moved, renamed or deleted,
+        and nothing the proof did not cover is recycled.
+
+        ``report-only`` is the other answer of the setting and skips the proof
+        altogether: the day is reported as finished, and nothing is touched.
+        """
+        if not pending or self.leftover_originals == LEFTOVER_ORIGINALS_REPORT:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
+
+        import cleanup_checks
+
+        expectation = self._day_file_expectation(person_name, pending)
+        if not expectation.measured:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
+
+        proof = cleanup_checks.prove_day_file(
+            self._tool_path,
+            day_file,
+            expectation.pieces,
+            self._run,
+            expected_name="",
+            merged=expectation.merged,
+            # A long day is joined in groups, and each join may add one sound
+            # frame. The Clips are the only bound this proof has without the
+            # build's own measurements, so the same grouping cap applies.
+            groups_joined=max(
+                1, -(-len(expectation.pieces) // MERGE_GROUP_MAX_CLIPS)
+            ),
+        )
+        if not proof.passed:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
+
+        logger.info(
+            LEFTOVER_ORIGINALS_FINISHED_SAID.format(
+                person=person_name,
+                count=len(pending),
+                files=file_word(len(pending)),
+            )
+        )
+        # The same records a built day writes for material that never reached the
+        # day file: an Empty Clip is named once, and a silence fill is declared.
+        # Written once, so the crash window's own records are not repeated.
+        for relative in expectation.empties:
+            self._note.append_once(
+                NoteRecord(NOTE_EMPTY, path=relative, detail=EMPTY_CLIP_NOTE)
+            )
+        for original in expectation.silenced:
+            self._note_silence_fill(original)
+
+        recycled, remaining = self._recycle_originals(tuple(pending))
+        for relative in recycled:
+            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+        for relative, error in remaining:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=relative,
+                    detail=(
+                        f"it could not be moved to the recycle bin ({error}), so "
+                        f"it is still on disk"
+                    ),
+                )
+            )
+        promoted = PromotedDay(
+            person=person_name,
+            person_folder=os.path.dirname(pending[0]),
+            day_file=day_file,
+        )
+        return self._dispose_person_folder(promoted)
 
     # ------------------------------------------------------------------
     # D5: a day file at the top the note does not name, proved and adopted
