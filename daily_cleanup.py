@@ -197,8 +197,11 @@ def run_hand_run(day_folder: str) -> int:
 
     The disk levels are read once here from the same settings the List Recorder
     obeys, so the cleanup keeps the same room clear for recording that the
-    recording guard itself demands.
+    recording guard itself demands. The five cleanup switches come from that same
+    settings object, so this program names no environment variable and no default
+    of its own: a new value is one edit, inside the settings module.
     """
+    settings = config.Config()
     rule = disk_rule_from_settings()
     engine = DayCleanup(
         day_folder,
@@ -206,11 +209,11 @@ def run_hand_run(day_folder: str) -> int:
         untrunc_path=untrunc_path_from_settings(),
         disk_warn_bytes=rule.warn_bytes,
         disk_stop_bytes=rule.stop_bytes,
-        empty_clips=empty_clips_from_settings(),
-        pictureless_day_file=pictureless_day_file_from_settings(),
-        thin_days=thin_days_from_settings(),
-        stray_day_file=stray_day_file_from_settings(),
-        leftover_originals=leftover_originals_from_settings(),
+        empty_clips=settings.empty_clips,
+        pictureless_day_file=settings.pictureless_day_file,
+        thin_days=settings.thin_days,
+        stray_day_file=settings.stray_day_file,
+        leftover_originals=settings.leftover_originals,
     )
     result = engine.run()
     print_result(result)
@@ -227,84 +230,6 @@ def tool_path_from_settings() -> str:
     return config.parse_text(
         os.getenv("STREAMS_FFMPEG_PATH", streams_config.DEFAULT_FFMPEG_PATH),
         streams_config.DEFAULT_FFMPEG_PATH,
-    )
-
-
-def empty_clips_from_settings() -> str:
-    """Return what to do with a Clip that holds nothing that was ever recorded.
-
-    The default is ``drop``: the Clip is left out of the day and named in the day
-    note. ``CLEANUP_EMPTY_CLIPS=keep`` restores the behaviour every earlier
-    release had, with no rebuild. An unknown word warns once and means the
-    default, exactly as every other setting does.
-    """
-    return config.parse_empty_clips(
-        os.getenv("CLEANUP_EMPTY_CLIPS", config.DEFAULT_EMPTY_CLIPS),
-        config.DEFAULT_EMPTY_CLIPS,
-    )
-
-
-def pictureless_day_file_from_settings() -> str:
-    """Return what a day with no picture at all is delivered as.
-
-    The default is ``black``: a black picture is built under the real sound, so
-    the day file always exists and always has pictures.
-    ``CLEANUP_PICTURELESS_DAY_FILE=sound-only`` delivers such a day as a file
-    with sound and no picture, inventing nothing. An unknown word warns once and
-    means the default, exactly as every other setting does.
-    """
-    return config.parse_pictureless_day_file(
-        os.getenv(
-            "CLEANUP_PICTURELESS_DAY_FILE",
-            config.DEFAULT_PICTURELESS_DAY_FILE,
-        ),
-        config.DEFAULT_PICTURELESS_DAY_FILE,
-    )
-
-
-def thin_days_from_settings() -> str:
-    """Return what to do with a day keeping less than half of its recording.
-
-    The default is ``keep-going``: the day is built from whatever was kept, and
-    the run says how much of the recording that is. ``CLEANUP_THIN_DAYS=refuse-thin``
-    restores the half-the-span rule every earlier release had, with no rebuild. An
-    unknown word warns once and means the default, exactly as every other setting.
-    """
-    return config.parse_thin_days(
-        os.getenv("CLEANUP_THIN_DAYS", config.DEFAULT_THIN_DAYS),
-        config.DEFAULT_THIN_DAYS,
-    )
-
-
-def stray_day_file_from_settings() -> str:
-    """Return what to do with a day file the day note does not name.
-
-    The default is ``adopt``: the file is proved against the Clips still in the
-    Person Folder and, when it passes, recorded as the day. Setting
-    ``CLEANUP_STRAY_DAY_FILE=park-and-rebuild`` moves it aside as scratch and
-    builds the day again from the Originals. An unknown word warns once and means
-    the default, exactly as every other setting does.
-    """
-    return config.parse_stray_day_file(
-        os.getenv("CLEANUP_STRAY_DAY_FILE", config.DEFAULT_STRAY_DAY_FILE),
-        config.DEFAULT_STRAY_DAY_FILE,
-    )
-
-
-def leftover_originals_from_settings() -> str:
-    """Return what to do with Clips a crash left after the day file was recorded.
-
-    The default is ``finish``: the Clips still in the Person Folder are proved
-    against the day file already at the top and, when they add up to it, recycled
-    with the emptied folder disposed of. Setting
-    ``CLEANUP_LEFTOVER_ORIGINALS=report-only`` restores the behaviour every earlier
-    release had: the day is reported as finished and nothing is touched. An
-    unknown word warns once and means the default, exactly as every other setting
-    does.
-    """
-    return config.parse_leftover_originals(
-        os.getenv("CLEANUP_LEFTOVER_ORIGINALS", config.DEFAULT_LEFTOVER_ORIGINALS),
-        config.DEFAULT_LEFTOVER_ORIGINALS,
     )
 
 

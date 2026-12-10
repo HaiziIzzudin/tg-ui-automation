@@ -592,9 +592,7 @@ class TestTheThinDaysSetting:
         assert any("CLEANUP_THIN_DAYS" in line for line in caplog.text.splitlines())
 
     def test_the_hand_run_hands_its_setting_to_the_engine(self, monkeypatch):
-        import daily_cleanup
-
         monkeypatch.setenv("CLEANUP_THIN_DAYS", "refuse-thin")
-        assert daily_cleanup.thin_days_from_settings() == "refuse-thin"
+        assert config.Config().thin_days == "refuse-thin"
         monkeypatch.delenv("CLEANUP_THIN_DAYS")
-        assert daily_cleanup.thin_days_from_settings() == "keep-going"
+        assert config.Config().thin_days == "keep-going"

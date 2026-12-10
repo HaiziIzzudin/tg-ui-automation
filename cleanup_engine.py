@@ -160,6 +160,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Uni
 
 import clip_names
 import clip_normalizer
+import config
 import day_folders
 import index_rebuild
 import streams_config
@@ -296,40 +297,34 @@ EMPTY_FREEZE_START_SECONDS = 0.5
 # between two pictures is never read as a black picture.
 EMPTY_DETECT_SECONDS = 0.1
 
-# The two answers of the `empty-clips` switch: `drop` is the live behaviour, and
-# `keep` is what every day did before this release (such Clips ride into the day
-# file as units).
-EMPTY_CLIPS_DROP = "drop"
-EMPTY_CLIPS_KEEP = "keep"
-EMPTY_CLIPS_VALUES = (EMPTY_CLIPS_DROP, EMPTY_CLIPS_KEEP)
+# The two answers of the `empty-clips` switch, owned by ``config``: `drop` is the
+# live behaviour, and `keep` is what every day did before this release (such Clips
+# ride into the day file as units). The words are imported, never restated, so a
+# setting has one owner.
+EMPTY_CLIPS_DROP = config.EMPTY_CLIPS_DROP
+EMPTY_CLIPS_KEEP = config.EMPTY_CLIPS_KEEP
 
 # The two answers of the `pictureless-day-file` switch, for a day whose Clips
 # hold no picture at all: `black` (the live answer) builds a black picture under
 # the real sound, and `sound-only` delivers a file with sound and no picture.
-PICTURELESS_BLACK = "black"
-PICTURELESS_SOUND_ONLY = "sound-only"
-PICTURELESS_VALUES = (PICTURELESS_BLACK, PICTURELESS_SOUND_ONLY)
+PICTURELESS_BLACK = config.PICTURELESS_BLACK
+PICTURELESS_SOUND_ONLY = config.PICTURELESS_SOUND_ONLY
 
 # The two answers of the `stray-day-file` switch. `adopt` is the live behaviour:
 # a file at the top the note does not name is proved against the Clips still in
 # the Person Folder and, when it passes, recorded as the day. `park-and-rebuild`
 # moves it aside as this program's own scratch and builds the day again from the
 # Originals.
-STRAY_DAY_FILE_ADOPT = "adopt"
-STRAY_DAY_FILE_PARK = "park-and-rebuild"
-STRAY_DAY_FILE_VALUES = (STRAY_DAY_FILE_ADOPT, STRAY_DAY_FILE_PARK)
+STRAY_DAY_FILE_ADOPT = config.STRAY_DAY_FILE_ADOPT
+STRAY_DAY_FILE_PARK = config.STRAY_DAY_FILE_PARK
 
 # The two answers of the `leftover-originals` switch. `finish` is the live
 # behaviour: Clips left in a Person Folder after the note recorded the day file
 # are proved against that file and, when they add up to it, recycled with the
 # emptied folder disposed of. `report-only` is what every earlier release did:
 # report that the day file is already at the top and touch nothing.
-LEFTOVER_ORIGINALS_FINISH = "finish"
-LEFTOVER_ORIGINALS_REPORT = "report-only"
-LEFTOVER_ORIGINALS_VALUES = (
-    LEFTOVER_ORIGINALS_FINISH,
-    LEFTOVER_ORIGINALS_REPORT,
-)
+LEFTOVER_ORIGINALS_FINISH = config.LEFTOVER_ORIGINALS_FINISH
+LEFTOVER_ORIGINALS_REPORT = config.LEFTOVER_ORIGINALS_REPORT
 
 # The one filter chain the picture-content read runs. Two detectors in one pass,
 # because both answers are about the same decoded picture: `blackdetect` reports
@@ -928,13 +923,12 @@ SETTLED_DAY_NOTE = (
     "no day file can be built; the Originals are kept exactly where they lie"
 )
 
-# The two answers of the `thin-days` switch: `keep-going` is the live behaviour
-# and builds the day from whatever was kept, saying how much that is;
-# `refuse-thin` is what every earlier release did and gives up on a day keeping
-# less than half of its recorded span.
-THIN_DAYS_KEEP = "keep-going"
-THIN_DAYS_REFUSE = "refuse-thin"
-THIN_DAYS_VALUES = (THIN_DAYS_KEEP, THIN_DAYS_REFUSE)
+# The two answers of the `thin-days` switch, owned by ``config``: `keep-going` is
+# the live behaviour and builds the day from whatever was kept, saying how much
+# that is; `refuse-thin` is what every earlier release did and gives up on a day
+# keeping less than half of its recorded span.
+THIN_DAYS_KEEP = config.THIN_DAYS_KEEP
+THIN_DAYS_REFUSE = config.THIN_DAYS_REFUSE
 
 # The five sentences the index-rebuild rung says per Clip, word for word as the
 # shared design gives them. Each is the tail of one log line; the head is always
@@ -4098,22 +4092,9 @@ class DayCleanup:
         for original in expectation.silenced:
             self._note_silence_fill(original)
 
-        recycled, remaining = self._recycle_originals(
+        self._recycle_and_record(
             tuple(pending) + self._empty_originals_for(person_name)
         )
-        for relative in recycled:
-            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-        for relative, error in remaining:
-            self._note.append_once(
-                NoteRecord(
-                    NOTE_SKIPPED,
-                    path=relative,
-                    detail=(
-                        f"it could not be moved to the recycle bin ({error}), so "
-                        f"it is still on disk"
-                    ),
-                )
-            )
         promoted = PromotedDay(
             person=person_name,
             person_folder=os.path.dirname(pending[0]),
@@ -4193,20 +4174,9 @@ class DayCleanup:
             return self._block_stray_day_file(person_name, stray, proof.reason)
 
         self._note_stray_day(person_name, expectation, stray)
-        recycled, remaining = self._recycle_originals(tuple(pending))
-        for relative in recycled:
-            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-        for relative, error in remaining:
-            self._note.append_once(
-                NoteRecord(
-                    NOTE_SKIPPED,
-                    path=relative,
-                    detail=(
-                        f"it could not be moved to the recycle bin ({error}), so "
-                        f"it is still on disk"
-                    ),
-                )
-            )
+        self._recycle_and_record(
+            tuple(pending) + self._empty_originals_for(person_name)
+        )
         promoted = PromotedDay(
             person=person_name,
             person_folder=os.path.dirname(pending[0]),
@@ -4538,22 +4508,9 @@ class DayCleanup:
         # nothing, and the Person Folder has to be able to end empty. Those are
         # read from the note, not from this run's survey, so a Clip an earlier run
         # named Empty in a day that never passed is still disposed of here.
-        recycled, remaining = self._recycle_originals(
+        self._recycle_and_record(
             healed.originals + self._empty_originals_for(person_name)
         )
-        for relative in recycled:
-            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-        for relative, error in remaining:
-            self._note.append_once(
-                NoteRecord(
-                    NOTE_SKIPPED,
-                    path=relative,
-                    detail=(
-                        f"it could not be moved to the recycle bin ({error}), so "
-                        f"it is still on disk"
-                    ),
-                )
-            )
 
         return PromotedDay(
             person=person_name,
@@ -6195,7 +6152,7 @@ class DayCleanup:
 
         The two byte verdicts are not written here: `LOST` and `EMPTY` are final
         in the run that reached them and are written there and then, by
-        :meth:`_note_byte_verdicts`. A Clip that carries one is skipped here.
+        :meth:`_note_byte_verdict`. A Clip that carries one is skipped here.
         """
         for clip in healed.clips:
             if clip.empty or clip.lost:
@@ -7655,6 +7612,40 @@ class DayCleanup:
                 remaining.append((relative, _one_line(str(error))))
         return recycled, remaining
 
+    def _recycle_and_record(self, originals: Sequence[str]) -> None:
+        """Recycle every Original, and write the note's own lines for what happened.
+
+        One owner for the three steps that finish a day's disposal, because the
+        same three happen on every path that ends with a day file: the proof at
+        the top, the stray file's adoption, and the Clips a crash left behind.
+        Every Clip that really went to the bin is recorded as recycled, and every
+        Clip that stayed is named with the reason it stayed — a count that said
+        "nothing was recycled" when some were would be a lie no hand run can undo.
+        A file named twice is recycled once: the adoption path sees an Empty Clip
+        in both its own list and this one.
+        """
+        seen = set()
+        unique: List[str] = []
+        for original in originals:
+            key = os.path.abspath(original).casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(original)
+        recycled, remaining = self._recycle_originals(tuple(unique))
+        for relative in recycled:
+            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+        for relative, error in remaining:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=relative,
+                    detail=(
+                        f"it could not be moved to the recycle bin ({error}), so "
+                        f"it is still on disk"
+                    ),
+                )
+            )
     def _fail_merge(
         self,
         person_name: str,

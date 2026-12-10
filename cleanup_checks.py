@@ -50,11 +50,11 @@ Faults never raise. A measurement that could not be taken is a value that says
 what failed, so a step can log it and carry on.
 """
 
-import os
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import cleanup_engine
+import clip_names
 import clip_normalizer
 import tool_watchdog
 
@@ -1490,6 +1490,6 @@ def prove_day_file(
     )
     return DayFileProof(
         expected_name=expected_name,
-        day_file_name=os.path.basename(day_file_path),
+        day_file_name=clip_names.file_name_of(day_file_path),
         verdict=check_day_file(measured),
     )

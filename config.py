@@ -17,38 +17,51 @@ _VALID_RAISE_MODES = ("quiet", "force")
 
 # What the Daily Cleanup does with a Clip holding nothing that was ever recorded:
 # `drop` leaves it out of the day, `keep` rides it into the day as it always did.
-_VALID_EMPTY_CLIPS = ("drop", "keep")
+EMPTY_CLIPS_DROP = "drop"
+EMPTY_CLIPS_KEEP = "keep"
+_VALID_EMPTY_CLIPS = (EMPTY_CLIPS_DROP, EMPTY_CLIPS_KEEP)
 
-DEFAULT_EMPTY_CLIPS = "drop"
+DEFAULT_EMPTY_CLIPS = EMPTY_CLIPS_DROP
 
 # What the Daily Cleanup does with a thin day — a day keeping less than half of
 # its recorded span: `keep-going` builds it from what was kept, and `refuse-thin`
 # is the half-the-span rule every earlier release had.
-_VALID_THIN_DAYS = ("keep-going", "refuse-thin")
+THIN_DAYS_KEEP = "keep-going"
+THIN_DAYS_REFUSE = "refuse-thin"
+_VALID_THIN_DAYS = (THIN_DAYS_KEEP, THIN_DAYS_REFUSE)
 
-DEFAULT_THIN_DAYS = "keep-going"
+DEFAULT_THIN_DAYS = THIN_DAYS_KEEP
 
 # What the Daily Cleanup delivers for a day whose Clips hold no picture at all:
 # `black` builds a black picture under the real sound, `sound-only` delivers a
 # file with sound and no picture.
-_VALID_PICTURELESS_DAY_FILE = ("black", "sound-only")
+PICTURELESS_BLACK = "black"
+PICTURELESS_SOUND_ONLY = "sound-only"
+_VALID_PICTURELESS_DAY_FILE = (PICTURELESS_BLACK, PICTURELESS_SOUND_ONLY)
 
-DEFAULT_PICTURELESS_DAY_FILE = "black"
+DEFAULT_PICTURELESS_DAY_FILE = PICTURELESS_BLACK
 
 # What the Daily Cleanup does with a day file at the top of a Day Folder that the
 # day note does not name: `adopt` proves it against the Clips still in the folder
 # and records it, `park-and-rebuild` moves it aside as scratch and builds the day
 # again from the Originals.
-_VALID_STRAY_DAY_FILE = ("adopt", "park-and-rebuild")
+STRAY_DAY_FILE_ADOPT = "adopt"
+STRAY_DAY_FILE_PARK = "park-and-rebuild"
+_VALID_STRAY_DAY_FILE = (STRAY_DAY_FILE_ADOPT, STRAY_DAY_FILE_PARK)
 
-DEFAULT_STRAY_DAY_FILE = "adopt"
+DEFAULT_STRAY_DAY_FILE = STRAY_DAY_FILE_ADOPT
 
 # What the Daily Cleanup does with the Clips a crash left in a Person Folder after
 # the day note recorded the day file: `finish` proves them against that file and
 # recycles them when they add up, `report-only` says they are left where they are.
-_VALID_LEFTOVER_ORIGINALS = ("finish", "report-only")
+LEFTOVER_ORIGINALS_FINISH = "finish"
+LEFTOVER_ORIGINALS_REPORT = "report-only"
+_VALID_LEFTOVER_ORIGINALS = (
+    LEFTOVER_ORIGINALS_FINISH,
+    LEFTOVER_ORIGINALS_REPORT,
+)
 
-DEFAULT_LEFTOVER_ORIGINALS = "finish"
+DEFAULT_LEFTOVER_ORIGINALS = LEFTOVER_ORIGINALS_FINISH
 
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
@@ -213,29 +226,43 @@ def parse_record_mode(value: str, default: str = "off") -> str:
     return mode
 
 
-def parse_empty_clips(value: str, default: str = DEFAULT_EMPTY_CLIPS) -> str:
-    """Parse what the Daily Cleanup does with a Clip that holds nothing.
+def _parse_choice(
+    value: str, default: str, setting: str, accepted: Tuple[str, ...]
+) -> str:
+    """Return one of *accepted*, or *default* with one plain warning.
 
-    ``drop`` (the live answer) leaves such a Clip out of the day file; ``keep``
-    is the behaviour every earlier release had and rides it into the day as a
-    unit. An unknown or empty word warns once naming the setting and the accepted
-    words, then falls back to *default*.
+    Every switch that names one of a few answers is read the same way: trimmed,
+    case-insensitive, and an unknown or empty word warns once naming the setting
+    and the accepted words before falling back to *default*. One parser serves
+    them all, so a new switch cannot invent its own reading.
     """
     try:
         answer = value.strip().lower()
     except AttributeError as e:
         logger.warning(
-            f"Invalid CLEANUP_EMPTY_CLIPS '{value}': {e}. Using default {default}."
+            f"Invalid {setting} '{value}': {e}. Using default {default}."
         )
         return default
-    if answer not in _VALID_EMPTY_CLIPS:
-        accepted = ", ".join(f"'{m}'" for m in _VALID_EMPTY_CLIPS)
+    if answer not in accepted:
+        words = ", ".join(f"'{m}'" for m in accepted)
         logger.warning(
-            f"Invalid CLEANUP_EMPTY_CLIPS '{value}': accepted values are "
-            f"{accepted}. Using default {default}."
+            f"Invalid {setting} '{value}': accepted values are {words}. "
+            f"Using default {default}."
         )
         return default
     return answer
+
+
+def parse_empty_clips(value: str, default: str = DEFAULT_EMPTY_CLIPS) -> str:
+    """Parse what the Daily Cleanup does with a Clip that holds nothing.
+
+    ``drop`` (the live answer) leaves such a Clip out of the day file; ``keep``
+    is the behaviour every earlier release had and rides it into the day as a
+    unit.
+    """
+    return _parse_choice(
+        value, default, "CLEANUP_EMPTY_CLIPS", _VALID_EMPTY_CLIPS
+    )
 
 
 def parse_thin_days(value: str, default: str = DEFAULT_THIN_DAYS) -> str:
@@ -243,25 +270,9 @@ def parse_thin_days(value: str, default: str = DEFAULT_THIN_DAYS) -> str:
 
     ``keep-going`` (the live answer) builds the day from whatever was kept and
     says how much that is; ``refuse-thin`` is the half-the-span rule every
-    earlier release had, and leaves such a day unwritten. An unknown or empty
-    word warns once naming the setting and the accepted words, then falls back to
-    *default*.
+    earlier release had, and leaves such a day unwritten.
     """
-    try:
-        answer = value.strip().lower()
-    except AttributeError as e:
-        logger.warning(
-            f"Invalid CLEANUP_THIN_DAYS '{value}': {e}. Using default {default}."
-        )
-        return default
-    if answer not in _VALID_THIN_DAYS:
-        accepted = ", ".join(f"'{m}'" for m in _VALID_THIN_DAYS)
-        logger.warning(
-            f"Invalid CLEANUP_THIN_DAYS '{value}': accepted values are "
-            f"{accepted}. Using default {default}."
-        )
-        return default
-    return answer
+    return _parse_choice(value, default, "CLEANUP_THIN_DAYS", _VALID_THIN_DAYS)
 
 
 def parse_pictureless_day_file(
@@ -270,26 +281,14 @@ def parse_pictureless_day_file(
     """Parse what the Daily Cleanup delivers for a day with no picture at all.
 
     ``black`` (the live answer) builds a black picture under the real sound;
-    ``sound-only`` delivers the day as a file with sound and no picture. An
-    unknown or empty word warns once naming the setting and the accepted words,
-    then falls back to *default*.
+    ``sound-only`` delivers the day as a file with sound and no picture.
     """
-    try:
-        answer = value.strip().lower()
-    except AttributeError as e:
-        logger.warning(
-            f"Invalid CLEANUP_PICTURELESS_DAY_FILE '{value}': {e}. "
-            f"Using default {default}."
-        )
-        return default
-    if answer not in _VALID_PICTURELESS_DAY_FILE:
-        accepted = ", ".join(f"'{m}'" for m in _VALID_PICTURELESS_DAY_FILE)
-        logger.warning(
-            f"Invalid CLEANUP_PICTURELESS_DAY_FILE '{value}': accepted values are "
-            f"{accepted}. Using default {default}."
-        )
-        return default
-    return answer
+    return _parse_choice(
+        value,
+        default,
+        "CLEANUP_PICTURELESS_DAY_FILE",
+        _VALID_PICTURELESS_DAY_FILE,
+    )
 
 
 def parse_stray_day_file(
@@ -299,26 +298,11 @@ def parse_stray_day_file(
 
     ``adopt`` (the live answer) proves such a file against the Clips still in the
     Person Folder and records it as the day; ``park-and-rebuild`` moves it aside
-    as scratch and builds the day again from the Originals. An unknown or empty
-    word warns once naming the setting and the accepted words, then falls back to
-    *default*.
+    as scratch and builds the day again from the Originals.
     """
-    try:
-        answer = value.strip().lower()
-    except AttributeError as e:
-        logger.warning(
-            f"Invalid CLEANUP_STRAY_DAY_FILE '{value}': {e}. Using default "
-            f"{default}."
-        )
-        return default
-    if answer not in _VALID_STRAY_DAY_FILE:
-        accepted = ", ".join(f"'{m}'" for m in _VALID_STRAY_DAY_FILE)
-        logger.warning(
-            f"Invalid CLEANUP_STRAY_DAY_FILE '{value}': accepted values are "
-            f"{accepted}. Using default {default}."
-        )
-        return default
-    return answer
+    return _parse_choice(
+        value, default, "CLEANUP_STRAY_DAY_FILE", _VALID_STRAY_DAY_FILE
+    )
 
 
 def parse_leftover_originals(
@@ -329,25 +313,11 @@ def parse_leftover_originals(
     ``finish`` (the live answer) proves them against the day file already at the
     top of the Day Folder and recycles them, with the emptied folder disposed of,
     when they add up to it; ``report-only`` is the behaviour every earlier release
-    had and touches nothing. An unknown or empty word warns once naming the
-    setting and the accepted words, then falls back to *default*.
+    had and touches nothing.
     """
-    try:
-        answer = value.strip().lower()
-    except AttributeError as e:
-        logger.warning(
-            f"Invalid CLEANUP_LEFTOVER_ORIGINALS '{value}': {e}. Using default "
-            f"{default}."
-        )
-        return default
-    if answer not in _VALID_LEFTOVER_ORIGINALS:
-        accepted = ", ".join(f"'{m}'" for m in _VALID_LEFTOVER_ORIGINALS)
-        logger.warning(
-            f"Invalid CLEANUP_LEFTOVER_ORIGINALS '{value}': accepted values are "
-            f"{accepted}. Using default {default}."
-        )
-        return default
-    return answer
+    return _parse_choice(
+        value, default, "CLEANUP_LEFTOVER_ORIGINALS", _VALID_LEFTOVER_ORIGINALS
+    )
 
 
 def parse_raise_mode(value: str, default: str = "quiet") -> str:

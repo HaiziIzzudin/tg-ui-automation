@@ -402,12 +402,10 @@ class TestThePicturelessDayFileSwitch:
         assert engine.pictureless_day_file == "black"
 
     def test_the_hand_run_hands_its_setting_to_the_engine(self, monkeypatch):
-        import daily_cleanup
-
         monkeypatch.setenv("CLEANUP_PICTURELESS_DAY_FILE", "sound-only")
-        assert daily_cleanup.pictureless_day_file_from_settings() == "sound-only"
+        assert config.Config().pictureless_day_file == "sound-only"
         monkeypatch.delenv("CLEANUP_PICTURELESS_DAY_FILE")
-        assert daily_cleanup.pictureless_day_file_from_settings() == "black"
+        assert config.Config().pictureless_day_file == "black"
 
     def test_sound_only_delivers_an_all_pictureless_day_with_no_picture(
         self, day_folder, tool, bin_folder, clock

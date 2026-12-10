@@ -692,9 +692,9 @@ class TestTheEmptyKindAndTheSetting:
         assert any("CLEANUP_EMPTY_CLIPS" in line for line in caplog.text.splitlines())
 
     def test_the_hand_run_hands_its_setting_to_the_engine(self, monkeypatch):
-        import daily_cleanup
+        import config
 
         monkeypatch.setenv("CLEANUP_EMPTY_CLIPS", "keep")
-        assert daily_cleanup.empty_clips_from_settings() == "keep"
+        assert config.Config().empty_clips == "keep"
         monkeypatch.delenv("CLEANUP_EMPTY_CLIPS")
-        assert daily_cleanup.empty_clips_from_settings() == "drop"
+        assert config.Config().empty_clips == "drop"

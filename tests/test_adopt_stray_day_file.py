@@ -425,9 +425,9 @@ class TestTheSetting:
         self, monkeypatch, day_folder, tool, bin_folder, clock
     ):
         monkeypatch.setenv("CLEANUP_STRAY_DAY_FILE", "park-and-rebuild")
-        assert daily_cleanup.stray_day_file_from_settings() == "park-and-rebuild"
+        assert config.Config().stray_day_file == "park-and-rebuild"
         monkeypatch.delenv("CLEANUP_STRAY_DAY_FILE")
-        assert daily_cleanup.stray_day_file_from_settings() == "adopt"
+        assert config.Config().stray_day_file == "adopt"
 
         unknown = make_engine(
             day_folder, tool, bin_folder, clock, stray_day_file="sometimes"
