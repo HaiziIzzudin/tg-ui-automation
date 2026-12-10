@@ -263,6 +263,14 @@ EMPTY_CLIP_NOTE = (
     "nothing was ever recorded in this Clip, so it was left out of the day"
 )
 
+# How the note declares the picture a rescued Clip's day carries in place of a
+# picture that could never be kept. It mirrors the built-silence sentence: the
+# black picture is built at the kept sound's own length.
+BLACK_PICTURE_NOTE = (
+    "no picture was ever recorded in it, so the day file carries a black "
+    "picture in its place"
+)
+
 # The Empty Clip test, in two halves. A Clip holds nothing only when its picture
 # shows nothing **and** its sound is silence:
 #
@@ -292,6 +300,13 @@ EMPTY_CLIPS_DROP = "drop"
 EMPTY_CLIPS_KEEP = "keep"
 EMPTY_CLIPS_VALUES = (EMPTY_CLIPS_DROP, EMPTY_CLIPS_KEEP)
 
+# The two answers of the `pictureless-day-file` switch, for a day whose Clips
+# hold no picture at all: `black` (the live answer) builds a black picture under
+# the real sound, and `sound-only` delivers a file with sound and no picture.
+PICTURELESS_BLACK = "black"
+PICTURELESS_SOUND_ONLY = "sound-only"
+PICTURELESS_VALUES = (PICTURELESS_BLACK, PICTURELESS_SOUND_ONLY)
+
 # The one filter chain the picture-content read runs. Two detectors in one pass,
 # because both answers are about the same decoded picture: `blackdetect` reports
 # every black stretch, and `freezedetect` reports whether the picture ever
@@ -308,6 +323,10 @@ NOTE_RECYCLED = "RECYCLED"
 NOTE_SKIPPED = "SKIPPED"
 NOTE_UNREADABLE = "UNREADABLE"
 NOTE_SILENCE = "SILENCE"
+# The Picture Rescue line, mirroring SILENCE: a Clip with real sound and no
+# picture that could be kept, whose day file carries a black picture in its
+# place. Not a done mark, so a later run may see the Clip again.
+NOTE_BLACK = "BLACK"
 # The sentence a run says about a person's folder — one of the three endings of
 # section 3.6, or the one a second batch of Clips gets. It is written once, and it
 # is deliberately not a done mark: the day file's own FIXED or MERGED line is the
@@ -342,6 +361,7 @@ NOTE_KINDS = (
     NOTE_SKIPPED,
     NOTE_UNREADABLE,
     NOTE_SILENCE,
+    NOTE_BLACK,
     NOTE_PROMOTED,
     NOTE_SUMMARY,
     NOTE_COMPLETE,
@@ -1589,6 +1609,16 @@ class LadderExhausted(Exception):
     """
 
 
+class PictureRescueFailed(Exception):
+    """Raised when the black picture a rescued Clip needs could not be built.
+
+    That is a machine fault, not a verdict on the Clip: the sound was proved
+    real, and the tool refused to write the picture that stands beside it. The
+    person's day stops with everything exactly as it was found, no Clip spends
+    one of its attempts, and a later run may try the rescue again.
+    """
+
+
 # The rungs of one Clip's ladder, named exactly as the design names them.
 RUNG_HEALTH_READ = "R0"
 RUNG_TOLERANT_READ = "R1"
@@ -2097,6 +2127,12 @@ class ClipSurvey:
 
     ``path``, ``relative`` and ``name`` travel with the answers so the half of
     the ladder that writes never has to look a Clip up a second time.
+
+    ``picture_rescue_seconds`` is the health read's other answer: the Clip holds
+    real sound but no picture that can be kept at all (no picture stream, or a
+    picture that produced no frame). Its value is the sound's own measured
+    length, and it means a black picture is built under that sound; ``None`` means
+    this Clip is not a Picture Rescue.
     """
 
     path: str
@@ -2105,6 +2141,7 @@ class ClipSurvey:
     healthy: Optional[object] = None
     readable_seconds: Optional[float] = None
     empty: bool = False
+    picture_rescue_seconds: Optional[float] = None
 
     @property
     def damaged(self) -> bool:
@@ -2146,6 +2183,14 @@ class HealedClip:
     silence_built: bool = False
     rebuilt: bool = False
     empty: bool = False
+    # A Clip that still has to be given its black picture. The survey answers it
+    # with the sound's own length, and the drop rung answers with it when nothing
+    # of the picture could be kept; the half of the ladder that writes turns it
+    # into a unit in :meth:`DayCleanup._from_survey`.
+    picture_rescue_seconds: Optional[float] = None
+    # A Clip whose contribution to the day is a built black picture. The BLACK
+    # line is written by the promotion, because it is not a done mark.
+    picture_built: bool = False
 
 
 @dataclass(frozen=True)
@@ -2543,6 +2588,7 @@ class DayCleanup:
         disk_warn_bytes: int = DISK_WARN_BYTES,
         disk_stop_bytes: int = DISK_STOP_BYTES,
         empty_clips: str = EMPTY_CLIPS_DROP,
+        pictureless_day_file: str = PICTURELESS_BLACK,
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
@@ -2606,6 +2652,15 @@ class DayCleanup:
             EMPTY_CLIPS_KEEP
             if str(empty_clips).strip().lower() == EMPTY_CLIPS_KEEP
             else EMPTY_CLIPS_DROP
+        )
+        # The `pictureless-day-file` switch, as a keyword for the same reason:
+        # `black` (live) builds a black picture under a rescued Clip's real sound,
+        # and `sound-only` delivers a day that holds no picture at all as a file
+        # with sound and no picture. An unknown word means the live answer.
+        self.pictureless_day_file = (
+            PICTURELESS_SOUND_ONLY
+            if str(pictureless_day_file).strip().lower() == PICTURELESS_SOUND_ONLY
+            else PICTURELESS_BLACK
         )
 
         self._note: Optional[DayNote] = None
@@ -3331,7 +3386,12 @@ class DayCleanup:
                 logger.error(f"{person_name}: {coverage}.")
                 return PersonResult.failed(person_name, coverage)
 
-            if len(healed.units) == 1:
+            if (
+                self.pictureless_day_file == PICTURELESS_SOUND_ONLY
+                and self._day_holds_no_picture(healed)
+            ):
+                built = self._finish_sound_only_day(person_name, healed)
+            elif len(healed.units) == 1:
                 built = self._finish_single_unit(
                     person_name, healed, healed.units[0]
                 )
@@ -3372,6 +3432,19 @@ class DayCleanup:
             reason = (
                 f"the ladder ran out of steps without deciding one of "
                 f"{person_name}'s Clips, so the day was left unfinished"
+            )
+            logger.error(f"{person_name}: {reason}. {error}.")
+            return PersonResult.failed(person_name, reason)
+        except PictureRescueFailed as error:
+            # The sound was proved real and the tool refused to write the picture
+            # that stands beside it. That is a machine fault, not a verdict on the
+            # Clip: the day stops with everything exactly as it was found, and no
+            # Clip spends one of its attempts.
+            spends_attempts = False
+            reason = (
+                f"the black picture a rescued Clip needs could not be built, so "
+                f"{person_name}'s day was left unfinished and everything is where "
+                f"it was"
             )
             logger.error(f"{person_name}: {reason}. {error}.")
             return PersonResult.failed(person_name, reason)
@@ -3592,6 +3665,7 @@ class DayCleanup:
         record_detail: str,
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
+        built_pictures: bool = True,
     ) -> Union[PromotedDay, PersonResult]:
         """P2 to P5: move the proved file to the top, prove it again, record it, recycle.
 
@@ -3674,6 +3748,19 @@ class DayCleanup:
         )
         for original in silenced:
             self._note_silence_fill(original)
+        if built_pictures:
+            # A rescued Clip says once that the day file carries a black picture
+            # in its place. It is not a done mark, so it is `append_once` and a
+            # later run may still work on the Clip.
+            for clip in healed.clips:
+                if clip.picture_built:
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_BLACK,
+                            path=clip.relative,
+                            detail=BLACK_PICTURE_NOTE,
+                        )
+                    )
         self._say_the_day_is_written(person_name, healed)
 
         # P5: the Originals, one by one. Each real success is recorded as it goes
@@ -4047,6 +4134,21 @@ class DayCleanup:
                 path=path, relative=relative, name=name, healthy=healthy
             )
 
+        rescue_seconds = self._picture_rescue_seconds(path, healthy)
+        if rescue_seconds is not None:
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" holds '
+                f"{spoken_seconds(rescue_seconds)} of real sound and no picture "
+                f"that can be kept, so it is rescued: the day file carries a black "
+                f"picture in its place."
+            )
+            return ClipSurvey(
+                path=path,
+                relative=relative,
+                name=name,
+                picture_rescue_seconds=rescue_seconds,
+            )
+
         logger.info(
             f'{person_name}: "{os.path.basename(path)}" is damaged, so it is '
             f"healed rather than refused."
@@ -4091,7 +4193,10 @@ class DayCleanup:
         The units come back in recording order, because that is the order the day
         is built in and a person's Clips are not necessarily in it.
         """
-        clips: List[HealedClip] = []
+        clips: List[Optional[HealedClip]] = []
+        # Clips whose black picture is built after the others, because the whole
+        # day has one box and that box is decided from the pictures really kept.
+        pending: List[Tuple[int, "ClipSurvey", HealedClip]] = []
         for entry in survey:
             if entry.empty:
                 # An Empty Clip is settled at the health read: it yields no unit,
@@ -4099,6 +4204,21 @@ class DayCleanup:
                 # the day file has passed. Its Original is carried here so it can
                 # go to the bin with the day's other Originals.
                 clips.append(HealedClip(relative=entry.relative, empty=True))
+                continue
+            if entry.picture_rescue_seconds is not None:
+                # The health read's rescue answer: real sound, no picture that can
+                # be kept. The unit is built below, once the day's box is known.
+                pending.append(
+                    (
+                        len(clips),
+                        entry,
+                        HealedClip(
+                            relative=entry.relative,
+                            picture_rescue_seconds=entry.picture_rescue_seconds,
+                        ),
+                    )
+                )
+                clips.append(None)
                 continue
             if entry.healthy is not None:
                 # R0 is the whole cost of a healthy Clip: it never enters the ladder.
@@ -4109,11 +4229,35 @@ class DayCleanup:
                 )
                 clips.append(HealedClip(relative=entry.relative, units=(unit,)))
                 continue
-            clips.append(self._heal_clip(person_name, entry, scratch, survey))
+            outcome = self._heal_clip(person_name, entry, scratch, survey)
+            if outcome.picture_rescue_seconds is not None:
+                # The ladder ended in a drop, but the Clip's sound is real: it is
+                # rescued instead, and nothing of it is thrown away.
+                pending.append((len(clips), entry, outcome))
+                clips.append(None)
+            else:
+                clips.append(outcome)
 
-        units = [unit for clip in clips for unit in clip.units]
+        # The day's box comes from the pictures that were really kept, in
+        # recording order, so a rescued Clip is built into the same box its
+        # neighbours use. A day with no real picture at all is built wide, which
+        # is the box every command produced before a shape could be read.
+        standing = sorted(
+            (unit for clip in clips if clip is not None for unit in clip.units),
+            key=lambda unit: clip_moment(unit.name),
+        )
+        box = clip_normalizer.pick_day_box(
+            [unit.facts.shape for unit in standing]
+        )
+        for index, entry, answer in pending:
+            clips[index] = self._rescue_clip(
+                person_name, entry, answer, scratch, box
+            )
+
+        built = [clip for clip in clips if clip is not None]
+        units = [unit for clip in built for unit in clip.units]
         units.sort(key=lambda unit: clip_moment(unit.name))
-        return HealedPerson(units=tuple(units), clips=tuple(clips))
+        return HealedPerson(units=tuple(units), clips=tuple(built))
 
     def _heal_clip(
         self,
@@ -4163,7 +4307,13 @@ class DayCleanup:
         if rebuilt is not None:
             if rebuilt.lost:
                 # R5 is where a Clip that yielded nothing ends, whichever rung
-                # got it there.
+                # got it there — unless its sound is real, and then it is rescued
+                # instead of dropped.
+                rescue = self._rescue_answer(
+                    person_name, path, relative, declared=None
+                )
+                if rescue is not None:
+                    return rescue
                 self._steps_for(path).enter(RUNG_DROP)
             return rebuilt
 
@@ -4183,6 +4333,15 @@ class DayCleanup:
         )
 
         if not units:
+            # R5's last look: a Clip whose picture cannot be kept but whose sound
+            # is real becomes a black unit, so only a Clip that really holds
+            # nothing readable is ever dropped.
+            rescue = self._rescue_answer(
+                person_name, path, relative, declared=declared
+            )
+            if rescue is not None:
+                self._drop_scratch(scratch, before)
+                return rescue
             # R5: the Clip is dropped, whole and untouched. Nothing of it is in
             # the day, so it is named and left exactly where it lies — and the
             # pieces this Clip's cut wrote are deleted at its end, because
@@ -4213,6 +4372,132 @@ class DayCleanup:
             missing_seconds=missing,
             cut=True,
             silence_built=silence_built,
+        )
+
+    def _rescue_answer(
+        self,
+        person_name: str,
+        path: str,
+        relative: str,
+        declared: Optional[float],
+    ) -> Optional["HealedClip"]:
+        """Return the Clip's rescue answer when its sound is real, else ``None``.
+
+        This is the last gate before a drop. A Clip whose picture could not be
+        kept at all and whose sound really decodes is not lost: its sound is
+        kept and a black picture is built at its length. What the Clip's own
+        header declared, less that kept sound, is Missing Time — the picture time
+        that was really dropped — never a figure invented from the sound.
+        """
+        seconds = self._real_sound_seconds(path)
+        if seconds is None:
+            return None
+        if declared is None:
+            declared = self._declared_span(path)
+        missing = 0.0
+        if declared is not None:
+            missing = max(0.0, declared - seconds)
+        logger.info(
+            f'{person_name}: "{os.path.basename(path)}" holds '
+            f"{spoken_seconds(seconds)} of real sound and no picture that can be "
+            f"kept, so it is rescued rather than dropped: the day file carries a "
+            f"black picture in its place."
+        )
+        return HealedClip(
+            relative=relative,
+            cut=True,
+            missing_seconds=missing,
+            picture_rescue_seconds=seconds,
+        )
+
+    def _rescue_clip(
+        self,
+        person_name: str,
+        entry: "ClipSurvey",
+        answer: "HealedClip",
+        scratch: List[str],
+        box,
+    ) -> "HealedClip":
+        """Build one rescued Clip's black picture and make it an ordinary unit.
+
+        The picture is built at the sound's own length, in the day's box and at
+        the day's rate, then checked as a unit before it may enter the day. The
+        built file is the ladder's scratch and its Original is the path a later
+        step may recycle, exactly as a salvaged piece is.
+
+        A tool that refuses to write the picture is a machine fault, not a
+        verdict on the Clip: it stops this person's day with everything as it was
+        found rather than dropping material that is really there.
+        """
+        import cleanup_checks
+
+        path = entry.path
+        relative = entry.relative
+        name = entry.name
+        seconds = answer.picture_rescue_seconds
+        folder = os.path.dirname(path)
+        built_path = os.path.join(
+            folder, f"{TEMP_PREFIX}black-{os.path.basename(path)}"
+        )
+        self._remove_quietly(built_path)
+        try:
+            encoder = clip_normalizer.choose_encoder(self._tool_path, self._run)
+            outcome = self._watch(
+                clip_normalizer.build_black_picture_command(
+                    self._tool_path,
+                    path,
+                    built_path,
+                    seconds,
+                    clip_moment(name),
+                    box,
+                    encoder=encoder,
+                ),
+                discard=(built_path,),
+            )
+        except (clip_normalizer.NoEncoderAvailable, OSError) as error:
+            raise PictureRescueFailed(
+                f"the black picture of '{relative}' could not be built: "
+                f"{_one_line(str(error))}"
+            ) from error
+        if outcome.return_code != 0 or not self._has_content(built_path):
+            self._remove_quietly(built_path)
+            raise PictureRescueFailed(
+                f"the black picture of '{relative}' was not written: "
+                f"{_one_line(outcome.output)}"
+            )
+
+        scratch.append(built_path)
+        verdict = cleanup_checks.measure_twice(
+            lambda: cleanup_checks.measure_file(
+                self._tool_path, built_path, self._run
+            ),
+            cleanup_checks.check_unit,
+        )
+        if not verdict.passed or verdict.measurement is None:
+            raise PictureRescueFailed(
+                f"the black picture of '{relative}' did not pass its own check "
+                f"({verdict.failed}: {verdict.reason})"
+            )
+
+        measured = verdict.measurement
+        self._remember_unit(built_path, measured)
+        unit = PreparedClip(
+            path=built_path,
+            name=name,
+            facts=self._facts_from_measurement(built_path, measured),
+            origin=path,
+        )
+        logger.info(
+            f'{person_name}: a black picture of {spoken_seconds(seconds)} was '
+            f'built under "{os.path.basename(path)}"\'s real sound, in the day\'s '
+            f"own box."
+        )
+        return HealedClip(
+            relative=relative,
+            units=(unit,),
+            missing_seconds=answer.missing_seconds,
+            cut=answer.cut,
+            picture_built=True,
         )
 
     def _health_read(self, path: str):
@@ -4320,6 +4605,39 @@ class DayCleanup:
         if content is None:
             return False
         return content.holds_nothing(length_seconds)
+
+    def _picture_rescue_seconds(self, path: str, measured) -> Optional[float]:
+        """Return the sound's length when this Clip needs a Picture Rescue.
+
+        This is the health read's answer for a Clip whose picture cannot be kept
+        **at all** while its sound is real: no picture stream is there, or the
+        picture stream produced no frame. ``None`` means the ladder owns the Clip:
+
+        * a picture that decoded more than zero frames is a picture, whatever it
+          is: a healthy unit, or damage;
+        * damage keeps its own rung, because a cut may still keep some pictures,
+          and the rescue is offered only when the ladder ends in a drop;
+        * an answer nobody could take is never read as "no picture".
+        """
+        if measured is not None:
+            return None
+        if "Video" in self._stream_kinds(path):
+            stored = self._measured_unit(path)
+            if stored is None or stored.damaged or stored.pictures > 0:
+                return None
+        return self._real_sound_seconds(path)
+
+    def _real_sound_seconds(self, path: str) -> Optional[float]:
+        """Return how much real sound *path* holds, or ``None`` when it holds none.
+
+        Real sound is the sound decode's own proof: it ended cleanly and produced
+        more than nothing. Corrupt bytes are never real sound, and neither is an
+        empty track — those belong to the ladder and to the Empty Clip test.
+        """
+        reading = self._sound_reading(path)
+        if reading is None or not reading.usable:
+            return None
+        return reading.seconds
 
     def _picture_content(
         self, path: str, length_seconds: float
@@ -5040,6 +5358,11 @@ class DayCleanup:
                     NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
                 )
                 continue
+            if clip.picture_built:
+                # A Picture Rescue says its own sentence, and that sentence is
+                # written by the promotion: it is not a done mark, so it must not
+                # stand in for a `SALVAGED` mark a later run would trust.
+                continue
             if clip.rebuilt:
                 self._note.append_once(
                     NoteRecord(
@@ -5174,6 +5497,151 @@ class DayCleanup:
         except Exception as error:  # a broken tool is a fact, never a crash
             logger.warning(f"{what} failed ({error}); the ladder moves on.")
             return fallback
+
+    @staticmethod
+    def _day_holds_no_picture(healed: HealedPerson) -> bool:
+        """True when every unit this day holds is a built black picture.
+
+        This is the `sound-only` switch's question: a day whose Clips hold no
+        picture at all. An Empty Clip says nothing either way — it is in no unit —
+        so it never decides the answer by itself.
+        """
+        if not healed.units:
+            return False
+        return all(clip.empty or clip.picture_built for clip in healed.clips)
+
+    def _finish_sound_only_day(
+        self, person_name: str, healed: HealedPerson
+    ) -> Union[PromotedDay, PersonResult]:
+        """Deliver a day that holds no picture at all as a file with sound only.
+
+        This is the `sound-only` answer of the pictureless-day switch. Nothing is
+        invented: the real sound of every rescued Clip is copied into one file at
+        the length the day would have given its black picture, and no picture
+        stream is written anywhere. The file takes the day's own name, passes a
+        sound-only check, and is then promoted exactly as any day file is, so the
+        Originals and the folder are still never touched before the proof.
+        """
+        units = list(healed.units)
+        first = units[0]
+        folder = os.path.dirname(first.path)
+        final_path = os.path.join(
+            self._day_folder, day_file_name(person_name, first.name)
+        )
+        temporary_path = os.path.join(
+            folder, TEMP_PREFIX + os.path.basename(final_path)
+        )
+        creation_moment = clip_moment(first.name)
+        expected_seconds = sum(unit.facts.picture_length for unit in units)
+        originals = len(healed.originals)
+
+        copies: List[str] = []
+        scratch: List[str] = []
+        try:
+            for index, unit in enumerate(units, start=1):
+                copy_path = os.path.join(
+                    folder,
+                    f"{TEMP_PREFIX}sound-{index:02d}-{os.path.basename(temporary_path)}",
+                )
+                outcome = self._watch(
+                    clip_normalizer.build_sound_only_command(
+                        unit.original,
+                        copy_path,
+                        unit.facts.picture_length,
+                        creation_moment,
+                        tool_path=self._tool_path,
+                    ),
+                    discard=(copy_path,),
+                )
+                if outcome.return_code != 0 or not self._has_content(copy_path):
+                    self._remove_quietly(copy_path)
+                    failure = describe_tool_failure(
+                        outcome.return_code, outcome.output
+                    )
+                    return self._fail_merge(
+                        person_name,
+                        originals,
+                        final_path,
+                        Failure(
+                            plain=(
+                                f"the sound of "
+                                f"'{os.path.basename(unit.original)}' could not be "
+                                f"copied: {failure.plain}"
+                            ),
+                            detail=failure.detail,
+                        ),
+                    )
+                copies.append(copy_path)
+
+            problem = self._join_files(
+                copies, temporary_path, creation_moment, scratch, 1
+            )
+            if problem is None:
+                issue = self._verify_sound_only_day(
+                    temporary_path, expected_seconds, len(copies)
+                )
+                if issue is not None:
+                    problem = Failure(plain=issue)
+            if problem is not None:
+                self._remove_quietly(temporary_path)
+                return self._fail_merge(
+                    person_name, originals, final_path, problem
+                )
+        finally:
+            self._remove_scratch(scratch)
+            self._remove_scratch(copies)
+
+        if len(units) == 1:
+            record_kind = NOTE_FIXED
+            record_detail = f"single-clip, {expected_seconds:.1f} seconds"
+        else:
+            record_kind = NOTE_MERGED
+            record_detail = (
+                f"from {len(units)} {self._units_word(units)}, "
+                f"{expected_seconds:.1f} seconds"
+            )
+        return self._promote_day_file(
+            person_name,
+            healed,
+            temporary_path,
+            final_path,
+            record_kind,
+            record_detail,
+            lambda path: self._verify_sound_only_day(
+                path, expected_seconds, len(units)
+            ),
+            built_pictures=False,
+        )
+
+    def _verify_sound_only_day(
+        self, path: str, expected_seconds: float, copies: int
+    ) -> Optional[str]:
+        """Return why a sound-only day file is not whole, or ``None``.
+
+        A file with no picture is judged on the one thing it claims: its sound.
+        It must decode cleanly, hold something, and end at the length the Clips'
+        sound really fills, within the accepted picture-time band plus one sound
+        frame for each copy the join put together.
+        """
+        import cleanup_checks
+
+        reading = self._sound_reading(path)
+        if reading is None:
+            return "the day's file could not be opened to hear its sound"
+        if reading.broken:
+            return "the day's file holds sound the recording tool could not decode"
+        if not reading.usable:
+            return "the day's file holds no sound at all"
+        allowance = (
+            cleanup_checks.PICTURE_TIME_TOLERANCE_SECONDS
+            + cleanup_checks.SOUND_END_FLAG_SECONDS * copies
+        )
+        if abs(reading.seconds - expected_seconds) > allowance:
+            return (
+                f"the day's file holds {reading.seconds:.2f} seconds of sound "
+                f"where the Clips hold {expected_seconds:.2f}"
+            )
+        return None
 
     def _finish_single_unit(
         self, person_name: str, healed: HealedPerson, unit: PreparedClip
@@ -6302,6 +6770,7 @@ class DayCleanup:
                     lost=clip.lost,
                     silence_built=clip.silence_built,
                     rebuilt=clip.rebuilt,
+                    picture_built=clip.picture_built,
                 )
             )
         return HealedPerson(units=standing, clips=tuple(clips))

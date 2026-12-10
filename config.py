@@ -21,6 +21,13 @@ _VALID_EMPTY_CLIPS = ("drop", "keep")
 
 DEFAULT_EMPTY_CLIPS = "drop"
 
+# What the Daily Cleanup delivers for a day whose Clips hold no picture at all:
+# `black` builds a black picture under the real sound, `sound-only` delivers a
+# file with sound and no picture.
+_VALID_PICTURELESS_DAY_FILE = ("black", "sound-only")
+
+DEFAULT_PICTURELESS_DAY_FILE = "black"
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
@@ -203,6 +210,34 @@ def parse_empty_clips(value: str, default: str = DEFAULT_EMPTY_CLIPS) -> str:
         accepted = ", ".join(f"'{m}'" for m in _VALID_EMPTY_CLIPS)
         logger.warning(
             f"Invalid CLEANUP_EMPTY_CLIPS '{value}': accepted values are "
+            f"{accepted}. Using default {default}."
+        )
+        return default
+    return answer
+
+
+def parse_pictureless_day_file(
+    value: str, default: str = DEFAULT_PICTURELESS_DAY_FILE
+) -> str:
+    """Parse what the Daily Cleanup delivers for a day with no picture at all.
+
+    ``black`` (the live answer) builds a black picture under the real sound;
+    ``sound-only`` delivers the day as a file with sound and no picture. An
+    unknown or empty word warns once naming the setting and the accepted words,
+    then falls back to *default*.
+    """
+    try:
+        answer = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(
+            f"Invalid CLEANUP_PICTURELESS_DAY_FILE '{value}': {e}. "
+            f"Using default {default}."
+        )
+        return default
+    if answer not in _VALID_PICTURELESS_DAY_FILE:
+        accepted = ", ".join(f"'{m}'" for m in _VALID_PICTURELESS_DAY_FILE)
+        logger.warning(
+            f"Invalid CLEANUP_PICTURELESS_DAY_FILE '{value}': accepted values are "
             f"{accepted}. Using default {default}."
         )
         return default
@@ -531,6 +566,12 @@ class Config:
         self.empty_clips = parse_empty_clips(
             os.getenv("CLEANUP_EMPTY_CLIPS", DEFAULT_EMPTY_CLIPS),
             DEFAULT_EMPTY_CLIPS,
+        )
+        self.pictureless_day_file = parse_pictureless_day_file(
+            os.getenv(
+                "CLEANUP_PICTURELESS_DAY_FILE", DEFAULT_PICTURELESS_DAY_FILE
+            ),
+            DEFAULT_PICTURELESS_DAY_FILE,
         )
         self.broadcast_enabled = parse_bool(
             os.getenv("BROADCAST_ENABLED", "false"),
