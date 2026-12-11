@@ -197,8 +197,11 @@ def run_hand_run(day_folder: str) -> int:
 
     The disk levels are read once here from the same settings the List Recorder
     obeys, so the cleanup keeps the same room clear for recording that the
-    recording guard itself demands.
+    recording guard itself demands. The five cleanup switches come from that same
+    settings object, so this program names no environment variable and no default
+    of its own: a new value is one edit, inside the settings module.
     """
+    settings = config.Config()
     rule = disk_rule_from_settings()
     engine = DayCleanup(
         day_folder,
@@ -206,6 +209,11 @@ def run_hand_run(day_folder: str) -> int:
         untrunc_path=untrunc_path_from_settings(),
         disk_warn_bytes=rule.warn_bytes,
         disk_stop_bytes=rule.stop_bytes,
+        empty_clips=settings.empty_clips,
+        pictureless_day_file=settings.pictureless_day_file,
+        thin_days=settings.thin_days,
+        stray_day_file=settings.stray_day_file,
+        leftover_originals=settings.leftover_originals,
     )
     result = engine.run()
     print_result(result)

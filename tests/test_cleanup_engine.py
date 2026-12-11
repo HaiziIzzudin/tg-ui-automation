@@ -111,6 +111,13 @@ class FakeRecordingTool:
     file, or :data:`REBUILD_VANISHES` for one that can no longer be started at
     all. ``rebuild_references`` records the reference each rebuild was given, and
     ``rebuild_outputs`` the file it wrote.
+
+    ``blackness`` maps a path to what its picture really shows, as
+    ``(black_seconds, frozen_from_start)``. A Clip with no entry shows a picture
+    that is not black and changes, which is what a real recording is.
+    ``pictureless`` names the Clips whose header holds no picture stream at all.
+    ``peaks`` maps a path to the loudest moment of its sound in dB; a Clip with
+    no entry is a real recording's level.
     """
 
     def __init__(self):
@@ -120,6 +127,12 @@ class FakeRecordingTool:
         self.sounds = {}
         self.sound_ends = {}
         self.shapes = {}
+        # What a Clip holds that was ever recorded: how much of its picture is
+        # black and whether it ever changed, whether it has a picture at all, and
+        # how loud its sound gets.
+        self.blackness = {}
+        self.pictureless = set()
+        self.peaks = {}
         # The damaged shapes the ladder meets. ``damaged_clips`` is a path whose
         # armed picture decode finishes with the damage detector's status: every
         # picture it could read came out, and its own status says one could not.
@@ -199,6 +212,13 @@ class FakeRecordingTool:
         if index_rebuild.QUIET_FLAG in command and "-dst" in command:
             return self._rebuild(command)
 
+        # The content probes: the two questions the Empty Clip test asks about a
+        # Clip's own picture and its own sound.
+        if "blackdetect" in " ".join(command):
+            return self._content_answer(command)
+        if "volumedetect" in " ".join(command):
+            return self._peak_answer(command)
+
         if "-progress" in command:
             return self._decode(command)
 
@@ -216,6 +236,12 @@ class FakeRecordingTool:
         # file. Only its exit status is an answer.
         if command[-1] == "-":
             return clip_normalizer.CommandOutcome(0, "")
+
+        # A Picture Rescue builds a black picture from a synthetic source and
+        # keeps the Clip's real sound. It is answered from the colour string
+        # itself: the box, the rate and the length are all written there.
+        if self._builds_a_black_picture(command):
+            return self._black_picture(command)
 
         sources = self._sources_of(command)
         if sources is None:
@@ -278,15 +304,69 @@ class FakeRecordingTool:
                 1, f"{source}: Invalid data found when processing input\n"
             )
         # The tool prints the length as hours, minutes and seconds, so a Clip
-        # longer than a minute reads the way the real header does.
+        # longer than a minute reads the way the real header does. The stream
+        # lines are printed too, because the header is also how a Clip's shapes
+        # are seen: a Clip written with no picture stream says so here.
         hours, rest = divmod(seconds, 3600.0)
         minutes, rest = divmod(rest, 60.0)
         stamp = f"{int(hours):02d}:{int(minutes):02d}:{rest:05.2f}"
+        streams = ""
+        if str(source) not in self.pictureless:
+            streams += (
+                "  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 852x480, "
+                "30 fps\n"
+            )
+        sound = self.sounds.get(str(source))
+        if sound is None or sound != SOUND_ABSENT:
+            streams += (
+                "  Stream #0:1[0x2](und): Audio: aac, 48000 Hz, stereo, fltp\n"
+            )
         return clip_normalizer.CommandOutcome(
             1,
             f"Input #0, mov, from '{source}':\n"
             f"  Duration: {stamp}, start: 0.000000, bitrate: 100 kb/s\n"
+            f"{streams}"
             f"At least one output file must be specified\n",
+        )
+
+    def _content_answer(self, command):
+        """Answer what the picture shows: its black stretches and its freezes.
+
+        The real tool prints one line per black stretch and one per freeze, and
+        nothing at all when the picture is neither black nor still. The answer
+        also carries a progress report, which is how the caller knows the decode
+        ran at all.
+        """
+        source = command[command.index("-i") + 1]
+        facts = self._lookup(self.media, source)
+        if facts is None or str(source) in self.pictureless:
+            return clip_normalizer.CommandOutcome(
+                1, f"Stream map '0:v:0' matches no streams.\n"
+            )
+        frames, seconds = facts
+        answer = f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
+        black = self._lookup(self.blackness, source)
+        if black is not None:
+            black_seconds, frozen_from_start = black
+            answer += (
+                f"black_start:0 black_end:{black_seconds:.6f} "
+                f"black_duration:{black_seconds:.6f}\n"
+            )
+            if frozen_from_start:
+                answer += "lavfi.freezedetect.freeze_start: 0\n"
+        return clip_normalizer.CommandOutcome(0, answer)
+
+    def _peak_answer(self, command):
+        """Answer the loudest moment of the sound, the way ``volumedetect`` does."""
+        source = command[command.index("-i") + 1]
+        peak = self._lookup(self.peaks, source)
+        if peak is None:
+            peak = -20.0
+        return clip_normalizer.CommandOutcome(
+            0,
+            f"n_samples: 0\n"
+            f"mean_volume: {peak:.1f} dB\n"
+            f"max_volume: {peak:.1f} dB\n",
         )
 
     def _rebuild(self, command):
@@ -426,19 +506,53 @@ class FakeRecordingTool:
             f"out_time_ms=N/A\nprogress=end\n",
         )
 
+    @staticmethod
+    def _builds_a_black_picture(command):
+        """True for the Picture Rescue's black-picture build."""
+        text = " ".join(command)
+        return (
+            "color=c=black" in text
+            and command[-1] != "-"
+            and command.count("-i") == 2
+        )
+
+    def _black_picture(self, command):
+        """Answer a black-picture build: its box, its rate and its length."""
+        source = next(
+            argument
+            for argument in command
+            if argument.startswith("color=c=black")
+        )
+        size = source.split("s=")[1].split(":")[0]
+        width, height = (int(part) for part in size.split("x"))
+        length = float(source.split("d=")[1].split(":")[0])
+        frames = int(round(length * clip_normalizer.TARGET_FRAME_RATE))
+        output = command[-1]
+        Path(output).write_bytes(b"black picture")
+        self.media[output] = (frames, length)
+        self.converted[output] = frames
+        self.sound_ends[output] = length
+        self.shapes[output] = clip_normalizer.PictureShape(width, height)
+        return clip_normalizer.CommandOutcome(0, "")
+
     def _sources_of(self, command):
         """Return the inputs a command reads, following a concat list if any.
 
-        A synthetic silent source (``anullsrc``) is not a file and carries no
-        picture, so it is dropped here: it can neither be opened nor add frames,
-        exactly as a real silent stream adds no picture to the output.
+        A synthetic source (``anullsrc``, ``color``) is not a file and carries no
+        picture of its own, so it is dropped here: it can neither be opened nor
+        add frames, exactly as a real synthetic stream adds no picture to the
+        output.
         """
         inputs = [
             command[position + 1]
             for position, argument in enumerate(command)
             if argument == "-i"
         ]
-        inputs = [path for path in inputs if not path.startswith("anullsrc=")]
+        inputs = [
+            path
+            for path in inputs
+            if not path.startswith("anullsrc=") and not path.startswith("color=")
+        ]
         if not inputs:
             return None
         if "concat" in command:
@@ -459,28 +573,42 @@ class FakeRecordingTool:
         return sources
 
     def single_clip_commands(self):
-        """Return the commands that close a Clip (everything but the decodes).
+        """Return the commands that close a Clip (everything but the reads).
 
-        Asking a file for its own header is a read, not a closure: it carries no
-        ``-y`` and writes nothing, so it is told apart from the close here.
+        Asking a file for its own header, and asking it what its picture shows or
+        how loud its sound gets, are reads: they write nothing, so they are told
+        apart from the close here.
         """
         return [
             command
             for command in self.commands
             if "-progress" not in command
             and not self._asks_for_the_header(command)
+            and not self._asks_for_content(command)
         ]
 
+    @staticmethod
+    def _asks_for_content(command):
+        """True for the two Empty Clip content probes, which read and write nothing."""
+        joined = " ".join(command)
+        return "volumedetect" in joined or "blackdetect" in joined
+
     def merge_commands(self):
-        """Return the commands that join a normalized group with the filter."""
+        """Return the commands that write one unit's own copy.
+
+        Every copy is a single-input filter graph in the day's box and format;
+        the copies are joined afterwards by the copying join, so a command that
+        mentions ``concat`` here is the measured single-input graph, not the old
+        multi-input merge.
+        """
         return [
             command
             for command in self.commands
-            if "-filter_complex" in command and "concat" in " ".join(command)
+            if "-filter_complex" in command
         ]
 
     def group_join_commands(self):
-        """Return the commands that join whole groups with the demuxer list."""
+        """Return the commands that join files with the demuxer list."""
         return [
             command
             for command in self.commands
@@ -635,6 +763,11 @@ def make_engine(
     untrunc_path=None,
     index_check=None,
     rebuild_runner=None,
+    empty_clips="drop",
+    pictureless_day_file="black",
+    thin_days="keep-going",
+    stray_day_file="adopt",
+    leftover_originals="finish",
 ):
     """Build the engine with every boundary faked.
 
@@ -648,7 +781,19 @@ def make_engine(
     ``index_check`` answers the index-rebuild startup check, and is ready by
     default: the real one starts the bundled program, which no unit test may do.
     ``rebuild_runner`` is the process boundary the rebuild itself goes through, so
-    a test scripts it through the same fake tool.
+    a test scripts it through the same fake tool. ``empty_clips`` is the variant
+    switch: ``drop`` (live) leaves a Clip that holds nothing out of the day, and
+    ``keep`` rides it into the day file as it always did. ``pictureless_day_file``
+    is the switch for a day whose Clips hold no picture at all: ``black`` (live)
+    builds a black picture under the real sound, and ``sound-only`` delivers a
+    file with sound and no picture. ``thin_days`` is the other one: ``keep-going``
+    (live) builds a day that keeps less than half from what was kept, and
+    ``refuse-thin`` is the old half-the-span rule. ``stray_day_file`` is the
+    variant switch for a day file the note does not name: ``adopt`` (live) proves
+    and records it, and ``park-and-rebuild`` moves it aside and builds the day
+    again from the Originals. ``leftover_originals`` is the variant switch for the
+    Clips a crash left after the record: ``finish`` (live) proves them against the
+    day file at the top and recycles them, and ``report-only`` touches nothing.
     """
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
@@ -677,6 +822,11 @@ def make_engine(
         growth_check_seconds=0.0,
         disk_warn_bytes=disk_warn_bytes,
         disk_stop_bytes=disk_stop_bytes,
+        empty_clips=empty_clips,
+        pictureless_day_file=pictureless_day_file,
+        thin_days=thin_days,
+        stray_day_file=stray_day_file,
+        leftover_originals=leftover_originals,
     )
 
 
@@ -742,6 +892,20 @@ def summary_block(day_folder):
         for line in note_lines(day_folder)
         if line.startswith("SUMMARY") and "=" not in line
     ]
+
+
+def joins_the_day(command):
+    """True for the copying join that writes the day's own file.
+
+    A long day writes group files first; those joins carry ``group-`` in their
+    output name, so only the last join — the one whose output is the day file's
+    temporary name — is the day itself.
+    """
+    return (
+        "-f" in command
+        and command[command.index("-f") + 1] == "concat"
+        and "group-" not in os.path.basename(command[-1])
+    )
 
 
 def snapshot(folder):
@@ -1355,8 +1519,9 @@ class TestSingleClipDay:
         # twice: once under its temporary name before the move and once at the top
         # under the day file's real name. Each of those reads the copy's picture,
         # its conversion and its sound, because the day's own sound rule is judged
-        # on the file itself. One header read answers the day's accounting.
-        assert len(tool.commands) == 11
+        # on the file itself. One header read answers the day's accounting, and one
+        # peak read answers "does this Clip's sound hold anything at all?".
+        assert len(tool.commands) == 12
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock
@@ -2156,21 +2321,20 @@ class TestPortraitDays:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        merging = [
-            command for command in tool.commands
-            if "concat=n=" in " ".join(command)
-        ]
-        assert merging
-        graph = merging[-1][merging[-1].index("-filter_complex") + 1]
-        assert graph.count("scale=720:1280") == 2
-        assert "scale=1280:720" not in graph
+        copies = tool.merge_commands()
+        assert len(copies) == 2
+        for copy in copies:
+            graph = copy[copy.index("-filter_complex") + 1]
+            assert "scale=720:1280" in graph
+            assert "scale=1280:720" not in graph
 
     def test_a_mixed_day_takes_the_first_clips_orientation(
         self, day_folder, tool, bin_folder, clock
     ):
         # One person's day is one file, so one box. The first Clip decides, and a
-        # later Clip of the other orientation is fitted into it - never turned on
-        # its side and never joined into a file of two different shapes.
+        # later Clip of the other orientation is fitted into the day's box before
+        # the copies are joined - never turned on its side and never joined into a
+        # file of two different shapes.
         person = day_folder / "Alif"
         person.mkdir()
         first = write_clip(person, "Alif_260105_230000.mp4", tool)
@@ -2181,12 +2345,12 @@ class TestPortraitDays:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        merging = [
-            command for command in tool.commands
-            if "concat=n=" in " ".join(command)
-        ]
-        graph = merging[-1][merging[-1].index("-filter_complex") + 1]
-        assert graph.count("scale=720:1280") == 2
+        copies = tool.merge_commands()
+        assert len(copies) == 2
+        for copy in copies:
+            graph = copy[copy.index("-filter_complex") + 1]
+            assert "scale=720:1280" in graph
+            assert "scale=1280:720" not in graph
 
     def test_a_rebuilt_portrait_copy_is_checked_against_the_conversions_count(
         self, day_folder, tool, bin_folder, clock
@@ -2326,22 +2490,31 @@ class TestSilenceFill:
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        command = tool.merge_commands()[0]
-        graph = command[command.index("-filter_complex") + 1]
+        copies = tool.merge_commands()
+        assert len(copies) == 2
+        silent_copy = next(
+            command for command in copies if "anullsrc" in " ".join(command)
+        )
+        graph = silent_copy[silent_copy.index("-filter_complex") + 1]
         inputs = [
-            command[position + 1]
-            for position, argument in enumerate(command)
+            silent_copy[position + 1]
+            for position, argument in enumerate(silent_copy)
             if argument == "-i"
         ]
         # The silent Clip's own sound is never read; a fresh silent source sized
         # to its 150 frames (5 seconds) stands in for it.
-        assert "[1:a]" not in graph
+        assert "[0:a]" not in graph
         assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=5.000000"
-        assert "[2:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a1]" in graph
+        assert "[1:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a0]" in graph
         # The healthy Clip keeps its own sound, padded up to its own picture and
         # cut there.
+        healthy_copy = next(
+            command for command in copies if "anullsrc" not in " ".join(command)
+        )
+        healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
         assert (
-            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
+            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]"
+            in healthy_graph
         )
 
     def test_the_merge_fills_a_25_fps_clip_to_its_real_picture_length(
@@ -2374,21 +2547,28 @@ class TestSilenceFill:
 
         # The check agrees with the fill: both use the conversion's own count.
         assert result.exit_code == EXIT_COMPLETE
-        command = tool.merge_commands()[0]
-        graph = command[command.index("-filter_complex") + 1]
+        copies = tool.merge_commands()
+        silent_copy = next(
+            command for command in copies if "anullsrc" in " ".join(command)
+        )
         inputs = [
-            command[position + 1]
-            for position, argument in enumerate(command)
+            silent_copy[position + 1]
+            for position, argument in enumerate(silent_copy)
             if argument == "-i"
         ]
-        # The healthy 25 fps Clip keeps its sound, padded up to the ten seconds
-        # the picture will really last and cut there.
-        assert (
-            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
-        )
         # The silent Clip's fill is ten seconds too, not the source decode's
         # 8.33 seconds.
         assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=10.000000"
+        # The healthy 25 fps Clip keeps its sound, padded up to the ten seconds
+        # the picture will really last and cut there.
+        healthy_copy = next(
+            command for command in copies if "anullsrc" not in " ".join(command)
+        )
+        healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
+        assert (
+            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]"
+            in healthy_graph
+        )
 
     def test_the_note_names_the_silent_clip_and_says_what_was_done(
         self, day_folder, tool, bin_folder, clock
@@ -2795,8 +2975,9 @@ class TestTheSummaryBlock:
 
         def lose_frames(command):
             outcome = original(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (100, 5.0)
+                tool.converted[command[-1]] = 100
             return outcome
 
         engine = make_engine(
@@ -3105,7 +3286,7 @@ class TestThePassOrFailEnding:
         assert result.exit_code == EXIT_STOPPED
         assert "Day complete:   NO" in result.ending_line()
         assert "not enough room for the whole day" in result.ending_line()
-        assert "run the cleanup by hand" in result.ending_line().lower()
+        assert "run the cleanup again" in result.ending_line().lower()
 
 
 class TestDiskGate:
@@ -3754,19 +3935,21 @@ class TestKeepGoingPastAFailedPerson:
     """One person's failure is reported and skipped; the rest of the day goes on."""
 
     def _failed_person(self, day_folder, tool):
-        """Make a person whose day cannot be built: neither Clip will open.
+        """Make a person whose day a machine fault stops.
 
-        A damaged Clip is healed rather than refused, so the one way a person's
-        step still cannot finish here is a day with nothing to build from: both
-        Clips are unopenable, so the ladder admits no unit and gives up without
-        writing a day file.
+        A damaged Clip is healed rather than refused, and a day with nothing to
+        build from is settled rather than failed, so the one way a person's step
+        still ends here is a fault: the index-rebuild tool that passed its
+        startup check can no longer be started, which stops the day with every
+        Clip untouched. A healthy Clip sits beside the broken one, because the
+        reference search must succeed before the tool is really asked.
         """
         person = day_folder / "A_Life"
         person.mkdir()
         good = write_clip(person, "A_Life_260105_230000.mp4", tool)
         broken = write_clip(person, "A_Life_260105_233000.mp4", tool)
-        del tool.media[str(good)]
         del tool.media[str(broken)]
+        tool.rebuilds[str(broken)] = REBUILD_VANISHES
         return person, good, broken
 
     def _good_person(self, day_folder, tool, name, clock_part):
@@ -3806,12 +3989,12 @@ class TestKeepGoingPastAFailedPerson:
         assert len(result.summary.unfinished) == 1
         sentence = result.summary.unfinished[0]
         assert sentence.startswith("A_Life:")
-        assert "nothing in A_Life's Clips could be read" in sentence
+        assert "the index rebuild tool stopped answering" in sentence
         # The note keeps the same sentence, and says the day is not complete.
         block = " ".join(summary_block(day_folder))
         assert "Unfinished:     A_Life:" in block
         assert "Day complete:   NO" in block
-        assert "A_Life was left unfinished" in block
+        assert "A_Life's day was left unfinished" in block
         assert "complete=no" in summary_payloads(day_folder)[0]
         assert not any(
             line.startswith("COMPLETE") for line in note_lines(day_folder)
@@ -3898,11 +4081,11 @@ class TestPlainFailureWording:
     )
 
     def _failing_merge(self, tool, status, words):
-        """Wrap the fake tool so the filter-level merge fails with *words*."""
+        """Wrap the fake tool so the day's copying join fails with *words*."""
         original = tool.__call__
 
         def run(command):
-            if "-filter_complex" in command and "concat=n=" in " ".join(command):
+            if joins_the_day(command):
                 Path(command[-1]).write_bytes(b"half written")
                 return clip_normalizer.CommandOutcome(status, words)
             return original(command)
@@ -3994,7 +4177,7 @@ class TestPlainFailureWording:
 
         def stretch(command):
             outcome = original(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.sound_ends[command[-1]] = 23.0
             return outcome
 
@@ -4024,8 +4207,9 @@ class TestPlainFailureWording:
 
         def lose_pictures(command):
             outcome = original(command)
-            if "-filter_complex" in command and outcome.return_code == 0:
+            if joins_the_day(command) and outcome.return_code == 0:
                 tool.media[command[-1]] = (300, 10.0)
+                tool.converted[command[-1]] = 300
             return outcome
 
         result = make_engine(

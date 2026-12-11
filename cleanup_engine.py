@@ -56,15 +56,17 @@ Person Folders still present plus the day files already at the top, so a day
 cleaned twice still reports every person it had.
 
 A person's several Clips become exactly one file for the day. Each Clip is
-re-encoded to the one target format and joined with the filter-level concat, so
-a day whose stream changed mid-day still ends uniform. Every Clip's sound is
-padded up to its pictures and cut there, so each Clip ends where its pictures end
-and a Clip's overrun can never stretch the day. Clips are batched into groups
-first (at most 4 GiB of input and at most 20 Clips per group), and the groups,
-which now match by construction, are joined with the demuxer list-merge, each
-starting where the previous one ended. That keeps a very long day from becoming
-one huge fragile filter graph. The day's file is written under the temporary name
-and decoded: its picture count must be exactly the sum of the Clips' own counts
+written by its own tool run into a copy in the one target format, and the
+verified copies are joined by the copying join, so a day whose stream changed
+mid-day still ends uniform. Every Clip's sound is padded up to its pictures and
+cut there, so each Clip ends where its pictures end and a Clip's overrun can
+never stretch the day. Copies are batched into groups first (at most 4 GiB of
+input and at most 20 copies per group), and the groups, which now match by
+construction, are joined by the same copying join, each starting where the
+previous one ended. One run per Clip is what keeps the tool from stalling: the
+old multi-input filter graph was measured to hang on every pair of real Clips.
+The day's file is written under the temporary name and decoded: its picture count
+must be exactly the sum of the copies' own measured counts
 through the same 30-frames-a-second conversion the day was written with, and its
 length must be its pictures' length plus at most one sound frame per group
 joined. Only then do the Originals go to the recycle bin and the file take its
@@ -153,14 +155,16 @@ import os
 import re
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import clip_names
 import clip_normalizer
+import config
 import day_folders
 import index_rebuild
 import streams_config
+import tool_watchdog
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +257,84 @@ BUILT_SILENCE_NOTE = (
     "its sound would not decode, so the day file carries built silence in its place"
 )
 
+# How the note names a Clip that holds nothing that was ever recorded. One plain
+# sentence, in the same voice as the other per-file details, and one place only.
+# It names no day and no day file, because such a Clip is left out of a day that
+# may never be built at all: it is simply left out, and nothing is missing.
+EMPTY_CLIP_NOTE = (
+    "nothing was ever recorded in this Clip, so it was left out, and nothing is "
+    "missing because of it"
+)
+
+# How the note declares the picture a rescued Clip's day carries in place of a
+# picture that could never be kept. It mirrors the built-silence sentence: the
+# black picture is built at the kept sound's own length. It is written only when
+# a day file is really built, so "the day file" always exists when it is read.
+BLACK_PICTURE_NOTE = (
+    "no picture was ever recorded in this Clip, so the day file carries a black "
+    "picture in its place"
+)
+
+# The Empty Clip test, in two halves. A Clip holds nothing only when its picture
+# shows nothing **and** its sound is silence:
+#
+#   * the picture holds nothing when no picture stream is there at all, or when
+#     at least this share of its own length is black and the picture never
+#     changed from its first frame;
+#   * the sound holds nothing when no sound stream is there at all, or when the
+#     loudest moment of it is at or below this level.
+#
+# Both figures were measured on the example day: the nine stubs are 99.7 % black
+# and peak at -91.0 dB, and the silent tail has no picture and peaks at -91.0 dB.
+# A real Clip's black tail (3.8 s of 40.7 s) and its peak (-51.1 dB) are nowhere
+# near either bound, which is what keeps real material in the day file.
+EMPTY_PICTURE_BLACK_SHARE = 0.95
+EMPTY_SOUND_PEAK_DB = -80.0
+# How late a freeze may begin and still count as "from the first frame". This is
+# measurement slop, not a content rule: the detectors report real seconds.
+EMPTY_FREEZE_START_SECONDS = 0.5
+# The shortest black stretch and freeze worth reporting, so one black frame
+# between two pictures is never read as a black picture.
+EMPTY_DETECT_SECONDS = 0.1
+
+# The two answers of the `empty-clips` switch, owned by ``config``: `drop` is the
+# live behaviour, and `keep` is what every day did before this release (such Clips
+# ride into the day file as units). The words are imported, never restated, so a
+# setting has one owner.
+EMPTY_CLIPS_DROP = config.EMPTY_CLIPS_DROP
+EMPTY_CLIPS_KEEP = config.EMPTY_CLIPS_KEEP
+
+# The two answers of the `pictureless-day-file` switch, for a day whose Clips
+# hold no picture at all: `black` (the live answer) builds a black picture under
+# the real sound, and `sound-only` delivers a file with sound and no picture.
+PICTURELESS_BLACK = config.PICTURELESS_BLACK
+PICTURELESS_SOUND_ONLY = config.PICTURELESS_SOUND_ONLY
+
+# The two answers of the `stray-day-file` switch. `adopt` is the live behaviour:
+# a file at the top the note does not name is proved against the Clips still in
+# the Person Folder and, when it passes, recorded as the day. `park-and-rebuild`
+# moves it aside as this program's own scratch and builds the day again from the
+# Originals.
+STRAY_DAY_FILE_ADOPT = config.STRAY_DAY_FILE_ADOPT
+STRAY_DAY_FILE_PARK = config.STRAY_DAY_FILE_PARK
+
+# The two answers of the `leftover-originals` switch. `finish` is the live
+# behaviour: Clips left in a Person Folder after the note recorded the day file
+# are proved against that file and, when they add up to it, recycled with the
+# emptied folder disposed of. `report-only` is what every earlier release did:
+# report that the day file is already at the top and touch nothing.
+LEFTOVER_ORIGINALS_FINISH = config.LEFTOVER_ORIGINALS_FINISH
+LEFTOVER_ORIGINALS_REPORT = config.LEFTOVER_ORIGINALS_REPORT
+
+# The one filter chain the picture-content read runs. Two detectors in one pass,
+# because both answers are about the same decoded picture: `blackdetect` reports
+# every black stretch, and `freezedetect` reports whether the picture ever
+# changed. Their thresholds are stated, never taken from the tool's defaults.
+PICTURE_CONTENT_FILTER = (
+    f"blackdetect=d={EMPTY_DETECT_SECONDS}:pix_th=0.10,"
+    f"freezedetect=n=-60dB:d={EMPTY_DETECT_SECONDS}"
+)
+
 # The note's record kinds, exactly as the shared design names them.
 NOTE_FIXED = "FIXED"
 NOTE_MERGED = "MERGED"
@@ -260,6 +342,10 @@ NOTE_RECYCLED = "RECYCLED"
 NOTE_SKIPPED = "SKIPPED"
 NOTE_UNREADABLE = "UNREADABLE"
 NOTE_SILENCE = "SILENCE"
+# The Picture Rescue line, mirroring SILENCE: a Clip with real sound and no
+# picture that could be kept, whose day file carries a black picture in its
+# place. Not a done mark, so a later run may see the Clip again.
+NOTE_BLACK = "BLACK"
 # The sentence a run says about a person's folder — one of the three endings of
 # section 3.6, or the one a second batch of Clips gets. It is written once, and it
 # is deliberately not a done mark: the day file's own FIXED or MERGED line is the
@@ -277,10 +363,15 @@ NOTE_COMPLETE = "COMPLETE"
 NOTE_REBUILT = "REBUILT"
 NOTE_SALVAGED = "SALVAGED"
 NOTE_LOST = "LOST"
-# The one bookkeeping kind: it says a run healed a Clip and left it unmarked, so
-# the Clip has spent one of its two lifetime attempts. It is written and read in
-# this same release, because a kind the note reader does not know makes the whole
-# note unreadable by design.
+# A Clip that holds nothing that was ever recorded. It is settled at the health
+# read — there is nothing in it to heal — so this mark is written in the run that
+# read it, whether or not that run then manages to build the day file, and read
+# back by this same release.
+NOTE_EMPTY = "EMPTY"
+# The one bookkeeping kind: it says a machine fault stopped the work before
+# anything was decided, so a later run may try again, without limit. It is
+# written and read in this same release, because a kind the note reader does not
+# know makes the whole note unreadable by design.
 NOTE_ATTEMPT = "ATTEMPT"
 
 NOTE_KINDS = (
@@ -290,12 +381,14 @@ NOTE_KINDS = (
     NOTE_SKIPPED,
     NOTE_UNREADABLE,
     NOTE_SILENCE,
+    NOTE_BLACK,
     NOTE_PROMOTED,
     NOTE_SUMMARY,
     NOTE_COMPLETE,
     NOTE_REBUILT,
     NOTE_SALVAGED,
     NOTE_LOST,
+    NOTE_EMPTY,
     NOTE_ATTEMPT,
 )
 
@@ -307,14 +400,17 @@ NOTE_KINDS = (
 # only recovery there is). Those lines are written once, so retrying does not
 # grow the note.
 #
-# The three healing marks are done marks too, and for the same reason: a Clip the
+# The healing marks are done marks too, and for the same reason: a Clip the
 # ladder has finished with is never healed again, whatever its outcome. SALVAGED
 # and REBUILT name a Clip whose parts are in the day; LOST names a Clip nothing
-# could be read from, which is left exactly where it lies. A healing mark is only
-# written once the day file has taken its real name, so a day that gave up writes
-# none and a later run is still free to try again — and that is exactly what the
-# ATTEMPT kind is for: it records the spent attempt without ever standing in for a
-# finished Clip.
+# could be read from, which is left exactly where it lies; EMPTY names a Clip
+# that held nothing to begin with, which is left out of the day and recycled
+# with it. A verdict about bytes is final in the run that reaches it, so LOST and
+# EMPTY are written there and then, even if that run later fails to build the
+# day file. SALVAGED and REBUILT still wait for the day file to take its real
+# name, because their parts really are in it. ATTEMPT is not a done mark and not
+# a count: it says only that a machine fault decided nothing, so a later run may
+# try again.
 _DONE_KINDS = (
     NOTE_FIXED,
     NOTE_MERGED,
@@ -322,6 +418,7 @@ _DONE_KINDS = (
     NOTE_REBUILT,
     NOTE_SALVAGED,
     NOTE_LOST,
+    NOTE_EMPTY,
 )
 
 # The width of the record kind column, so the note reads as a table.
@@ -535,12 +632,20 @@ RECORDING_STOPPED_SAID = (
 # The healed block's own labels, padded like the rest of the summary's table.
 HEALED_DAYS_LABEL = "Healed days:    "
 HEALED_PERSON_LABEL = "Healed:         "
+# A day that produced no day file is settled, not healed: the label says which,
+# and the sentence under it says the day is finished with its Originals kept.
+SETTLED_DAYS_LABEL = "Settled days:   "
+SETTLED_PERSON_LABEL = "Settled:        "
+# A Clip that held nothing, left out of a day file that was built. It is not a
+# healing, so it is listed apart from the healed block.
+LEFT_OUT_LABEL = "Left out:       "
 DAY_FILES_AT_TOP_LABEL = "Day files at the top: "
 
-# The one sentence that tells a human what a failed day needs. It is shared by
-# the note's summary block and the hand run's last line, so both surfaces say the
-# same thing and a person learns one wording.
-NOT_COMPLETE_ACTION = "Run the cleanup by hand once the cause is fixed"
+# The one instruction a run gives when a machine is at fault. It is the only
+# ending that may ask for another run: a verdict about Clips is final, so its
+# own sentence states the fact and stops. It is shared by the note's summary
+# block and the hand run's last line, so both surfaces say the same thing.
+MACHINE_FAULT_ACTION = "Run the cleanup again once the cause is fixed"
 
 # A failed step is always said in two parts: one plain sentence a person can act
 # on, then the tool's own words as a labelled detail. The label is spelled out so
@@ -789,8 +894,8 @@ SALVAGED_REASON = "only the readable parts could be kept; {spoken} of it is miss
 # like an unfinished sentence, and "nothing is missing" is the plain truth.
 SALVAGED_WHOLE_REASON = "only the readable parts could be kept; no part of it is missing"
 LOST_REASON = (
-    "nothing in it could be read, so it was left untouched and the day file does "
-    "not contain it"
+    "nothing in it could be read, so it was left untouched and nothing of it is "
+    "in the day"
 )
 
 # How the note declares a Clip whose picture index was rebuilt at R4. It is a done
@@ -799,16 +904,31 @@ REBUILT_REASON = (
     "its picture index was rebuilt from another Clip of the same recording"
 )
 
-# How the note records that a run healed a Clip and left it unmarked, because the
-# day gave up before a mark could be written. It is deliberately **not** a done
-# mark: it is the run's own record that this Clip has spent one of the two ladder
-# attempts it is allowed over its whole life, so a later run knows it is on the
-# final attempt. One record is enough — the count the rule needs is "none yet" or
-# "one already".
+# How the note records that a machine fault — the tool gone, the disk below its
+# floor, a Clip still recording, a tool run that fell silent — stopped the work
+# before anything about the Clip was decided. It is deliberately **not** a done
+# mark and it is never counted: a fault may be retried without limit, so the line
+# is the plain report a human reads, written once however many runs are stopped
+# the same way.
 ATTEMPT_REASON = (
-    "a run healed it and the day did not finish, so it has had one of its two "
-    "attempts; a later run may try once more"
+    "a machine fault stopped the work before anything was decided; a later run "
+    "may try again"
 )
+
+# What a day with no unit at all says, in the note and in the run's trail. Every
+# Clip in it was settled — empty, or nothing in it could be read — so no day file
+# can be built and the day is finished rather than unfinished: there is nothing
+# left to do, and every Original stays exactly where it lies.
+SETTLED_DAY_NOTE = (
+    "no day file can be built; the Originals are kept exactly where they lie"
+)
+
+# The two answers of the `thin-days` switch, owned by ``config``: `keep-going` is
+# the live behaviour and builds the day from whatever was kept, saying how much
+# that is; `refuse-thin` is what every earlier release did and gives up on a day
+# keeping less than half of its recorded span.
+THIN_DAYS_KEEP = config.THIN_DAYS_KEEP
+THIN_DAYS_REFUSE = config.THIN_DAYS_REFUSE
 
 # The five sentences the index-rebuild rung says per Clip, word for word as the
 # shared design gives them. Each is the tail of one log line; the head is always
@@ -889,10 +1009,36 @@ DAY_FILE_ALREADY_AT_TOP_SHORT = (
 # The four ways a promotion can fail before the file has proved itself at its new
 # home. Each is one plain sentence with a part in the middle, and each leaves
 # every Original whole inside the Person Folder.
+#
+# A file the note does not name is proved before it is ever called an intruder.
+# When the proof fails, the sentence states the two facts a human needs — which
+# file, and why it was not recorded — and never hands the tool's own job to the
+# person.
 DAY_FILE_BLOCKED_SAID = (
-    "a file this run did not write is in the way at the top of the day folder: "
-    '"{name}". Her folder is exactly as it was, so move or remove that file and '
-    "run the cleanup again"
+    'a file this run did not write is at the top of the day folder: "{name}", '
+    "and it was not recorded as her day file, because {reason}. Her folder is "
+    "exactly as it was"
+)
+# A file the note does not name that proves against the Clips: the crash window
+# between the move and its record heals in this run.
+DAY_FILE_ADOPTED_SAID = (
+    '{person}: the day file "{name}" was already at the top of the day folder and '
+    "matches her Clips exactly, so it is recorded as her day."
+)
+# The other answer of the setting: the file is this program's scratch now, and
+# the day is built again from the Originals.
+DAY_FILE_PARKED_SAID = (
+    '{person}: the file "{name}" at the top of the day folder is not in the day '
+    "note, so it was moved aside as scratch and her day is built again from her "
+    "Clips."
+)
+# The other crash window: the day file was recorded, but the Originals never
+# reached the bin. The Clips left in her folder are proved against that file and,
+# when they add up to it, recycled with the emptied folder disposed of.
+LEFTOVER_ORIGINALS_FINISHED_SAID = (
+    "{person}: the {count} {files} left in her folder add up to her day file "
+    "exactly, so they went to the recycle bin and the emptied folder followed "
+    "them."
 )
 DAY_FILE_APPEARED_SAID = (
     'the name "{name}" was taken while the day file was being moved, so the move '
@@ -1114,6 +1260,37 @@ class DecodedFacts:
         )
 
 
+@dataclass(frozen=True)
+class PictureContent:
+    """What one Clip's picture really shows: how much of it is black, and whether
+    it ever changed.
+
+    The two facts are the picture half of the Empty Clip test, and they are kept
+    apart because they answer two different questions: a mostly black picture
+    with a changing nose of grain is still a picture, and a frozen picture of a
+    room is still a picture. Only a picture that is black for (almost) all of its
+    length **and** frozen from its first frame holds nothing.
+    """
+
+    black_seconds: float
+    frozen_from_start: bool
+
+    def holds_nothing(self, length_seconds: float) -> bool:
+        """Return True when this picture shows nothing that was ever recorded.
+
+        *length_seconds* is the Clip's own picture timeline, which the black
+        share is taken against. A picture with no length to speak of is not
+        judged here: the caller only asks about a Clip whose picture really
+        decoded.
+        """
+        if length_seconds <= 0.0:
+            return False
+        return (
+            self.black_seconds >= EMPTY_PICTURE_BLACK_SHARE * length_seconds
+            and self.frozen_from_start
+        )
+
+
 def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
     """Return the command that decodes *path*'s picture and reports what it found.
 
@@ -1186,6 +1363,152 @@ def build_sound_facts_command(tool_path: str, path: str) -> List[str]:
         "-f", "null",
         "-",
     ]
+
+
+def build_picture_content_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that measures how much of *path*'s picture is black.
+
+    Two detectors, one pass: ``blackdetect`` reports every black stretch and
+    ``freezedetect`` reports whether the picture ever changed. Both answer in the
+    tool's own log, and the progress report proves the decode ran at all, which
+    is what keeps "the picture is not black" apart from "the picture was never
+    read". It runs only on a Clip whose sound has already been proved empty, so
+    the full picture decode is paid for only by a Clip that may hold nothing.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "info",
+        "-nostats",
+        "-progress", "pipe:1",
+        "-i", path,
+        "-map", "0:v:0",
+        "-vf", PICTURE_CONTENT_FILTER,
+        "-an",
+        "-f", "null",
+        "-",
+    ]
+
+
+# The two lines the content read is built from: one black stretch's length, and
+# one freeze's own start and end. The tool prints real seconds.
+_BLACK_SECONDS_PATTERN = re.compile(r"black_duration:\s*(\d+(?:\.\d+)?)")
+_FREEZE_PATTERN = re.compile(r"freeze_(start|end):\s*(-?\d+(?:\.\d+)?)")
+
+
+def parse_picture_content(
+    output: str, length_seconds: float
+) -> Optional[PictureContent]:
+    """Return what a picture-content report proved, or ``None`` when it proved nothing.
+
+    ``None`` is not "the picture is fine": it means the detectors never spoke, so
+    nothing may be concluded. A Clip whose picture could not be decoded at all
+    must never be called empty on the strength of a missing answer.
+
+    A freeze the tool reports no end for was still frozen when the picture ended,
+    which is exactly "frozen from its first frame" for a Clip that holds nothing.
+    A freeze that ended before the last picture is a picture that changed,
+    however black it was.
+    """
+    facts = parse_decoded_facts(output)
+    if facts is None or facts.frame_count <= 0:
+        return None
+
+    black_seconds = sum(
+        float(value) for value in _BLACK_SECONDS_PATTERN.findall(output)
+    )
+
+    freezing_from = None
+    freezes: List[Tuple[float, Optional[float]]] = []
+    for kind, value in _FREEZE_PATTERN.findall(output):
+        if kind == "start":
+            freezing_from = float(value)
+        elif freezing_from is not None:
+            freezes.append((freezing_from, float(value)))
+            freezing_from = None
+    if freezing_from is not None:
+        freezes.append((freezing_from, None))
+
+    frozen_from_start = any(
+        start <= EMPTY_FREEZE_START_SECONDS
+        and (end is None or end >= length_seconds - EMPTY_FREEZE_START_SECONDS)
+        for start, end in freezes
+    )
+    return PictureContent(
+        black_seconds=black_seconds, frozen_from_start=frozen_from_start
+    )
+
+
+def build_sound_peak_command(tool_path: str, path: str) -> List[str]:
+    """Return the command that measures the loudest moment of *path*'s sound.
+
+    ``volumedetect`` answers in the tool's own log at the end of one pass, so the
+    sound is decoded and nothing is written. It runs only on a Clip whose sound
+    was just proved to exist and decode cleanly, which is why the map is not
+    optional here: a Clip with no sound stream is already answered by the
+    ordinary sound read, and asking this command about it would only fail.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "info",
+        "-nostats",
+        "-i", path,
+        "-map", "0:a:0",
+        "-vn",
+        "-af", "volumedetect",
+        "-f", "null",
+        "-",
+    ]
+
+
+_MAX_VOLUME_PATTERN = re.compile(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB")
+
+
+def parse_sound_peak(output: str) -> Optional[float]:
+    """Return the loudest moment of a sound in decibels, or ``None`` when it never spoke.
+
+    The last answer wins, because the tool prints one summary per pass. Digital
+    silence can read as ``-inf dB``, which is silence and is kept as such rather
+    than turned into a missing answer.
+    """
+    found = _MAX_VOLUME_PATTERN.findall(output)
+    if not found:
+        return None
+    text = found[-1]
+    if text.lstrip("-").startswith("inf"):
+        return float("-inf") if text.startswith("-") else float("inf")
+    return float(text)
+
+
+def peak_says_silence(peak_db: Optional[float]) -> bool:
+    """Return True when a measured peak is the sound of nothing at all.
+
+    An unmeasured peak is never silence: a Clip is never left out on the strength
+    of a question nobody answered.
+    """
+    return peak_db is not None and peak_db <= EMPTY_SOUND_PEAK_DB
+
+
+# One line of a file's own header, as the tool prints it:
+# ``Stream #0:0[0x1](und): Video: h264 ...``. The kind is the word after the
+# stream's own label, and that is all this reads.
+_STREAM_KIND_PATTERN = re.compile(
+    r"Stream #\d+:\d+(?:\[[^\]]*\])?(?:\([^)]*\))?:\s*([A-Za-z]+):"
+)
+
+
+def parse_stream_kinds(output: str) -> frozenset:
+    """Return the stream kinds a file's header names.
+
+    The header is the same read the declared span comes from, so the question
+    "which streams does this Clip hold" costs no decode. A file the tool could
+    not open answers with no kinds at all, which the caller reads as "nothing was
+    learned" rather than as "there is no picture".
+    """
+    return frozenset(_STREAM_KIND_PATTERN.findall(output))
 
 
 def parse_decoded_facts(output: str) -> Optional[DecodedFacts]:
@@ -1357,6 +1680,28 @@ class LadderExhausted(Exception):
     """
 
 
+class PictureRescueFailed(Exception):
+    """Raised when the black picture a rescued Clip needs could not be built.
+
+    That is a machine fault, not a verdict on the Clip: the sound was proved
+    real, and the tool refused to write the picture that stands beside it. The
+    person's day stops with everything exactly as it was found, no Clip spends
+    one of its attempts, and a later run may try the rescue again.
+    """
+
+
+class ClipUnreadable(Exception):
+    """Raised when a probe a verdict depends on could not be answered at all.
+
+    This is the third answer beside "it holds something" and "it holds nothing":
+    nothing was learned, because the recording tool could not be started or died
+    before it answered. It is a machine fault, never a verdict, so it never
+    produces an Empty Clip, a Picture Rescue, or a lost Clip: the person's day is
+    left unfinished, nothing is marked done, every file stays where it lies, and
+    a later run asks the same questions again.
+    """
+
+
 # The rungs of one Clip's ladder, named exactly as the design names them.
 RUNG_HEALTH_READ = "R0"
 RUNG_TOLERANT_READ = "R1"
@@ -1384,6 +1729,12 @@ MAX_CLIP_STEPS = 7
 # the one that decides, and a rebuild never heals a Clip again — the pieces are
 # exactly the ones the first build had, so a piece a check threw out stays out.
 MAX_DAY_BUILDS = 2
+
+# At most two writes of one unit's copy: the first, and one more when its check
+# refused what came out. A transient fault is often gone by the second run; a
+# copy that fails both is never dropped into a finished day, because that day
+# file could never contain it and a later run could never heal it.
+MAX_COPY_ATTEMPTS = 2
 
 
 class ClipSteps:
@@ -1514,8 +1865,8 @@ class NoteRecord:
         if kind not in NOTE_KINDS:
             raise NoteError(
                 f"The day note has a line this program does not understand: "
-                f"'{line.rstrip()}'. Fix or remove that line, then run the "
-                f"cleanup again."
+                f"'{line.rstrip()}'. Fix or remove that line; this note cannot be "
+                f"read until it is fixed."
             )
 
         rest = rest.strip()
@@ -1802,6 +2153,16 @@ class PersonResult:
     a machine fault rather than a verdict on the Clips: the index-rebuild tool
     that passed its startup check and then stopped answering. ``reason`` stays
     the plain sentence the ``Unfinished:`` line quotes.
+
+    ``settled`` is the ending that is finished without a day file: every Clip in
+    the day was settled — nothing in it was ever recorded, or nothing in it could
+    be read — so there is nothing left to do and every Original stays exactly
+    where it lies. Such a person counts as finished, not unfinished.
+
+    ``machine_fault`` says the person was left because a machine stopped working
+    — the tool gone or silent, the disk too full, the Clip still being written —
+    rather than because a verdict about their Clips was reached. It is what lets
+    the day's pass-or-fail line ask for another run only where that would help.
     """
 
     person: str
@@ -1810,13 +2171,24 @@ class PersonResult:
     refuses_run: bool = False
     stopped: str = ""
     action: str = ""
+    settled: bool = False
+    machine_fault: bool = False
 
     @classmethod
     def failed(
-        cls, person: str, reason: str, *, refuses_run: bool = False
+        cls,
+        person: str,
+        reason: str,
+        *,
+        refuses_run: bool = False,
+        machine_fault: bool = False,
     ) -> "PersonResult":
         return cls(
-            person=person, handled=False, reason=reason, refuses_run=refuses_run
+            person=person,
+            handled=False,
+            reason=reason,
+            refuses_run=refuses_run,
+            machine_fault=machine_fault,
         )
 
     @classmethod
@@ -1830,6 +2202,22 @@ class PersonResult:
                 f"was left unfinished"
             ),
             action=REBUILD_TOOL_GONE_ACTION,
+            machine_fault=True,
+        )
+
+    @classmethod
+    def stopped_by_silent_tool(cls, person: str) -> "PersonResult":
+        """The tool was stopped for going silent: a machine fault, not a verdict.
+
+        Nothing was finished and nothing about the Clip's bytes was decided, so
+        the person stays unfinished and a later run may try the whole job again.
+        """
+        return cls(
+            person=person,
+            handled=False,
+            reason=tool_watchdog.TOOL_WENT_SILENT_SENTENCE,
+            stopped=tool_watchdog.TOOL_WENT_SILENT_SENTENCE,
+            machine_fault=True,
         )
 
 
@@ -1844,8 +2232,19 @@ class ClipSurvey:
     copy exists; that is what lets the room a damaged Clip needs be measured from
     the Clip itself, and a refusal at that point cost nothing.
 
+    ``empty`` says R0 answered the fourth shape: the Clip holds nothing that was
+    ever recorded, so it is settled there and then. An Empty Clip is not damaged
+    — nothing in it is broken — and it needs no second copy, which is why it asks
+    for no repair room.
+
     ``path``, ``relative`` and ``name`` travel with the answers so the half of
     the ladder that writes never has to look a Clip up a second time.
+
+    ``picture_rescue_seconds`` is the health read's other answer: the Clip holds
+    real sound but no picture that can be kept at all (no picture stream, or a
+    picture that produced no frame). Its value is the sound's own measured
+    length, and it means a black picture is built under that sound; ``None`` means
+    this Clip is not a Picture Rescue.
     """
 
     path: str
@@ -1853,11 +2252,17 @@ class ClipSurvey:
     name: ClipName
     healthy: Optional[object] = None
     readable_seconds: Optional[float] = None
+    empty: bool = False
+    picture_rescue_seconds: Optional[float] = None
 
     @property
     def damaged(self) -> bool:
-        """True when this Clip has to be healed rather than used as it is."""
-        return self.healthy is None
+        """True when this Clip has to be healed rather than used as it is.
+
+        An Empty Clip is answered, not damaged: it is left out of the day and
+        never taken through a rung, so it asks for no repair room either.
+        """
+        return self.healthy is None and not self.empty
 
 
 @dataclass(frozen=True)
@@ -1873,6 +2278,11 @@ class HealedClip:
     verified, and ``silence_built`` says the sound rescue had to build silence for
     one of its pieces.
 
+    ``empty`` says the Clip holds nothing that was ever recorded: it yields no
+    unit, it is named once in the note, and it is no Missing Time at all, because
+    nothing in it ever existed to lose. Its Original is recycled with the day's
+    other Originals.
+
     Nothing is written to the note from here: a record describes a Clip, and only
     a day that really passes may mark it done.
     """
@@ -1884,6 +2294,15 @@ class HealedClip:
     lost: bool = False
     silence_built: bool = False
     rebuilt: bool = False
+    empty: bool = False
+    # A Clip that still has to be given its black picture. The survey answers it
+    # with the sound's own length, and the drop rung answers with it when nothing
+    # of the picture could be kept; the half of the ladder that writes turns it
+    # into a unit in :meth:`DayCleanup._from_survey`.
+    picture_rescue_seconds: Optional[float] = None
+    # A Clip whose contribution to the day is a built black picture. The BLACK
+    # line is written by the promotion, because it is not a done mark.
+    picture_built: bool = False
 
 
 @dataclass(frozen=True)
@@ -1919,6 +2338,24 @@ class HealedPerson:
         return sum(clip.missing_seconds for clip in self.clips)
 
 
+@dataclass
+class CopyBatch:
+    """The copies one several-unit day has written, and what became of them.
+
+    Three lists grow together, one entry per unit that passed its own check: the
+    copy's path (the caller deletes it as scratch), the numbers its decode
+    reported (the day's check and accounting are built from them), and the unit
+    behind it. ``failure`` is set only when a copy failed its check twice; the
+    caller then gives the day up instead of joining a day that is missing a Clip
+    it can never heal afterwards.
+    """
+
+    copies: List[str] = field(default_factory=list)
+    measurements: List[object] = field(default_factory=list)
+    survivors: List["PreparedClip"] = field(default_factory=list)
+    failure: Optional["Failure"] = None
+
+
 @dataclass(frozen=True)
 class PromotedDay:
     """A day file that has passed every check and is at the top of its Day Folder.
@@ -1940,44 +2377,187 @@ class PromotedDay:
 
 
 @dataclass(frozen=True)
+class DayFileExpectation:
+    """What a day file at the top would have to hold, measured from her Clips.
+
+    ``pieces`` are the picture counts the day file must add up to, each measured
+    through the day's own conversion, with an Empty Clip left out and a Clip that
+    held no picture counted as the black picture the day carries in its place.
+
+    ``name`` is the name this day would write, ``contributing`` is how many Clips
+    really went into it (the same number decides whether the day reads as a
+    single-Clip day or a merged one), ``silenced`` names the Clips whose sound the
+    day had to fill with silence, and ``empties`` names the Clips that hold
+    nothing — left out of the sum, but named once in the note when the files are
+    recycled. An adopted day therefore says the same things a built one would.
+
+    ``problem`` is the plain sentence that stopped the sum being measured — a
+    Clip that could not be read whole, or no Clip that holds anything at all. An
+    expectation with a problem is never compared with anything.
+    """
+
+    name: str = ""
+    pieces: Tuple[object, ...] = ()
+    contributing: int = 0
+    silenced: Tuple[str, ...] = ()
+    empties: Tuple[str, ...] = ()
+    problem: str = ""
+
+    @property
+    def measured(self) -> bool:
+        """True when the Clips added up to a sum a file can be proved against."""
+        return not self.problem and bool(self.pieces)
+
+    @property
+    def seconds(self) -> float:
+        """Return the picture time of the sum, which is the day file's length."""
+        return sum(
+            piece.pictures for piece in self.pieces
+        ) / clip_normalizer.TARGET_FRAME_RATE
+
+    @property
+    def merged(self) -> bool:
+        """True when the day is judged as a re-encoded, several-Clip day."""
+        return self.contributing != 1
+
+
+@dataclass(frozen=True)
 class HealedDayReport:
     """One healed person's day, in the words the summary block uses.
 
     ``damaged`` is how many of the person's Clips the ladder had to touch,
-    ``missing_seconds`` is the Missing Time their day file does not hold and
-    ``lost`` is how many Clips nothing in could be read. Every figure is read
-    back from the note's own healing records, so a resumed run reports the whole
-    day and the note stays the one record of truth.
+    ``missing_seconds`` is the Missing Time their day file does not hold,
+    ``lost`` is how many Clips nothing in could be read, ``rescued`` is how many
+    Clips a black picture was built for, and ``dropped`` is how many Clips that
+    held nothing were left out of the day. Every figure is read back from the
+    note's own records, so a resumed run reports the whole day and the note
+    stays the one record of truth.
+
+    A report only ever exists for a person whose day file is at the top: that is
+    what lets the sentence say "her day file" without lying. A person with no day
+    file is settled by :class:`SettledDayReport`, never healed.
 
     The sentence is built here rather than at each surface, so the note, the
     console and any later reader say the same plain words.
     """
 
     person: str
-    damaged: int
-    missing_seconds: float
-    lost: int
+    damaged: int = 0
+    missing_seconds: float = 0.0
+    lost: int = 0
+    rescued: int = 0
+    dropped: int = 0
 
     def sentence(self) -> str:
         """Return the one sentence a human reads about this person's day."""
-        damage = (
-            f"{self.damaged} {clip_word(self.damaged)} "
-            f"{'was' if self.damaged == 1 else 'were'} damaged"
-        )
+        clauses: List[str] = []
+        if self.damaged:
+            clauses.append(
+                f"{self.damaged} {clip_word(self.damaged)} "
+                f"{'was' if self.damaged == 1 else 'were'} damaged"
+            )
         if self.missing_seconds > 0.0:
-            missing = (
+            clauses.append(
                 f"{spoken_seconds(self.missing_seconds)} is missing from her day file"
             )
         else:
-            missing = "nothing is missing from her day file"
-        text = f"{self.person} - {damage}; {missing}"
+            clauses.append("nothing is missing from her day file")
         if self.lost:
-            text += (
-                f"; {self.lost} {clip_word(self.lost)} could not be read at all, "
+            clauses.append(
+                f"{self.lost} {clip_word(self.lost)} could not be read at all, "
                 f"so her day file does not contain "
                 f"{'it' if self.lost == 1 else 'them'}"
             )
-        return text
+        if self.rescued:
+            clauses.append(
+                f"{self.rescued} {clip_word(self.rescued)}: no picture was ever "
+                f"recorded in {'it' if self.rescued == 1 else 'them'}, so the day "
+                f"file carries a black picture in its place"
+            )
+        if self.dropped:
+            clauses.append(
+                f"{self.dropped} {clip_word(self.dropped)}: nothing was ever "
+                f"recorded in {'it' if self.dropped == 1 else 'them'}, so "
+                f"{'it was' if self.dropped == 1 else 'they were'} left out of the day"
+            )
+        return f"{self.person} - " + "; ".join(clauses)
+
+
+@dataclass(frozen=True)
+class SettledDayReport:
+    """One settled person's day: finished, with no day file at all.
+
+    ``lost`` and ``dropped`` are read from the note's own ``LOST`` and ``EMPTY``
+    records, so the sentence says what was in the Clips and what was done with
+    it. The ending itself is the note's one settled sentence, quoted here
+    unchanged, so the note and the summary cannot drift apart.
+    """
+
+    person: str
+    lost: int = 0
+    dropped: int = 0
+
+    def sentence(self) -> str:
+        """Return the one sentence a human reads about this person's day."""
+        clauses: List[str] = []
+        if self.lost:
+            clauses.append(
+                f"{self.lost} {clip_word(self.lost)} could not be read at all"
+            )
+        if self.dropped:
+            clauses.append(
+                f"{self.dropped} {clip_word(self.dropped)}: nothing was ever "
+                f"recorded in {'it' if self.dropped == 1 else 'them'}"
+            )
+        if not clauses:
+            clauses.append("nothing in it could be read")
+        return (
+            f"{self.person} - " + "; ".join(clauses) + ". Settled: " + SETTLED_DAY_NOTE
+        )
+
+
+@dataclass
+class PersonDay:
+    """One person's counts while the summary block is being built.
+
+    The four healing counts and the byte verdicts are read from the note's own
+    records, so this is a running tally rather than a second source of truth:
+    ``damaged`` counts rebuilt and salvaged Clips, ``missing_seconds`` their
+    Missing Time, ``lost`` the Clips nothing could be read from, ``rescued`` the
+    Clips a black picture was built for, and ``dropped`` the Clips that held
+    nothing. ``verdicts`` counts the two byte verdicts (``LOST``, ``EMPTY``),
+    which is what says whether every Clip of the day was decided.
+    """
+
+    person: str
+    damaged: int = 0
+    missing_seconds: float = 0.0
+    lost: int = 0
+    rescued: int = 0
+    dropped: int = 0
+    verdicts: int = 0
+
+
+@dataclass(frozen=True)
+class LeftOutReport:
+    """One person's day that was built, with a Clip that held nothing left out.
+
+    A Clip that held nothing is not healing, so it is said apart from the healed
+    block. The sentence carries the count and the client's own words: nothing was
+    ever recorded in it.
+    """
+
+    person: str
+    dropped: int
+
+    def sentence(self) -> str:
+        """Return the one sentence a human reads about this person's day."""
+        return (
+            f"{self.person} - {self.dropped} {clip_word(self.dropped)}: nothing "
+            f"was ever recorded in "
+            f"{'it' if self.dropped == 1 else 'them'}, so "
+            f"{'it was' if self.dropped == 1 else 'they were'} left out of the day"
+        )
 
 
 @dataclass(frozen=True)
@@ -2029,7 +2609,14 @@ class DaySummary:
     resumed run reports the whole day rather than only its own work.
     ``promoted`` is how many finished day files sit at the top of the Day Folder.
     ``healed_days`` carries one plain sentence per healed person, already worded,
-    so every surface that prints the summary says the same thing.
+    so every surface that prints the summary says the same thing. ``settled`` and
+    ``settled_days`` are the same for the days that produced nothing: they are
+    said as settled, never as healed. ``left_out`` names the days that were built
+    with a Clip that held nothing left out.
+
+    ``machine_fault`` says whether the run stopped because a machine is at fault
+    rather than because a verdict about Clips was reached. It is the one thing
+    that decides whether the pass-or-fail line may ask for the cleanup again.
     """
 
     day: Optional[datetime.date]
@@ -2045,6 +2632,9 @@ class DaySummary:
     lost: int = 0
     promoted: int = 0
     healed_days: Tuple[str, ...] = ()
+    settled: int = 0
+    settled_days: Tuple[str, ...] = ()
+    left_out: Tuple[str, ...] = ()
     reminder: str = ""
     skips: Tuple[str, ...] = ()
     left_behind: Tuple[str, ...] = ()
@@ -2052,6 +2642,7 @@ class DaySummary:
     stopped: str = ""
     unfinished: Tuple[str, ...] = ()
     action: str = ""
+    machine_fault: bool = False
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -2089,11 +2680,12 @@ class DaySummary:
         ``Unfinished:`` line per person whose step failed (with that step's own
         reason), whether the day completed, the empty-the-recycle-bin reminder
         when space was tight, the single screen-Clip count, the accepted limit of
-        every recording, and the healed block: how many days were healed, one
-        plain sentence per healed person, how many day files sit at the top, and
-        the footnote that says what a healed day file holds. Both the note and
-        the console render these exact sentences, which is why the console's
-        messages never repeat the unfinished lines.
+        every recording, and the day block: how many days were healed, one plain
+        sentence per healed person, one per day with a Clip left out, how many
+        days were settled, one sentence per settled person, how many day files sit
+        at the top, and the footnote that says what a healed day file holds. Both
+        the note and the console render these exact sentences, which is why the
+        console's messages never repeat the unfinished lines.
         """
         day_text = self.day.isoformat() if self.day else "unknown"
         lines: List[str] = [
@@ -2107,6 +2699,11 @@ class DaySummary:
         ]
         for item in self.healed_days:
             lines.append(f"{HEALED_PERSON_LABEL}{item}")
+        for item in self.left_out:
+            lines.append(f"{LEFT_OUT_LABEL}{item}")
+        lines.append(f"{SETTLED_DAYS_LABEL}{self.settled}")
+        for item in self.settled_days:
+            lines.append(f"{SETTLED_PERSON_LABEL}{item}")
         lines.append(f"screen Clips left untouched: {self.screen_clips}")
         lines.append(f"{DAY_FILES_AT_TOP_LABEL}{self.promoted}")
         for item in self.left_behind:
@@ -2124,18 +2721,26 @@ class DaySummary:
         """Return the people count, with how many finished and how many stopped.
 
         The split is what the decision ticket's worked example shows, and it is
-        the number a human wants: three people, two done, one still waiting.
-        Without a finished count the plain total is the honest answer.
+        the number a human wants: three people, two done, one still waiting. The
+        stopped count is read from the unfinished list, never compiled beside it,
+        so the two surfaces can never disagree. A run that was refused before it
+        reached a person stops no one: the line then says how many finished and
+        leaves the rest uncounted, rather than inventing a verdict for them.
         """
+        stopped = len(self.unfinished)
         if self.people_finished is None:
-            return f"People:         {self.people}"
-        stopped = max(self.people - self.people_finished, 0)
-        if not stopped:
+            finished = self.people - stopped
+        else:
+            finished = self.people_finished
+        finished = max(0, min(finished, self.people - stopped))
+        if stopped:
+            return (
+                f"People:         {self.people} ({finished} finished, "
+                f"{stopped} stopped)"
+            )
+        if finished == self.people:
             return f"People:         {self.people} (all finished)"
-        return (
-            f"People:         {self.people} ({self.people_finished} finished, "
-            f"{stopped} stopped)"
-        )
+        return f"People:         {self.people} ({finished} finished)"
 
     def skipped_line(self) -> str:
         """Return the skip count with every reason after it, or the bare count."""
@@ -2147,17 +2752,24 @@ class DaySummary:
         """Return the pass-or-fail line, worded as the note and the console use it.
 
         A stopped run names its own reason when it has one, so a folder read
-        months later still says why the day never finished. The sentence never
-        runs past a line or two, because the detail is already in the skip list
-        and the left-behind list above it.
+        months later still says why the day never finished. Only a machine fault
+        adds the one instruction that may ask for another run; a verdict about
+        Clips states its reason and stops, because a later run would decide the
+        same thing again.
         """
-        action = self.action or NOT_COMPLETE_ACTION
+        action = self.action or (
+            MACHINE_FAULT_ACTION if self.machine_fault else ""
+        )
         if self.complete:
             return "Day complete:   yes"
         if self.stopped:
             reason = self.stopped.rstrip(".")
-            return f"Day complete:   NO - {reason}. {action}."
-        return f"Day complete:   NO - {action}."
+            if action:
+                return f"Day complete:   NO - {reason}. {action}."
+            return f"Day complete:   NO - {reason}."
+        if action:
+            return f"Day complete:   NO - {action}."
+        return "Day complete:   NO"
 
 
 @dataclass(frozen=True)
@@ -2179,19 +2791,29 @@ class DayResult:
         It is the note's own pass-or-fail sentence, character for character, so
         the console and the folder teach one wording rather than two. A run whose
         summary does not already carry a cause names its reason between the label
-        and the action; a real run's summary always does, because the block states
-        why it stopped.
+        and the instruction; a real run's summary always does, because the block
+        states why it stopped. Only a machine fault adds the instruction that may
+        ask for another run, and a run with no summary at all never started, so
+        it states its reason and stops.
         """
-        if self.summary is not None:
-            line = self.summary.complete_line()
+        summary = self.summary
+        if summary is not None:
+            line = summary.complete_line()
         else:
             line = self._complete_word()
             if not self.completed:
-                line += f" - {NOT_COMPLETE_ACTION}"
+                line += " - the run never started"
 
         reason = self.reason.rstrip(".")
-        if not self.completed and reason and reason not in line:
-            line = f"{self._complete_word()} - {reason}. {NOT_COMPLETE_ACTION}"
+        if not self.completed and summary is not None:
+            if reason and reason not in line:
+                line = f"{self._complete_word()} - {reason}"
+                if summary.action:
+                    line += f". {summary.action}"
+                elif summary.machine_fault:
+                    line += f". {MACHINE_FAULT_ACTION}"
+        elif not self.completed and reason and reason not in line:
+            line = f"{self._complete_word()} - {reason}"
         # The note's block is a table and carries no full stop; the console's last
         # line is a sentence and does. Both still say exactly the same words.
         return line if line.endswith(".") else line + "."
@@ -2236,6 +2858,8 @@ class DayCleanup:
     leaves it unfinished, never half-done by accident).
 
     Every boundary is a parameter: *runner* starts the recording tool,
+    *watch_runner* runs a long tool job under the watchdog (with
+    *watchdog_seconds* as the window it allows without new reported time),
     *capability_probe* answers whether that tool can do the work, *shape_reader*
     reads a picture's real size, *recycle* moves an Original to the recycle bin,
     *recycle_probe* says whether the recycle helper loads, *free_space_bytes* reads
@@ -2251,6 +2875,8 @@ class DayCleanup:
         index_check: Optional[Callable] = None,
         rebuild_runner: Optional[Callable] = None,
         runner: Optional[Callable] = None,
+        watch_runner: Optional[Callable] = None,
+        watchdog_seconds: float = tool_watchdog.WATCHDOG_WINDOW_SECONDS,
         shape_reader: Optional[Callable[[str, str], Optional[object]]] = None,
         capability_probe: Optional[Callable] = None,
         recycle: Optional[Callable[[str], None]] = None,
@@ -2264,12 +2890,33 @@ class DayCleanup:
         growth_check_seconds: float = GROWTH_CHECK_SECONDS,
         disk_warn_bytes: int = DISK_WARN_BYTES,
         disk_stop_bytes: int = DISK_STOP_BYTES,
+        empty_clips: str = EMPTY_CLIPS_DROP,
+        pictureless_day_file: str = PICTURELESS_BLACK,
+        thin_days: str = THIN_DAYS_KEEP,
+        stray_day_file: str = STRAY_DAY_FILE_ADOPT,
+        leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
     ) -> None:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
         self._run = runner or clip_normalizer.run_command
+        # The index-rebuild program prints no progress at all, so the watchdog has
+        # no heartbeat to listen to and must never judge it. It stays on the plain
+        # boundary, deliberately, while every video-tool run is watched.
         self._rebuild_run = rebuild_runner or self._run
+        self._watchdog_seconds = watchdog_seconds
+        # The seam every long tool run goes through. When no runner was supplied,
+        # the real one watches the tool's own progress lines, so a run that falls
+        # silent is stopped after the window. When a caller replaced the process
+        # boundary, that replacement stands for the watch too: there is no
+        # process left to read a heartbeat from. The delegation stays late-bound,
+        # so a test that swaps the runner after construction is still honoured.
+        if watch_runner is not None:
+            self._watch_run = watch_runner
+        elif runner is None:
+            self._watch_run = self._run_watched
+        else:
+            self._watch_run = lambda command: self._run(command)
         # Reading a picture's size needs the tool's raw bytes, not its text, so the
         # reader is its own injection. Tests replace it, so no test starts a tool
         # for its own bytes; the default is the real measurement.
@@ -2306,6 +2953,53 @@ class DayCleanup:
         self._disk_rule = DiskRule(
             warn_bytes=disk_warn_bytes, stop_bytes=disk_stop_bytes
         )
+        # The `empty-clips` switch, as a keyword so a test can swap the answer
+        # without touching the environment: `drop` (live) leaves a Clip that holds
+        # nothing out of the day file, and `keep` is the behaviour every release
+        # before this one had. An unknown word means the live answer.
+        self.empty_clips = (
+            EMPTY_CLIPS_KEEP
+            if str(empty_clips).strip().lower() == EMPTY_CLIPS_KEEP
+            else EMPTY_CLIPS_DROP
+        )
+        # The `pictureless-day-file` switch, as a keyword for the same reason:
+        # `black` (live) builds a black picture under a rescued Clip's real sound,
+        # and `sound-only` delivers a day that holds no picture at all as a file
+        # with sound and no picture. An unknown word means the live answer.
+        self.pictureless_day_file = (
+            PICTURELESS_SOUND_ONLY
+            if str(pictureless_day_file).strip().lower() == PICTURELESS_SOUND_ONLY
+            else PICTURELESS_BLACK
+        )
+        # The `thin-days` switch, in the same shape: `keep-going` (live) builds
+        # the day from whatever was kept and says how much that is, and
+        # `refuse-thin` is the half-the-span rule every earlier release had. An
+        # unknown word means the live answer.
+        self.thin_days = (
+            THIN_DAYS_REFUSE
+            if str(thin_days).strip().lower() == THIN_DAYS_REFUSE
+            else THIN_DAYS_KEEP
+        )
+        # The `stray-day-file` switch, as a keyword for the same reason: `adopt`
+        # (live) proves a file at the top the note does not name and records it;
+        # `park-and-rebuild` moves it aside as scratch and builds the day again
+        # from the Originals. An unknown word means the live answer.
+        self.stray_day_file = (
+            STRAY_DAY_FILE_PARK
+            if str(stray_day_file).strip().lower() == STRAY_DAY_FILE_PARK
+            else STRAY_DAY_FILE_ADOPT
+        )
+        # The `leftover-originals` switch, as a keyword for the same reason:
+        # `finish` (live) proves the Clips a crash left after the record against
+        # the day file at the top and recycles them when they add up;
+        # `report-only` is what every earlier release did. An unknown word means
+        # the live answer.
+        self.leftover_originals = (
+            LEFTOVER_ORIGINALS_REPORT
+            if str(leftover_originals).strip().lower()
+            == LEFTOVER_ORIGINALS_REPORT
+            else LEFTOVER_ORIGINALS_FINISH
+        )
 
         self._note: Optional[DayNote] = None
         # The note's record count when this run started, so a run that changed
@@ -2316,6 +3010,10 @@ class DayCleanup:
         # inside one run, so no ladder can restart itself.
         self._people_visited: set = set()
         self._ladder_steps: Dict[str, ClipSteps] = {}
+        # The people whose day this run settled: finished, with no day file and
+        # nothing left to do. The report reads it from here, never from a note
+        # mark, so a day built by a later run is never still called settled.
+        self._settled_people: set = set()
         # The numbers each file's own decode already reported in this run, keyed
         # by its absolute path, and the lengths its headers declared. A settled
         # file does not change, so a question already answered (the Original
@@ -2411,6 +3109,35 @@ class DayCleanup:
 
         return Readiness(ready=ready, lines=tuple(lines), problem=problem)
 
+    # ------------------------------------------------------------------
+    # The watched tool run
+    # ------------------------------------------------------------------
+
+    def _run_watched(self, command: Sequence[str]) -> clip_normalizer.CommandOutcome:
+        """Run one long tool job with its progress lines watched."""
+        return tool_watchdog.run_watched_command(
+            command,
+            window_seconds=self._watchdog_seconds,
+            clock=self._clock,
+        )
+
+    def _watch(
+        self, command: Sequence[str], *, discard: Sequence[str] = ()
+    ) -> clip_normalizer.CommandOutcome:
+        """Run one long tool job under the watch, discarding a stopped run's file.
+
+        A job stopped for silence wrote nothing that may stay: whatever
+        half-written file it left under its temporary name is removed here,
+        before the machine fault travels up to the person's step. Every file the
+        person had before the run is untouched.
+        """
+        try:
+            return self._watch_run(command)
+        except tool_watchdog.ToolWentSilent:
+            for path in discard:
+                self._remove_quietly(path)
+            raise
+
     def _bad_input_reason(self) -> Optional[str]:
         """Return one sentence when the day folder cannot be a Day Folder.
 
@@ -2484,6 +3211,10 @@ class DayCleanup:
         # ladder once; both guards start empty on every run.
         self._people_visited = set()
         self._ladder_steps = {}
+        # The people whose day this run settled — finished with no day file. The
+        # report reads this run's own survey, never a mark in the note, so a day
+        # built later is never still called settled.
+        self._settled_people: set = set()
 
         bad_input = self._bad_input_reason()
         if bad_input is not None:
@@ -2550,9 +3281,9 @@ class DayCleanup:
                 reason="a file in the day is still growing",
                 messages=(
                     f"These files are still growing, so the day is still being "
-                    f"recorded and nothing was touched: {listing}. Run the "
-                    f"cleanup again once recording has stopped.",
+                    f"recorded and nothing was touched: {listing}.",
                 ),
+                machine_fault=True,
             )
 
         # The ladder's own leftovers are swept before the room is weighed, not
@@ -2575,6 +3306,7 @@ class DayCleanup:
                 reason="not enough room for the whole day",
                 messages=(day_room_problem,),
                 problem="the day was refused because there is not enough disk room",
+                machine_fault=True,
             )
 
         # Only now is anything written: a Clip that is not in the note reopens a
@@ -2614,13 +3346,17 @@ class DayCleanup:
             if not pending_paths:
                 logger.info(f"{person}: every Clip is already in the day note.")
                 continue
-            # 3.4: the person's day file is already at the top of the Day Folder,
-            # so this is a second batch of Clips. The day was handed over once:
-            # nothing is built, recycled or promoted, and the run says so.
+            # 3.4 and D6: the person's day file is already at the top of the Day
+            # Folder, so the day was handed over once. A crash between the record
+            # and the recycling leaves the Clips that add up to it; those are
+            # recycled and the emptied folder disposed of. A second batch cannot
+            # add up to the finished file, so nothing is built and the run says
+            # what was left where it is.
             promoted = self._named_day_file_for(person)
             if promoted is not None:
-                self._say_already_at_the_top(person, promoted, pending_paths)
+                self._finish_leftover_originals(person, promoted, pending_paths)
                 continue
+
             logger.info(
                 f"{person}: {len(pending_paths)} Clip(s) to handle, "
                 f"{len(clip_paths)} Clip(s) in the folder."
@@ -2635,6 +3371,7 @@ class DayCleanup:
                     messages=(gate_problem,),
                     problem=f"not enough disk room for {person}'s day",
                     unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
                 )
             result = self.finish_person(person, clip_paths)
             if not result.handled:
@@ -2654,6 +3391,7 @@ class DayCleanup:
                         ),
                         messages=(result.reason,),
                         unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
                     )
                 # One person's failure no longer halts the day: the step kept
                 # every Original and every scratch piece and wrote no done mark,
@@ -2677,6 +3415,7 @@ class DayCleanup:
                             f"{person} was not finished because the disk filled"
                         ),
                         unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
                     )
                 left.append(result)
                 logger.error(
@@ -2700,6 +3439,7 @@ class DayCleanup:
                     reason="the disk filled after a person's day was finished",
                     messages=(below_floor,),
                     unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
                 )
 
         if left:
@@ -2729,6 +3469,7 @@ class DayCleanup:
                     unfinished=self._unfinished_lines(left),
                     action=stopped.action,
                     always_report=True,
+                    machine_fault=True,
                 )
             reason = self._unfinished_reason(left)
             return self._stopped(
@@ -2737,6 +3478,7 @@ class DayCleanup:
                 messages=(),
                 unfinished=self._unfinished_lines(left),
                 always_report=True,
+                machine_fault=any(item.machine_fault for item in left),
             )
 
         summary = self._summarise(layout, complete=True)
@@ -2899,7 +3641,8 @@ class DayCleanup:
            (:meth:`_from_survey`);
         5. the day's path follows the number of admitted units, never the number
            of Original Clips: one unit takes the one-Clip path, two or more take
-           the merge path, none gives up without writing a day file;
+           the merge path, and none settles the day (no day file, every Original
+           kept, the person finished);
         6. a built day file is promoted — moved to the top of the Day Folder and
            proved there (:meth:`_promote_day_file`, whose first step refuses the
            person before anything is built when the name is taken), and its
@@ -2951,19 +3694,20 @@ class DayCleanup:
                 listing = ", ".join(
                     self._relative(path) for path in outcome.growing
                 )
+                # A Clip still being written is a machine that has not stopped,
+                # not a verdict on anything: the note says the work may be tried
+                # again, and no Clip is judged.
+                self._note_attempts(person_name, pending)
                 return PersonResult.failed(
                     person_name,
                     f"still recording after {int(self._max_wait_seconds)} seconds "
                     f"({listing}); the Clip was not touched",
+                    machine_fault=True,
                 )
 
         scratch: List[str] = []
         promoted: Optional[PromotedDay] = None
         healed: Optional[HealedPerson] = None
-        attempted = self._clips_already_attempted(pending)
-        # A machine fault that ends the day decides nothing about the Clips, so it
-        # must not spend one of their lifetime attempts either.
-        spends_attempts = True
         try:
             # The survey is the ladder's read-only opening: R0 on every waiting
             # Clip, R1 on every Clip that failed R0. Nothing is written, so the
@@ -2974,34 +3718,36 @@ class DayCleanup:
             if room_problem is not None:
                 # A refusal for the repair reserve keeps everything: the survey
                 # wrote nothing, so every Original is still exactly where it
-                # lies. The run stops here, as a room refusal always does.
+                # lies, and the day note is not touched either. The run stops
+                # here, as a refusal at the door always does; its own summary
+                # says why.
                 return PersonResult.failed(
-                    person_name, room_problem, refuses_run=True
+                    person_name, room_problem, refuses_run=True, machine_fault=True
                 )
 
             healed = self._from_survey(person_name, survey, scratch)
-            # A Clip that yields nothing on its second and final attempt ends with
-            # a mark, which is what stops a hand run from trying it forever.
-            self._mark_final_attempt_losses(person_name, healed, attempted)
 
             if not healed.units:
-                reason = (
-                    f"nothing in {person_name}'s Clips could be read, so the day "
-                    f"was left unfinished"
-                )
-                logger.error(f"{person_name}: {reason}.")
-                return PersonResult.failed(person_name, reason)
+                # Every Clip was settled, so no day file can be built. That is
+                # not a give-up: there is nothing left to do, so the person's
+                # day is finished and every Original stays exactly where it lies.
+                return self._settle_day(person_name)
 
-            # The second give-up condition: the day's material is the ladder's to
-            # judge, and a day that keeps less than half of what was recorded is
-            # not a day worth writing. Nothing has been built yet, so nothing has
-            # to be undone.
+            # The day's material is the ladder's to judge. `refuse-thin` is the
+            # old answer (a day keeping less than half its recorded span is not
+            # written); the live answer builds it and says how much it keeps, so
+            # that judgement lives in one place, :meth:`_coverage_problem`.
             coverage = self._coverage_problem(person_name, healed)
             if coverage is not None:
                 logger.error(f"{person_name}: {coverage}.")
                 return PersonResult.failed(person_name, coverage)
 
-            if len(healed.units) == 1:
+            if (
+                self.pictureless_day_file == PICTURELESS_SOUND_ONLY
+                and self._day_holds_no_picture(healed)
+            ):
+                built = self._finish_sound_only_day(person_name, healed)
+            elif len(healed.units) == 1:
                 built = self._finish_single_unit(
                     person_name, healed, healed.units[0]
                 )
@@ -3013,36 +3759,70 @@ class DayCleanup:
         except IndexRebuildToolGone:
             # The tool answered its startup check and cannot be started now. The
             # person's day stops where it is: no day file, no done mark, every
-            # Original exactly where it lies, and none of its Clips spends one of
-            # its two lifetime attempts. Every other person's day carries on.
-            spends_attempts = False
+            # Original exactly where it lies. The note says a machine fault
+            # stopped the work, so a later run may try again. Every other
+            # person's day carries on.
+            self._note_attempts(person_name, pending)
             vanished = PersonResult.stopped_by_index_tool(person_name)
             logger.error(
                 f"{person_name}: {vanished.stopped}; everything was kept and "
                 f"nothing was marked."
             )
             return vanished
+        except tool_watchdog.ToolWentSilent:
+            # A long tool run stopped writing and was stopped. That is a machine
+            # fault, not a verdict on the Clips: the half-written file is already
+            # gone, no done mark is written, no verdict about any Clip's bytes is
+            # recorded, and a later run may try the whole job again.
+            self._note_attempts(person_name, pending)
+            silent = PersonResult.stopped_by_silent_tool(person_name)
+            logger.error(
+                f"{person_name}: {silent.stopped}; everything was kept and "
+                f"nothing was marked."
+            )
+            return silent
         except LadderExhausted as error:
             # The guard stopped a ladder that would otherwise keep going. That is
             # a fault in this program, not a verdict on the Clips: everything is
             # kept, nothing is marked, and the day is left unfinished.
-            spends_attempts = False
+            self._note_attempts(person_name, pending)
             reason = (
                 f"the ladder ran out of steps without deciding one of "
                 f"{person_name}'s Clips, so the day was left unfinished"
             )
             logger.error(f"{person_name}: {reason}. {error}.")
             return PersonResult.failed(person_name, reason)
+        except PictureRescueFailed as error:
+            # The sound was proved real and the tool refused to write the picture
+            # that stands beside it. That is a machine fault, not a verdict on the
+            # Clip: the day stops with everything exactly as it was found, and no
+            # Clip spends one of its attempts.
+            spends_attempts = False
+            reason = (
+                f"the black picture a rescued Clip needs could not be built, so "
+                f"{person_name}'s day was left unfinished and everything is where "
+                f"it was"
+            )
+            logger.error(f"{person_name}: {reason}. {error}.")
+            return PersonResult.failed(
+                person_name, reason, machine_fault=True
+            )
+        except ClipUnreadable as error:
+            # A question a verdict depends on was never answered: the tool could
+            # not be started, or it died before it read the Clip. That is a
+            # machine fault, so nothing is decided and nothing is marked; the
+            # note says the Clip may be tried again, and a later run asks the
+            # same questions.
+            self._note_attempts(person_name, pending)
+            reason = str(error)
+            logger.error(
+                f"{person_name}: {reason}. Everything was kept, nothing was "
+                f"marked, and a later run may read it again."
+            )
+            return PersonResult.failed(
+                person_name, reason, machine_fault=True
+            )
         finally:
-            # A run that healed a Clip and did not mark it still spent the
-            # attempt, so the note says so before the step ends. The Clips
-            # themselves, and everything else on disk, are never touched by this.
-            if spends_attempts and healed is not None:
-                self._attempt(
-                    "recording the day's ladder attempts in the note",
-                    lambda: self._note_attempts(person_name, healed),
-                    None,
-                )
             # The ladder's pieces and re-encodes are scratch: whatever the ending,
             # none of them is left behind, and no Original was ever one of them.
             self._remove_scratch(scratch)
@@ -3201,44 +3981,417 @@ class DayCleanup:
 
         * the person's day file is already at the top **and the note names it** —
           the day is finished (a crash between the record and the recycling, or a
-          second batch of Clips). Nothing is built, touched or lost, and the
-          person counts as finished.
+          second batch of Clips). The Clips still in the folder are proved against
+          that file (:meth:`_finish_leftover_originals`): the ones that add up to
+          it are recycled and the emptied folder disposed of; a second batch that
+          cannot add up is left where it is and named. Nothing is ever built, and
+          the person counts as finished either way.
         * a person-part file is at the top and **the note does not name it** — the
-          person is left exactly as found, nothing is built, recycled or sent to
-          the bin, and the run names the file in the way. This is also the guard
-          that stops a crash between the move and its record from producing a
-          second day file: the unrecorded first one blocks the second. Moving the
-          file away lifts the block.
+          crash window between the move and its record. The file is proved
+          against the Clips still in the folder: its name must be exactly the name
+          this day would write, and its picture count, its length and its sound
+          end must be the Clips' own (:meth:`_adopt_stray_day_file`). A file that
+          passes is adopted — recorded as the day, with the Originals recycled and
+          the emptied folder disposed of — and the person counts as finished. A
+          file that fails any step is left exactly as found and named, and the run
+          states the facts. The other answer of the setting moves the file aside
+          as scratch and lets the day be built again from the Originals.
 
         ``None`` means the name is free and the day may be built.
         """
         named = self._named_day_file_for(person_name)
         if named is not None:
-            self._say_already_at_the_top(person_name, named, pending)
-            return PersonResult(person=person_name)
+            return self._finish_leftover_originals(person_name, named, pending)
 
         if not pending:
             return None
 
-        # A person-part file the note does not name is one this run did not write.
-        # It is never trusted as done and it blocks a second day file for this
-        # person, whether it carries the exact name the new file would take or
-        # any other clock: the day was maybe handed over once without the record
-        # that proves it, and a second file beside it would be a second truth.
         intruder = self._unrecorded_day_file_for(person_name)
         if intruder is None:
             return None
 
-        reason = DAY_FILE_BLOCKED_SAID.format(
-            person=person_name, name=os.path.basename(intruder)
+        if self.stray_day_file == STRAY_DAY_FILE_PARK:
+            if self._park_stray_day_file(person_name, intruder):
+                return None
+            return self._block_stray_day_file(
+                person_name,
+                intruder,
+                "it could not be moved aside as scratch",
+            )
+        return self._adopt_stray_day_file(person_name, intruder, pending)
+
+    # ------------------------------------------------------------------
+    # D6: Originals left after the record, proved and finished off
+    # ------------------------------------------------------------------
+
+    def _finish_leftover_originals(
+        self, person_name: str, day_file: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Prove the Clips a crash left behind against the recorded day file.
+
+        The note already holds this person's done mark and the day file is at the
+        top, so the only work left is the recycling the crash never reached. It is
+        done only when the Clips still in the folder add up to that file, by the
+        same day-file check every other day file passes
+        (:func:`cleanup_checks.prove_day_file`) and with the sides swapped: this
+        time the file at the top is the fixed thing and the Clips are measured
+        against it. No name is compared — the note's own record already says which
+        file is this day's.
+
+        A second batch of Clips cannot add up to a day file that is already
+        finished, and neither can a length, sound end or Clip the proof cannot
+        read. Any such failure leaves every file exactly as found and names the
+        Clips in the note, which is what every earlier release did. The day file
+        itself is only ever read: it is never written, moved, renamed or deleted,
+        and nothing the proof did not cover is recycled.
+
+        ``report-only`` is the other answer of the setting and skips the proof
+        altogether: the day is reported as finished, and nothing is touched.
+        """
+        if not pending or self.leftover_originals == LEFTOVER_ORIGINALS_REPORT:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
+
+        import cleanup_checks
+
+        expectation = self._day_file_expectation(person_name, pending)
+        if not expectation.measured:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
+
+        proof = cleanup_checks.prove_day_file(
+            self._tool_path,
+            day_file,
+            expectation.pieces,
+            self._watch,
+            expected_name="",
+            merged=expectation.merged,
+            # A long day is joined in groups, and each join may add one sound
+            # frame. The Clips are the only bound this proof has without the
+            # build's own measurements, so the same grouping cap applies.
+            groups_joined=self._groups_joined(len(expectation.pieces)),
         )
-        logger.error(f"{person_name}: {reason}.")
-        self._note.append_once(
-            NoteRecord(
-                NOTE_SKIPPED, path=self._relative(intruder), detail=reason
+        if not proof.passed:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
+
+        logger.info(
+            LEFTOVER_ORIGINALS_FINISHED_SAID.format(
+                person=person_name,
+                count=len(pending),
+                files=file_word(len(pending)),
             )
         )
-        return PersonResult.failed(person_name, reason)
+        # The same records a built day writes for material that never reached the
+        # day file: an Empty Clip is named once, and a silence fill is declared.
+        # Written once, so the crash window's own records are not repeated.
+        for relative in expectation.empties:
+            self._note.append_once(
+                NoteRecord(NOTE_EMPTY, path=relative, detail=EMPTY_CLIP_NOTE)
+            )
+        for original in expectation.silenced:
+            self._note_silence_fill(original)
+
+        self._recycle_and_record(
+            tuple(pending) + self._empty_originals_for(person_name)
+        )
+        promoted = PromotedDay(
+            person=person_name,
+            person_folder=os.path.dirname(pending[0]),
+            day_file=day_file,
+        )
+        return self._dispose_person_folder(promoted)
+
+    # ------------------------------------------------------------------
+    # D5: a day file at the top the note does not name, proved and adopted
+    # ------------------------------------------------------------------
+
+    def _adopt_stray_day_file(
+        self, person_name: str, stray: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Prove the file at the top, and adopt it only when every step agrees.
+
+        The name is answered first, as the cheapest fact and the one that makes a
+        second truth impossible: a file whose own clock is not the clock this day
+        would write is not this day's file, and it is left exactly as it is. Only
+        then are the Clips measured, and the file is judged by the one day-file
+        check every other day file passes (:func:`cleanup_checks.prove_day_file`),
+        against the same sum the build would have written.
+
+        Adoption writes the note's done mark for the file where it sits, names any
+        Empty Clip whose Original is about to go, declares a silence fill the day
+        had to make, recycles the Originals one by one, and disposes of the
+        emptied folder. The file itself is never moved, deleted or renamed.
+        """
+        import cleanup_checks
+
+        found = os.path.basename(stray)
+        plausible = {
+            day_file_name(person_name, name).casefold()
+            for name in (
+                parse_clip_name(os.path.basename(path)) for path in pending
+            )
+            if name is not None
+        }
+        if found.casefold() not in plausible:
+            return self._block_stray_day_file(
+                person_name,
+                stray,
+                "its name is not a name any of her Clips would give this day",
+            )
+
+        expectation = self._day_file_expectation(person_name, pending)
+        if not expectation.measured:
+            return self._block_stray_day_file(
+                person_name,
+                stray,
+                expectation.problem or "her Clips do not add up to a day file",
+            )
+        # The name the build really writes is its first unit's, so an Empty Clip
+        # at the front can never have given the day its name. The cheap answer
+        # above only proved the name fits some Clip; this is the exact rule.
+        if found.casefold() != expectation.name.casefold():
+            return self._block_stray_day_file(
+                person_name,
+                stray,
+                f'its name is not the name this day would write, '
+                f'"{expectation.name}"',
+            )
+
+        proof = cleanup_checks.prove_day_file(
+            self._tool_path,
+            stray,
+            expectation.pieces,
+            self._watch,
+            expected_name=expectation.name,
+            merged=expectation.merged,
+            # A long day is joined in groups, and each join may add one sound
+            # frame. The Clips are the only bound this proof has without the
+            # build's own measurements, so the same grouping cap applies.
+            groups_joined=self._groups_joined(len(expectation.pieces)),
+        )
+        if not proof.passed:
+            return self._block_stray_day_file(person_name, stray, proof.reason)
+
+        self._note_stray_day(person_name, expectation, stray)
+        self._recycle_and_record(
+            tuple(pending) + self._empty_originals_for(person_name)
+        )
+        promoted = PromotedDay(
+            person=person_name,
+            person_folder=os.path.dirname(pending[0]),
+            day_file=stray,
+        )
+        return self._dispose_person_folder(promoted)
+
+    def _note_stray_day(
+        self, person_name: str, expectation: "DayFileExpectation", stray: str
+    ) -> None:
+        """Write the records an adopted day file earns, and say what happened.
+
+        The done mark is the same two kinds a built day writes: ``FIXED`` for a
+        single-Clip day and ``MERGED`` for a several-Clip one. The detail says the
+        file was already at the top, because that is what a human reading the note
+        needs to know about how the day was recorded.
+        """
+        logger.info(
+            DAY_FILE_ADOPTED_SAID.format(
+                person=person_name, name=os.path.basename(stray)
+            )
+        )
+        single = expectation.contributing == 1
+        kind = NOTE_FIXED if single else NOTE_MERGED
+        unit_word = (
+            "single-clip"
+            if single
+            else f"from {expectation.contributing} Clips"
+        )
+        detail = (
+            f"{unit_word}, {expectation.seconds:.1f} seconds, adopted at the top "
+            f"of the day folder"
+        )
+        self._note.append(NoteRecord(kind, path=self._relative(stray), detail=detail))
+        for relative in expectation.empties:
+            self._note.append_once(
+                NoteRecord(NOTE_EMPTY, path=relative, detail=EMPTY_CLIP_NOTE)
+            )
+        for original in expectation.silenced:
+            self._note_silence_fill(original)
+
+    def _day_file_expectation(
+        self, person_name: str, clip_paths: Sequence[str]
+    ) -> "DayFileExpectation":
+        """Measure the Clips into the sum a day file would have to hold.
+
+        This is the build's own accounting, asked without building: one piece per
+        Clip that really goes into the day, its count through the day's own
+        conversion, an Empty Clip left out (it yields no unit), and a Clip that
+        held no picture at all counted as the black picture the day carries in
+        its place, at the sound's own length (the picture rescue).
+
+        The name comes from the same rule the build uses: the day is named after
+        its **first unit**, so it is the first Clip that really contributes one,
+        in recording order — an Empty Clip yields no unit and so can never name
+        the day.
+
+        A Clip that is damaged, or whose sound bytes are garbage, stops the sum:
+        such a Clip's day is built from salvaged pieces or not at all, and their
+        counts are never the Clip's own. Nothing is guessed — the file at the top
+        is then left exactly as found. A question the tool could not answer is
+        the same: no sum is invented from a reading nobody took.
+        """
+        import cleanup_checks
+
+        ordered = sorted(clip_paths, key=self._clip_order_key)
+        pieces: List[object] = []
+        silenced: List[str] = []
+        empties: List[str] = []
+        contributing = 0
+        wanted = ""
+
+        try:
+            for path in ordered:
+                file_name = os.path.basename(path)
+                relative = self._relative(path)
+                measured = self._measured_unit(path)
+
+                if measured is not None and measured.damaged:
+                    return DayFileExpectation(
+                        name=wanted,
+                        problem=f'"{file_name}" could not be read whole in her folder',
+                    )
+                if self._is_empty_clip(path, measured):
+                    empties.append(relative)
+                    continue
+                if measured is not None and measured.pictures > 0:
+                    if measured.sound == cleanup_checks.SOUND_BROKEN:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=f'"{file_name}" has sound that could not be decoded',
+                        )
+                    pieces.append(
+                        cleanup_checks.PieceVerdict(pictures=measured.pictures)
+                    )
+                else:
+                    # No picture read at all. A picture stream that is there is
+                    # damage; a Clip with no picture stream and real sound is the
+                    # picture rescue, and the day carries a black picture of that
+                    # sound's length.
+                    kinds = self._stream_kinds(path)
+                    if kinds is None:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" could not say what streams it '
+                                f"holds in her folder"
+                            ),
+                        )
+                    if "Video" in kinds:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=f'"{file_name}" could not be read whole in her folder',
+                        )
+                    reading = self._sound_reading(path)
+                    if reading is None:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=f'"{file_name}" could not be read in her folder',
+                        )
+                    if not reading.usable:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" holds nothing a picture could be '
+                                f"built from"
+                            ),
+                        )
+                    reached = int(
+                        round(reading.seconds * clip_normalizer.TARGET_FRAME_RATE)
+                    )
+                    if reached <= 0:
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" holds nothing a picture could be '
+                                f"built from"
+                            ),
+                        )
+                    pieces.append(cleanup_checks.PieceVerdict(pictures=reached))
+
+                contributing += 1
+                if not wanted:
+                    wanted = day_file_name(
+                        person_name, parse_clip_name(file_name)
+                    )
+                if measured is not None and measured.sound == cleanup_checks.SOUND_ABSENT:
+                    silenced.append(path)
+        except ClipUnreadable as error:
+            return DayFileExpectation(name=wanted, problem=str(error))
+
+        if not pieces:
+            return DayFileExpectation(
+                name=wanted,
+                problem=(
+                    "her Clips hold nothing that was ever recorded, so no day "
+                    "file could have been built from them"
+                ),
+            )
+        return DayFileExpectation(
+            name=wanted,
+            pieces=tuple(pieces),
+            contributing=contributing,
+            silenced=tuple(silenced),
+            empties=tuple(empties),
+        )
+
+    def _park_stray_day_file(self, person_name: str, stray: str) -> bool:
+        """Move the unrecorded file aside as scratch, so the day can be rebuilt.
+
+        The other answer of the setting. The file is renamed under the cleanup's
+        own temporary prefix at the top of the Day Folder, which is where this
+        program's scratch already lives and where a later run sweeps it; the name
+        it held is free again, so the day is built from the Originals exactly as
+        it would have been. ``False`` means the rename was refused and the person
+        must be left as found.
+        """
+        parked = os.path.join(
+            self._day_folder, TEMP_PREFIX + os.path.basename(stray)
+        )
+        try:
+            os.replace(stray, parked)
+        except OSError as error:
+            logger.error(
+                f'{person_name}: the file "{os.path.basename(stray)}" could not '
+                f"be moved aside ({_one_line(str(error))})."
+            )
+            return False
+        logger.info(
+            DAY_FILE_PARKED_SAID.format(
+                person=person_name, name=os.path.basename(stray)
+            )
+        )
+        return True
+
+    def _block_stray_day_file(
+        self, person_name: str, stray: str, reason: str
+    ) -> PersonResult:
+        """Leave the file exactly as found and say the two facts that explain it."""
+        sentence = DAY_FILE_BLOCKED_SAID.format(
+            person=person_name,
+            name=os.path.basename(stray),
+            reason=reason,
+        )
+        return self._promotion_failed(
+            person_name, sentence, self._relative(stray)
+        )
+
+    @staticmethod
+    def _clip_order_key(path: str):
+        """Return the moment a Clip's name says it started, for the day's order."""
+        name = parse_clip_name(os.path.basename(path))
+        if name is None:
+            return datetime.datetime.max
+        return clip_moment(name)
 
     def _promote_day_file(
         self,
@@ -3250,6 +4403,7 @@ class DayCleanup:
         record_detail: str,
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
+        built_pictures: bool = True,
     ) -> Union[PromotedDay, PersonResult]:
         """P2 to P5: move the proved file to the top, prove it again, record it, recycle.
 
@@ -3332,26 +4486,31 @@ class DayCleanup:
         )
         for original in silenced:
             self._note_silence_fill(original)
+        if built_pictures:
+            # A rescued Clip says once that the day file carries a black picture
+            # in its place. It is not a done mark, so it is `append_once` and a
+            # later run may still work on the Clip.
+            for clip in healed.clips:
+                if clip.picture_built:
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_BLACK,
+                            path=clip.relative,
+                            detail=BLACK_PICTURE_NOTE,
+                        )
+                    )
         self._say_the_day_is_written(person_name, healed)
 
         # P5: the Originals, one by one. Each real success is recorded as it goes
         # and each failure is named as still on disk, because a count that says
         # "nothing was recycled" when some were would be a lie no hand run can
-        # undo.
-        recycled, remaining = self._recycle_originals(healed.originals)
-        for relative in recycled:
-            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-        for relative, error in remaining:
-            self._note.append_once(
-                NoteRecord(
-                    NOTE_SKIPPED,
-                    path=relative,
-                    detail=(
-                        f"it could not be moved to the recycle bin ({error}), so "
-                        f"it is still on disk"
-                    ),
-                )
-            )
+        # undo. An Empty Clip's Original goes with them: it is the only copy of
+        # nothing, and the Person Folder has to be able to end empty. Those are
+        # read from the note, not from this run's survey, so a Clip an earlier run
+        # named Empty in a day that never passed is still disposed of here.
+        self._recycle_and_record(
+            healed.originals + self._empty_originals_for(person_name)
+        )
 
         return PromotedDay(
             person=person_name,
@@ -3524,8 +4683,14 @@ class DayCleanup:
         """Return the give-up sentence when the day keeps less than half of it.
 
         This is check D6 in plain words: the picture time the day keeps is
-        compared with the day's own recorded span, and a day below half of what
-        was recorded is given up rather than written as a shadow of itself.
+        compared with the day's own recorded span. The switch decides what
+        happens when the day is below half:
+
+        * ``keep-going`` (live) builds the day from whatever was kept and says how
+          much that is — a short day is still the day's recording, and the note's
+          salvaged lines and the summary's Missing Time already name the rest;
+        * ``refuse-thin`` is the rule every earlier release had: a day below half
+          is not written at all, and the sentence returned here gives it up.
 
         The recorded span is each Clip's kept picture time plus the Missing Time
         its own header declared. A Clip whose header declares nothing is not
@@ -3549,6 +4714,16 @@ class DayCleanup:
             logger.debug(
                 f"{person_name}: the day keeps {spoken_seconds(kept)} of the "
                 f"{spoken_seconds(recorded)} recorded, which is at least half."
+            )
+            return None
+        if self.thin_days != THIN_DAYS_REFUSE:
+            # The live answer: the day is built from what was kept, and the run
+            # says how much of the recording that is, so a human reads the short
+            # day rather than a refusal.
+            logger.info(
+                f"{person_name}: the day keeps {spoken_seconds(kept)} of the "
+                f"{spoken_seconds(recorded)} recorded, which is less than half; it "
+                f"is built from what was kept."
             )
             return None
         logger.info(
@@ -3681,9 +4856,40 @@ class DayCleanup:
         steps = self._steps_for(path, person_name)
         steps.enter(RUNG_HEALTH_READ)
         healthy = self._health_read(path)
+        if self._is_empty_clip(path, healthy):
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" holds nothing that '
+                f"was ever recorded, so it is left out of the day and its Original "
+                f"goes to the bin with the day's other Clips."
+            )
+            # The verdict is final in the run that reached it: it is written now,
+            # so a later step of this person failing can never undo it.
+            self._note_byte_verdict(relative, NOTE_EMPTY)
+            return ClipSurvey(
+                path=path,
+                relative=relative,
+                name=name,
+                healthy=healthy,
+                empty=True,
+            )
         if healthy is not None:
             return ClipSurvey(
                 path=path, relative=relative, name=name, healthy=healthy
+            )
+
+        rescue_seconds = self._picture_rescue_seconds(path, healthy)
+        if rescue_seconds is not None:
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" holds '
+                f"{spoken_seconds(rescue_seconds)} of real sound and no picture "
+                f"that can be kept, so it is rescued: the day file carries a black "
+                f"picture in its place."
+            )
+            return ClipSurvey(
+                path=path,
+                relative=relative,
+                name=name,
+                picture_rescue_seconds=rescue_seconds,
             )
 
         logger.info(
@@ -3730,8 +4936,33 @@ class DayCleanup:
         The units come back in recording order, because that is the order the day
         is built in and a person's Clips are not necessarily in it.
         """
-        clips: List[HealedClip] = []
+        clips: List[Optional[HealedClip]] = []
+        # Clips whose black picture is built after the others, because the whole
+        # day has one box and that box is decided from the pictures really kept.
+        pending: List[Tuple[int, "ClipSurvey", HealedClip]] = []
         for entry in survey:
+            if entry.empty:
+                # An Empty Clip is settled at the health read: it yields no unit,
+                # so the day file does not contain it, and the note names it once
+                # the day file has passed. Its Original is carried here so it can
+                # go to the bin with the day's other Originals.
+                clips.append(HealedClip(relative=entry.relative, empty=True))
+                continue
+            if entry.picture_rescue_seconds is not None:
+                # The health read's rescue answer: real sound, no picture that can
+                # be kept. The unit is built below, once the day's box is known.
+                pending.append(
+                    (
+                        len(clips),
+                        entry,
+                        HealedClip(
+                            relative=entry.relative,
+                            picture_rescue_seconds=entry.picture_rescue_seconds,
+                        ),
+                    )
+                )
+                clips.append(None)
+                continue
             if entry.healthy is not None:
                 # R0 is the whole cost of a healthy Clip: it never enters the ladder.
                 unit = PreparedClip(
@@ -3741,11 +4972,35 @@ class DayCleanup:
                 )
                 clips.append(HealedClip(relative=entry.relative, units=(unit,)))
                 continue
-            clips.append(self._heal_clip(person_name, entry, scratch, survey))
+            outcome = self._heal_clip(person_name, entry, scratch, survey)
+            if outcome.picture_rescue_seconds is not None:
+                # The ladder ended in a drop, but the Clip's sound is real: it is
+                # rescued instead, and nothing of it is thrown away.
+                pending.append((len(clips), entry, outcome))
+                clips.append(None)
+            else:
+                clips.append(outcome)
 
-        units = [unit for clip in clips for unit in clip.units]
+        # The day's box comes from the pictures that were really kept, in
+        # recording order, so a rescued Clip is built into the same box its
+        # neighbours use. A day with no real picture at all is built wide, which
+        # is the box every command produced before a shape could be read.
+        standing = sorted(
+            (unit for clip in clips if clip is not None for unit in clip.units),
+            key=lambda unit: clip_moment(unit.name),
+        )
+        box = clip_normalizer.pick_day_box(
+            [unit.facts.shape for unit in standing]
+        )
+        for index, entry, answer in pending:
+            clips[index] = self._rescue_clip(
+                person_name, entry, answer, scratch, box
+            )
+
+        built = [clip for clip in clips if clip is not None]
+        units = [unit for clip in built for unit in clip.units]
         units.sort(key=lambda unit: clip_moment(unit.name))
-        return HealedPerson(units=tuple(units), clips=tuple(clips))
+        return HealedPerson(units=tuple(units), clips=tuple(built))
 
     def _heal_clip(
         self,
@@ -3795,8 +5050,15 @@ class DayCleanup:
         if rebuilt is not None:
             if rebuilt.lost:
                 # R5 is where a Clip that yielded nothing ends, whichever rung
-                # got it there.
+                # got it there — unless its sound is real, and then it is rescued
+                # instead of dropped.
+                rescue = self._rescue_answer(
+                    person_name, path, relative, declared=None
+                )
+                if rescue is not None:
+                    return rescue
                 self._steps_for(path).enter(RUNG_DROP)
+                self._note_byte_verdict(relative, NOTE_LOST)
             return rebuilt
 
         # The rebuild was spent without an answer, so whatever it wrote is a copy
@@ -3815,6 +5077,15 @@ class DayCleanup:
         )
 
         if not units:
+            # R5's last look: a Clip whose picture cannot be kept but whose sound
+            # is real becomes a black unit, so only a Clip that really holds
+            # nothing readable is ever dropped.
+            rescue = self._rescue_answer(
+                person_name, path, relative, declared=declared
+            )
+            if rescue is not None:
+                self._drop_scratch(scratch, before)
+                return rescue
             # R5: the Clip is dropped, whole and untouched. Nothing of it is in
             # the day, so it is named and left exactly where it lies — and the
             # pieces this Clip's cut wrote are deleted at its end, because
@@ -3826,6 +5097,7 @@ class DayCleanup:
                 f"salvaged; it is left untouched and the day file does not "
                 f"contain it."
             )
+            self._note_byte_verdict(relative, NOTE_LOST)
             return HealedClip(relative=relative, cut=True, lost=True)
 
         # Missing Time is what the container declared as recorded, less what the
@@ -3847,6 +5119,132 @@ class DayCleanup:
             silence_built=silence_built,
         )
 
+    def _rescue_answer(
+        self,
+        person_name: str,
+        path: str,
+        relative: str,
+        declared: Optional[float],
+    ) -> Optional["HealedClip"]:
+        """Return the Clip's rescue answer when its sound is real, else ``None``.
+
+        This is the last gate before a drop. A Clip whose picture could not be
+        kept at all and whose sound really decodes is not lost: its sound is
+        kept and a black picture is built at its length. What the Clip's own
+        header declared, less that kept sound, is Missing Time — the picture time
+        that was really dropped — never a figure invented from the sound.
+        """
+        seconds = self._real_sound_seconds(path)
+        if seconds is None:
+            return None
+        if declared is None:
+            declared = self._declared_span(path)
+        missing = 0.0
+        if declared is not None:
+            missing = max(0.0, declared - seconds)
+        logger.info(
+            f'{person_name}: "{os.path.basename(path)}" holds '
+            f"{spoken_seconds(seconds)} of real sound and no picture that can be "
+            f"kept, so it is rescued rather than dropped: the day file carries a "
+            f"black picture in its place."
+        )
+        return HealedClip(
+            relative=relative,
+            cut=True,
+            missing_seconds=missing,
+            picture_rescue_seconds=seconds,
+        )
+
+    def _rescue_clip(
+        self,
+        person_name: str,
+        entry: "ClipSurvey",
+        answer: "HealedClip",
+        scratch: List[str],
+        box,
+    ) -> "HealedClip":
+        """Build one rescued Clip's black picture and make it an ordinary unit.
+
+        The picture is built at the sound's own length, in the day's box and at
+        the day's rate, then checked as a unit before it may enter the day. The
+        built file is the ladder's scratch and its Original is the path a later
+        step may recycle, exactly as a salvaged piece is.
+
+        A tool that refuses to write the picture is a machine fault, not a
+        verdict on the Clip: it stops this person's day with everything as it was
+        found rather than dropping material that is really there.
+        """
+        import cleanup_checks
+
+        path = entry.path
+        relative = entry.relative
+        name = entry.name
+        seconds = answer.picture_rescue_seconds
+        folder = os.path.dirname(path)
+        built_path = os.path.join(
+            folder, f"{TEMP_PREFIX}black-{os.path.basename(path)}"
+        )
+        self._remove_quietly(built_path)
+        try:
+            encoder = clip_normalizer.choose_encoder(self._tool_path, self._run)
+            outcome = self._watch(
+                clip_normalizer.build_black_picture_command(
+                    self._tool_path,
+                    path,
+                    built_path,
+                    seconds,
+                    clip_moment(name),
+                    box,
+                    encoder=encoder,
+                ),
+                discard=(built_path,),
+            )
+        except (clip_normalizer.NoEncoderAvailable, OSError) as error:
+            raise PictureRescueFailed(
+                f"the black picture of '{relative}' could not be built: "
+                f"{_one_line(str(error))}"
+            ) from error
+        if outcome.return_code != 0 or not self._has_content(built_path):
+            self._remove_quietly(built_path)
+            raise PictureRescueFailed(
+                f"the black picture of '{relative}' was not written: "
+                f"{_one_line(outcome.output)}"
+            )
+
+        scratch.append(built_path)
+        verdict = cleanup_checks.measure_twice(
+            lambda: cleanup_checks.measure_file(
+                self._tool_path, built_path, self._watch
+            ),
+            cleanup_checks.check_unit,
+        )
+        if not verdict.passed or verdict.measurement is None:
+            raise PictureRescueFailed(
+                f"the black picture of '{relative}' did not pass its own check "
+                f"({verdict.failed}: {verdict.reason})"
+            )
+
+        measured = verdict.measurement
+        self._remember_unit(built_path, measured)
+        unit = PreparedClip(
+            path=built_path,
+            name=name,
+            facts=self._facts_from_measurement(built_path, measured),
+            origin=path,
+        )
+        logger.info(
+            f'{person_name}: a black picture of {spoken_seconds(seconds)} was '
+            f'built under "{os.path.basename(path)}"\'s real sound, in the day\'s '
+            f"own box."
+        )
+        return HealedClip(
+            relative=relative,
+            units=(unit,),
+            missing_seconds=answer.missing_seconds,
+            cut=answer.cut,
+            picture_built=True,
+        )
+
     def _health_read(self, path: str):
         """Return what R0 measured for a healthy Clip, or ``None`` when damaged.
 
@@ -3855,6 +5253,10 @@ class DayCleanup:
         whether any of them could not be read. A Clip is damaged when that
         detection fires, when no picture came out at all, or when its sound bytes
         are garbage.
+
+        A read the tool never answered is not damage: it is the unknown answer, so
+        :class:`ClipUnreadable` is raised and the person's day stops before any
+        verdict is reached. Only an answer that really came back is judged here.
 
         The agreement rows (a picture count against its own recording time) are
         deliberately **not** applied here. Those families — a picture laid on a
@@ -3865,13 +5267,30 @@ class DayCleanup:
         """
         import cleanup_checks
 
+        faults: List[str] = []
+
+        def watched(command):
+            """Run one read; remember a tool that could not answer it."""
+            try:
+                return self._watch_run(command)
+            except tool_watchdog.ToolWentSilent:
+                raise
+            except Exception as error:  # a machine fault, remembered below
+                faults.append(_one_line(str(error)))
+                raise
+
         measured = self._attempt(
             f"reading '{self._relative(path)}' to see whether it is whole",
             lambda: cleanup_checks.measure_file(
-                self._tool_path, path, self._run
+                self._tool_path, path, watched
             ),
             None,
         )
+        if measured is None and faults:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be read when the run asked "
+                f"whether it holds anything, so nothing was decided about it"
+            )
         if measured is not None:
             self._remember_unit(path, measured)
             if measured.damaged or measured.decode_failures:
@@ -3881,6 +5300,201 @@ class DayCleanup:
             if measured.sound == cleanup_checks.SOUND_BROKEN:
                 return None
         return measured
+
+    # ------------------------------------------------------------------
+    # The fourth answer: a Clip that holds nothing
+    # ------------------------------------------------------------------
+
+    def _is_empty_clip(self, path: str, measured) -> bool:
+        """Return True when the whole Clip holds nothing that was ever recorded.
+
+        This is R0's fourth answer, taken before any ladder rung and never for a
+        stretch of a Clip. A Clip is empty only when its picture is empty **and**
+        its sound is empty:
+
+        * the picture is empty when no picture stream is there at all, or when at
+          least 95 % of its own length is black and it is frozen from its first
+          frame (:meth:`_picture_holds_nothing`);
+        * the sound is empty when no sound stream is there at all, or when its
+          loudest moment is at or below -80 dB (:meth:`_sound_holds_nothing`).
+
+        *measured* is R0's answer, or ``None`` when the ordinary read produced no
+        picture. A Clip whose picture exists but will not decode is damaged, not
+        empty: damage belongs to the ladder, and only a Clip with no picture
+        stream at all is answered here without a picture read.
+
+        The sound's peak is asked for first, because a real Clip's peak is what
+        keeps it — and a full picture decode is then never paid for. A Clip that
+        holds nothing is the only one whose blackness is ever measured.
+
+        A probe that could not be answered raises :class:`ClipUnreadable`: the
+        question was never put, so no answer about the Clip may be invented.
+        """
+        if self.empty_clips != EMPTY_CLIPS_DROP:
+            # The `keep` answer is the behaviour every earlier release had: such
+            # Clips are never named, never dropped, and ride into the day file.
+            return False
+
+        if measured is None:
+            kinds = self._stream_kinds(path)
+            if kinds is None:
+                raise ClipUnreadable(
+                    f"'{self._relative(path)}' could not say what streams it "
+                    f"holds, so the run could not tell whether a picture is there"
+                )
+            if "Video" in kinds:
+                # A picture is there and it would not decode: that is damage, and
+                # the ladder owns it.
+                return False
+            return self._sound_holds_nothing(path, None)
+
+        if not self._sound_holds_nothing(path, measured):
+            return False
+        return self._picture_holds_nothing(path, measured.recording_seconds)
+
+    def _sound_holds_nothing(self, path: str, measured) -> bool:
+        """Return True when *path*'s sound is silence, or there is none at all.
+
+        A sound whose bytes are corrupt is never called empty: it is a damaged
+        Clip's problem, and calling it "nothing was ever recorded" would hide real
+        rot. An answer nobody could measure is not silence either: a failed read
+        raises :class:`ClipUnreadable`, and a peak the sound probe never reported
+        means silence cannot be decided, so the answer is "not silence" and no
+        Clip is ever left out on a question nobody answered.
+        """
+        import cleanup_checks
+
+        if measured is None:
+            reading = self._sound_reading(path)
+            if reading is None:
+                raise ClipUnreadable(
+                    f"'{self._relative(path)}' could not be decoded for its "
+                    f"sound, so the run could not tell silence from a fault"
+                )
+            if reading.broken:
+                return False
+            if not reading.usable:
+                return True
+        else:
+            if measured.sound == cleanup_checks.SOUND_BROKEN:
+                return False
+            if measured.sound == cleanup_checks.SOUND_ABSENT:
+                return True
+        return peak_says_silence(self._sound_peak(path))
+
+    def _picture_holds_nothing(self, path: str, length_seconds: float) -> bool:
+        """Return True when *path*'s picture is black and never changed."""
+        content = self._picture_content(path, length_seconds)
+        if content is None:
+            return False
+        return content.holds_nothing(length_seconds)
+
+    def _picture_rescue_seconds(self, path: str, measured) -> Optional[float]:
+        """Return the sound's length when this Clip needs a Picture Rescue.
+
+        This is the health read's answer for a Clip whose picture cannot be kept
+        **at all** while its sound is real: no picture stream is there, or the
+        picture stream produced no frame. ``None`` means the ladder owns the Clip:
+
+        * a picture that decoded more than zero frames is a picture, whatever it
+          is: a healthy unit, or damage;
+        * damage keeps its own rung, because a cut may still keep some pictures,
+          and the rescue is offered only when the ladder ends in a drop;
+        * an answer nobody could take is never read as "no picture", so a failed
+          stream read or a failed sound read raises :class:`ClipUnreadable`.
+        """
+        if measured is not None:
+            return None
+        kinds = self._stream_kinds(path)
+        if kinds is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not say what streams it holds, "
+                f"so the run could not tell a pictureless Clip from a fault"
+            )
+        if "Video" in kinds:
+            stored = self._measured_unit(path)
+            if stored is None or stored.damaged or stored.pictures > 0:
+                return None
+        return self._real_sound_seconds(path)
+
+    def _real_sound_seconds(self, path: str) -> Optional[float]:
+        """Return how much real sound *path* holds, or ``None`` when it holds none.
+
+        Real sound is the sound decode's own proof: it ended cleanly and produced
+        more than nothing. Corrupt bytes are never real sound, and neither is an
+        empty track — those belong to the ladder and to the Empty Clip test. A
+        sound read the tool never answered raises :class:`ClipUnreadable`.
+        """
+        reading = self._sound_reading(path)
+        if reading is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be decoded for its sound, so "
+                f"the run could not tell real sound from a fault"
+            )
+        if not reading.usable:
+            return None
+        return reading.seconds
+
+    def _picture_content(
+        self, path: str, length_seconds: float
+    ) -> Optional[PictureContent]:
+        """Return what *path*'s picture shows, or ``None`` when it could not be read."""
+        outcome = self._attempt(
+            f"looking at what '{self._relative(path)}' shows",
+            lambda: self._watch_run(
+                build_picture_content_command(self._tool_path, path)
+            ),
+            None,
+        )
+        if outcome is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be decoded for what its "
+                f"picture shows, so the run could not tell black from a fault"
+            )
+        return parse_picture_content(outcome.output, length_seconds)
+
+    def _sound_reading(self, path: str) -> Optional[SoundReading]:
+        """Return what *path*'s sound-only decode proves, or ``None`` on a fault."""
+        outcome = self._attempt(
+            f"reading '{self._relative(path)}' to hear whether it holds anything",
+            lambda: self._watch_run(build_sound_facts_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            return None
+        return parse_sound_reading(outcome.output, outcome.return_code)
+
+    def _sound_peak(self, path: str) -> Optional[float]:
+        """Return the loudest moment of *path*'s sound in dB, or ``None``."""
+        outcome = self._attempt(
+            f"measuring how loud '{self._relative(path)}' gets",
+            lambda: self._watch_run(build_sound_peak_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be decoded for how loud it "
+                f"gets, so the run could not tell silence from a fault"
+            )
+        return parse_sound_peak(outcome.output)
+
+    def _stream_kinds(self, path: str) -> Optional[frozenset]:
+        """Return the stream kinds *path*'s own header names, or ``None`` on a fault.
+
+        ``None`` is the unknown answer: the header read could not be run at all,
+        so nothing was learned about the streams. It is never read as "there is no
+        picture": that would turn a machine fault into a verdict about the Clip.
+        An empty set is a real answer — the tool opened the file and named no
+        streams — and the ladder owns such a Clip.
+        """
+        outcome = self._attempt(
+            f"asking '{self._relative(path)}' what streams it holds",
+            lambda: self._run(build_declared_span_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            return None
+        return parse_stream_kinds(outcome.output)
 
     def _remember_unit(self, path: str, measured) -> None:
         """Keep the numbers *path*'s own decode just reported, for this run."""
@@ -3903,7 +5517,7 @@ class DayCleanup:
         measured = self._attempt(
             f"reading '{self._relative(path)}' before judging the copy",
             lambda: cleanup_checks.measure_file(
-                self._tool_path, path, self._run
+                self._tool_path, path, self._watch
             ),
             None,
         )
@@ -4030,11 +5644,18 @@ class DayCleanup:
         """
         for stale in glob.glob(pattern.replace("%03d", "*")):
             self._remove_quietly(stale)
-        outcome = self._run(
-            clip_normalizer.build_piece_cut_command(
-                self._tool_path, path, pattern
+        try:
+            outcome = self._watch(
+                clip_normalizer.build_piece_cut_command(
+                    self._tool_path, path, pattern
+                )
             )
-        )
+        except tool_watchdog.ToolWentSilent:
+            # A stopped cut is not a result: any piece it left goes now, so the
+            # Original is the only file of this Clip that stays.
+            for partial in glob.glob(pattern.replace("%03d", "*")):
+                self._remove_quietly(partial)
+            raise
         written = [
             piece
             for piece in sorted(glob.glob(pattern.replace("%03d", "*")))
@@ -4113,7 +5734,7 @@ class DayCleanup:
         import cleanup_checks
 
         measured = cleanup_checks.measure_file(
-            self._tool_path, piece_path, self._run
+            self._tool_path, piece_path, self._watch
         )
         if measured is None:
             return None
@@ -4161,13 +5782,14 @@ class DayCleanup:
         if base.startswith(TEMP_PREFIX):
             base = base[len(TEMP_PREFIX):]
         built_path = os.path.join(folder, f"{TEMP_PREFIX}silent-{base}")
-        outcome = self._run(
+        outcome = self._watch(
             clip_normalizer.build_silent_piece_command(
                 self._tool_path,
                 piece_path,
                 built_path,
                 numbers.recording_seconds,
-            )
+            ),
+            discard=(built_path,),
         )
         if outcome.return_code != 0 or not self._has_content(built_path):
             self._remove_quietly(built_path)
@@ -4197,7 +5819,7 @@ class DayCleanup:
         import cleanup_checks
 
         measured = cleanup_checks.measure_file(
-            self._tool_path, piece_path, self._run
+            self._tool_path, piece_path, self._watch
         )
         if measured is not None:
             facts = self._facts_from_measurement(piece_path, measured)
@@ -4332,7 +5954,7 @@ class DayCleanup:
             measured = self._attempt(
                 f"verifying the rebuilt index of '{relative}'",
                 lambda: cleanup_checks.measure_file(
-                    self._tool_path, output, self._run
+                    self._tool_path, output, self._watch
                 ),
                 None,
             )
@@ -4521,19 +6143,26 @@ class DayCleanup:
         """Write the note records one healed person's Clips earned.
 
         Called only once the day file has taken its real name, so a day that gave
-        up marks nothing and a later run is still free to heal those Clips. The
-        records are the note's own table, in the wording the design pins: a
+        up marks nothing here and a later run is still free to heal those Clips.
+        The records are the note's own table, in the wording the design pins: a
         rebuilt Clip says its index was rebuilt against another Clip of the same
-        recording, a salvaged Clip names its Missing Time, a lost Clip says plainly
-        that the day does not contain it, and built silence is declared beside
-        them. All three healing marks are done marks, so a later run never retries
-        those Clips.
+        recording, a salvaged Clip names its Missing Time, and built silence is
+        declared beside them. All these marks are done marks, so a later run never
+        retries those Clips.
+
+        The two byte verdicts are not written here: `LOST` and `EMPTY` are final
+        in the run that reached them and are written there and then, by
+        :meth:`_note_byte_verdict`. A Clip that carries one is skipped here.
         """
         for clip in healed.clips:
-            if clip.lost:
-                self._note.append_once(
-                    NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
-                )
+            if clip.empty or clip.lost:
+                # Both were settled when the ladder decided them, whether or not
+                # the day file was ever built.
+                continue
+            if clip.picture_built:
+                # A Picture Rescue says its own sentence, and that sentence is
+                # written by the promotion: it is not a done mark, so it must not
+                # stand in for a `SALVAGED` mark a later run would trust.
                 continue
             if clip.rebuilt:
                 self._note.append_once(
@@ -4561,85 +6190,73 @@ class DayCleanup:
                     )
                 )
 
-    def _attempts_so_far(self, relative: str) -> int:
-        """Return how many lifetime attempts the note already records for a Clip."""
+    def _note_byte_verdict(self, relative: str, kind: str) -> None:
+        """Write the one verdict about a Clip's bytes, the moment it is reached.
+
+        A verdict about bytes is final in the run that reaches it. A Clip that
+        holds nothing that was ever recorded, and one nothing could be read from,
+        are both settled at the moment the ladder says so — whatever happens to
+        the day file afterwards — so this mark is written right there and never
+        deferred to a later run. It is a done mark, so no later run works that
+        Clip again, and no second attempt at it exists.
+
+        Neither mark is a claim that anything entered the day: an Empty Clip was
+        never in it, and a lost Clip is left exactly where it lies.
+        """
         if self._note is None:
-            return 0
-        wanted = relative.casefold()
-        return sum(
-            1
-            for record in self._note.records(NOTE_ATTEMPT)
-            if record.path.casefold() == wanted
-        )
+            return
+        detail = EMPTY_CLIP_NOTE if kind == NOTE_EMPTY else LOST_REASON
+        self._note.append_once(NoteRecord(kind, path=relative, detail=detail))
 
-    def _clips_already_attempted(self, pending: Sequence[str]) -> set:
-        """Return the Clips this day has already spent one ladder attempt on.
+    def _settle_day(self, person_name: str) -> PersonResult:
+        """Finish a day with no unit at all, without a day file.
 
-        The note is the record of truth, so a resumed run reads the attempts the
-        same way it reads the marks: nothing is kept beside it in memory.
+        Every Clip was settled, so there is nothing to join and no file to write.
+        That is an ending, not a give-up: the day is finished because there is
+        nothing left to do, the person counts as finished, and every Original is
+        kept exactly where it lies. One plain line says so, in the note and in the
+        run's trail, so a human reading either surface learns the same thing.
+
+        Nothing about that ending is written as a note mark: the ``EMPTY`` and
+        ``LOST`` lines already say why every Clip was settled, and a settled
+        sentence in the note would outlive the day itself. A later run that finds
+        a real Clip builds a real day, and a note mark could never be taken back.
         """
-        found = set()
-        for path in pending:
-            relative = self._relative(path)
-            if self._attempts_so_far(relative) >= 1:
-                found.add(relative.casefold())
-        return found
+        logger.info(f"{person_name}: {SETTLED_DAY_NOTE}.")
+        self._settled_people.add(person_name.casefold())
+        return PersonResult(person=person_name, settled=True)
 
-    def _mark_final_attempt_losses(
-        self, person_name: str, healed: HealedPerson, attempted: set
+    def _note_attempts(
+        self, person_name: str, pending: Sequence[str]
     ) -> None:
-        """End a Clip that failed its second and final attempt with a LOST mark.
+        """Record that a machine fault stopped the work before it decided.
 
-        A Clip that yields nothing is normally left unmarked, so a hand run may try
-        again. The last attempt is different: the rule allows two attempts over a
-        Clip's whole life and ends it with a mark either way, so a Clip the note
-        already shows one attempt for, and which admits nothing this time, is
-        marked LOST here. That mark is a done mark: no later run tries it again,
-        and the Clip itself is left exactly where it lies.
-        """
-        for clip in healed.clips:
-            if not clip.lost or self._note is None:
-                continue
-            if clip.relative.casefold() not in attempted:
-                continue
-            self._note.append_once(
-                NoteRecord(NOTE_LOST, path=clip.relative, detail=LOST_REASON)
-            )
-            logger.info(
-                f'{person_name}: "{os.path.basename(clip.relative)}" has now had '
-                f"both of its attempts and nothing in it could be read, so it is "
-                f"marked lost and no later run tries it again."
-            )
+        Only a machine fault reaches this: a tool that has gone, a disk below its
+        floor, a Clip still being written, a tool run that fell silent. No verdict
+        about any Clip's bytes is written, because none was reached, and the line
+        is one that may be retried without limit — it is never counted, so a later
+        run is as free as the first. A Clip that already carries a done mark needs
+        no line: its own mark says everything.
 
-    def _note_attempts(self, person_name: str, healed: HealedPerson) -> None:
-        """Record one spent ladder attempt for every Clip left unmarked.
-
-        Called as the person's step ends, whatever the ending, because the attempt
-        is a fact the step really spent. A Clip that carries a done mark needs no
-        record — the mark says everything — and one record is enough for the rule,
-        which only asks whether a Clip has been tried yet. The Clips themselves are
-        never touched: this writes one bookkeeping line in the day note and
-        nothing else.
+        The line is written once however many runs the same fault stops, so a day
+        that fails the same way every night does not grow a line per run.
         """
         if self._note is None:
             return
         handled = self._note.handled_paths()
-        for clip in healed.clips:
-            if not (clip.cut or clip.rebuilt or clip.lost):
+        for path in pending:
+            relative = self._relative(path)
+            if relative.casefold() in handled:
                 continue
-            if clip.relative.casefold() in handled:
-                continue
-            if self._attempts_so_far(clip.relative) >= 1:
-                continue
-            self._note.append(
+            self._note.append_once(
                 NoteRecord(
-                    NOTE_ATTEMPT, path=clip.relative, detail=ATTEMPT_REASON
+                    NOTE_ATTEMPT, path=relative, detail=ATTEMPT_REASON
                 )
             )
             logger.info(
-                f'{person_name}: "{os.path.basename(clip.relative)}" was healed '
-                f"and left unmarked, so it has spent one of its two attempts; a "
-                f"later run may try once more."
+                f'{person_name}: "{os.path.basename(path)}" was not decided, '
+                f"because a machine fault stopped the work; a later run may try "
+                f"again."
             )
 
     @staticmethod
@@ -4654,15 +6271,169 @@ class DayCleanup:
         Two signals are deliberately let through: the index tool that can no
         longer be started, and a ladder that has used up its steps. Both end the
         person's day rather than being swallowed into "this one piece was
-        dropped", because a guard whose breach is hidden is not a guard.
+        dropped", because a guard whose breach is hidden is not a guard. The
+        watched run's silence is let through for the same reason: a stopped tool
+        is a machine fault, not a rung to move past. The unknown answer is let
+        through too: a probe nobody could answer decides nothing, so it can never
+        become a verdict about a Clip.
         """
         try:
             return action()
-        except (IndexRebuildToolGone, LadderExhausted):
+        except (
+            IndexRebuildToolGone,
+            LadderExhausted,
+            ClipUnreadable,
+            tool_watchdog.ToolWentSilent,
+        ):
             raise
         except Exception as error:  # a broken tool is a fact, never a crash
             logger.warning(f"{what} failed ({error}); the ladder moves on.")
             return fallback
+
+    @staticmethod
+    def _day_holds_no_picture(healed: HealedPerson) -> bool:
+        """True when every unit this day holds is a built black picture.
+
+        This is the `sound-only` switch's question: a day whose Clips hold no
+        picture at all. An Empty Clip says nothing either way — it is in no unit —
+        so it never decides the answer by itself.
+        """
+        if not healed.units:
+            return False
+        return all(clip.empty or clip.picture_built for clip in healed.clips)
+
+    def _finish_sound_only_day(
+        self, person_name: str, healed: HealedPerson
+    ) -> Union[PromotedDay, PersonResult]:
+        """Deliver a day that holds no picture at all as a file with sound only.
+
+        This is the `sound-only` answer of the pictureless-day switch. Nothing is
+        invented: the real sound of every rescued Clip is copied into one file at
+        the length the day would have given its black picture, and no picture
+        stream is written anywhere. The file takes the day's own name, passes a
+        sound-only check, and is then promoted exactly as any day file is, so the
+        Originals and the folder are still never touched before the proof.
+        """
+        units = list(healed.units)
+        first = units[0]
+        folder = os.path.dirname(first.path)
+        final_path = os.path.join(
+            self._day_folder, day_file_name(person_name, first.name)
+        )
+        temporary_path = os.path.join(
+            folder, TEMP_PREFIX + os.path.basename(final_path)
+        )
+        creation_moment = clip_moment(first.name)
+        expected_seconds = sum(unit.facts.picture_length for unit in units)
+        originals = len(healed.originals)
+
+        copies: List[str] = []
+        scratch: List[str] = []
+        try:
+            for index, unit in enumerate(units, start=1):
+                copy_path = os.path.join(
+                    folder,
+                    f"{TEMP_PREFIX}sound-{index:02d}-{os.path.basename(temporary_path)}",
+                )
+                outcome = self._watch(
+                    clip_normalizer.build_sound_only_command(
+                        unit.original,
+                        copy_path,
+                        unit.facts.picture_length,
+                        creation_moment,
+                        tool_path=self._tool_path,
+                    ),
+                    discard=(copy_path,),
+                )
+                if outcome.return_code != 0 or not self._has_content(copy_path):
+                    self._remove_quietly(copy_path)
+                    failure = describe_tool_failure(
+                        outcome.return_code, outcome.output
+                    )
+                    return self._fail_merge(
+                        person_name,
+                        originals,
+                        final_path,
+                        Failure(
+                            plain=(
+                                f"the sound of "
+                                f"'{os.path.basename(unit.original)}' could not be "
+                                f"copied: {failure.plain}"
+                            ),
+                            detail=failure.detail,
+                        ),
+                    )
+                copies.append(copy_path)
+
+            problem = self._join_files(
+                copies, temporary_path, creation_moment, scratch, 1
+            )
+            if problem is None:
+                issue = self._verify_sound_only_day(
+                    temporary_path, expected_seconds
+                )
+                if issue is not None:
+                    problem = Failure(plain=issue)
+            if problem is not None:
+                self._remove_quietly(temporary_path)
+                return self._fail_merge(
+                    person_name, originals, final_path, problem
+                )
+        finally:
+            self._remove_scratch(scratch)
+            self._remove_scratch(copies)
+
+        if len(units) == 1:
+            record_kind = NOTE_FIXED
+            record_detail = f"single-clip, {expected_seconds:.1f} seconds"
+        else:
+            record_kind = NOTE_MERGED
+            record_detail = (
+                f"from {len(units)} {self._units_word(units)}, "
+                f"{expected_seconds:.1f} seconds"
+            )
+        return self._promote_day_file(
+            person_name,
+            healed,
+            temporary_path,
+            final_path,
+            record_kind,
+            record_detail,
+            lambda path: self._verify_sound_only_day(
+                path, expected_seconds
+            ),
+            built_pictures=False,
+        )
+
+    def _verify_sound_only_day(
+        self, path: str, expected_seconds: float
+    ) -> Optional[str]:
+        """Return why a sound-only day file is not whole, or ``None``.
+
+        A file with no picture is judged on the one thing it claims: its sound.
+        It must decode cleanly, hold something, and end at the length the Clips'
+        sound really fills. That last rule is the shared sound-end rule every day
+        file obeys, called here rather than restated: the sound was written
+        through the encoder, so it earns the same one-picture-frame early
+        allowance a re-encoded picture does.
+        """
+        import cleanup_checks
+
+        reading = self._sound_reading(path)
+        if reading is None:
+            return "the day's file could not be opened to hear its sound"
+        if reading.broken:
+            return "the day's file holds sound the recording tool could not decode"
+        if not reading.usable:
+            return "the day's file holds no sound at all"
+        passed, reason, _note = cleanup_checks.judge_sound_end(
+            reading.seconds,
+            expected_seconds,
+            cleanup_checks.COPY_SOUND_EARLY_SECONDS,
+        )
+        if not passed:
+            return f"the day's file {reason}"
+        return None
 
     def _finish_single_unit(
         self, person_name: str, healed: HealedPerson, unit: PreparedClip
@@ -4738,7 +6509,7 @@ class DayCleanup:
 
         def build() -> Optional[Failure]:
             """Write the day's file once, under its temporary name, and check it."""
-            outcome = self._run(command)
+            outcome = self._watch(command, discard=(temporary_path,))
             if outcome.return_code != 0 or not self._has_content(temporary_path):
                 self._remove_quietly(temporary_path)
                 failure = describe_tool_failure(outcome.return_code, outcome.output)
@@ -4807,6 +6578,21 @@ class DayCleanup:
             return "units"
         return "pieces" if True in pieces else "Clips"
 
+    def _coverage_floor(self) -> float:
+        """Return the share of the recorded span a day file must keep to pass.
+
+        The `thin-days` switch owns this rule in both places it is asked: before
+        anything is built (:meth:`_coverage_problem`) and in the built file's own
+        check. `refuse-thin` keeps the old floor of half the recorded span;
+        `keep-going` (live) sets no floor at all, because a thin day is built and
+        reported rather than refused.
+        """
+        import cleanup_checks
+
+        if self.thin_days == THIN_DAYS_REFUSE:
+            return cleanup_checks.COVERAGE_FLOOR
+        return 0.0
+
     def _verify_against_original(
         self,
         source_path: str,
@@ -4849,7 +6635,7 @@ class DayCleanup:
             self._tool_path,
             output_path,
             source_path,
-            self._run,
+            self._watch,
             day_name=output_path,
             picture_copied=not reshaped,
             retimed=reshaped,
@@ -4865,7 +6651,9 @@ class DayCleanup:
             return self._copy_problem(verdict)
 
         day = self._day_measurement_from_copy(measured, accounting)
-        day_verdict = cleanup_checks.check_day_file(day)
+        day_verdict = cleanup_checks.check_day_file(
+            day, coverage_floor=self._coverage_floor()
+        )
         if day_verdict.passed:
             self._note_accepted_band(day_verdict, output_path)
             return None
@@ -5052,14 +6840,20 @@ class DayCleanup:
         already holds or can read:
 
         * what the day keeps is the picture length the day file will have. A
-          merged day writes every unit through the conversion, so its kept time
-          is its picture count over 30; a single-Clip day whose picture is copied
-          keeps that picture's own timeline, and *kept_seconds* carries it;
+          copy-joined day passes the exact sum of its copies' measured picture
+          lengths, so *kept_seconds* carries it; a single-Clip day whose picture
+          is copied keeps that picture's own timeline, and *kept_seconds* carries
+          that instead;
         * what is missing is each cut Clip's own missing time — the declared
           recording no admitted piece holds;
         * where the recorder stopped is the declared recording of a healthy Clip
           that runs past its own picture timeline: nothing after that moment was
           ever written, so it is carried, never counted as missing.
+
+        An Empty Clip is skipped whole: it holds nothing that was ever recorded,
+        so it is in no unit, it is no Missing Time, and it is no place the
+        recorder stopped. Its own header's claim is never read, because a Clip
+        that recorded nothing cannot owe anything.
 
         ``None`` means the question cannot be answered honestly, and then it is
         not asked: a Clip that ended lost has no readable length at all (a LOST
@@ -5072,6 +6866,8 @@ class DayCleanup:
         dead_tail = 0.0
         missing = 0.0
         for clip in healed.clips:
+            if clip.empty:
+                continue
             if clip.lost or not clip.units:
                 return None
             origin = clip.units[0].original
@@ -5211,26 +7007,37 @@ class DayCleanup:
         becomes a several-piece day by itself, and the day's path never depends on
         how many Original Clips there were.
 
-        The order is what makes this safe and repeatable. Every unit was named and
-        decoded by the ladder before anything was written, so nothing unreadable
-        can reach the graph. The units are then re-encoded to the one target
-        format in groups of bounded size, and the groups, which now match by
-        construction, are joined with the demuxer list-merge. That keeps a very
-        long day from becoming one huge filter graph and one fragile process.
+        The assembly is the shape measured to finish (the effort's fix2 log):
 
-        The result is written under the temporary name throughout and checked
-        against the units that went into it. A failed first build is rebuilt once
-        from exactly the same units, and the second result decides. Only then is
-        the file promoted — moved to the top of the Day Folder, proved again
-        there, recorded, and the Originals recycled (:meth:`_promote_day_file`).
-        A give-up removes only the half-written output and this step's own groups,
-        and leaves every Original exactly where it lies.
+        1. **One tool run per unit** writes that unit's own copy — the day's box,
+           the day's format, 30 pictures a second, its sound cut where its
+           pictures end. One input per run is the whole point: the same graph fed
+           two or more of the real Clips was measured to stall on every pair.
+        2. **Each copy is checked** as a Fixed Copy against its Clip: its picture
+           count through the same 30-a-second conversion with the re-timed band,
+           its picture time within the accepted band, its sound ending with its
+           pictures, and readable under its own name. A copy that fails is written
+           once more, and a copy that fails again gives the day up: no day file is
+           written, no Clip is marked done, and every Original stays exactly where
+           it lies, so the next run heals that Clip the ordinary way. Dropping it
+           from a finished day would leave it unreachable forever, because that
+           day file never contains it and the leftover proof can never add up.
+        3. **The copies are joined by copying** — streams copied, no second
+           encode, no multi-input filter graph — in one step, or in groups for a
+           very long day, each group itself a copying join.
+        4. **The day file is checked** as before, but its accounting is built from
+           the copies' own measured counts, so the sums are exact (measured on the
+           example day: 4,185 pictures = the exact sum, 139.50 s = the exact sum).
+
+        A failed join or day check is rebuilt once from exactly the same copies.
+        A give-up removes only the half-written output, the groups and the copies
+        this step wrote, and leaves every Original exactly where it lies.
         """
         units = list(healed.units)
         originals = list(healed.originals)
         if len(units) < 2:
             # The caller decides the path by the number of units, so this guard
-            # only exists to keep a one-unit day off the merge path. It reports
+            # only exists to keep a one-unit day off the assembly path. It reports
             # rather than claiming a day was handled, because no day was built.
             return PersonResult.failed(
                 person_name,
@@ -5247,39 +7054,89 @@ class DayCleanup:
             folder, TEMP_PREFIX + os.path.basename(final_path)
         )
         creation_moment = clip_moment(first.name)
+        # One box for the whole day, taken from the first unit: a person's day is
+        # one orientation, so every unit is fitted into the same box before the
+        # copies are joined.
+        day_box = clip_normalizer.pick_day_box([first.facts.shape])
         expected_pictures = sum(clip.facts.picture_count for clip in units)
-        groups = self._clip_groups(units)
 
+        batch = CopyBatch()
         scratch: List[str] = []
+
         try:
+            build_error: Optional[Failure] = None
+            try:
+                encoder = clip_normalizer.choose_encoder(
+                    self._tool_path, self._run
+                )
+                self._write_copies(
+                    person_name,
+                    units,
+                    folder,
+                    temporary_path,
+                    creation_moment,
+                    encoder,
+                    day_box,
+                    batch,
+                )
+            except clip_normalizer.NoEncoderAvailable as error:
+                build_error = Failure(
+                    plain="no video encoder on this machine could do the job",
+                    detail=_one_line(str(error)),
+                )
+            except OSError as error:
+                build_error = Failure(
+                    plain="the recording tool could not be started",
+                    detail=_one_line(str(error)),
+                )
+
+            if build_error is not None:
+                return self._fail_merge(
+                    person_name,
+                    len(originals),
+                    final_path,
+                    build_error,
+                    expected_pictures,
+                )
+
+            if batch.failure is not None:
+                # A copy failed its own check twice. Nothing is dropped and
+                # nothing is marked: the day is given up with every Original
+                # exactly where it lies, which is the one state a later run's
+                # ordinary path can pick the Clip up from.
+                return self._fail_merge(
+                    person_name,
+                    len(originals),
+                    final_path,
+                    batch.failure,
+                    sum(measure.pictures for measure in batch.measurements),
+                )
+
+            if not batch.copies:
+                return self._fail_merge(
+                    person_name,
+                    len(originals),
+                    final_path,
+                    Failure(plain="not one of the day's copies could be written"),
+                    expected_pictures,
+                )
+
+            groups = self._clip_groups(batch.copies)
+
             def build() -> Optional[Failure]:
-                """Write the day's file once from *units*, and check it."""
+                """Join the copies once, and check the day file that came out."""
                 before = len(scratch)
-                try:
-                    encoder = clip_normalizer.choose_encoder(
-                        self._tool_path, self._run
-                    )
-                    problem = self._build_merge_output(
-                        groups, temporary_path, creation_moment, encoder, scratch
-                    )
-                    if problem is None:
-                        problem = self._verify_merge(
-                            temporary_path, healed, expected_pictures, len(groups)
-                        )
-                except clip_normalizer.NoEncoderAvailable as error:
-                    problem = Failure(
-                        plain="no video encoder on this machine could do the job",
-                        detail=_one_line(str(error)),
-                    )
-                except OSError as error:
-                    problem = Failure(
-                        plain="the recording tool could not be started",
-                        detail=_one_line(str(error)),
+                problem = self._build_copy_join(
+                    batch.copies, groups, temporary_path, creation_moment, scratch
+                )
+                if problem is None:
+                    problem = self._verify_copy_join(
+                        temporary_path,
+                        healed,
+                        batch.measurements,
+                        len(groups),
                     )
                 if problem is not None:
-                    # The half-written output and this attempt's own groups go
-                    # now, so the second build starts from the same pieces and
-                    # nothing else.
                     self._remove_quietly(temporary_path)
                     self._drop_scratch(scratch, before)
                 return problem
@@ -5287,33 +7144,40 @@ class DayCleanup:
             problem = self._build_day(person_name, build)
             if problem is not None:
                 return self._fail_merge(
-                    person_name, len(originals), final_path, problem, expected_pictures
+                    person_name,
+                    len(originals),
+                    final_path,
+                    problem,
+                    sum(measure.pictures for measure in batch.measurements),
                 )
         finally:
-            # Whatever the ending, the groups and the list this step wrote are
-            # its own scratch and never a record: on a give-up they go, and on a
-            # finished day they go too.
+            # Whatever the ending, the groups, the lists and the copies are this
+            # step's own scratch: a successful day deletes them, and so does a
+            # give-up. No Original was ever one of them.
             self._remove_scratch(scratch)
+            self._remove_scratch(batch.copies)
 
-        # P1 is done: the merged file passed every check under its temporary name
+        # P1 is done: the joined file passed every check under its temporary name
         # inside the Person Folder. P2 to P5 take it from there — moved to the top
         # of the Day Folder under its real name, proved again where it now sits,
         # recorded, and only then are the Originals recycled one by one.
         #
-        # The length the note reports is the day's picture length, not the file's:
-        # a day file 20.021 seconds long because the encoder padded its last sound
-        # frame is a day of twenty seconds.
-        day_seconds = expected_pictures / clip_normalizer.TARGET_FRAME_RATE
-        unit_word = self._units_word(units)
+        # The length the note reports is the exact sum of the copies' measured
+        # picture lengths, never the file's own: a day file 12 ms shorter than its
+        # pictures is still a day of those pictures.
+        day_seconds = sum(
+            measure.picture_seconds for measure in batch.measurements
+        )
+        unit_word = self._units_word(batch.survivors)
         outcome = self._promote_day_file(
             person_name,
             healed,
             temporary_path,
             final_path,
             NOTE_MERGED,
-            f"from {len(units)} {unit_word}, {day_seconds:.1f} seconds",
-            lambda path: self._verify_merge(
-                path, healed, expected_pictures, len(groups)
+            f"from {len(batch.survivors)} {unit_word}, {day_seconds:.1f} seconds",
+            lambda path: self._verify_copy_join(
+                path, healed, batch.measurements, len(groups)
             ),
             # A whole Clip with no usable sound is declared by the promotion, as
             # the one-Clip path declares it. A piece's rescue was declared by the
@@ -5321,45 +7185,185 @@ class DayCleanup:
             # reaches the note.
             silenced=[
                 clip.original
-                for clip in units
+                for clip in batch.survivors
                 if clip.facts.sound_needs_fill and not clip.piece
             ],
         )
         if isinstance(outcome, PromotedDay):
             logger.info(
-                f"{person_name}: {len(units)} {unit_word} became one Merged Clip "
-                f"'{os.path.basename(final_path)}' of {day_seconds:.1f} seconds."
+                f"{person_name}: {len(batch.survivors)} {unit_word} became one "
+                f"Merged Clip '{os.path.basename(final_path)}' of "
+                f"{day_seconds:.1f} seconds."
             )
         return outcome
 
-    def _build_merge_output(
+    def _write_copies(
         self,
-        groups: Sequence[Sequence["PreparedClip"]],
+        person_name: str,
+        units: Sequence["PreparedClip"],
+        folder: str,
         temporary_path: str,
         creation_moment: datetime.datetime,
         encoder,
+        day_box,
+        batch: "CopyBatch",
+    ) -> None:
+        """Write and check one copy per unit, trying a failing copy once more.
+
+        Every successful copy is appended to :attr:`CopyBatch.copies` (which the
+        caller deletes as scratch), its measured numbers to
+        :attr:`CopyBatch.measurements` (which the day's check and accounting are
+        built from), and its unit to :attr:`CopyBatch.survivors`.
+
+        A copy that fails is deleted at once and written once more. A copy that
+        fails its check again stops the writing and its cause is left in
+        :attr:`CopyBatch.failure`: the unit's Clip is never touched, and the
+        caller gives the day up, so the next run's ordinary path heals that Clip
+        rather than leaving it behind a finished day file that can never
+        contain it.
+
+        One tool run per unit is deliberate, and it is the whole measured fix: the
+        same graph with two or more inputs stalled on every pair of the example
+        day's real Clips, while every one-Clip run finished in seconds. It also
+        gives the copy check something to judge that is exactly one Clip's.
+
+        The runner call is one ``self._watch(command)`` per unit, so the watchdog
+        owns the only long job in the step and a run that falls silent is stopped
+        with its half-written copy discarded before anything else happens.
+        """
+        import cleanup_checks
+
+        base = os.path.basename(temporary_path)
+        for index, unit in enumerate(units, start=1):
+            relative = self._relative(unit.path)
+            name = os.path.basename(unit.path)
+            copy_path = os.path.join(
+                folder, f"{TEMP_PREFIX}copy-{index:02d}-{base}"
+            )
+            command = clip_normalizer.build_copy_command(
+                unit.path,
+                copy_path,
+                creation_moment,
+                day_box,
+                encoder=encoder,
+                tool_path=self._tool_path,
+                sound=unit.facts.sound_facts(),
+            )
+
+            problem: Optional[Failure] = None
+            measured = None
+            for attempt in range(1, MAX_COPY_ATTEMPTS + 1):
+                outcome = self._watch(command, discard=(copy_path,))
+                problem, measured = self._copy_result(
+                    cleanup_checks, outcome, copy_path, unit, name
+                )
+                if problem is None:
+                    break
+                self._remove_quietly(copy_path)
+                if attempt < MAX_COPY_ATTEMPTS:
+                    logger.warning(
+                        f"{person_name}: the copy of '{relative}' did not pass "
+                        f"({problem.plain}); it is written once more."
+                    )
+            if problem is not None:
+                # The Clip is never touched and no day file is written, so the
+                # next run's ordinary path can heal it. Dropping it from a
+                # finished day would hide it behind a day file that can never
+                # contain it.
+                logger.warning(
+                    f"{person_name}: the copy of '{relative}' failed twice "
+                    f"({problem.plain}); the day is left unfinished and the Clip "
+                    f"stays exactly where it lies."
+                )
+                batch.failure = problem
+                return
+            batch.copies.append(copy_path)
+            batch.measurements.append(measured)
+            batch.survivors.append(unit)
+
+    def _copy_result(
+        self,
+        cleanup_checks,
+        outcome,
+        copy_path: str,
+        unit: "PreparedClip",
+        name: str,
+    ) -> Tuple[Optional[Failure], Optional[object]]:
+        """Return why one written copy is not fit for the day, or ``None``.
+
+        A copy is judged as a Fixed Copy against its Clip, and its measured
+        numbers are handed back with the answer. The two faults a copy can have
+        are the tool refusing to write it and its own check refusing what it
+        wrote; both are reported in the same shape, because both mean the same
+        thing to the person reading the note.
+        """
+        if outcome.return_code != 0 or not self._has_content(copy_path):
+            failure = describe_tool_failure(outcome.return_code, outcome.output)
+            return (
+                Failure(
+                    plain=f"the copy of '{name}' could not be written: "
+                    f"{failure.plain}",
+                    detail=failure.detail,
+                ),
+                None,
+            )
+
+        measured = cleanup_checks.measure_fixed_copy(
+            self._tool_path,
+            copy_path,
+            unit.path,
+            self._watch,
+            day_name=copy_path,
+            picture_copied=False,
+            retimed=True,
+            # The ladder already measured this file, so it is never decoded
+            # twice for the same question.
+            original=self._measured_unit(unit.path),
+        )
+        verdict = (
+            cleanup_checks.check_fixed_copy(measured)
+            if measured is not None
+            else None
+        )
+        if measured is None or not verdict.passed:
+            plain = (
+                self._copy_problem(verdict)
+                if verdict is not None
+                else "the Original could not be decoded before the copy could "
+                "be checked"
+            )
+            return (
+                Failure(plain=f"the copy of '{name}' failed its check: {plain}"),
+                None,
+            )
+        return None, measured.copy
+
+    def _build_copy_join(
+        self,
+        copies: Sequence[str],
+        groups: Sequence[Sequence[str]],
+        temporary_path: str,
+        creation_moment: datetime.datetime,
         scratch: List[str],
     ) -> Optional[Failure]:
-        """Write the day's merged picture to *temporary_path*, or say why not.
+        """Join the copies by copying, in one step or through group files.
 
-        One group is written straight to the temporary output with the
-        filter-level concat, so the picture really is re-encoded once from the
-        Clips themselves. A longer day is written group by group instead, and the
-        groups are joined with the demuxer list-merge, which is safe only because
-        the same normalizer just made them match. The join copies the groups one
-        after another, each starting where the previous one ends; every Clip's
-        sound was cut at its own pictures, so a group ends exactly on its last
-        picture and the joined day carries no empty stretch.
+        A short day is one copying join of all its copies. A very long one is
+        joined group by group first — each group is itself a copying join of
+        copies — and then those group files are joined into the day's file by the
+        same copying join. No filter graph is built here at all, which is what
+        removes the shape that stalled.
 
         Everything written on the way is added to *scratch*, so a successful run
-        can hard-delete exactly its own leftovers and nothing else.
+        can hard-delete exactly its own leftovers and a failed attempt can drop
+        only what that attempt wrote.
         """
         folder = os.path.dirname(temporary_path)
         base = os.path.basename(temporary_path)
 
         if len(groups) == 1:
-            return self._write_group(
-                groups[0], temporary_path, creation_moment, encoder, "the day"
+            return self._join_files(
+                groups[0], temporary_path, creation_moment, scratch, 1
             )
 
         group_paths: List[str] = []
@@ -5367,105 +7371,99 @@ class DayCleanup:
             group_path = os.path.join(
                 folder, f"{TEMP_PREFIX}group-{index:02d}-{base}"
             )
-            problem = self._write_group(
-                group,
-                group_path,
-                creation_moment,
-                encoder,
-                f"group {index} of {len(groups)}",
+            problem = self._join_files(
+                group, group_path, creation_moment, scratch, index
             )
             if problem is not None:
                 return problem
             group_paths.append(group_path)
             scratch.append(group_path)
 
-        list_path = os.path.join(folder, TEMP_PREFIX + "groups.txt")
+        return self._join_files(
+            group_paths,
+            temporary_path,
+            creation_moment,
+            scratch,
+            len(groups) + 1,
+        )
+
+    def _join_files(
+        self,
+        paths: Sequence[str],
+        output_path: str,
+        creation_moment: datetime.datetime,
+        scratch: List[str],
+        number: int,
+    ) -> Optional[Failure]:
+        """Copy *paths* one after another into *output_path*, or say why not.
+
+        This is the copying join: a list file names the files in order, and the
+        tool copies their streams without encoding either again. It is safe here
+        because every file it sees was written by this step in the day's one
+        format, so they share a time base and a picture grid by construction.
+
+        The list is named by its number so a retry's list cannot overwrite the
+        first attempt's, and it is added to *scratch* before the tool runs: a
+        failure cannot leave it behind.
+        """
+        folder = os.path.dirname(output_path)
+        list_path = os.path.join(folder, f"{TEMP_PREFIX}join-{number:02d}.txt")
         with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("ffconcat version 1.0\n")
-            for group_path in group_paths:
+            for path in paths:
                 # Forward slashes with an absolute drive letter are what the
                 # demuxer reads on Windows; a backslash would be taken as an
                 # escape.
-                handle.write(f"file '{group_path.replace(os.sep, '/')}'\n")
+                handle.write(f"file '{path.replace(os.sep, '/')}'\n")
         scratch.append(list_path)
 
         command = clip_normalizer.build_group_join_command(
-            list_path, temporary_path, creation_moment, self._tool_path
+            list_path, output_path, creation_moment, self._tool_path
         )
-        outcome = self._run(command)
-        if outcome.return_code != 0 or not self._has_content(temporary_path):
-            return describe_tool_failure(
-                outcome.return_code,
-                outcome.output,
-                doing=f"joining the {len(group_paths)} groups into the day's file",
-            )
-        return None
-
-    def _write_group(
-        self,
-        group: Sequence["PreparedClip"],
-        output_path: str,
-        creation_moment: datetime.datetime,
-        encoder,
-        label: str,
-    ) -> Optional[Failure]:
-        """Encode one group of Clips to the one target format, or say why not.
-
-        This is always the filter-level concat, never the demuxer list-merge, so
-        a group of differently shaped Clips is safe by construction.
-
-        Each Clip's own decode is handed in with it, so the builder never has to
-        probe anything: it is told the length of the picture that Clip becomes in
-        the day, and whether that Clip's sound is usable at all. That length is
-        the conversion's own count over 30, so the sound is cut exactly where the
-        written picture ends.
-        """
-        command = clip_normalizer.build_merge_command(
-            [clip.path for clip in group],
-            output_path,
-            creation_moment,
-            encoder=encoder,
-            tool_path=self._tool_path,
-            sounds=[clip.facts.sound_facts() for clip in group],
-            shapes=[clip.facts.shape for clip in group],
-        )
-        outcome = self._run(command)
+        outcome = self._watch(command, discard=(output_path,))
         if outcome.return_code != 0 or not self._has_content(output_path):
-            return describe_tool_failure(
-                outcome.return_code,
-                outcome.output,
-                # "the day" is already named by the sentence that wraps this
-                # cause, so repeating it as a detail would only add noise.
-                doing="" if label == "the day" else f"merging {label}",
-            )
+            return describe_tool_failure(outcome.return_code, outcome.output)
         return None
 
-    def _clip_groups(
-        self, clips: Sequence["PreparedClip"]
-    ) -> List[List["PreparedClip"]]:
-        """Split the Clips into groups bounded by the room the disk really has.
+    @staticmethod
+    def _groups_joined(pieces: int) -> int:
+        """Return how many joins a day of *pieces* copies needs.
 
-        A group never holds more than :data:`MERGE_GROUP_MAX_CLIPS` Clips, and
+        A day fits one join while its copies fit one group; every group beyond
+        the first adds one more join, which is what the sound band allows for.
+        One place owns this arithmetic, because the build and both proofs of a
+        day file at the top all have to allow the same number of sound frames.
+        """
+        return max(1, -(-pieces // MERGE_GROUP_MAX_CLIPS))
+
+    def _clip_groups(self, paths: Sequence[str]) -> List[List[str]]:
+        """Split the day's copies into groups bounded by the room the disk has.
+
+        A group never holds more than :data:`MERGE_GROUP_MAX_CLIPS` copies, and
         never more than :data:`MERGE_GROUP_MAX_BYTES` of input — whichever limit
         comes first. The byte limit is additionally narrowed to what the drive
         can hold while the work happens: a long day on a nearly full disk is cut
-        into more, smaller groups instead of failing halfway. A single Clip
-        larger than the cap is its own group, because one Clip cannot be split,
+        into more, smaller groups instead of failing halfway. A single copy
+        larger than the cap is its own group, because one copy cannot be split,
         and a day that fits one group needs no second join at all.
+
+        The copies are the group's inputs because they are already uniform: each
+        is in the day's box and format, so joining them is a copying join and
+        nothing has to be encoded again.
         """
         cap = self._group_byte_cap()
-        groups: List[List[PreparedClip]] = []
-        current: List[PreparedClip] = []
+        groups: List[List[str]] = []
+        current: List[str] = []
         current_bytes = 0
-        for clip in clips:
-            size = self._size_of(clip.path) or 0
+        for path in paths:
+            size = self._size_of(path) or 0
             too_many = len(current) >= MERGE_GROUP_MAX_CLIPS
             too_big = current_bytes + size > cap
             if current and (too_many or too_big):
                 groups.append(current)
                 current = []
                 current_bytes = 0
-            current.append(clip)
+            current.append(path)
             current_bytes += size
 
         if current:
@@ -5477,7 +7475,7 @@ class DayCleanup:
 
         The fixed cap is the ceiling. The drive's free space, less the floor the
         cleanup always keeps clear for recording, is the real limit: a group
-        needs room for its own encoded output beside the input it reads. Keeping
+        needs room for its own joined output beside the input it reads. Keeping
         each group inside that room is what lets a long day finish on a drive
         that could not hold the whole day's scratch at once. A drive that cannot
         be read, or has less room than one Clip, falls back to the fixed cap, so
@@ -5498,48 +7496,51 @@ class DayCleanup:
             return MERGE_GROUP_MAX_BYTES
         return min(MERGE_GROUP_MAX_BYTES, allowed)
 
-    def _verify_merge(
+    def _verify_copy_join(
         self,
         output_path: str,
         healed: HealedPerson,
-        expected_pictures: int,
+        copies: Sequence[object],
         groups: int,
     ) -> Optional[Failure]:
-        """Return why the output is not a good day file, or ``None``.
+        """Return why the joined day file is not good, or ``None``.
 
         The day-file check of ``cleanup_checks`` judges it, so every number is
         compared in one place at the bands the design fixes, and a step never
         keeps an allowance of its own:
 
-        * **D1** every piece it was built from passed its own check — the units
-          were each admitted by the ladder, so their verdicts are carried, not
-          re-judged;
-        * **D2** its picture count is exactly the pieces' counts through the day's
-          conversion: the join copies contents instead of encoding them again, so
-          one picture's difference is one picture really lost or gained;
-        * **D3** its picture length is its count over 30, plus at most one sound
-          frame for each group joined; up to 50 ms beyond that is accepted and
-          noted;
-        * **D4** its sound ends with its pictures;
+        * **D1** every piece it was built from passed its own check — each copy
+          was judged as a Fixed Copy before the join, so its verdict is carried,
+          not re-judged;
+        * **D2** its picture count is exactly the sum of those copies' measured
+          counts: the join copies contents instead of encoding them again, so one
+          picture's difference is one picture really lost or gained;
+        * **D3** its picture length is that sum, plus at most one sound frame for
+          each join; up to 50 ms beyond that is accepted and noted;
+        * **D4** its sound ends with its pictures, within one picture frame before
+          them (measured: 12.0 ms early on the example day);
         * **D5** it can be read under its own name;
         * **D6** it keeps at least half of the day's recorded span;
         * **D7** its own numbers add up — what it keeps, plus what is missing,
           plus the ends where the recorder stopped, is the day's recorded span.
 
-        The plain sentence says what came out wrong, never a status: this check
-        has no tool status to show, so its detail carries the numbers a fixer
-        compares.
+        ``copies`` are each survivor's own measured numbers, so the pieces the
+        day is judged against are the exact counts its bytes hold — never a
+        second projection from the Clips' lengths. Every unit of the day is in
+        the join: a copy that failed its check twice gives the whole day up, so
+        there is no dropped copy whose picture time has to be counted as missing.
         """
         import cleanup_checks
 
-        accounting = self._day_accounting(healed)
+        kept_seconds = sum(measure.picture_seconds for measure in copies)
+        accounting = self._day_accounting(healed, kept_seconds=kept_seconds)
         measured = cleanup_checks.measure_day_file(
             self._tool_path,
             output_path,
-            self._run,
+            self._watch,
             pieces=[
-                cleanup_checks.PieceVerdict(pictures=unit.facts.picture_count)
-                for unit in healed.units
+                cleanup_checks.PieceVerdict(pictures=measure.pictures)
+                for measure in copies
             ],
             groups_joined=groups,
             recorded_seconds=accounting.recorded_seconds if accounting else 0.0,
@@ -5551,11 +7552,34 @@ class DayCleanup:
             final_name=output_path,
             merged=True,
         )
-        verdict = cleanup_checks.check_day_file(measured)
+        verdict = cleanup_checks.check_day_file(
+            measured, coverage_floor=self._coverage_floor()
+        )
         if verdict.passed:
             self._note_accepted_band(verdict, output_path)
             return None
         return self._day_problem(verdict)
+
+    def _empty_originals_for(self, person_name: str) -> Tuple[str, ...]:
+        """Return the Clips this person's Empty verdicts name, still on disk.
+
+        An ``EMPTY`` line is written the moment the verdict is reached, which can
+        happen in a run whose day file never passes. The recycling therefore asks
+        the note — the one record of truth — rather than this run's own survey, so
+        a Clip named in an earlier run is still disposed of by the run that
+        finally builds the day. A Clip already gone is not named twice.
+        """
+        if self._note is None:
+            return ()
+        prefix = person_name.casefold() + "/"
+        found: List[str] = []
+        for record in self._note.records(NOTE_EMPTY):
+            if not record.path or not record.path.casefold().startswith(prefix):
+                continue
+            path = self._path_of(record.path)
+            if os.path.isfile(path):
+                found.append(path)
+        return tuple(found)
 
     def _recycle_originals(
         self, originals: Sequence[str]
@@ -5588,6 +7612,40 @@ class DayCleanup:
                 remaining.append((relative, _one_line(str(error))))
         return recycled, remaining
 
+    def _recycle_and_record(self, originals: Sequence[str]) -> None:
+        """Recycle every Original, and write the note's own lines for what happened.
+
+        One owner for the three steps that finish a day's disposal, because the
+        same three happen on every path that ends with a day file: the proof at
+        the top, the stray file's adoption, and the Clips a crash left behind.
+        Every Clip that really went to the bin is recorded as recycled, and every
+        Clip that stayed is named with the reason it stayed — a count that said
+        "nothing was recycled" when some were would be a lie no hand run can undo.
+        A file named twice is recycled once: the adoption path sees an Empty Clip
+        in both its own list and this one.
+        """
+        seen = set()
+        unique: List[str] = []
+        for original in originals:
+            key = os.path.abspath(original).casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(original)
+        recycled, remaining = self._recycle_originals(tuple(unique))
+        for relative in recycled:
+            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+        for relative, error in remaining:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=relative,
+                    detail=(
+                        f"it could not be moved to the recycle bin ({error}), so "
+                        f"it is still on disk"
+                    ),
+                )
+            )
     def _fail_merge(
         self,
         person_name: str,
@@ -5622,8 +7680,7 @@ class DayCleanup:
         sentence = say_plainly(plain, detail)
         message = (
             f"{sentence}. The {originals} Original(s) are exactly where they lie, "
-            f"the ladder's scratch was cleared, and nothing will be tried again "
-            f"until the cleanup is run by hand"
+            f"and the ladder's scratch was cleared"
         )
         if final_path:
             # The note's own line already names the file, so its detail does not
@@ -5882,6 +7939,7 @@ class DayCleanup:
         problem: str = "",
         unfinished: Sequence[str] = (),
         action: str = "",
+        machine_fault: bool = False,
     ) -> DaySummary:
         """Return the day's numbers and the reasons behind them, from the note.
 
@@ -5892,17 +7950,24 @@ class DayCleanup:
         produces — a finished day, a refused one, one stopped mid-run — carries it
         whenever this run found the drive tight.
 
+        The healing block is split by what really exists: a person with a day file
+        at the top is healed or has a Clip left out of it, and a person the note
+        settled is said as settled, never as healed. That is what keeps "her day
+        file" off a day that has none.
+
         *problem* is the run's own stopping reason, kept apart from the skip list
         because it is about the run rather than about one file: a day refused for
         disk room skips nothing, yet still has to say why it stopped. *unfinished*
         names each person whose step failed and is passed through unchanged.
         *action* is the instruction the pass-or-fail line ends with, for the one
-        ending whose next step is not the usual one.
+        ending whose next step is not the usual one. *machine_fault* says the
+        stopping cause is a machine, which is the only case that may ask for
+        another run.
         """
         note = self._note
         skips = list(self._skip_details(note))
         skipped = note.count(NOTE_SKIPPED) if note else 0
-        healed_reports = self._healed_reports(note)
+        healed_reports, left_out, settled = self._day_reports(note, layout)
 
         return DaySummary(
             day=layout.day,
@@ -5917,9 +7982,15 @@ class DayCleanup:
             missing_seconds=sum(
                 report.missing_seconds for report in healed_reports
             ),
-            lost=sum(report.lost for report in healed_reports),
+            # Every Clip nothing could be read from is counted, whether its day
+            # file was built or its day was settled: the machine line says how
+            # much the day lost, not how much one block of sentences mentions.
+            lost=note.count(NOTE_LOST) if note else 0,
             promoted=len(self._promoted_day_files_at_top()),
             healed_days=tuple(report.sentence() for report in healed_reports),
+            settled=len(settled),
+            settled_days=tuple(report.sentence() for report in settled),
+            left_out=tuple(report.sentence() for report in left_out),
             reminder=EMPTY_RECYCLE_BIN_REMINDER if self._space_was_tight else "",
             skips=tuple(skips),
             left_behind=self._left_behind(layout),
@@ -5927,50 +7998,123 @@ class DayCleanup:
             stopped="" if complete else problem,
             unfinished=tuple(unfinished),
             action="" if complete else action,
+            machine_fault=bool(machine_fault) and not complete,
         )
 
-    def _healed_reports(
-        self, note: Optional[DayNote]
-    ) -> Tuple[HealedDayReport, ...]:
-        """Return one report per person whose day the note says was healed.
+    def _day_reports(
+        self, note: Optional[DayNote], layout: DayLayout
+    ) -> Tuple[
+        Tuple[HealedDayReport, ...],
+        Tuple[LeftOutReport, ...],
+        Tuple[SettledDayReport, ...],
+    ]:
+        """Return each person's day, split into healed, left-out and settled.
 
-        The three healing kinds are done marks: a Clip the ladder finished with
-        is never healed again, so the note is the whole of what this day's
-        healing was, across however many runs it took. A person is counted once;
-        *damaged* counts every Clip the ladder had to touch, *missing* is what
-        their ``SALVAGED`` lines say the day does not hold, and *lost* is how many
-        Clips nothing could be read from.
+        The three answers are exclusive, so no person is ever given two verdicts:
+
+        * a person with a day file at the top is healed when the ladder touched,
+          lost or rescued a Clip, and "left out" when the only event was a Clip
+          that held nothing;
+        * a person with no day file whose Clips were all settled — by this run, or
+          by an earlier one whose sound and picture reads decided them — gets the
+          settled sentence;
+        * anyone else is not reported here at all: they are unfinished, and their
+          Clips are on disk.
+
+        Settled is read from the run's own survey and from the Clips themselves,
+        never from a mark in the note: a day built by a later run must never still
+        be reported as settled, and a sentence in the note would outlive the day it
+        described. Every count is read back from the note's own records, so a
+        resumed run reports the whole day and the note stays the one record of
+        truth.
         """
         if note is None:
-            return ()
+            return (), (), ()
 
-        people: Dict[str, List] = {}
+        people: Dict[str, PersonDay] = {}
         order: List[str] = []
-        for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST):
+
+        def entry_for(person: str) -> "PersonDay":
+            key = person.casefold()
+            found = people.get(key)
+            if found is None:
+                found = PersonDay(person=person)
+                people[key] = found
+                order.append(key)
+            return found
+
+        for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST, NOTE_BLACK, NOTE_EMPTY):
             for record in note.records(kind):
                 person = record.path.split("/", 1)[0] if record.path else ""
                 if not person:
                     continue
-                key = person.casefold()
-                entry = people.get(key)
-                if entry is None:
-                    entry = [person, 0, 0.0, 0]
-                    people[key] = entry
-                    order.append(key)
-                entry[1] += 1
-                if kind == NOTE_LOST:
-                    entry[3] += 1
-                elif kind == NOTE_SALVAGED:
-                    entry[2] += spoken_seconds_value(record.detail)
-        return tuple(
-            HealedDayReport(
-                person=people[key][0],
-                damaged=people[key][1],
-                missing_seconds=people[key][2],
-                lost=people[key][3],
-            )
-            for key in order
-        )
+                entry = entry_for(person)
+                if kind in (NOTE_REBUILT, NOTE_SALVAGED):
+                    entry.damaged += 1
+                    if kind == NOTE_SALVAGED:
+                        entry.missing_seconds += spoken_seconds_value(record.detail)
+                elif kind == NOTE_LOST:
+                    entry.lost += 1
+                    entry.verdicts += 1
+                elif kind == NOTE_BLACK:
+                    entry.rescued += 1
+                elif kind == NOTE_EMPTY:
+                    entry.dropped += 1
+                    entry.verdicts += 1
+
+        healed: List[HealedDayReport] = []
+        left_out: List[LeftOutReport] = []
+        settled: List[SettledDayReport] = []
+        for key in order:
+            entry = people[key]
+            if self._named_day_file_for(entry.person) is not None:
+                if entry.damaged or entry.lost or entry.rescued:
+                    healed.append(
+                        HealedDayReport(
+                            person=entry.person,
+                            damaged=entry.damaged,
+                            missing_seconds=entry.missing_seconds,
+                            lost=entry.lost,
+                            rescued=entry.rescued,
+                            dropped=entry.dropped,
+                        )
+                    )
+                elif entry.dropped:
+                    left_out.append(
+                        LeftOutReport(person=entry.person, dropped=entry.dropped)
+                    )
+                continue
+            if self._settled_without_a_day_file(entry, layout):
+                settled.append(
+                    SettledDayReport(
+                        person=entry.person,
+                        lost=entry.lost,
+                        dropped=entry.dropped,
+                    )
+                )
+        return tuple(healed), tuple(left_out), tuple(settled)
+
+    def _settled_without_a_day_file(
+        self, entry: "PersonDay", layout: DayLayout
+    ) -> bool:
+        """True when this person's day is finished with no day file at all.
+
+        That is the settled ending: every Clip was decided (Empty or Lost), so
+        there is nothing to build and nothing still waiting. A person this run
+        settled is one; so is a person an earlier run settled, whose Clips all
+        carry a byte verdict and none of which is still waiting. A day file
+        always wins: a day that has one is never called settled.
+        """
+        if entry.person.casefold() in self._settled_people:
+            return True
+        if entry.verdicts == 0:
+            return False
+        waiting = [
+            clip
+            for clip in layout.clips.get(entry.person, ())
+            if not self._is_handled(clip.path)
+        ]
+        return not waiting
 
     def _skip_details(self, note: Optional[DayNote]) -> List[str]:
         """Return one sentence per skipped file, quoted from the note's own line.
@@ -6110,6 +8254,7 @@ class DayCleanup:
         unfinished: Sequence[str] = (),
         action: str = "",
         always_report: bool = False,
+        machine_fault: bool = False,
     ) -> DayResult:
         """Return a stopped run's result, and report in the note when work was done.
 
@@ -6125,7 +8270,9 @@ class DayCleanup:
         and the day note says why", so that reason is written even when the run
         changed nothing else. *unfinished* carries the sentence for every person
         whose step failed. *action* is the instruction the pass-or-fail line ends
-        with, when the ending has its own.
+        with, when the ending has its own. *machine_fault* says whether this
+        ending is a machine that stopped working rather than a verdict about
+        Clips; only such an ending may ask for another run.
         """
         summary = self._summarise(
             layout,
@@ -6133,6 +8280,7 @@ class DayCleanup:
             problem=problem or reason,
             unfinished=unfinished,
             action=action,
+            machine_fault=machine_fault,
         )
         if self._note is not None and (
             always_report
@@ -6182,6 +8330,15 @@ class DayCleanup:
     def _relative(self, path: str) -> str:
         """Return *path* relative to the Day Folder, with forward slashes."""
         return os.path.relpath(path, self._day_folder).replace(os.sep, "/")
+
+    def _path_of(self, relative: str) -> str:
+        """Return the full path a note record's own relative path names.
+
+        The note names every file relative to the Day Folder with forward
+        slashes; a record that names an Empty Clip's Original is turned back into
+        a real path here, at the one moment the file itself is needed.
+        """
+        return os.path.join(self._day_folder, *relative.split("/"))
 
     def _note_silence_fill(self, path: str) -> None:
         """Record that *path*'s sound was replaced by silence, once.

@@ -286,12 +286,28 @@ _Avoid_: waste files, leftovers
 Picture time the healing ladder dropped because it was damaged, measured as the recorded span of each dropped piece, never as the difference between two file lengths. It never counts a tail that ended because the recorder died — nothing after that moment ever existed.
 _Avoid_: lost time, gap
 
+**Empty Clip**:
+A Clip holding nothing that was ever recorded: a picture that is black and never changes, over silence. It is answered at the health read and never healed, it is never in a day file, and its length is never Missing Time, because nothing was ever there. Named once in the day note, its file is recycled with the day's other Originals once the day file has passed; a day made only of Clips that hold nothing is a Settled Day, and its files stay exactly where they lie.
+_Avoid_: empty file, blank Clip, placeholder Clip
+
+**Picture Rescue**:
+Keeping a Clip's real sound and building a black picture at its length when no picture of it can be kept. It is the last step before any drop, so a Clip whose picture cannot be kept at all but whose sound is real still reaches the day; only a Clip with neither a real picture nor real sound is an Empty Clip.
+_Avoid_: audio-only fix, black-video workaround
+
+**Built Picture**:
+The black picture a Picture Rescue writes under the kept sound: a placeholder of the day's own box and rate, exactly as built silence is a placeholder for missing sound. It is never a recovered picture — nothing was captured, so nothing is invented.
+_Avoid_: fake frame, blank video, filler picture
+
+**Settled Day**:
+A day with no day file because nothing in it was ever recorded or readable: every Clip in it was settled — an Empty Clip, or a Clip nothing could be read from. The day is finished rather than unfinished, the Originals are kept exactly where they lie, and the run says the day is settled, never healed.
+_Avoid_: empty day, failed day, skipped day
+
 **Group File**:
-One intermediate file the merge writes for a group of Clips before the day file exists; the cleanup's own scratch, never the only copy of anything. Deliberately not called a "piece": a Unit is an input, a Group File is a product.
+One intermediate file the copying join writes for a group of **copies** before the day file exists; the cleanup's own scratch, never the only copy of anything. Groups are groups of copies, not of Clips: every Clip became a copy first, so a group is uniform by construction. Deliberately not called a "piece": a Unit is an input, a Group File is a product.
 _Avoid_: piece, part file
 
 **Healed Day**:
-A day whose day file contains at least one unit that came from a Damaged Clip, or that lost at least one Clip as `LOST`. A day whose Clips were all healthy is a clean day.
+A day whose day file contains at least one unit that came from a Damaged Clip, that carries a Built Picture, or that lost at least one Clip as `LOST`. A day whose Clips were all healthy is a clean day, and a day that produced no day file is a Settled Day, never a healed one.
 _Avoid_: repaired day, salvaged day
 
 **Done Day**:

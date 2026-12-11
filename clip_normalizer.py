@@ -68,9 +68,10 @@ class PictureShape:
 # ---------------------------------------------------------------------------
 # The target format
 # ---------------------------------------------------------------------------
-# These numbers are the whole point of the module: a person's day is merged by
-# filter-level concatenation, which is only safe when every input matches. They
-# are deliberately not settings. A portrait Clip is written portrait, standing
+# These numbers are the whole point of the module: a person's day is assembled
+# from one copy per Clip in this one format and then joined by copying, which is
+# only safe when every file matches. They are deliberately not settings. A
+# portrait Clip is written portrait, standing
 # 720 pixels wide and 1280 tall, because turning it into a wide frame would shrink
 # a person standing upright into a stripe with bars down both sides. A Clip that
 # does not hold the box's own shape gets black bars, never distortion: the picture
@@ -333,6 +334,20 @@ def has_content(path: str) -> bool:
         return False
 
 
+def with_progress_report(command: Sequence[str]) -> List[str]:
+    """Return *command* asking the tool for its progress report, once.
+
+    The report is the heartbeat the watchdog listens to, so a watched run needs
+    it. This module builds every tool command, so the two flags are owned here
+    and nowhere else: the watcher asks for the helper rather than knowing a flag.
+    A command whose builder already asked for its own report is left exactly as
+    it is.
+    """
+    if "-progress" in command:
+        return list(command)
+    return [command[0], "-nostats", "-progress", "pipe:1", *list(command[1:])]
+
+
 def remove_quietly(path: str) -> None:
     """Remove *path* if it is there, and never raise for a file already gone.
 
@@ -552,6 +567,25 @@ def silent_sound_input(sound: SoundFacts) -> List[str]:
     ]
 
 
+def black_picture_input(picture_seconds: float, box: PictureShape) -> List[str]:
+    """Return the synthetic input a black picture is built from.
+
+    The box's own size, the day's rate, and a length on the day's own grid, so
+    the picture this source yields is exactly the count the day will hold. It is
+    the picture side's mirror of :func:`silent_sound_input`: a placeholder built
+    at the length of the material it stands beside, never a stretch of it.
+    """
+    frames = max(1, int(round(picture_seconds * TARGET_FRAME_RATE)))
+    length = frames / TARGET_FRAME_RATE
+    return [
+        "-f", "lavfi",
+        "-i", (
+            f"color=c=black:s={box.width}x{box.height}"
+            f":r={TARGET_FRAME_RATE}:d={length:.6f}"
+        ),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Command builders
 # ---------------------------------------------------------------------------
@@ -562,23 +596,23 @@ def filter_chain_for_input(
     silent_input: Optional[int] = None,
     box: Optional[PictureShape] = None,
 ) -> str:
-    """Return the normalizer chains for one merge input, already labelled.
+    """Return the normalizer chains for one copy input, already labelled.
 
-    The merge builds one graph out of many inputs, so each input's picture and
-    sound need their own labels. Keeping the shape here means a merge cannot
-    quietly use a different chain than a single Clip does.
+    A copy is written from exactly one Clip, but its picture and sound still need
+    their own labels, so the graph has the same shape the old filter merge gave
+    each of its inputs. Keeping the shape here means a copy cannot quietly use a
+    different chain than another caller's.
 
     *sound* is what this Clip's own decode proved. ``None`` means no facts were
     handed in, so the chain is exactly today's: the Clip's own sound through the
     normalizer with no length matched to it. That keeps a caller that knows
     nothing about sound on the old graph, byte for byte.
 
-    *silent_input* is the ffmpeg input number of the synthetic silent source
-    that replaces this Clip's sound, or ``None`` when the Clip keeps its own.
-    The silent source is already exactly the picture's length, so it needs no
-    ``apad``; it does go through the same sound chain, because the concat below
-    mixes real and synthetic sound into one stream and both must arrive in the
-    same shape by construction rather than by coincidence.
+    *silent_input* is the tool input number of the synthetic silent source that
+    replaces this Clip's sound, or ``None`` when the Clip keeps its own. The
+    silent source is already exactly the picture's length, so it needs no
+    ``apad``; it does go through the same sound chain, because the picture's
+    sound must arrive in one shape by construction rather than by coincidence.
 
     *box* is the target size this input must come out as. ``None`` means the wide
     box, which is what every caller got before a Clip's own shape could be read.
@@ -763,98 +797,52 @@ def build_single_clip_command(
     ]
 
 
-def build_merge_command(
-    source_paths: Sequence[str],
+def build_copy_command(
+    source_path: str,
     output_path: str,
     creation_time: datetime.datetime,
+    box: PictureShape,
     encoder: Optional[Encoder] = None,
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
-    sounds: Optional[Sequence[SoundFacts]] = None,
-    shapes: Optional[Sequence[PictureShape]] = None,
+    sound: Optional[SoundFacts] = None,
 ) -> List[str]:
-    """Return the command that joins several Clips into one Merged Clip.
+    """Return the command that writes one Clip's own copy in the day's format.
 
-    This is the filter-level join the spec pins, not the demuxer list-merge: the
-    demuxer was measured to drop frames silently when its inputs differ, with
-    exit status 0 and no decode error. Here every input goes through the same
-    normalizer, so the inputs match by construction, and the join re-encodes the
-    result once. A person's day therefore ends with exactly one file.
+    This is the graph the merge always used, with exactly one input: the picture
+    is fitted into the day's box, letterboxed and laid on the day's 30-a-second
+    grid; the sound is loudness treated and cut where those pictures end. One
+    Clip per run is the measured shape that finishes: the same graph fed two
+    Clips was measured to stall on every pair of the example day's real Clips,
+    while every one-Clip run finished in a few seconds.
 
-    *sounds* carries what each Clip's own decode proved, in the same order as
-    *source_paths*. A Clip with usable sound keeps today's sound chain plus a
-    length-matched ``apad``, which is a true no-op on sound that is already long
-    enough. A Clip with no usable sound contributes a synthetic silent input of
-    its own picture's length instead of its broken track, so the sound encoder
-    always receives frames. When *sounds* is omitted the builder cannot know
-    either fact, so it builds exactly today's graph; the caller that wants the
-    fill must pass the facts in. Each input's chain comes from
-    :func:`filter_chain_for_input`, which owns that shape for every caller, so a
-    merge cannot drift away from what a single Clip does.
+    The single-input ``concat`` is kept exactly as the measured copy was written:
+    it is a pass-through here, but the numbers were measured with it, so removing
+    it would be a change nobody measured. The finished copies are joined later
+    by the copying join, never by another filter graph.
 
-    *shapes* carries each Clip's own picture shape, in the same order. It decides
-    one box for the whole file, taken from the first Clip: a person's day is one
-    orientation, so every input is fitted into that one box and the pictures match
-    each other. A portrait day therefore comes out portrait, standing 720 wide and
-    1280 tall. A Clip whose proportions are not the box's own is fitted inside it
-    and letterboxed, never stretched. Omitting *shapes* gives the wide box, which
-    is what every caller got before a Clip's shape could be measured.
+    *box* is the day's one box, decided from the first Clip, so a Clip of the
+    other orientation is fitted into the day rather than standing outside it.
 
-    The creation time is the first Clip's own, stamped explicitly with the same
-    ``use_metadata_tags`` flag the rest of the pipeline uses. Global metadata is
-    not copied from the first input on purpose: it would carry the doubled
-    creation-time string forward, and the fresh stamp is the one that means
-    something here.
+    *sound* carries what the Clip's own decode proved: a usable sound is padded
+    and cut at the picture length; a silent or absent one is replaced by a
+    synthetic silent input of that same length, so the sound encoder always
+    receives frames. Omitting it builds the chain the old graph built, with no
+    length matched to the picture.
+
+    ``METADATA_FLAGS`` is used, not the finished file's flags: a copy is scratch,
+    so it does not pay for ``faststart``. The creation time is stamped afresh
+    because a re-encode drops it silently.
     """
-    if not source_paths:
-        raise ValueError("a merge needs at least one Clip")
-    if sounds is not None and len(sounds) != len(source_paths):
-        raise ValueError("one sound fact is needed for each Clip")
-
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
 
-    inputs: List[str] = []
-    for path in source_paths:
-        inputs.extend(["-i", path])
-
-    # One box for the whole file, taken from the first Clip. Every input is fitted
-    # into that one box, so a day's Clips match each other by construction, which
-    # is what makes the filter-level join safe.
-    day_box = pick_day_box(shapes)
-
-    chains: List[str] = []
-    # Silent sources are appended after the Clips, so a Clip's picture index and
-    # its silence index are different numbers. Each one is computed here rather
-    # than guessed later.
-    next_input = len(source_paths)
-    for index in range(len(source_paths)):
-        if sounds is None:
-            # No facts were handed in, so this is today's graph exactly.
-            chains.append(filter_chain_for_input(index, box=day_box))
-            continue
-
-        sound = sounds[index]
-        if sound.has_usable_sound:
-            chains.append(filter_chain_for_input(index, sound, box=day_box))
-            continue
-
+    inputs: List[str] = ["-i", source_path]
+    if sound is not None and not sound.has_usable_sound:
         inputs.extend(silent_sound_input(sound))
-        chains.append(
-            filter_chain_for_input(
-                index, sound, silent_input=next_input, box=day_box
-            )
-        )
-        next_input += 1
-
-    pictures = "".join(f"[v{index}]" for index in range(len(source_paths)))
-    sound_labels = "".join(f"[a{index}]" for index in range(len(source_paths)))
-    chains.append(
-        f"{pictures}concat=n={len(source_paths)}:v=1:a=0[v]"
-    )
-    chains.append(
-        f"{sound_labels}concat=n={len(source_paths)}:v=0:a=1[a]"
-    )
+        chain = filter_chain_for_input(0, sound, silent_input=1, box=box)
+    else:
+        chain = filter_chain_for_input(0, sound, box=box)
 
     return [
         tool_path,
@@ -863,7 +851,13 @@ def build_merge_command(
         "-v", "error",
         "-y",
         *inputs,
-        "-filter_complex", ";".join(chains),
+        "-filter_complex", ";".join(
+            [
+                chain,
+                "[v0]concat=n=1:v=1:a=0[v]",
+                "[a0]concat=n=1:v=0:a=1[a]",
+            ]
+        ),
         "-map", "[v]",
         "-map", "[a]",
         *chosen.video_arguments(),
@@ -882,12 +876,13 @@ def build_group_join_command(
     creation_time: datetime.datetime,
     tool_path: str = DEFAULT_VIDEO_TOOL,
 ) -> List[str]:
-    """Return the command that joins already-normalized groups into one file.
+    """Return the command that joins uniform files into one, by copying.
 
-    This is the demuxer list-merge, and it is used only here, on pieces this
-    module produced. The demuxer was measured to drop frames silently when its
-    inputs differ, so it must never see a raw Clip; it is safe on normalized
-    groups because they share one format and one time base by construction.
+    This is the demuxer list-merge, and it is used only here, on files this
+    module produced: one Clip's own copy, or a group of those copies. The demuxer
+    was measured to drop frames silently when its inputs differ, so it must never
+    see a raw Clip; it is safe on copies because they share one box, one format
+    and one time base by construction.
 
     The streams are copied, so neither the picture nor the sound is encoded a
     second time. ``-xerror`` is deliberately absent: on inputs whose sound starts
@@ -1009,6 +1004,91 @@ def build_silent_piece_command(
         "-c:a", TARGET_AUDIO_CODEC,
         "-b:a", TARGET_AUDIO_BITRATE,
         "-movflags", FINISHED_METADATA_FLAGS,
+        output_path,
+    ]
+
+
+def build_black_picture_command(
+    tool_path: str,
+    source_path: str,
+    output_path: str,
+    picture_seconds: float,
+    creation_time: datetime.datetime,
+    box: PictureShape,
+    encoder: Optional[Encoder] = None,
+    runner=None,
+) -> List[str]:
+    """Return the command that builds a black picture under a Clip's real sound.
+
+    This is the Picture Rescue: a Clip with real sound and no picture that can be
+    kept enters the day with a black picture in its place. It is the exact mirror
+    of :func:`build_silent_piece_command` - there, a clean picture is kept and
+    silence stands in for the sound; here, the real sound is kept and a black
+    picture stands in for the picture.
+
+    The black picture is built in *box* (the day's own box), at the day's rate,
+    and at the length of the kept sound rounded onto the day's picture grid, so
+    the sound is padded or cut to that same length. The result is an ordinary
+    unit: the caller checks it, and its copy joins the day like any other.
+    """
+    chosen = encoder or choose_encoder(tool_path, runner)
+    moment = format_creation_time(creation_time)
+    frames = max(1, int(round(picture_seconds * TARGET_FRAME_RATE)))
+    length = frames / TARGET_FRAME_RATE
+    sound = SoundFacts(picture_seconds=length, has_usable_sound=True)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        *black_picture_input(picture_seconds, box),
+        "-i", source_path,
+        "-filter_complex",
+        f"[0:v]{picture_chain(box)}[v];[1:a]{sound_chain(sound)}[a]",
+        "-map", "[v]",
+        "-map", "[a]",
+        *chosen.video_arguments(),
+        "-pix_fmt", TARGET_PIXEL_FORMAT,
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
+def build_sound_only_command(
+    source_path: str,
+    output_path: str,
+    picture_seconds: float,
+    creation_time: datetime.datetime,
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+) -> List[str]:
+    """Return the command that keeps one Clip's sound and no picture at all.
+
+    This is the `sound-only` answer of the pictureless-day switch: a day whose
+    Clips hold no picture is delivered as a file with sound only, inventing no
+    picture. The sound is loudness treated and laid at the length the day would
+    have given its black picture, so the day's own timeline is unchanged either
+    way. Nothing here names a picture stream, which is the whole point.
+    """
+    moment = format_creation_time(creation_time)
+    sound = SoundFacts(picture_seconds=picture_seconds, has_usable_sound=True)
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-i", source_path,
+        "-map", "0:a:0",
+        "-vn",
+        "-af", sound_chain(sound),
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-movflags", FINISHED_METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
         output_path,
     ]
 

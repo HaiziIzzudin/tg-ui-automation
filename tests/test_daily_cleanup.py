@@ -242,6 +242,33 @@ class TestCheckSwitch:
 class TestHandRun:
     """A real run prints the summary, the screen-Clip count, and the ending."""
 
+    def test_the_five_cleanup_switches_come_from_the_settings_object(
+        self, day_folder, monkeypatch
+    ):
+        monkeypatch.setenv("CLEANUP_EMPTY_CLIPS", "keep")
+        monkeypatch.setenv("CLEANUP_THIN_DAYS", "refuse-thin")
+        monkeypatch.setenv("CLEANUP_PICTURELESS_DAY_FILE", "sound-only")
+        monkeypatch.setenv("CLEANUP_STRAY_DAY_FILE", "park-and-rebuild")
+        monkeypatch.setenv("CLEANUP_LEFTOVER_ORIGINALS", "report-only")
+        seen = {}
+
+        class Recorder:
+            def __init__(self, *args, **kwargs):
+                seen.update(kwargs)
+
+            def run(self):
+                return DayResult(exit_code=EXIT_COMPLETE, summary=None)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", Recorder)
+        monkeypatch.setattr(daily_cleanup, "configure_logging", lambda *a, **k: None)
+
+        assert daily_cleanup.run_hand_run(str(day_folder)) == EXIT_COMPLETE
+        assert seen["empty_clips"] == "keep"
+        assert seen["thin_days"] == "refuse-thin"
+        assert seen["pictureless_day_file"] == "sound-only"
+        assert seen["stray_day_file"] == "park-and-rebuild"
+        assert seen["leftover_originals"] == "report-only"
+
     def test_a_complete_day_ends_with_code_zero(self, day_folder, monkeypatch, capsys):
         ready_engine(monkeypatch)
 
@@ -319,7 +346,10 @@ class TestHandRun:
                     return cleanup_engine.clip_normalizer.CommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
                     )
-                Path(command[-1]).write_bytes(b"fixed")
+                # A read that writes nothing ends its command with the null
+                # sink; only a real output path is a file this fake writes.
+                if command[-1] != "-":
+                    Path(command[-1]).write_bytes(b"fixed")
                 return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
 
         original = daily_cleanup.DayCleanup
@@ -437,7 +467,10 @@ class TestHandRun:
                     return cleanup_engine.clip_normalizer.CommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
                     )
-                Path(command[-1]).write_bytes(b"fixed")
+                # A read that writes nothing ends its command with the null
+                # sink; only a real output path is a file this fake writes.
+                if command[-1] != "-":
+                    Path(command[-1]).write_bytes(b"fixed")
                 return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
 
         original = daily_cleanup.DayCleanup

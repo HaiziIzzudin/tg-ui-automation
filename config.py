@@ -15,6 +15,54 @@ _VALID_RECORD_MODES = ("off", "long-living", "follow-schedule")
 # mouse click lands on the topmost window and needs no front at all.
 _VALID_RAISE_MODES = ("quiet", "force")
 
+# What the Daily Cleanup does with a Clip holding nothing that was ever recorded:
+# `drop` leaves it out of the day, `keep` rides it into the day as it always did.
+EMPTY_CLIPS_DROP = "drop"
+EMPTY_CLIPS_KEEP = "keep"
+_VALID_EMPTY_CLIPS = (EMPTY_CLIPS_DROP, EMPTY_CLIPS_KEEP)
+
+DEFAULT_EMPTY_CLIPS = EMPTY_CLIPS_DROP
+
+# What the Daily Cleanup does with a thin day — a day keeping less than half of
+# its recorded span: `keep-going` builds it from what was kept, and `refuse-thin`
+# is the half-the-span rule every earlier release had.
+THIN_DAYS_KEEP = "keep-going"
+THIN_DAYS_REFUSE = "refuse-thin"
+_VALID_THIN_DAYS = (THIN_DAYS_KEEP, THIN_DAYS_REFUSE)
+
+DEFAULT_THIN_DAYS = THIN_DAYS_KEEP
+
+# What the Daily Cleanup delivers for a day whose Clips hold no picture at all:
+# `black` builds a black picture under the real sound, `sound-only` delivers a
+# file with sound and no picture.
+PICTURELESS_BLACK = "black"
+PICTURELESS_SOUND_ONLY = "sound-only"
+_VALID_PICTURELESS_DAY_FILE = (PICTURELESS_BLACK, PICTURELESS_SOUND_ONLY)
+
+DEFAULT_PICTURELESS_DAY_FILE = PICTURELESS_BLACK
+
+# What the Daily Cleanup does with a day file at the top of a Day Folder that the
+# day note does not name: `adopt` proves it against the Clips still in the folder
+# and records it, `park-and-rebuild` moves it aside as scratch and builds the day
+# again from the Originals.
+STRAY_DAY_FILE_ADOPT = "adopt"
+STRAY_DAY_FILE_PARK = "park-and-rebuild"
+_VALID_STRAY_DAY_FILE = (STRAY_DAY_FILE_ADOPT, STRAY_DAY_FILE_PARK)
+
+DEFAULT_STRAY_DAY_FILE = STRAY_DAY_FILE_ADOPT
+
+# What the Daily Cleanup does with the Clips a crash left in a Person Folder after
+# the day note recorded the day file: `finish` proves them against that file and
+# recycles them when they add up, `report-only` says they are left where they are.
+LEFTOVER_ORIGINALS_FINISH = "finish"
+LEFTOVER_ORIGINALS_REPORT = "report-only"
+_VALID_LEFTOVER_ORIGINALS = (
+    LEFTOVER_ORIGINALS_FINISH,
+    LEFTOVER_ORIGINALS_REPORT,
+)
+
+DEFAULT_LEFTOVER_ORIGINALS = LEFTOVER_ORIGINALS_FINISH
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
@@ -176,6 +224,100 @@ def parse_record_mode(value: str, default: str = "off") -> str:
         )
         return default
     return mode
+
+
+def _parse_choice(
+    value: str, default: str, setting: str, accepted: Tuple[str, ...]
+) -> str:
+    """Return one of *accepted*, or *default* with one plain warning.
+
+    Every switch that names one of a few answers is read the same way: trimmed,
+    case-insensitive, and an unknown or empty word warns once naming the setting
+    and the accepted words before falling back to *default*. One parser serves
+    them all, so a new switch cannot invent its own reading.
+    """
+    try:
+        answer = value.strip().lower()
+    except AttributeError as e:
+        logger.warning(
+            f"Invalid {setting} '{value}': {e}. Using default {default}."
+        )
+        return default
+    if answer not in accepted:
+        words = ", ".join(f"'{m}'" for m in accepted)
+        logger.warning(
+            f"Invalid {setting} '{value}': accepted values are {words}. "
+            f"Using default {default}."
+        )
+        return default
+    return answer
+
+
+def parse_empty_clips(value: str, default: str = DEFAULT_EMPTY_CLIPS) -> str:
+    """Parse what the Daily Cleanup does with a Clip that holds nothing.
+
+    ``drop`` (the live answer) leaves such a Clip out of the day file; ``keep``
+    is the behaviour every earlier release had and rides it into the day as a
+    unit.
+    """
+    return _parse_choice(
+        value, default, "CLEANUP_EMPTY_CLIPS", _VALID_EMPTY_CLIPS
+    )
+
+
+def parse_thin_days(value: str, default: str = DEFAULT_THIN_DAYS) -> str:
+    """Parse what the Daily Cleanup does with a day keeping less than half.
+
+    ``keep-going`` (the live answer) builds the day from whatever was kept and
+    says how much that is; ``refuse-thin`` is the half-the-span rule every
+    earlier release had, and leaves such a day unwritten.
+    """
+    return _parse_choice(value, default, "CLEANUP_THIN_DAYS", _VALID_THIN_DAYS)
+
+
+def parse_pictureless_day_file(
+    value: str, default: str = DEFAULT_PICTURELESS_DAY_FILE
+) -> str:
+    """Parse what the Daily Cleanup delivers for a day with no picture at all.
+
+    ``black`` (the live answer) builds a black picture under the real sound;
+    ``sound-only`` delivers the day as a file with sound and no picture.
+    """
+    return _parse_choice(
+        value,
+        default,
+        "CLEANUP_PICTURELESS_DAY_FILE",
+        _VALID_PICTURELESS_DAY_FILE,
+    )
+
+
+def parse_stray_day_file(
+    value: str, default: str = DEFAULT_STRAY_DAY_FILE
+) -> str:
+    """Parse what the Daily Cleanup does with a day file the note does not name.
+
+    ``adopt`` (the live answer) proves such a file against the Clips still in the
+    Person Folder and records it as the day; ``park-and-rebuild`` moves it aside
+    as scratch and builds the day again from the Originals.
+    """
+    return _parse_choice(
+        value, default, "CLEANUP_STRAY_DAY_FILE", _VALID_STRAY_DAY_FILE
+    )
+
+
+def parse_leftover_originals(
+    value: str, default: str = DEFAULT_LEFTOVER_ORIGINALS
+) -> str:
+    """Parse what the Daily Cleanup does with Clips left after the record.
+
+    ``finish`` (the live answer) proves them against the day file already at the
+    top of the Day Folder and recycles them, with the emptied folder disposed of,
+    when they add up to it; ``report-only`` is the behaviour every earlier release
+    had and touches nothing.
+    """
+    return _parse_choice(
+        value, default, "CLEANUP_LEFTOVER_ORIGINALS", _VALID_LEFTOVER_ORIGINALS
+    )
 
 
 def parse_raise_mode(value: str, default: str = "quiet") -> str:
@@ -494,6 +636,39 @@ class Config:
             os.getenv("CLEANUP_TIME", "04:00"),
             DEFAULT_CLEANUP_TIME,
             "CLEANUP_TIME",
+        )
+        # What the Daily Cleanup does with a Clip that holds nothing that was ever
+        # recorded. Read once at startup, like the cleanup time.
+        self.empty_clips = parse_empty_clips(
+            os.getenv("CLEANUP_EMPTY_CLIPS", DEFAULT_EMPTY_CLIPS),
+            DEFAULT_EMPTY_CLIPS,
+        )
+        # What the Daily Cleanup does with a day keeping less than half of its
+        # recorded span. Read once at startup, like the other cleanup settings.
+        self.thin_days = parse_thin_days(
+            os.getenv("CLEANUP_THIN_DAYS", DEFAULT_THIN_DAYS),
+            DEFAULT_THIN_DAYS,
+        )
+        # What the Daily Cleanup delivers for a day whose Clips hold no picture.
+        # Read once at startup, like the other cleanup settings.
+        self.pictureless_day_file = parse_pictureless_day_file(
+            os.getenv(
+                "CLEANUP_PICTURELESS_DAY_FILE", DEFAULT_PICTURELESS_DAY_FILE
+            ),
+            DEFAULT_PICTURELESS_DAY_FILE,
+        )
+        # What the Daily Cleanup does with a day file at the top of a Day Folder
+        # that the day note does not name. Read once at startup, like the cleanup
+        # time.
+        self.stray_day_file = parse_stray_day_file(
+            os.getenv("CLEANUP_STRAY_DAY_FILE", DEFAULT_STRAY_DAY_FILE),
+            DEFAULT_STRAY_DAY_FILE,
+        )
+        # What the Daily Cleanup does with the Clips a crash left in a Person
+        # Folder after the day note recorded the day file. Read once at startup.
+        self.leftover_originals = parse_leftover_originals(
+            os.getenv("CLEANUP_LEFTOVER_ORIGINALS", DEFAULT_LEFTOVER_ORIGINALS),
+            DEFAULT_LEFTOVER_ORIGINALS,
         )
         self.broadcast_enabled = parse_bool(
             os.getenv("BROADCAST_ENABLED", "false"),

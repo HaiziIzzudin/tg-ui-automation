@@ -150,8 +150,10 @@ class TestTheFourKindsOfTopLevelFile:
         assert promoted.read_bytes() == b"already fixed"
         assert unrecorded.read_bytes() == b"not ours"
         # The recorded day file is one finished person; the unrecorded one is one
-        # person this run did not finish; the screen Clip is neither.
-        assert "2 (1 finished, 1 stopped)" in only_line(day_folder, "People:")
+        # person this run never gave a verdict on, so they are not called stopped:
+        # the line counts the finished and leaves the rest uncounted, and the file
+        # itself is named as left where it is.
+        assert only_line(day_folder, "People:") == "People:         2 (1 finished)"
         # Only the nameless Clip is a screen Clip, so a promoted day file is
         # never reported as one.
         assert only_line(day_folder, "screen Clips left untouched:") == (
@@ -187,17 +189,20 @@ class TestTheFinishedDayIsPlaceAndRecord:
         self, day_folder, tool, bin_folder, clock
     ):
         # The note names the file inside the Person Folder, not at the top, so
-        # the top-level file of that name is a file this run did not write.
+        # the top-level file of that name is a file this run did not write. It is
+        # proved like any other unrecorded file; this one cannot be read, so it is
+        # left exactly where it is and the day stays unfinished.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, CLIP_NAME, tool)
-        intruder = write_clip(day_folder, DAY_FILE_NAME, tool)
+        # Written but never taught to the fake tool: nothing can read it.
+        intruder = write_clip(day_folder, DAY_FILE_NAME)
         write_note(day_folder, recorded_day_file("Alif/" + DAY_FILE_NAME))
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert tool.commands == []
+        assert tool.single_clip_commands() == []
         assert source.read_bytes() == b"clip bytes"
         assert intruder.read_bytes() == b"clip bytes"
         assert DAY_FILE_NAME in result.summary.unfinished[0]
@@ -338,9 +343,13 @@ class TestThePeopleCount:
         assert (day_folder / DAY_FILE_NAME).is_file()
         assert (person / CLIP_NAME).is_file()
 
-        twice = make_engine(day_folder, tool, bin_folder, clock).run()
+        twice = make_engine(
+            day_folder, tool, bin_folder, clock, leftover_originals="report-only"
+        ).run()
 
         assert twice.exit_code == EXIT_COMPLETE, twice.reason
+        # `report-only` keeps the folder and its Original exactly where they are,
+        # so the folder plus the day file is still one person, counted once.
         assert "1 (all finished)" in only_line(day_folder, "People:")
         assert (person / CLIP_NAME).read_bytes() == b"clip bytes"
 

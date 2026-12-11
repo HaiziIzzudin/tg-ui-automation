@@ -128,8 +128,8 @@ def note_kinds(day_folder, kind):
 
 
 def build_commands(tool):
-    """Return every command that wrote a file (the builds, never the decodes)."""
-    return [command for command in tool.commands if "-progress" not in command]
+    """Return every command that wrote a file (the builds, never the reads)."""
+    return tool.single_clip_commands()
 
 
 def sorted_files(folder):
@@ -210,7 +210,7 @@ class TestTheFinishedDay:
 
         assert result.exit_code == EXIT_COMPLETE
         final = day_file(day_folder, "Alif_20260105_230000.mp4")
-        assert final.read_bytes() == b"merged picture"
+        assert final.read_bytes() == b"joined groups"
         assert note_kinds(day_folder, MERGED_LINE) == [
             "MERGED    Alif_20260105_230000.mp4  from 2 Clips, 20.0 seconds"
         ]
@@ -328,8 +328,9 @@ class TestNoTrashBeforeTheProof:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_STOPPED
-        # Nothing was built, recycled or trashed, and the blocking file is named.
-        assert tool.commands == []
+        # The file is opened to be proved, but nothing was built, recycled or
+        # trashed, and the file the proof refused is named.
+        assert tool.single_clip_commands() == []
         assert bin_names(bin_folder) == []
         assert source.read_bytes() == b"clip bytes"
         assert intruder.read_bytes() == b"someone else's file"
@@ -473,8 +474,10 @@ class TestADayAlreadyAtTheTop:
 
         assert result.exit_code == EXIT_COMPLETE
         # A crash between the record and the recycling leaves the Original where
-        # it is, and no second day file is ever built beside the recorded one.
-        assert tool.commands == []
+        # it is: the file at the top cannot be read back (it never could be here),
+        # so the Clips cannot be proved against it. No second day file is ever
+        # built beside the recorded one.
+        assert tool.single_clip_commands() == []
         assert source.read_bytes() == b"clip bytes"
         assert promoted.read_bytes() == b"already fixed"
         assert len(note_kinds(day_folder, FIXED_LINE)) == 1
@@ -489,9 +492,12 @@ class TestADayAlreadyAtTheTop:
         assert make_engine(day_folder, tool, bin_folder, clock).run().exit_code == (
             EXIT_COMPLETE
         )
-        # A second batch arrives after the day was handed over.
+        # A second batch arrives after the day was handed over. Its own length is
+        # not the recorded day file's, so it cannot add up to the finished day.
         person.mkdir()
-        late = write_clip(person, "Alif_260105_235900.mp4", tool)
+        late = write_clip(
+            person, "Alif_260105_235900.mp4", tool, frames=90, seconds=3.0
+        )
         builds_before = len(build_commands(tool))
 
         with caplog.at_level(logging.INFO):

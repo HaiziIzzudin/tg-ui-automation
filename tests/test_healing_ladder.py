@@ -198,19 +198,20 @@ class TestAHealthyClipCostsNothing:
     def test_a_healthy_day_costs_the_same_measurements_plus_the_one_at_the_top(
         self, day_folder, tool, bin_folder, clock
     ):
-        # The health read is the Clip's own three decodes and nothing else, which
-        # is what a one-Clip day always paid for. What follows is the close, the
-        # day's own header read for its accounting, and the two proofs of the copy:
-        # the Fixed Copy check before the move and the same check at the top, each
-        # reading the copy's picture, its conversion and its sound. The Original is
-        # never measured twice: the health read's numbers answer for it.
+        # The health read is the Clip's own three decodes, plus the peak read that
+        # asks whether its sound holds anything at all. What follows is the close,
+        # the day's own header read for its accounting, and the two proofs of the
+        # copy: the Fixed Copy check before the move and the same check at the top,
+        # each reading the copy's picture, its conversion and its sound. The
+        # Original is never measured twice: the health read's numbers answer for
+        # it.
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool)
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert len(tool.commands) == 11
+        assert len(tool.commands) == 12
 
 
 # ---------------------------------------------------------------------------
@@ -313,11 +314,13 @@ class TestAFamilyBClipIsCutAndSalvaged:
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        merging = tool.merge_commands()
-        assert len(merging) == 1
+        # Each admitted piece is written by its own copy run, in recording order.
+        copies = tool.merge_commands()
+        assert len(copies) == 2
         inputs = [
-            merging[0][position + 1]
-            for position, argument in enumerate(merging[0])
+            copy[position + 1]
+            for copy in copies
+            for position, argument in enumerate(copy)
             if argument == "-i"
         ]
         names = [os.path.basename(path) for path in inputs]
@@ -487,8 +490,8 @@ class TestAFamilyAClipIsDroppedWhole:
         assert len(lost) == 1
         assert "Alif/Alif_260105_233000.mp4" in lost[0]
         assert lost[0].endswith(
-            "nothing in it could be read, so it was left untouched and the day "
-            "file does not contain it"
+            "nothing in it could be read, so it was left untouched and nothing "
+            "of it is in the day"
         )
         # The day file holds the good Clip alone, so it took the one-Clip path.
         assert result.summary.fixed == 1
@@ -498,8 +501,9 @@ class TestAFamilyAClipIsDroppedWhole:
     ):
         # Spec 2.5: "or no reference existed" is one of the failed-rung answers, so
         # the ladder carries on to the cut and the drop in its own rungs instead of
-        # ending the Clip at R4. Nothing is readable here, so the day still ends
-        # unfinished — but every step was taken, and the drop says its own words.
+        # ending the Clip at R4. Nothing is readable here, so the drop is the
+        # verdict: the Clip is marked lost in this run and the day, with no unit
+        # left, is settled.
         person = day_folder / "Alif"
         person.mkdir()
         broken = write_clip(person, "Alif_260105_233000.mp4", tool)
@@ -510,14 +514,14 @@ class TestAFamilyAClipIsDroppedWhole:
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         said = " ".join(record.getMessage() for record in caplog.records)
         assert NO_REFERENCE_SAID in said
         assert "could not be salvaged; it is left untouched" in said
         assert engine.ladder_steps(broken) == ("R0", "R1", "R4", "R5")
         assert broken.is_file()
 
-    def test_a_person_whose_clips_all_will_not_open_gives_up_without_a_day_file(
+    def test_a_person_whose_clips_all_will_not_open_is_settled_without_a_day_file(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -528,20 +532,22 @@ class TestAFamilyAClipIsDroppedWhole:
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
-        # No day file, no mark, and every file exactly as it was: an empty day
-        # file would look like a success and recycle the Original. The note is
-        # the one record that changes, because it states why the day is unfinished.
+        # Every Clip was settled, so no day file can be built — and that is a
+        # finished day, not a give-up: the person counts as finished, the run
+        # says so in one plain line, and no Original is touched.
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert snapshot(person) == before
-        assert not any(
-            line.startswith("COMPLETE") for line in note_lines(day_folder)
-        )
-        assert any("complete=no" in line for line in note_lines(day_folder))
+        assert any(line.startswith("COMPLETE") for line in note_lines(day_folder))
+        assert any("complete=yes" in line for line in note_lines(day_folder))
         assert result.summary.fixed == 0 and result.summary.merged == 0
-        assert note_kinds(day_folder, LOST_LINE) == []
+        assert result.summary.unfinished == ()
+        assert note_kinds(day_folder, LOST_LINE) != []
         assert note_kinds(day_folder, SALVAGED_LINE) == []
-        assert len(result.summary.unfinished) == 1
-        assert "nothing in Alif's Clips could be read" in result.summary.unfinished[0]
+        # Settled is read from the Clips the run decided, never written as a mark.
+        assert result.summary.settled == 1
+        assert not any(
+            line.startswith("SETTLED") for line in note_lines(day_folder)
+        )
 
     def test_the_rebuild_seam_is_asked_after_the_read_and_before_the_cut(
         self, day_folder, tool, bin_folder, clock
@@ -564,7 +570,7 @@ class TestAFamilyAClipIsDroppedWhole:
         engine._index_rebuild_rung = rebuild
         result = engine.run()
 
-        assert result.exit_code == EXIT_STOPPED, result.reason
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         # The rung was asked exactly once, after the tolerant read had already
         # run, and no cut was ever made of a Clip that does not open.
         assert len(asked) == 1
@@ -628,13 +634,16 @@ class TestTheLadderNeverTouchesWhatItShouldNot:
         assert cuts(tool) == []
         assert result.summary.screen_clips == 1
 
-    def test_a_tool_that_raises_on_every_rung_leaves_the_day_unfinished(
+    def test_a_tool_that_raises_on_every_rung_leaves_the_clip_lost(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, "Alif_260105_231500.mp4", tool)
         tool.damaged_clips.add(str(source))
+        # Nothing in it is readable at all: its sound is corrupt too, so it is no
+        # Picture Rescue — a rescue keeps real sound, and this Clip has none.
+        tool.sounds[str(source)] = SOUND_CORRUPT
 
         def explode(command):
             if "-err_detect" in command or (
@@ -647,13 +656,14 @@ class TestTheLadderNeverTouchesWhatItShouldNot:
             day_folder, tool, bin_folder, clock, runner=explode
         ).run()
 
-        # Nothing raised out of the run, the Clip is untouched and the day is
-        # reported unfinished with its own reason.
-        assert result.exit_code == EXIT_STOPPED
+        # Nothing raised out of the run. Every rung that raised decided nothing,
+        # so the Clip's own drop is its verdict — written in this run — and the
+        # day, with no unit left, is settled.
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert source.is_file()
         assert not list(person.glob(TEMP_PREFIX + "*"))
         assert note_kinds(day_folder, SALVAGED_LINE) == []
-        assert note_kinds(day_folder, LOST_LINE) == []
+        assert note_kinds(day_folder, LOST_LINE) != []
 
 
 # ---------------------------------------------------------------------------
@@ -1205,8 +1215,9 @@ class TestTheRebuiltIndex:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert rebuilds(tool) == []
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert broken.is_file()
+        assert note_kinds(day_folder, LOST_LINE) != []
 
     def test_no_healthy_clip_in_the_day_is_said_plainly(
         self, day_folder, tool, bin_folder, clock, caplog
@@ -1221,18 +1232,18 @@ class TestTheRebuiltIndex:
         caplog.set_level("INFO", logger="cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         said = " ".join(record.getMessage() for record in caplog.records)
         assert f'"{broken.name}" {NO_REFERENCE_SAID}' in said
-        # No rebuild was attempted without a reference, and nothing was marked:
-        # the day gave up, so a later run is free to heal this Clip again.
+        # No rebuild was attempted without a reference. The drop is the Clip's
+        # verdict, written in this run, and the day is settled.
         assert rebuilds(tool) == []
         # Every Clip is exactly where it lies; the only file that changed is the
-        # note, which states why the day was left unfinished.
+        # note, which names the Clip lost and says why the day has no file.
         assert snapshot(person) == before
-        assert note_kinds(day_folder, LOST_LINE) == []
+        assert note_kinds(day_folder, LOST_LINE) != []
         assert any(
-            "complete=no" in line for line in note_lines(day_folder)
+            "complete=yes" in line for line in note_lines(day_folder)
         )
 
     def test_lost_adds_a_count_and_never_seconds(
@@ -1253,8 +1264,8 @@ class TestTheRebuiltIndex:
         lost = note_kinds(day_folder, LOST_LINE)
         assert len(lost) == 1
         assert lost[0].endswith(
-            "nothing in it could be read, so it was left untouched and the day "
-            "file does not contain it"
+            "nothing in it could be read, so it was left untouched and nothing "
+            "of it is in the day"
         )
         # No seconds anywhere on that line: a count, never a length.
         assert "s of it is missing" not in lost[0]

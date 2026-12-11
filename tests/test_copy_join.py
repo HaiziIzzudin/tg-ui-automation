@@ -1,0 +1,660 @@
+"""The day is assembled from one verified copy per Clip, joined by copying.
+
+The measured shape of the fix (the effort's fix2 log): one tool run writes each
+admitted Clip's own copy in the day's box and format at 30 pictures a second,
+the sound cut where its pictures end; that copy is checked as a Fixed Copy
+against its Clip; the copies are then joined by a copying join — streams
+copied, no second encode, no multi-input filter graph. The day's accounting is
+the sum of the copies' own measured counts, so it is exact.
+
+The per-copy sound band is confirmed here against the measured numbers: a copy's
+converted picture can run one picture frame past the length its sound was cut
+at, so its sound may end one picture frame (33.3 ms) early. The joined day was
+measured 12.0 ms early, inside the same band.
+"""
+import datetime
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import cleanup_checks
+import cleanup_engine
+import clip_normalizer
+from cleanup_engine import (
+    DAY_NOTE_NAME,
+    EXIT_COMPLETE,
+    EXIT_STOPPED,
+    MERGE_GROUP_MAX_CLIPS,
+    TEMP_PREFIX,
+)
+
+DAY_FOLDER_NAME = "Clips-20260105"
+MOMENT = datetime.datetime(2026, 1, 5, 23, 0, 0)
+PICTURE_FRAME_SECONDS = 1 / clip_normalizer.TARGET_FRAME_RATE
+SOUND_FRAME_SECONDS = 1024 / 48000
+
+
+# ---------------------------------------------------------------------------
+# The copy command
+# ---------------------------------------------------------------------------
+
+def test_the_copy_writes_one_input_in_the_days_box_and_cuts_its_sound():
+    command = clip_normalizer.build_copy_command(
+        "clip.mp4",
+        "copy.mp4",
+        MOMENT,
+        box=clip_normalizer.PORTRAIT,
+        encoder=clip_normalizer.CPU_ENCODER,
+        sound=clip_normalizer.SoundFacts(
+            picture_seconds=5.0, has_usable_sound=True
+        ),
+    )
+
+    assert command.count("-i") == 1
+    graph = command[command.index("-filter_complex") + 1]
+    assert "scale=720:1280" in graph
+    assert "fps=30" in graph
+    assert ",apad=whole_dur=5.000000,atrim=end=5.000000[a0]" in graph
+    # The measured shape: the merge's own graph with exactly one input.
+    assert "[v0]concat=n=1:v=1:a=0[v]" in graph
+    assert "[a0]concat=n=1:v=0:a=1[a]" in graph
+    assert "creation_time=2026-01-05 23:00:00" in command
+
+
+def test_the_copy_fills_a_clip_with_no_usable_sound_from_a_sized_silence():
+    command = clip_normalizer.build_copy_command(
+        "clip.mp4",
+        "copy.mp4",
+        MOMENT,
+        box=clip_normalizer.LANDSCAPE,
+        encoder=clip_normalizer.CPU_ENCODER,
+        sound=clip_normalizer.SoundFacts(
+            picture_seconds=3.0, has_usable_sound=False
+        ),
+    )
+
+    inputs = [
+        command[position + 1]
+        for position, argument in enumerate(command)
+        if argument == "-i"
+    ]
+    assert inputs == ["clip.mp4", "anullsrc=r=48000:cl=stereo:d=3.000000"]
+    graph = command[command.index("-filter_complex") + 1]
+    assert "[1:a]" in graph
+    assert "[0:a]" not in graph
+
+
+# ---------------------------------------------------------------------------
+# The bands, confirmed against the measured copies and the measured day
+# ---------------------------------------------------------------------------
+
+def _copy_measurement(sound_ends_before: float, copied: bool = False):
+    """Return a Fixed Copy measurement whose sound ends *x* before its picture."""
+    original = cleanup_checks.UnitMeasurement(
+        pictures=300,
+        recording_seconds=10.0,
+        own_pictures=300,
+        sound_seconds=10.0,
+    )
+    copy = cleanup_checks.UnitMeasurement(
+        pictures=301 if not copied else 300,
+        recording_seconds=10.0,
+        own_pictures=300,
+        sound_seconds=10.0 - sound_ends_before,
+        retimed=not copied,
+    )
+    return cleanup_checks.CopyMeasurement(
+        copy=copy,
+        original=original,
+        day_name="copy.mp4",
+        read_name="copy.mp4",
+        picture_copied=copied,
+    )
+
+
+def test_a_copy_whose_sound_ends_one_picture_frame_early_passes():
+    # Measured on the example day: every re-timed copy ended its sound 33.3 ms
+    # before its converted picture, exactly one picture frame.
+    verdict = cleanup_checks.check_fixed_copy(
+        _copy_measurement(PICTURE_FRAME_SECONDS)
+    )
+
+    assert verdict.passed, verdict.reason
+
+
+def test_a_copy_whose_sound_ends_more_than_one_picture_frame_early_is_refused():
+    verdict = cleanup_checks.check_fixed_copy(
+        _copy_measurement(PICTURE_FRAME_SECONDS + 0.01)
+    )
+
+    assert not verdict.passed
+    assert verdict.failed == "F4"
+
+
+def _day_measurement(sound_ends_before: float):
+    pieces = (
+        cleanup_checks.PieceVerdict(pictures=300),
+        cleanup_checks.PieceVerdict(pictures=300),
+    )
+    picture_end = 20.0
+    return cleanup_checks.DayMeasurement(
+        pictures=600,
+        file_seconds=picture_end - sound_ends_before,
+        picture_end_seconds=picture_end,
+        pieces=pieces,
+        groups_joined=1,
+        kept_seconds=20.0,
+        recorded_seconds=20.0,
+        final_name="day.mp4",
+        read_name="day.mp4",
+        merged=True,
+    )
+
+
+def test_a_joined_day_whose_sound_ends_one_picture_frame_early_passes():
+    # Measured on the example day: the joined file's sound ended 12.0 ms before
+    # its pictures, inside the one-picture-frame band the copies need.
+    verdict = cleanup_checks.check_day_file(_day_measurement(0.012))
+
+    assert verdict.passed, verdict.reason
+
+
+def test_a_joined_day_whose_sound_ends_more_than_one_picture_frame_early_is_refused():
+    verdict = cleanup_checks.check_day_file(
+        _day_measurement(PICTURE_FRAME_SECONDS + 0.01)
+    )
+
+    assert not verdict.passed
+    # Both the length row and the sound row bound the same early end.
+    assert verdict.failed in ("D3", "D4")
+
+
+# ---------------------------------------------------------------------------
+# The fakes, as in the merge tests
+# ---------------------------------------------------------------------------
+
+class FakeRecordingTool:
+    """Answers every command shape the copy-join path uses."""
+
+    def __init__(self):
+        self.commands = []
+        self.media = {}
+        self.converted = {}
+        self.sound_ends = {}
+        self.joined_inputs = []
+        self.shapes = {}
+
+    def shape(self, tool_path, path):
+        return self.shapes.get(str(path), clip_normalizer.LANDSCAPE)
+
+    @staticmethod
+    def _temporary_name(path):
+        name = os.path.basename(str(path))
+        if name.startswith(TEMP_PREFIX):
+            return None
+        return TEMP_PREFIX + name
+
+    def _lookup(self, table, path):
+        key = str(path)
+        if key in table:
+            return table[key]
+        wanted = self._temporary_name(key)
+        if wanted is None:
+            return None
+        for stored, value in table.items():
+            if os.path.basename(stored) == wanted:
+                return value
+        return None
+
+    def converted_count(self, path):
+        converted = self._lookup(self.converted, path)
+        if converted is not None:
+            return converted
+        facts = self._lookup(self.media, path)
+        return facts[0] if facts else 0
+
+    def __call__(self, command):
+        command = list(command)
+        self.commands.append(command)
+
+        if "-progress" in command:
+            return self._decode(command)
+        if command[-1] == "-":
+            return clip_normalizer.CommandOutcome(0, "")
+        if self._asks_for_the_header(command):
+            return self._header(command)
+
+        sources = self._sources_of(command)
+        if sources is None:
+            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+        for source in sources:
+            if self._lookup(self.media, source) is None:
+                return clip_normalizer.CommandOutcome(1, "cannot open the input")
+
+        output = command[-1]
+        joined = "-f" in command and command[command.index("-f") + 1] == "concat"
+        if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+            frames, seconds = self._lookup(self.media, sources[0])
+            self.sound_ends[output] = seconds
+        elif joined:
+            frames = sum(self._lookup(self.media, source)[0] for source in sources)
+            seconds = sum(self._lookup(self.media, source)[1] for source in sources)
+            self.sound_ends[output] = seconds + SOUND_FRAME_SECONDS
+        else:
+            frames = sum(self.converted_count(source) for source in sources)
+            seconds = frames / clip_normalizer.TARGET_FRAME_RATE
+            self.sound_ends[output] = seconds
+        Path(output).write_bytes(self._content_for(command))
+        self.media[output] = (frames, seconds)
+        self.converted[output] = frames
+        return clip_normalizer.CommandOutcome(0, "")
+
+    def _decode(self, command):
+        source = command[command.index("-i") + 1]
+        if "-vn" in command:
+            sound_end = self._lookup(self.sound_ends, source)
+            if sound_end is not None:
+                return clip_normalizer.CommandOutcome(
+                    0,
+                    f"out_time_us={int(sound_end * 1_000_000)}\n"
+                    f"progress=end\n",
+                )
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+        frames, seconds = facts
+        if "-vf" in command:
+            frames = self.converted_count(source)
+        return clip_normalizer.CommandOutcome(
+            0,
+            f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
+            f"progress=end\n",
+        )
+
+    @staticmethod
+    def _asks_for_the_header(command):
+        return (
+            "-i" in command
+            and "-progress" not in command
+            and "-y" not in command
+            and command[-1] != "-"
+        )
+
+    def _header(self, command):
+        source = command[command.index("-i") + 1]
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return clip_normalizer.CommandOutcome(
+                1, f"{source}: Invalid data found when processing input\n"
+            )
+        hours, rest = divmod(facts[1], 3600.0)
+        minutes, rest = divmod(rest, 60.0)
+        stamp = f"{int(hours):02d}:{int(minutes):02d}:{rest:05.2f}"
+        return clip_normalizer.CommandOutcome(
+            1,
+            f"Input #0, mov, from '{source}':\n"
+            f"  Duration: {stamp}, start: 0.000000, bitrate: 100 kb/s\n"
+            f"At least one output file must be specified\n",
+        )
+
+    def _sources_of(self, command):
+        inputs = [
+            command[position + 1]
+            for position, argument in enumerate(command)
+            if argument == "-i"
+        ]
+        if not inputs:
+            return None
+        if "-f" in command and command[command.index("-f") + 1] == "concat":
+            listed = self._listed(inputs[-1])
+            if listed is not None:
+                self.joined_inputs.append(listed)
+            return listed
+        return inputs
+
+    @staticmethod
+    def _listed(list_path):
+        try:
+            text = Path(list_path).read_text(encoding="utf-8")
+        except OSError:
+            return None
+        return [
+            line.strip()[len("file '"):-1].replace("/", os.sep)
+            for line in text.splitlines()
+            if line.strip().startswith("file '")
+        ]
+
+    @staticmethod
+    def _content_for(command):
+        if "-filter_complex" in command:
+            return b"copy picture"
+        return b"joined copies"
+
+    def copies(self):
+        """Return the commands that write one Clip's own copy."""
+        return [
+            command
+            for command in self.commands
+            if "-filter_complex" in command
+        ]
+
+    def joins(self):
+        """Return the commands that join with the demuxer list."""
+        return [
+            command
+            for command in self.commands
+            if "-f" in command and command[command.index("-f") + 1] == "concat"
+        ]
+
+
+class FakeBin:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.folder.mkdir(exist_ok=True)
+        self.recycled = []
+
+    def __call__(self, path: str) -> None:
+        import shutil
+
+        self.recycled.append(path)
+        shutil.move(path, str(self.folder / os.path.basename(path)))
+
+
+class Ready:
+    ready = True
+    identity = "ffmpeg test build"
+    encoder = None
+    reason = "the recording tool 'ffmpeg' is ready."
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def day_folder(tmp_path):
+    folder = tmp_path / DAY_FOLDER_NAME
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def person(day_folder):
+    folder = day_folder / "Alif"
+    folder.mkdir()
+    return folder
+
+
+@pytest.fixture
+def tool():
+    return FakeRecordingTool()
+
+
+@pytest.fixture
+def bin_box(tmp_path):
+    return FakeBin(tmp_path / "recycle-bin")
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+def ready_index_check():
+    import index_rebuild
+
+    return index_rebuild.ToolCheck(
+        ready=True,
+        found=True,
+        path=index_rebuild.default_tool_path(),
+        sentence=index_rebuild.READY_SENTENCE,
+    )
+
+
+def make_engine(day_folder, tool, bin_box, clock, **overrides):
+    options = dict(
+        tool_path="ffmpeg",
+        runner=tool,
+        index_check=ready_index_check,
+        shape_reader=tool.shape,
+        capability_probe=lambda: Ready(),
+        recycle=bin_box,
+        recycle_probe=lambda: None,
+        free_space_bytes=lambda folder: 10 ** 13,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        growth_check_seconds=0.0,
+        wait_poll_seconds=0.0,
+    )
+    options.update(overrides)
+    return cleanup_engine.DayCleanup(str(day_folder), **options)
+
+
+def write_clip(folder, name, tool, frames=300, seconds=10.0, converted=None):
+    path = Path(folder) / name
+    path.write_bytes(b"clip bytes")
+    tool.media[str(path)] = (frames, seconds)
+    if converted is not None:
+        tool.converted[str(path)] = converted
+    return path
+
+
+def note_lines(day_folder):
+    path = Path(day_folder) / DAY_NOTE_NAME
+    if not path.is_file():
+        return []
+    return path.read_text(encoding="utf-8").splitlines()
+
+
+def make_day_clips(folder, tool, count):
+    for index in range(count):
+        moment = datetime.datetime(2026, 1, 5, 21, 0, 0) + datetime.timedelta(
+            minutes=2 * index
+        )
+        write_clip(
+            folder,
+            "Alif_260105_" + moment.strftime("%H%M%S") + ".mp4",
+            tool,
+            frames=90,
+            seconds=3.0,
+        )
+
+
+# ---------------------------------------------------------------------------
+# The day: one run per Clip, then copying joins
+# ---------------------------------------------------------------------------
+
+def test_every_unit_is_written_by_its_own_single_input_run(
+    day_folder, person, tool, bin_box, clock
+):
+    write_clip(person, "Alif_260105_230000.mp4", tool)
+    write_clip(person, "Alif_260105_233000.mp4", tool)
+
+    result = make_engine(day_folder, tool, bin_box, clock).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    copies = tool.copies()
+    assert len(copies) == 2
+    for command in copies:
+        assert command.count("-i") == 1
+
+
+def test_the_copies_are_joined_by_copying_and_never_by_a_multi_input_graph(
+    day_folder, person, tool, bin_box, clock
+):
+    write_clip(person, "Alif_260105_230000.mp4", tool)
+    write_clip(person, "Alif_260105_233000.mp4", tool)
+
+    result = make_engine(day_folder, tool, bin_box, clock).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    joins = tool.joins()
+    assert len(joins) == 1
+    assert joins[0][joins[0].index("-c") + 1] == "copy"
+    # The day file is the join of the two copies, in recording order.
+    listed = tool.joined_inputs[0]
+    assert len(listed) == 2
+    assert all(os.path.basename(path).startswith(TEMP_PREFIX) for path in listed)
+    # No command is a filter graph fed by more than one Clip.
+    for command in tool.commands:
+        if "-filter_complex" in command:
+            assert command.count("-i") == 1
+
+
+def test_each_copy_is_checked_against_its_clip_and_a_failing_one_is_retried(
+    day_folder, person, tool, bin_box, clock
+):
+    write_clip(person, "Alif_260105_230000.mp4", tool)
+    write_clip(person, "Alif_260105_233000.mp4", tool)
+    write_clip(person, "Alif_260105_234500.mp4", tool)
+    real = tool.__call__
+    attempts = {"Alif_260105_233000.mp4": 0}
+
+    def lose_the_middle_copy_once(command):
+        outcome = real(command)
+        if "-filter_complex" in command and outcome.return_code == 0:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) in attempts:
+                attempts[os.path.basename(source)] += 1
+                if attempts[os.path.basename(source)] == 1:
+                    tool.media[command[-1]] = (1, 1 / 30)
+                    tool.converted[command[-1]] = 1
+        return outcome
+
+    result = make_engine(
+        day_folder, tool, bin_box, clock, runner=lose_the_middle_copy_once
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    day_file = day_folder / "Alif_20260105_230000.mp4"
+    assert day_file.is_file()
+    # The retry wrote the missing copy, so all three are in the day.
+    assert tool._lookup(tool.media, str(day_file)) == (900, 30.0)
+    # Its Clip went to the bin with the others: the day really holds it.
+    recycled = [os.path.basename(path) for path in bin_box.recycled]
+    assert "Alif_260105_233000.mp4" in recycled
+
+
+def test_a_copy_that_keeps_failing_leaves_the_day_unfinished_and_the_clip_reachable(
+    day_folder, person, tool, bin_box, clock
+):
+    write_clip(person, "Alif_260105_230000.mp4", tool)
+    dropped = write_clip(person, "Alif_260105_233000.mp4", tool)
+    write_clip(person, "Alif_260105_234500.mp4", tool)
+    real = tool.__call__
+
+    def lose_the_middle_copy(command):
+        outcome = real(command)
+        if "-filter_complex" in command and outcome.return_code == 0:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) == "Alif_260105_233000.mp4":
+                tool.media[command[-1]] = (1, 1 / 30)
+                tool.converted[command[-1]] = 1
+        return outcome
+
+    first = make_engine(
+        day_folder, tool, bin_box, clock, runner=lose_the_middle_copy
+    ).run()
+
+    # The copy failed twice, so nothing was decided and no day file was written:
+    # the next run's ordinary path has to be able to heal that Clip.
+    assert first.exit_code == EXIT_STOPPED
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert dropped.read_bytes() == b"clip bytes"
+    assert [
+        line for line in note_lines(day_folder)
+        if line.startswith(("FIXED", "MERGED", "RECYCLED", "LOST", "EMPTY"))
+    ] == []
+    assert bin_box.recycled == []
+
+    # The second run heals the Clip the ordinary way and builds the whole day.
+    second = make_engine(day_folder, tool, bin_box, clock).run()
+
+    assert second.exit_code == EXIT_COMPLETE, second.reason
+    day_file = day_folder / "Alif_20260105_230000.mp4"
+    assert tool._lookup(tool.media, str(day_file)) == (900, 30.0)
+    assert "Alif_260105_233000.mp4" in [
+        os.path.basename(path) for path in bin_box.recycled
+    ]
+
+
+def test_the_days_numbers_are_the_copies_own_measured_counts(
+    day_folder, person, tool, bin_box, clock
+):
+    # The source converts to 300, but its written copy measures 301. The day must
+    # claim the copy's 301, because that is the picture the join really holds; a
+    # claim built from the source's count would refuse the day.
+    write_clip(person, "Alif_260105_230000.mp4", tool, converted=300)
+    write_clip(person, "Alif_260105_233000.mp4", tool, converted=300)
+    real = tool.__call__
+
+    def one_extra_picture_in_the_first_copy(command):
+        outcome = real(command)
+        if "-filter_complex" in command and outcome.return_code == 0:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) == "Alif_260105_230000.mp4":
+                tool.media[command[-1]] = (301, 301 / 30)
+                tool.converted[command[-1]] = 301
+        return outcome
+
+    result = make_engine(
+        day_folder, tool, bin_box, clock, runner=one_extra_picture_in_the_first_copy
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    day_file = day_folder / "Alif_20260105_230000.mp4"
+    count, seconds = tool._lookup(tool.media, str(day_file))
+    assert count == 601
+    assert seconds == pytest.approx(601 / 30)
+
+
+def test_a_long_day_joins_in_groups_and_every_group_is_a_copying_join(
+    day_folder, person, tool, bin_box, clock
+):
+    make_day_clips(person, tool, MERGE_GROUP_MAX_CLIPS + 1)
+
+    result = make_engine(day_folder, tool, bin_box, clock).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    joins = tool.joins()
+    # Two group joins and the day join.
+    assert len(joins) == 3
+    for join in joins:
+        assert join[join.index("-c") + 1] == "copy"
+    # Every group join lists copies; the day join lists the two group files.
+    group_files = [path for path in tool.joined_inputs[2]]
+    assert all(os.path.basename(path).startswith(TEMP_PREFIX + "group-") for path in group_files)
+    for listed in tool.joined_inputs[:2]:
+        assert all(
+            not os.path.basename(path).startswith(TEMP_PREFIX + "group-")
+            for path in listed
+        )
+
+
+def test_a_one_clip_day_keeps_its_picture_copied_and_only_its_sound_treated(
+    day_folder, person, tool, bin_box, clock
+):
+    write_clip(person, "Alif_260105_230000.mp4", tool)
+
+    result = make_engine(day_folder, tool, bin_box, clock).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    assert tool.copies() == []
+    closing = [
+        command
+        for command in tool.commands
+        if "-c:v" in command and command[command.index("-c:v") + 1] == "copy"
+    ]
+    assert len(closing) == 1
+    assert (day_folder / "Alif_20260105_230000.mp4").is_file()
