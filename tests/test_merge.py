@@ -12,6 +12,7 @@ tool is absent.
 """
 import datetime
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -90,7 +91,7 @@ class FakeRecordingTool:
         name = os.path.basename(str(path))
         if name.startswith(cleanup_engine.TEMP_PREFIX):
             return None
-        return cleanup_engine.TEMP_PREFIX + name
+        return name
 
     def _lookup(self, table, path):
         """Answer *path*'s entry in *table*, following a rename when needed."""
@@ -101,7 +102,14 @@ class FakeRecordingTool:
         if wanted is None:
             return None
         for stored, value in table.items():
-            if os.path.basename(stored) == wanted:
+            base = os.path.basename(stored)
+            if not base.startswith(cleanup_engine.TEMP_PREFIX):
+                continue
+            inner = base[len(cleanup_engine.TEMP_PREFIX):]
+            token = re.match(r"^[0-9a-f]{8}-", inner)
+            if token:
+                inner = inner[token.end():]
+            if inner == wanted:
                 return value
         return None
 

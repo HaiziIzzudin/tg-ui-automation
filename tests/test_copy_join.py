@@ -14,6 +14,7 @@ measured 12.0 ms early, inside the same band.
 """
 import datetime
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -196,7 +197,7 @@ class FakeRecordingTool:
         name = os.path.basename(str(path))
         if name.startswith(TEMP_PREFIX):
             return None
-        return TEMP_PREFIX + name
+        return name
 
     def _lookup(self, table, path):
         key = str(path)
@@ -206,7 +207,14 @@ class FakeRecordingTool:
         if wanted is None:
             return None
         for stored, value in table.items():
-            if os.path.basename(stored) == wanted:
+            base = os.path.basename(stored)
+            if not base.startswith(TEMP_PREFIX):
+                continue
+            inner = base[len(TEMP_PREFIX):]
+            token = re.match(r"^[0-9a-f]{8}-", inner)
+            if token:
+                inner = inner[token.end():]
+            if inner == wanted:
                 return value
         return None
 

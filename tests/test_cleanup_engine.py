@@ -13,6 +13,7 @@ absent; it is the only test that spends time in a real encoder.
 """
 import datetime
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -167,20 +168,22 @@ class FakeRecordingTool:
 
     @staticmethod
     def _temporary_name(path):
-        """Return the temporary name the engine writes *path* under, or None.
+        """Return the real name a temporary name stands for, or None.
 
         The engine writes the day file under the cleanup's temporary name inside
         the Person Folder and renames it to its real name at the top of the Day
         Folder. The fake remembers a file by the name it was written under, so a
         decode of the real name is answered by that temporary name's own facts:
-        the rename moved the bytes, it did not change what they are. Only the
+        the rename moved the bytes, it did not change what they are. The
+        temporary name carries a token unique to the run in front of the real
+        name, so a lookup matches the ending, never the whole name. Only a
         temporary name is matched, never a plain base name, because an Original
         Clip can legitimately carry the same name as its day file.
         """
         name = os.path.basename(str(path))
         if name.startswith(cleanup_engine.TEMP_PREFIX):
             return None
-        return cleanup_engine.TEMP_PREFIX + name
+        return name
 
     def _lookup(self, table, path):
         """Answer *path*'s entry in *table*, following a rename when needed."""
@@ -190,8 +193,18 @@ class FakeRecordingTool:
         wanted = self._temporary_name(key)
         if wanted is None:
             return None
+        prefix = cleanup_engine.TEMP_PREFIX
         for stored, value in table.items():
-            if os.path.basename(stored) == wanted:
+            base = os.path.basename(stored)
+            if not base.startswith(prefix):
+                continue
+            inner = base[len(prefix):]
+            # A day file's temporary name is the run's own token, one dash, and
+            # the real name; drop the token and compare the name exactly.
+            token = re.match(r"^[0-9a-f]{8}-", inner)
+            if token:
+                inner = inner[token.end():]
+            if inner == wanted:
                 return value
         return None
 

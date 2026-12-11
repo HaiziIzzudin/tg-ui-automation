@@ -380,7 +380,7 @@ class TestNoTrashBeforeTheProof:
         # The move is abandoned: the built file stays under its temporary name
         # inside the folder, the intruder is untouched, nothing went to the bin.
         assert intruder.read_bytes() == b"someone else's file"
-        assert (person / (TEMP_PREFIX + DAY_FILE_NAME)).is_file()
+        assert list(person.glob(TEMP_PREFIX + "*" + DAY_FILE_NAME))
         assert source.read_bytes() == b"clip bytes"
         assert bin_names(bin_folder) == []
         assert DAY_FILE_NAME in result.summary.unfinished[0]
@@ -411,14 +411,16 @@ class TestNoTrashBeforeTheProof:
 
         assert result.exit_code == EXIT_STOPPED
         assert not final.exists()
-        assert (person / (TEMP_PREFIX + DAY_FILE_NAME)).is_file()
+        assert list(person.glob(TEMP_PREFIX + "*" + DAY_FILE_NAME))
         assert source.read_bytes() == b"clip bytes"
         assert bin_names(bin_folder) == []
         assert "could not be read back where it now sits" in result.summary.unfinished[0]
         # The doubtful file is named by the note, under the temporary name it
         # went back to, where the next run sweeps it as its own scratch.
         assert any(
-            line.startswith("SKIPPED") and TEMP_PREFIX + DAY_FILE_NAME in line
+            line.startswith("SKIPPED")
+            and TEMP_PREFIX in line
+            and DAY_FILE_NAME in line
             for line in note_lines(day_folder)
         )
         assert note_kinds(day_folder, FIXED_LINE) == []

@@ -14,6 +14,7 @@ The note names each rescued Clip once with the `BLACK` kind, which mirrors
 """
 import datetime
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -87,10 +88,22 @@ def commands_saying(tool, needle):
     return [command for command in tool.commands if needle in " ".join(command)]
 
 
-def written_media(tool, base_name):
-    """Return the (frames, seconds) the fake answered for a written *base_name*."""
+def written_media(tool, day_name):
+    """Return the (frames, seconds) the fake answered for the day file *day_name*.
+
+    The file is written under a temporary name that carries this run's own token
+    in front of the real name, so the ending is what is matched; a plain name
+    answers only a file the fake knows by exactly that name.
+    """
     for path, facts in tool.media.items():
-        if os.path.basename(path) == base_name:
+        base = os.path.basename(path)
+        if base == day_name:
+            return facts
+        if not base.startswith(cleanup_engine.TEMP_PREFIX):
+            continue
+        inner = base[len(cleanup_engine.TEMP_PREFIX):]
+        token = re.match(r"^[0-9a-f]{8}-", inner)
+        if token and inner[token.end():] == day_name:
             return facts
     return None
 
@@ -178,7 +191,7 @@ class TestAPicturelessDayIsRescued:
         assert final.is_file()
         # The picture is the day's box, the day's rate, and the sound's length.
         frames = round(67.63 * clip_normalizer.TARGET_FRAME_RATE)
-        media = written_media(tool, cleanup_engine.TEMP_PREFIX + final.name)
+        media = written_media(tool, final.name)
         assert media[0] == frames
         assert media[1] == pytest.approx(frames / clip_normalizer.TARGET_FRAME_RATE)
         assert commands_saying(tool, "color=c=black")
@@ -259,7 +272,7 @@ class TestTheBuiltPictureCountsInTheDay:
         # 300 real pictures and 150 built ones: nothing was dropped and nothing
         # was invented beyond the black picture the note declares.
         assert written_media(
-            tool, cleanup_engine.TEMP_PREFIX + final.name
+            tool, final.name
         )[0] == 300 + round(5.0 * clip_normalizer.TARGET_FRAME_RATE)
         payload = summary_payloads(day_folder)[-1]
         assert "complete=yes" in payload
@@ -424,7 +437,7 @@ class TestThePicturelessDayFileSwitch:
         assert final.is_file()
         # No picture track was invented for this file: the fake answered zero
         # pictures for the delivered bytes.
-        assert written_media(tool, cleanup_engine.TEMP_PREFIX + final.name)[0] == 0
+        assert written_media(tool, final.name)[0] == 0
         # The rescued sound is still named nowhere as a black picture, because
         # this day file carries none.
         assert black_lines(day_folder) == []
@@ -483,6 +496,6 @@ class TestThePicturelessDayFileSwitch:
         final = day_folder / "Alif_20260105_231500.mp4"
         assert final.is_file()
         assert written_media(
-            tool, cleanup_engine.TEMP_PREFIX + final.name
+            tool, final.name
         )[0] == 300 + round(5.0 * clip_normalizer.TARGET_FRAME_RATE)
         assert len(black_lines(day_folder)) == 1

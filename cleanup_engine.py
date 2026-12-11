@@ -155,6 +155,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -179,6 +180,15 @@ TEMP_PREFIX = ".daycleanup-tmp-"
 # The scratch file the write check creates and removes. It carries the temp
 # prefix so a crash during the check cannot leave an unrecognisable file.
 WRITE_PROBE_NAME = TEMP_PREFIX + "write-check.txt"
+
+# Moving the finished day file up to the top can meet a file that another
+# program holds open for a moment - a virus scanner reading the new file, a
+# folder indexer, the recycle helper. Windows refuses the move for as long as
+# that handle lives, so the move is tried a few times before the day is called
+# unfinished. A program that never lets go is a machine fault, and the run says
+# so; a moment of holding is simply waited out.
+PROMOTE_ATTEMPTS = 4
+PROMOTE_RETRY_SECONDS = 0.5
 
 # The bounded wait for a person who is still recording. Two hours is the
 # automator's own default Clip length, so one full Clip roll always settles
@@ -571,6 +581,39 @@ def free_bytes(folder: str) -> int:
     same way.
     """
     return shutil.disk_usage(nearest_existing_folder(folder)).free
+
+
+def move_into_place(
+    source: str,
+    target: str,
+    *,
+    attempts: int = PROMOTE_ATTEMPTS,
+    pause: float = PROMOTE_RETRY_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Optional[OSError]:
+    """Move *source* onto *target*, waiting out a file another program holds.
+
+    Windows refuses the move while any handle is open on either file, and the
+    handle is often a virus scanner reading the file that was just written or an
+    indexer looking at a new name. Those handles live for milliseconds, so the
+    move is tried a few times; a program that keeps the file open for the whole
+    of that wait is a real fault, and the last error is returned for the caller
+    to report. ``None`` means the move happened.
+
+    One file is never overwritten by this helper: the caller has already checked
+    that the target name is free, and the share mode of ``os.replace`` keeps a
+    file that appears in the meantime from being lost.
+    """
+    last_error: Optional[OSError] = None
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(source, target)
+            return None
+        except OSError as error:
+            last_error = error
+            if attempt + 1 < attempts:
+                sleep(pause)
+    return last_error
 
 
 # How much room a cleanup needs on top of the Clips it is about to rewrite. Twice
@@ -1048,7 +1091,8 @@ DAY_FILE_APPEARED_SAID = (
 DAY_FILE_NOT_MOVED_SAID = (
     "the day file could not be moved to the top of the day folder ({reason}), so "
     "it stays inside her folder under its temporary name and nothing was sent to "
-    "the recycle bin"
+    "the recycle bin. Close whatever program is holding that file open and run "
+    "the cleanup again"
 )
 DAY_FILE_NOT_PROVED_SAID = (
     "the day file could not be read back where it now sits ({reason}), so it was "
@@ -2947,6 +2991,11 @@ class DayCleanup:
         # run. Both are injected, so no test depends on the real time.
         self._wall_clock = wall_clock or datetime.datetime.now
         self._sleep = sleep or time.sleep
+        # A token unique to this run. It rides in the day file's temporary name so
+        # a tool left over from an earlier run - a stuck encoder, a merge that
+        # never ended - cannot be holding this run's name open when the finished
+        # file is moved up to the top.
+        self._run_token = uuid.uuid4().hex[:8]
         self._max_wait_seconds = max_wait_seconds
         self._wait_poll_seconds = wait_poll_seconds
         self._growth_check_seconds = growth_check_seconds
@@ -4393,6 +4442,20 @@ class DayCleanup:
             return datetime.datetime.max
         return clip_moment(name)
 
+    def _day_temporary_path(self, folder: str, final_path: str) -> str:
+        """Return the day file's temporary path, unique to this run.
+
+        The name keeps the scratch prefix, so a crashed run's file is still
+        recognised and swept as this program's own leftover, and it names the
+        real day file inside it, so a human looking at the folder knows which
+        file is being built. The run token in front is what keeps two runs
+        apart: an older run's stuck tool cannot be holding this run's name.
+        """
+        return os.path.join(
+            folder,
+            f"{TEMP_PREFIX}{self._run_token}-{os.path.basename(final_path)}",
+        )
+
     def _promote_day_file(
         self,
         person_name: str,
@@ -4443,13 +4506,14 @@ class DayCleanup:
                 self._relative(final_path),
             )
 
-        try:
-            os.replace(temporary_path, final_path)
-        except OSError as error:
+        problem = move_into_place(
+            temporary_path, final_path, sleep=self._sleep
+        )
+        if problem is not None:
             return self._promotion_failed(
                 person_name,
                 DAY_FILE_NOT_MOVED_SAID.format(
-                    person=person_name, reason=_one_line(str(error))
+                    person=person_name, reason=_one_line(str(problem))
                 ),
                 self._relative(temporary_path),
             )
@@ -6320,9 +6384,7 @@ class DayCleanup:
         final_path = os.path.join(
             self._day_folder, day_file_name(person_name, first.name)
         )
-        temporary_path = os.path.join(
-            folder, TEMP_PREFIX + os.path.basename(final_path)
-        )
+        temporary_path = self._day_temporary_path(folder, final_path)
         creation_moment = clip_moment(first.name)
         expected_seconds = sum(unit.facts.picture_length for unit in units)
         originals = len(healed.originals)
@@ -6457,7 +6519,7 @@ class DayCleanup:
         final_path = os.path.join(
             self._day_folder, day_file_name(person_name, clip)
         )
-        temporary_path = os.path.join(folder, TEMP_PREFIX + os.path.basename(final_path))
+        temporary_path = self._day_temporary_path(folder, final_path)
         relative_source = self._relative(unit.original)
 
         facts = unit.facts
@@ -7050,9 +7112,7 @@ class DayCleanup:
         final_path = os.path.join(
             self._day_folder, day_file_name(person_name, first.name)
         )
-        temporary_path = os.path.join(
-            folder, TEMP_PREFIX + os.path.basename(final_path)
-        )
+        temporary_path = self._day_temporary_path(folder, final_path)
         creation_moment = clip_moment(first.name)
         # One box for the whole day, taken from the first unit: a person's day is
         # one orientation, so every unit is fitted into the same box before the

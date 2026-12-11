@@ -7,6 +7,7 @@ fake, so no test waits for real seconds or starts a real tool.
 """
 import datetime
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -356,12 +357,15 @@ class SilentWatch:
         writes = not output.endswith("-") and cleanup_engine.TEMP_PREFIX in (
             os.path.basename(output)
         )
-        if writes and os.path.basename(output) == (
-            cleanup_engine.TEMP_PREFIX + self.day_name
+        if writes and os.path.basename(output).startswith(
+            cleanup_engine.TEMP_PREFIX
         ):
-            Path(output).write_bytes(b"half-written day")
-            self.writes.append(command)
-            raise tool_watchdog.ToolWentSilent()
+            inner = os.path.basename(output)[len(cleanup_engine.TEMP_PREFIX):]
+            token = re.match(r"^[0-9a-f]{8}-", inner)
+            if token and inner[token.end():] == self.day_name:
+                Path(output).write_bytes(b"half-written day")
+                self.writes.append(command)
+                raise tool_watchdog.ToolWentSilent()
         if writes:
             self.writes.append(command)
             Path(output).write_bytes(b"copy picture")
