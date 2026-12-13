@@ -3,8 +3,8 @@
 Three numbers keep one run finite: seven steps for one Clip's ladder, two builds
 for one person's day file, and one pass over each Person Folder. This file drives
 all three through the same fakes the engine's other tests use, plus the endings
-the ladder's own verdict lands Ã¢â‚¬â€ nothing admitted, less than half kept under
-`refuse-thin`, and a second build still wrong Ã¢â‚¬â€ and the fault that ends a day
+the ladder's own verdict lands — nothing admitted, less than half kept under
+`refuse-thin`, and a second build still wrong — and the fault that ends a day
 without being one of them.
 """
 import os
@@ -264,8 +264,8 @@ class TestTheStepCountOnARealLadder:
         result = engine.run()
 
         # The drop is the Clip's last step, and it is a verdict: the Clip is
-        # marked lost in the run that decided it, and the day Ã¢â‚¬â€ which has no unit
-        # left Ã¢â‚¬â€ is settled, not unfinished.
+        # marked lost in the run that decided it, and the day — which has no unit
+        # left — is settled, not unfinished.
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert engine.ladder_steps(broken) == ("R0", "R1", "R4", "R5")
         assert note_kinds(day_folder, LOST_LINE) != []

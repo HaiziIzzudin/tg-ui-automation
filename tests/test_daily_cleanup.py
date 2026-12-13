@@ -605,12 +605,12 @@ class TestLogging:
             return DayResult(
                 exit_code=EXIT_COMPLETE,
                 summary=summary(fixed=1, recycled=1),
-                messages=("ÃÂÃÂ»ÃÂ¸Ã‘â€ž and Ã˜Â¹Ã™â€žÃ™Å Ã˜Â§Ã˜Â¡ finished.",),
+                messages=("Алиф and علياء finished.",),
             )
 
         monkeypatch.setattr(cleanup_engine.DayCleanup, "run", fake_run)
         daily_cleanup.main([str(day_folder)])
 
         text = log_path.read_text(encoding="utf-8")
-        assert "ÃÂÃÂ»ÃÂ¸Ã‘â€ž" in text
-        assert "Ã˜Â¹Ã™â€žÃ™Å Ã˜Â§Ã˜Â¡" in text
+        assert "Алиф" in text
+        assert "علياء" in text

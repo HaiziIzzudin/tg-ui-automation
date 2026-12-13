@@ -7,7 +7,7 @@ still in the Person Folder:
 
 * its name must be exactly the name this day would write;
 * its picture count must be the sum of the Clips' counts, measured the same way
-  the build measures them Ã¢â‚¬â€ Empty Clips left out, a Clip with no picture counted
+  the build measures them — Empty Clips left out, a Clip with no picture counted
   as the black picture the day carries in its place;
 * its length must be those pictures' length;
 * its sound must end with those pictures.

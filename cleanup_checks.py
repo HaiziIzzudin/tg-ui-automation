@@ -1273,10 +1273,12 @@ def measure_file(
 
         # The frame and the codec come from the very decode that counts the
         # pictures: the tool prints the file's own stream line while that decode
-        # runs, so no second read is made for them. A build that prints no such
-        # line at all leaves the frame to the caller's own reading — that is the
-        # seam a test supplies, and it is also where a Clip's real (possibly
-        # turned) size comes from.
+        # runs, so no second read is made for them. The caller's own reading wins
+        # when it can give one, because it reads the picture a viewer sees: a
+        # phone's rotation note turns a stored 1280x720 into an upright 720x1280,
+        # and the day's box is fitted to the upright picture. The header's numbers
+        # are the fallback — they describe the stored frame, which is exactly right
+        # for a day file this program wrote.
         identity = cleanup_engine.parse_picture_identity(converted.output)
 
         sound = run(cleanup_engine.build_sound_facts_command(tool_path, path))
@@ -1284,14 +1286,16 @@ def measure_file(
             sound.output, sound.return_code
         )
 
-        frame = identity.frame
-        codec = identity.codec
-        if frame is None and shape_reader is not None:
+        frame = None
+        if shape_reader is not None:
             try:
                 frame = shape_reader(tool_path, path)
             except Exception as error:
                 logger.debug(f"The shape of '{path}' could not be read: {error}")
                 frame = None
+        if frame is None:
+            frame = identity.frame
+        codec = identity.codec
     except tool_watchdog.ToolWentSilent:
         raise
     except Exception as error:  # a tool that cannot be started is not a crash

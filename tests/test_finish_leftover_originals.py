@@ -5,7 +5,7 @@ Originals went to the recycle bin" used to leave the Originals in the Person
 Folder forever: every later run read the note's done mark and only reported that
 the files were left where they were.
 
-The run now finishes the job when ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and only when ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the files still in the folder
+The run now finishes the job when — and only when — the files still in the folder
 add up to the day file already at the top, by the same three comparisons as the
 stray-day-file proof, asked in the other direction:
 

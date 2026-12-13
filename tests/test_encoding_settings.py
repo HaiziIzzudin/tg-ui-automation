@@ -663,7 +663,53 @@ def _day_file(frame=None, pictures=300, box=None):
     )
 
 
+class _StoredFrameTool:
+    """Answers one decode with a stored frame a rotation note turns upright.
+
+    A phone stores a portrait recording sideways and writes a rotation note; the
+    tool turns the picture when it decodes it. The header numbers are the stored
+    ones, which is exactly the trap the frame checks must not fall into.
+    """
+
+    def __init__(self, stored: str):
+        self.stored = stored
+        self.commands = []
+
+    def __call__(self, command):
+        self.commands.append(list(command))
+        if "-progress" in command:
+            line = ""
+            if "-vn" not in command:
+                line = (
+                    f"  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, "
+                    f"{self.stored}, 30 fps\n"
+                )
+            return clip_normalizer.CommandOutcome(
+                0, f"frame=300\nout_time_us=10000000\n{line}"
+            )
+        return clip_normalizer.CommandOutcome(0, "")
+
+
 class TestTheFrameChecks:
+
+    def test_the_frame_is_the_upright_size_and_not_the_stored_numbers(self):
+        # The stored numbers say 1280x720; the picture a viewer sees is 720x1280.
+        # The day's box is fitted to the upright picture, so that is the frame the
+        # check must compare.
+        measured = cleanup_checks.measure_file(
+            "ffmpeg",
+            "a.mp4",
+            _StoredFrameTool("1280x720"),
+            shape_reader=lambda tool_path, path: clip_normalizer.PORTRAIT,
+        )
+        assert measured.frame == clip_normalizer.PORTRAIT
+        assert measured.codec == clip_normalizer.FAMILY_H264
+
+    def test_a_frame_no_reader_could_answer_falls_back_to_the_stored_numbers(self):
+        measured = cleanup_checks.measure_file(
+            "ffmpeg", "a.mp4", _StoredFrameTool("1280x720")
+        )
+        assert measured.frame == clip_normalizer.LANDSCAPE
 
     def test_a_copy_exactly_the_day_box_passes_f6(self):
         verdict = cleanup_checks.check_fixed_copy(
@@ -817,6 +863,30 @@ class TestOneRunOneBuild:
 
         assert second.exit_code == EXIT_COMPLETE
         assert day_file.read_bytes() == before
+
+    def test_an_adopted_square_day_still_gets_the_bars_sentence(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The line is measured from the file, and a square frame says the day was
+        # written square. That is the one fact the bars sentence needs, so a day an
+        # earlier run delivered is not left without it.
+        stray = day_folder / "Alif_20260105_230000.mp4"
+        stray.write_bytes(b"older day file")
+        tool.media[str(stray)] = (300, 10.0)
+        tool.shapes[str(stray)] = clip_normalizer.SQUARE
+        tool.codecs[str(stray)] = "hevc"
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_230000.mp4", tool)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        block = summary_block(day_folder)
+        assert any(
+            "square frame 1280x1280" in line for line in picture_lines(day_folder)
+        ), picture_lines(day_folder)
+        assert any(BARS_SAID in line for line in block), block
 
     def test_an_adopted_stray_keeps_its_own_measured_frame_and_codec(
         self, day_folder, tool, bin_folder, clock
@@ -1003,6 +1073,17 @@ class TestThePictureLine:
         assert BARS_SAID != BARS_SAID_SHORT
         assert "one shape could not be read" in BARS_SAID
         assert "one shape could not be read" not in BARS_SAID_SHORT
+
+    def test_a_codec_with_no_readable_frame_still_reads_sanely(self):
+        report = cleanup_engine.PictureReport(
+            person="Ana",
+            frame=None,
+            codec=clip_normalizer.FAMILY_H265,
+            built=True,
+        )
+        assert report.line().endswith(
+            "Ana - its frame could not be read, picture H.265"
+        )
 
     def test_the_picture_line_sits_after_the_day_lines_and_before_the_screen_count(
         self, day_folder, tool, bin_folder, clock

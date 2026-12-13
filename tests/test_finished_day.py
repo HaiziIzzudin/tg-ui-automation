@@ -6,10 +6,10 @@ day note's own record for it, with the file's name at the top and no folder in
 front of it. Four kinds of thing can sit at the top, and each is counted exactly
 once:
 
-* the day note and this program's own scratch Ã¢â‚¬â€ bookkeeping, counted as nothing;
-* a Clip-shaped name with no person part Ã¢â‚¬â€ a screen Clip, counted as one;
-* a Clip-shaped name with a person part the note names Ã¢â‚¬â€ one person, finished;
-* a Clip-shaped name with a person part the note does not name Ã¢â‚¬â€ one person, not
+* the day note and this program's own scratch — bookkeeping, counted as nothing;
+* a Clip-shaped name with no person part — a screen Clip, counted as one;
+* a Clip-shaped name with a person part the note names — one person, finished;
+* a Clip-shaped name with a person part the note does not name — one person, not
   finished, and it blocks a second day file for that person.
 
 None of the four is ever touched. The graphs are the same fakes the engine's own
@@ -390,7 +390,7 @@ class TestThePeopleCount:
         self, day_folder, tool, bin_folder, clock
     ):
         # Half the day survived and the other Clip could not be read at all, so
-        # the day is finished and the folder stays because of that file Ã¢â‚¬â€ not
+        # the day is finished and the folder stays because of that file — not
         # because of the damage.
         person = day_folder / "Alif"
         person.mkdir()

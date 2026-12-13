@@ -2780,6 +2780,11 @@ class PictureReport:
         """Return the whole Picture line for this person."""
         if self.frame is None and not self.codec:
             return f"{PICTURE_LABEL}{self.person} - {SOUND_ONLY_PICTURE_SAID}"
+        if self.frame is None:
+            return (
+                f"{PICTURE_LABEL}{self.person} - its frame could not be read, "
+                f"{self.codec_words}"
+            )
         return (
             f"{PICTURE_LABEL}{self.person} - {frame_words(self.frame)}, "
             f"{self.codec_words}"
@@ -8629,6 +8634,18 @@ class DayCleanup:
                 continue
             identity = self._media_identity(path)
             look = self._day_looks.get(person.casefold()) or DayLook()
+            # A square frame says the day was written square. That is enough to
+            # fire the bars sentence on a day this run only read: before these
+            # settings no day file was square at all, so a square one was written
+            # under this rule and its reason is the rule's own.
+            square = (
+                look.built
+                and look.box is not None
+                and look.box.width == look.box.height
+            ) or (
+                identity.frame is not None
+                and identity.frame.width == identity.frame.height
+            )
             reports.append(
                 PictureReport(
                     person=person,
@@ -8637,11 +8654,7 @@ class DayCleanup:
                     built=look.built,
                     copied=look.copied,
                     stretched=look.stretched,
-                    square=(
-                        look.built
-                        and look.box is not None
-                        and look.box.width == look.box.height
-                    ),
+                    square=square,
                 )
             )
         return tuple(reports)
