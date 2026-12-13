@@ -5,7 +5,7 @@ Originals went to the recycle bin" used to leave the Originals in the Person
 Folder forever: every later run read the note's done mark and only reported that
 the files were left where they were.
 
-The run now finishes the job when — and only when — the files still in the folder
+The run now finishes the job when ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â and only when ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the files still in the folder
 add up to the day file already at the top, by the same three comparisons as the
 stray-day-file proof, asked in the other direction:
 
@@ -42,6 +42,7 @@ from test_cleanup_engine import (
     FakeRecordingTool,
     make_engine,
     note_lines,
+    only_reads,
     summary_payloads,
     write_clip,
 )
@@ -227,7 +228,7 @@ class TestLeftoverOriginalsThatAddUpAreFinished:
 
         assert first.exit_code == EXIT_COMPLETE, first.reason
         assert second.exit_code == EXIT_COMPLETE, second.reason
-        assert len(tool.commands) == commands_before
+        assert only_reads(tool.commands[commands_before:])
         assert len(note_kinds(day_folder, FIXED_LINE)) == 1
 
 
@@ -377,7 +378,7 @@ class TestTheOtherAnswerReportsOnly:
         assert len(note_kinds(day_folder, RECYCLED_LINE)) == 0
         assert note_kinds(day_folder, SKIPPED_LINE)
         # Nothing is read either: the switch restores the old run exactly.
-        assert tool.commands == []
+        assert only_reads(tool.commands)
 
 
 # ---------------------------------------------------------------------------

@@ -6,10 +6,10 @@ day note's own record for it, with the file's name at the top and no folder in
 front of it. Four kinds of thing can sit at the top, and each is counted exactly
 once:
 
-* the day note and this program's own scratch — bookkeeping, counted as nothing;
-* a Clip-shaped name with no person part — a screen Clip, counted as one;
-* a Clip-shaped name with a person part the note names — one person, finished;
-* a Clip-shaped name with a person part the note does not name — one person, not
+* the day note and this program's own scratch Ã¢â‚¬â€ bookkeeping, counted as nothing;
+* a Clip-shaped name with no person part Ã¢â‚¬â€ a screen Clip, counted as one;
+* a Clip-shaped name with a person part the note names Ã¢â‚¬â€ one person, finished;
+* a Clip-shaped name with a person part the note does not name Ã¢â‚¬â€ one person, not
   finished, and it blocks a second day file for that person.
 
 None of the four is ever touched. The graphs are the same fakes the engine's own
@@ -36,6 +36,7 @@ from test_cleanup_engine import (
     FakeRecordingTool,
     make_engine,
     note_lines,
+    only_reads,
     summary_block,
     write_clip,
 )
@@ -145,7 +146,7 @@ class TestTheFourKindsOfTopLevelFile:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         # Nothing was built, and every top-level file is exactly as it was.
-        assert tool.commands == []
+        assert only_reads(tool.commands)
         assert screen_clip.read_bytes() == b"clip bytes"
         assert promoted.read_bytes() == b"already fixed"
         assert unrecorded.read_bytes() == b"not ours"
@@ -261,7 +262,7 @@ class TestTheBlockAnUnrecordedFileSets:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert tool.commands == []
+        assert only_reads(tool.commands)
         assert source.read_bytes() == b"clip bytes"
         assert intruder.read_bytes() == b"not ours"
         assert not (day_folder / DAY_FILE_NAME).exists()
@@ -389,7 +390,7 @@ class TestThePeopleCount:
         self, day_folder, tool, bin_folder, clock
     ):
         # Half the day survived and the other Clip could not be read at all, so
-        # the day is finished and the folder stays because of that file — not
+        # the day is finished and the folder stays because of that file Ã¢â‚¬â€ not
         # because of the damage.
         person = day_folder / "Alif"
         person.mkdir()

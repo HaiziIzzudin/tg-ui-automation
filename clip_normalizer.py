@@ -1,15 +1,19 @@
 """Builds every video command the pipeline uses, so one format is decided once.
 
-Two jobs live here. First, one target format: H.264 in an MP4, letterboxed to a
-720-high landscape box or a 720-wide portrait box depending on how the Clip is
-actually shaped, 30 fixed frames per second, square pixels, and AAC at 192k,
-48 kHz, stereo, loudness treated. Every command that re-encodes a picture is
-built from the constants below, so no later step can re-invent a flag and drift
-away from the format a merge depends on. Second, the choice of encoder: the
-ladder is tried in order by encoding a few frames for real, because being listed
-by the tool proves nothing. On the machine this was written on ``h264_nvenc`` and
-``h264_amf`` are both listed and both fail at run time, while ``h264_qsv`` and
-``libx264`` succeed.
+Two jobs live here. First, one target format: the day's one **Day Box** in an
+MP4 — wide (1280x720), portrait (720x1280), or square (1280x1280) for a day that
+mixes portrait and wide pictures or holds a shape nobody could read — 30 fixed
+frames per second, square pixels, and AAC at 192k, 48 kHz, stereo, loudness
+treated. A day of one format is **stretched** to fill its box (proportions not
+kept, the whole picture still on screen); a square day is **fitted** at its true
+proportions with black bars. Every command that re-encodes a picture is built
+from the constants below, so no later step can re-invent a flag and drift away
+from the format a merge depends on. Second, the choice of encoder: the ladder is
+walked as two family blocks, H.265 first and the H.264 fallback only when every
+H.265 rung failed its real trial, because being listed by the tool proves
+nothing. On the machine this was written on ``hevc_qsv`` and ``h264_qsv`` are both
+listed and both die at startup, while ``hevc_nvenc``, ``hevc_amf`` and
+``libx265`` succeed.
 
 The module deliberately owns no policy beyond that: it does not decide which
 Clips to touch, where scratch files live, whether an output is good enough, or
@@ -69,31 +73,35 @@ class PictureShape:
 # The target format
 # ---------------------------------------------------------------------------
 # These numbers are the whole point of the module: a person's day is assembled
-# from one copy per Clip in this one format and then joined by copying, which is
-# only safe when every file matches. They are deliberately not settings. A
-# portrait Clip is written portrait, standing
-# 720 pixels wide and 1280 tall, because turning it into a wide frame would shrink
-# a person standing upright into a stripe with bars down both sides. A Clip that
-# does not hold the box's own shape gets black bars, never distortion: the picture
-# is fitted inside the box at its real proportions and the leftover space is
-# filled with black. A smaller source is scaled up, because uniformity beats
-# one-off sharpness.
+# from one copy per Clip in this one box and then joined by copying, which is
+# only safe when every file matches. They are deliberately not settings. The box
+# is chosen once per person-day from the shapes surveyed before anything is
+# written (see :func:`pick_day_box`): wide when every counted picture is wide (or
+# nothing was counted), portrait when every counted picture stands taller than it
+# is wide, and square when the day mixes the two or holds a shape nobody could
+# read. A day of one format is stretched to fill its box; a square day is fitted
+# at its true proportions with black bars, the one day allowed to carry them.
 TARGET_WIDTH = 1280
 TARGET_HEIGHT = 720
 TARGET_FRAME_RATE = 30
-TARGET_VIDEO_CODEC = "h264"
+# The codec the day aims for. It is a wish, not a promise: a run that had to walk
+# the H.264 fallback block writes H.264, and a lone Clip whose picture is already
+# exactly the Day Box is copied untouched and keeps the recorder's own H.264.
+TARGET_VIDEO_CODEC = "hevc"
 TARGET_VIDEO_PROFILE = "high"
+TARGET_HEVC_PROFILE = "main"
 TARGET_CONTAINER = "mp4"
 TARGET_AUDIO_CODEC = "aac"
 TARGET_AUDIO_BITRATE = "192k"
 TARGET_AUDIO_SAMPLE_RATE = 48000
 TARGET_AUDIO_CHANNELS = 2
 
-# The two boxes every Clip is fitted into. Which one a Clip gets is decided by its
-# own shape, never by the file's name, its settings, or another Clip's shape: one
-# person's day has to land in one box, or the pictures cannot be joined.
+# The three boxes a person's day can be written in. Which one a day gets is
+# decided once, by the survey, and never Clip by Clip: one person's day file has
+# to land in one box, or the pictures cannot be joined.
 LANDSCAPE = PictureShape(TARGET_WIDTH, TARGET_HEIGHT)
 PORTRAIT = PictureShape(TARGET_HEIGHT, TARGET_WIDTH)
+SQUARE = PictureShape(TARGET_WIDTH, TARGET_WIDTH)
 
 # H.264 High profile is defined over 4:2:0 and 8 bits; the tool's own default
 # pixel format for some sources is 4:4:4, and the encoder then refuses the
@@ -105,51 +113,94 @@ TARGET_PIXEL_FORMAT = "yuv420p"
 # unless it is squared afterwards, which is why this filter is not optional.
 SQUARE_PIXEL_FILTER = "setsar=1"
 
+# The two fitting modes one picture chain carries. They differ in exactly one
+# step: the black padding after the scale. A day of one format is stretched (the
+# scale fills the box exactly, proportions not kept, the whole picture still on
+# screen); a square day is fitted (the scale keeps proportions, then black fills
+# what is left). The mode is chosen once per person-day from the Day Box, never
+# Clip by Clip.
+FIT_AND_PAD = "fit-and-pad"
+STRETCH = "stretch"
 
-def picture_chain(box: PictureShape) -> str:
-    """Return the filters that put any picture inside *box* without distortion.
 
-    The scale fits the picture inside the box at its own proportions, then the pad
-    fills whatever is left with black, centred. So a picture that is not the
-    box's shape is letterboxed - black above and below a wide picture in a wide
-    box, black beside a narrow one - and never stretched to fill the box. This is
-    the "keep ratio" half of the target format, and it is why a source whose
-    pixels were stretched wide still comes out looking right.
+def fitting_mode(box: PictureShape) -> str:
+    """Return the fitting mode a day in *box* is written with.
+
+    The square is the only box that never crushes either orientation, so it is
+    also the only box that carries black bars. Every other box belongs to a day
+    of one format, which is stretched to fill it.
     """
-    return (
-        f"scale={box.width}:{box.height}:force_original_aspect_ratio=decrease,"
-        f"pad={box.width}:{box.height}:(ow-iw)/2:(oh-ih)/2,"
-        f"{SQUARE_PIXEL_FILTER},"
-        f"fps={TARGET_FRAME_RATE}"
-    )
+    return FIT_AND_PAD if box.width == box.height else STRETCH
+
+
+def picture_chain(box: PictureShape, mode: Optional[str] = None) -> str:
+    """Return the filters that put any picture inside *box*.
+
+    One chain, two modes:
+
+    * **stretch** (a wide or portrait day): the scale fills the box exactly, so
+      the picture is reshaped but every part of it is still on screen;
+    * **fit-and-pad** (a square day): the scale keeps the picture's proportions
+      inside the box and the pad fills whatever is left with black, centred.
+
+    The square-pixel and 30-a-second steps run unchanged in both modes, because
+    the copying join depends on them. *mode* is omitted by callers whose box
+    already decides it; passing it explicitly is how a caller proves which mode
+    it meant.
+    """
+    chosen = mode or fitting_mode(box)
+    if chosen == STRETCH:
+        scale = f"scale={box.width}:{box.height}"
+    else:
+        scale = (
+            f"scale={box.width}:{box.height}:force_original_aspect_ratio=decrease,"
+            f"pad={box.width}:{box.height}:(ow-iw)/2:(oh-ih)/2"
+        )
+    return f"{scale},{SQUARE_PIXEL_FILTER},fps={TARGET_FRAME_RATE}"
 
 
 def box_for(shape: PictureShape) -> PictureShape:
-    """Return the target box that keeps *shape*'s orientation at 720p.
+    """Return the box a picture of *shape* stands in when nothing else is known.
 
     A portrait picture goes in the portrait box, anything else in the wide one.
-    This is the one decision the whole pipeline makes from a Clip's shape, so it
-    lives here rather than in each caller.
+    This is only the fallback for a caller that never surveyed a whole day: the
+    day itself is always written in the one box :func:`pick_day_box` chose, so
+    every picture of one day lands in the same frame.
     """
     return PORTRAIT if shape.portrait else LANDSCAPE
 
 
-def pick_day_box(shapes: Optional[Sequence[PictureShape]]) -> PictureShape:
-    """Return the one box a whole file is fitted into.
+def pick_day_box(shapes: Optional[Sequence[Optional[PictureShape]]]) -> PictureShape:
+    """Return the one box a whole person-day is written in.
 
-    The first Clip decides, because a person's day is recorded in one orientation:
-    the recorder starts a Clip, and the person keeps holding the phone the same way.
-    When a day does mix them, a later Clip is fitted into the same box, so the file
-    stays joinable rather than turning half its pictures on their side.
+    The rule, fixed by the survey and never re-decided Clip by Clip:
 
-    No shapes at all, or a first Clip whose shape could not be read, means nobody
-    measured this file, so it gets the wide box: the shape every command produced
-    before a Clip's own shape could be read.
+    * every counted picture is wide — or nothing at all was counted — gives the
+      wide box, 1280x720 (the day with no picture of its own keeps the box every
+      command produced before a shape could be read);
+    * every counted picture is portrait gives the portrait box, 720x1280;
+    * a mixture (at least one portrait and at least one wide) gives the square,
+      1280x1280;
+    * any counted shape that could not be read gives the square too: an unknown
+      shape widens, because the square is the only box that never crushes either
+      orientation.
+
+    A picture that is exactly square counts as wide, because the portrait test is
+    "stands taller than it is wide" and nothing else. ``None`` entries are the
+    shapes the survey could not read; a caller that never surveyed anything
+    passes an empty list and gets the wide box.
     """
-    for shape in shapes or ():
-        if shape is not None:
-            return box_for(shape)
-    return LANDSCAPE
+    counted = list(shapes or ())
+    if not counted:
+        return LANDSCAPE
+    if any(shape is None for shape in counted):
+        return SQUARE
+    standing = [shape.portrait for shape in counted if shape is not None]
+    if all(standing):
+        return PORTRAIT
+    if not any(standing):
+        return LANDSCAPE
+    return SQUARE
 
 
 # The wide box's chain, named for callers that only ever want the wide shape: the
@@ -203,66 +254,156 @@ CREATION_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # The encoder ladder
 # ---------------------------------------------------------------------------
 
+# The two families, in the order the walk meets them. "H.265 first" means the run
+# must not touch H.264 while any H.265 rung works: family before vendor, so there
+# is no per-rung fallthrough.
+FAMILY_H265 = "H.265"
+FAMILY_H264 = "H.264"
+
+
 @dataclass(frozen=True)
 class Encoder:
-    """One rung of the ladder: its name, its rank, and its quality spelling.
+    """One rung of the ladder: its family, its name, its rank and its words.
 
-    The four spellings are the same visual target, roughly two to three megabits
-    a second at 720p30 for talking-head content. The tool has no shared quality
-    switch, which is exactly why each rung carries its own words in order.
+    ``family`` is the codec family the rung belongs to — :data:`FAMILY_H265` or
+    :data:`FAMILY_H264` — and it is what the walk is ordered by. Each rung carries
+    its exact option list, because the tool has no shared quality switch: a
+    hardware rung runs at its maximum preset under the 1000 kbps windowed ceiling,
+    and the processor rung keeps the visual quality number alone, deliberately
+    uncapped.
     """
 
     name: str
     rank: int
     kind: str
     quality_arguments: Tuple[str, ...]
+    family: str = FAMILY_H264
 
     def video_arguments(self) -> Tuple[str, ...]:
         """Return the whole video block: the encoder, then its quality words."""
         return ("-c:v", self.name) + self.quality_arguments
 
 
+# The ceiling: a rate-control buffer window of about two seconds at the roof, not a
+# per-frame cap. Measured: 30-second trials settled at or just under the roof on
+# every spelling; a piece shorter than the window may legitimately sit above it,
+# which is why no check may ever assert a bitrate or a file size.
+CEILING_MAXRATE = "1000k"
+CEILING_BUFSIZE = "2000k"
+# What the roof-first rungs (Intel and AMD) aim their average at: 20 % headroom
+# under the roof for peaks.
+ROOF_FIRST_BITRATE = "800k"
+
+_CEILING = (
+    "-maxrate", CEILING_MAXRATE,
+    "-bufsize", CEILING_BUFSIZE,
+)
+
+# The ladder, walked in this order. The H.265 block goes first in today's vendor
+# order (NVIDIA, Intel, AMD, CPU); only when every rung of it failed its real trial
+# does the walk move to the H.264 fallback block, again in today's vendor order.
 ENCODER_LADDER: Tuple[Encoder, ...] = (
     Encoder(
-        name="h264_nvenc",
+        name="hevc_nvenc",
         rank=1,
         kind="NVIDIA",
+        family=FAMILY_H265,
         quality_arguments=(
-            "-preset", "p5",
+            "-preset", "p7",
             "-tune", "hq",
             "-rc", "vbr",
             "-cq", "23",
             "-b:v", "0",
+            *_CEILING,
+            "-profile:v", TARGET_HEVC_PROFILE,
+            "-spatial-aq", "1",
+        ),
+    ),
+    Encoder(
+        name="hevc_qsv",
+        rank=2,
+        kind="Intel",
+        family=FAMILY_H265,
+        quality_arguments=(
+            "-preset", "veryslow",
+            "-b:v", ROOF_FIRST_BITRATE,
+            *_CEILING,
+            "-profile:v", TARGET_HEVC_PROFILE,
+        ),
+    ),
+    Encoder(
+        name="hevc_amf",
+        rank=3,
+        kind="AMD",
+        family=FAMILY_H265,
+        quality_arguments=(
+            "-quality", "high_quality",
+            "-rc", "vbr_peak",
+            "-b:v", ROOF_FIRST_BITRATE,
+            *_CEILING,
+            "-profile:v", TARGET_HEVC_PROFILE,
+        ),
+    ),
+    Encoder(
+        name="libx265",
+        rank=4,
+        kind="CPU",
+        family=FAMILY_H265,
+        # The processor's current words, no ceiling: the directive gives the
+        # 1000 kbps roof to the hardware. `placebo` is the documented maximum and
+        # is deliberately unused.
+        quality_arguments=(
+            "-preset", "medium",
+            "-crf", "23",
+            "-profile:v", TARGET_HEVC_PROFILE,
+        ),
+    ),
+    Encoder(
+        name="h264_nvenc",
+        rank=5,
+        kind="NVIDIA",
+        family=FAMILY_H264,
+        quality_arguments=(
+            "-preset", "p7",
+            "-tune", "hq",
+            "-rc", "vbr",
+            "-cq", "23",
+            "-b:v", "0",
+            *_CEILING,
             "-profile:v", TARGET_VIDEO_PROFILE,
             "-spatial-aq", "1",
         ),
     ),
     Encoder(
         name="h264_qsv",
-        rank=2,
+        rank=6,
         kind="Intel",
+        family=FAMILY_H264,
         quality_arguments=(
-            "-preset", "medium",
-            "-global_quality", "23",
+            "-preset", "veryslow",
+            "-b:v", ROOF_FIRST_BITRATE,
+            *_CEILING,
             "-profile:v", TARGET_VIDEO_PROFILE,
         ),
     ),
     Encoder(
         name="h264_amf",
-        rank=3,
+        rank=7,
         kind="AMD",
+        family=FAMILY_H264,
         quality_arguments=(
-            "-quality", "quality",
-            "-rc", "cqp",
-            "-qp_i", "23",
-            "-qp_p", "23",
+            "-quality", "high_quality",
+            "-rc", "vbr_peak",
+            "-b:v", ROOF_FIRST_BITRATE,
+            *_CEILING,
             "-profile:v", TARGET_VIDEO_PROFILE,
         ),
     ),
     Encoder(
         name="libx264",
-        rank=4,
+        rank=8,
         kind="CPU",
+        family=FAMILY_H264,
         quality_arguments=(
             "-preset", "medium",
             "-crf", "23",
@@ -271,9 +412,33 @@ ENCODER_LADDER: Tuple[Encoder, ...] = (
     ),
 )
 
+# The H.265 block and the H.264 fallback, named for the reports and the tests.
+H265_LADDER: Tuple[Encoder, ...] = tuple(
+    encoder for encoder in ENCODER_LADDER if encoder.family == FAMILY_H265
+)
+H264_LADDER: Tuple[Encoder, ...] = tuple(
+    encoder for encoder in ENCODER_LADDER if encoder.family == FAMILY_H264
+)
+
 # The last rung, usable directly by a caller that wants to force the software
 # encoder (tests do, so the end-to-end check does not depend on a graphics card).
 CPU_ENCODER = ENCODER_LADDER[-1]
+
+
+def encoder_family_words(encoder: Encoder) -> str:
+    """Return the family as the reports say it: ``H.265`` or ``the H.264 fallback``.
+
+    One owner for the two phrases, so the identity line, the readiness report and
+    the Picture line can never drift apart on what a fallback is called.
+    """
+    if encoder.family == FAMILY_H265:
+        return FAMILY_H265
+    return "the H.264 fallback"
+
+
+def encoder_identity(encoder: Encoder) -> str:
+    """Return "H.265 on the NVIDIA encoder (hevc_nvenc)" and its fallback twin."""
+    return f"{encoder_family_words(encoder)} on the {encoder.kind} encoder ({encoder.name})"
 
 
 class NoEncoderAvailable(Exception):
@@ -422,13 +587,20 @@ def probe_encoder(tool_path: str, encoder: Encoder, runner=None) -> bool:
 
 
 def choose_encoder(tool_path: str = DEFAULT_VIDEO_TOOL, runner=None) -> Encoder:
-    """Return the first encoder whose trial succeeded, and remember it.
+    """Return the first encoder whose real trial succeeded, and remember it.
 
-    The ladder is walked in rank order, so a working graphics encoder is always
-    preferred over the processor. The answer is cached for the run, keyed on the
-    tool path: a probe is never repeated per file. Raises
-    :class:`NoEncoderAvailable` when even the software encoder failed, because
-    then nothing in the pipeline can work.
+    The ladder is walked as two family blocks: every H.265 rung is tried first, in
+    today's vendor order, and only when every one of them failed does the walk
+    move to the H.264 fallback block — again in vendor order. So a working H.265
+    rung always wins over any H.264 rung, and the run never touches H.264 while
+    H.265 is usable. Within a block a working graphics encoder is preferred over
+    the processor.
+
+    The answer is cached for the run, keyed on the tool path: a probe is never
+    repeated per file, and every re-encode of the run — Fixed Copies, Built
+    Pictures, the capability probe's short encode — uses that one remembered rung,
+    so one run never mixes codecs. Raises :class:`NoEncoderAvailable` when every
+    rung of both blocks failed, because then nothing in the pipeline can work.
     """
     cached = _encoder_by_tool.get(tool_path)
     if cached is not None:
@@ -436,10 +608,7 @@ def choose_encoder(tool_path: str = DEFAULT_VIDEO_TOOL, runner=None) -> Encoder:
 
     for encoder in ENCODER_LADDER:
         if probe_encoder(tool_path, encoder, runner):
-            logger.info(
-                f"Video encoding uses the {encoder.kind} encoder "
-                f"({encoder.name})."
-            )
+            logger.info(f"Video encoding uses {encoder_identity(encoder)}.")
             _encoder_by_tool[tool_path] = encoder
             return encoder
 
@@ -595,6 +764,7 @@ def filter_chain_for_input(
     sound: Optional[SoundFacts] = None,
     silent_input: Optional[int] = None,
     box: Optional[PictureShape] = None,
+    mode: Optional[str] = None,
 ) -> str:
     """Return the normalizer chains for one copy input, already labelled.
 
@@ -614,8 +784,9 @@ def filter_chain_for_input(
     ``apad``; it does go through the same sound chain, because the picture's
     sound must arrive in one shape by construction rather than by coincidence.
 
-    *box* is the target size this input must come out as. ``None`` means the wide
-    box, which is what every caller got before a Clip's own shape could be read.
+    *box* is the day's one box, and *mode* is that day's one fitting mode.
+    ``None`` for both means the wide box, which is what every caller got before a
+    day's box could be surveyed; the mode then follows the box.
     """
     if sound is None:
         audio = f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
@@ -623,7 +794,8 @@ def filter_chain_for_input(
         audio = f"[{index}:a]{sound_chain(sound)}[a{index}]"
     else:
         audio = f"[{silent_input}:a]{AUDIO_NORMALIZER}[a{index}]"
-    return f"[{index}:v]{picture_chain(box or LANDSCAPE)}[v{index}];{audio}"
+    target = box or LANDSCAPE
+    return f"[{index}:v]{picture_chain(target, mode)}[v{index}];{audio}"
 
 
 def build_normalize_command(
@@ -634,25 +806,30 @@ def build_normalize_command(
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
     shape: Optional[PictureShape] = None,
+    box: Optional[PictureShape] = None,
+    mode: Optional[str] = None,
 ) -> List[str]:
-    """Return the command that turns one Clip into the target format.
+    """Return the command that turns one Clip into the day's box.
 
-    Any resolution and any frame rate come out at 30 frames per second, letterboxed
-    and with square pixels, in the box this Clip's own orientation calls for: the
-    wide box for a wide picture, the portrait box for a portrait one. A picture
-    that is not the box's own proportions is fitted inside it with black bars, so
-    nothing is ever stretched. The sound comes out as AAC 192k, 48 kHz, stereo,
-    loudness treated. The picture is re-encoded, which is the accepted price of one
-    uniform file per person-day.
+    Any resolution and any frame rate come out at 30 frames per second, square
+    pixels, in the day's one box. A day of one format is stretched to fill its
+    box; a square day is fitted at its true proportions with black bars. The
+    sound comes out as AAC 192k, 48 kHz, stereo, loudness treated. The picture is
+    re-encoded, which is the accepted price of one uniform file per person-day.
+
+    *box* is the Day Box the survey chose for this person's day; when it is
+    omitted, the Clip's own orientation picks the box exactly as it did before a
+    day could be surveyed. *mode* is omitted by callers whose box decides it.
 
     *encoder* is the rung chosen once per run; it is looked up when omitted. The
     creation time is stamped explicitly and the metadata is asked for by hand,
-    because a re-encode drops it otherwise. Omitting *shape* gives the wide box,
-    which is what a caller that never measured its Clip gets.
+    because a re-encode drops it otherwise.
     """
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
-    box = box_for(shape) if shape is not None else LANDSCAPE
+    target = box or (box_for(shape) if shape is not None else LANDSCAPE)
+    chain = picture_chain(target, mode)
+    video = chosen.video_arguments()
     return [
         tool_path,
         "-hide_banner",
@@ -661,10 +838,10 @@ def build_normalize_command(
         "-y",
         "-i", source_path,
         "-filter_complex",
-        f"[0:v]{picture_chain(box)}[v];[0:a]{AUDIO_NORMALIZER}[a]",
+        f"[0:v]{chain}[v];[0:a]{AUDIO_NORMALIZER}[a]",
         "-map", "[v]",
         "-map", "[a]",
-        *chosen.video_arguments(),
+        *video,
         "-pix_fmt", TARGET_PIXEL_FORMAT,
         "-c:a", TARGET_AUDIO_CODEC,
         "-b:a", TARGET_AUDIO_BITRATE,
@@ -683,22 +860,35 @@ def build_single_clip_command(
     shape: Optional[PictureShape] = None,
     encoder: Optional[Encoder] = None,
     runner=None,
+    box: Optional[PictureShape] = None,
+    mode: Optional[str] = None,
 ) -> List[str]:
-    """Return the command that closes one Clip and treats only its sound.
+    """Return the command that closes one Clip under the one-box rule.
 
-    A day with one Clip has nothing to reconcile with, so re-encoding its
-    picture would only lose quality. The remux itself is what closes the file:
+    A day with one unit follows the same rule as every other day, so there are
+    exactly two answers and the Day Box decides between them.
+
+    **The picture is copied untouched** when the Clip's own picture already *is*
+    the Day Box (1280x720 on a wide day, 720x1280 on a portrait day). Copying
+    produces the box exactly, so a re-encode could only lose quality; this is the
+    one place a picture is not re-encoded, and its codec stays the recorder's own
+    H.264. Its frame rate is kept too. The remux itself is what closes the file:
     the tool writes a fresh index at the end, which is exactly the part a hard
-    kill leaves missing. The picture is copied bit for bit and only the sound is
-    re-encoded and loudness treated.
+    kill leaves missing. Only the sound is re-encoded and loudness treated.
+
+    **Any other picture is re-encoded into the Day Box**, stretched on a
+    one-format day or fitted with black bars on a square day, exactly like any
+    Clip of a bigger day. That includes a picture whose shape could not be read:
+    an exact-match copy cannot be proven from an unreadable shape, so it is
+    re-encoded into the box the survey chose (which is the square, the bars mode).
 
     Only the first picture and the first sound stream are taken, so an extra
     stream inside a Clip can never change the result. ``faststart`` moves the
-    index to the front of this finished file; it is not used on scratch files
-    that are about to be concatenated, because it costs a second write.
+    index to the front of this finished file; it is not used on scratch files that
+    are about to be concatenated, because it costs a second write.
 
     *sound* carries what this Clip's own decode proved. When it is omitted the
-    command is exactly what it always was. When it is given:
+    copied command is exactly what it always was. When it is given:
 
     - a usable sound keeps ``0:a:0`` and gains a length-matched ``apad``, which
       is a byte-for-byte no-op on a healthy Clip (measured);
@@ -706,16 +896,24 @@ def build_single_clip_command(
       input sized to the picture is added and its sound is mapped instead. Both
       streams are named by position, so nothing is taken on trust.
 
-    *shape* is this Clip's own picture shape. A wide Clip keeps its picture
-    untouched, exactly as before: nothing is gained by re-encoding it. A portrait
-    Clip is re-encoded into the portrait box instead of being copied, because
-    copying it would leave the day's one file in a different shape from every
-    other day, and the target format is 720p in the Clip's own orientation. The
-    picture is fitted and letterboxed, never stretched, so a portrait picture that
-    is not the box's own proportions keeps its true shape with bars beside it.
-    Omitting *shape* means nobody measured the Clip, and its picture is copied.
+    *shape* is this Clip's own picture shape, and *box* the day's one box: the
+    copy answer needs both, and a shape nobody measured is never copied. Omitting
+    *box* keeps the old fallback (the Clip's own orientation picks the box).
     """
     moment = format_creation_time(creation_time)
+    if box is None:
+        # The old fallback for a caller that never surveyed a day: the Clip's own
+        # orientation picks the box, a wide picture is copied and a portrait one is
+        # rebuilt into the portrait box.
+        target = box_for(shape) if shape is not None else None
+        copied = shape is not None and not shape.portrait
+    else:
+        target = box
+        copied = (
+            shape is not None
+            and shape.width == box.width
+            and shape.height == box.height
+        )
     common = [
         tool_path,
         "-hide_banner",
@@ -734,11 +932,10 @@ def build_single_clip_command(
         output_path,
     ]
 
-    if shape is not None and shape.portrait:
-        # A portrait day is written portrait, so the picture has to be rebuilt:
-        # copying it would keep whatever size the recorder happened to use. This is
-        # the one price the portrait orientation costs, and it buys a day file that
-        # matches the target format instead of standing outside it.
+    if target is not None and not copied:
+        # The picture is not the Day Box, so it has to be rebuilt into it with the
+        # day's one fitting mode. This is the same graph every copy of a bigger
+        # day uses, which is what makes a one-Clip day look like any other day.
         chosen = encoder or choose_encoder(tool_path, runner)
         sound_index = 0
         if sound is not None and not sound.has_usable_sound:
@@ -752,7 +949,7 @@ def build_single_clip_command(
         return [
             *common,
             "-filter_complex",
-            f"[0:v]{picture_chain(box_for(shape))}[v];"
+            f"[0:v]{picture_chain(target, mode)}[v];"
             f"[{sound_index}:a]{sound_filter}[a]",
             "-map", "[v]",
             "-map", "[a]",
@@ -806,14 +1003,16 @@ def build_copy_command(
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
     sound: Optional[SoundFacts] = None,
+    mode: Optional[str] = None,
 ) -> List[str]:
     """Return the command that writes one Clip's own copy in the day's format.
 
     This is the graph the merge always used, with exactly one input: the picture
-    is fitted into the day's box, letterboxed and laid on the day's 30-a-second
-    grid; the sound is loudness treated and cut where those pictures end. One
-    Clip per run is the measured shape that finishes: the same graph fed two
-    Clips was measured to stall on every pair of the example day's real Clips,
+    is put into the day's one box with the day's one fitting mode (stretched on a
+    one-format day, fitted with black bars on a square day) and laid on the day's
+    30-a-second grid; the sound is loudness treated and cut where those pictures
+    end. One Clip per run is the measured shape that finishes: the same graph fed
+    two Clips was measured to stall on every pair of the example day's real Clips,
     while every one-Clip run finished in a few seconds.
 
     The single-input ``concat`` is kept exactly as the measured copy was written:
@@ -821,8 +1020,8 @@ def build_copy_command(
     it would be a change nobody measured. The finished copies are joined later
     by the copying join, never by another filter graph.
 
-    *box* is the day's one box, decided from the first Clip, so a Clip of the
-    other orientation is fitted into the day rather than standing outside it.
+    *box* is the day's one box and *mode* its one fitting mode, both fixed before
+    the first copy is written, so every copy matches every other one.
 
     *sound* carries what the Clip's own decode proved: a usable sound is padded
     and cut at the picture length; a silent or absent one is replaced by a
@@ -840,9 +1039,11 @@ def build_copy_command(
     inputs: List[str] = ["-i", source_path]
     if sound is not None and not sound.has_usable_sound:
         inputs.extend(silent_sound_input(sound))
-        chain = filter_chain_for_input(0, sound, silent_input=1, box=box)
+        chain = filter_chain_for_input(
+            0, sound, silent_input=1, box=box, mode=mode
+        )
     else:
-        chain = filter_chain_for_input(0, sound, box=box)
+        chain = filter_chain_for_input(0, sound, box=box, mode=mode)
 
     return [
         tool_path,
@@ -1017,6 +1218,7 @@ def build_black_picture_command(
     box: PictureShape,
     encoder: Optional[Encoder] = None,
     runner=None,
+    mode: Optional[str] = None,
 ) -> List[str]:
     """Return the command that builds a black picture under a Clip's real sound.
 
@@ -1026,10 +1228,13 @@ def build_black_picture_command(
     silence stands in for the sound; here, the real sound is kept and a black
     picture stands in for the picture.
 
-    The black picture is built in *box* (the day's own box), at the day's rate,
-    and at the length of the kept sound rounded onto the day's picture grid, so
-    the sound is padded or cut to that same length. The result is an ordinary
-    unit: the caller checks it, and its copy joins the day like any other.
+    The black picture is built in *box* (the day's own box, fixed after the
+    survey), at the day's rate, and at the length of the kept sound rounded onto
+    the day's picture grid, so the sound is padded or cut to that same length. It
+    matches the box exactly, so the day's fitting mode is invisible on it; *mode*
+    is carried anyway so every writing command of a day names the same mode. The
+    result is an ordinary unit: the caller checks it, and its copy joins the day
+    like any other.
     """
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
@@ -1045,7 +1250,7 @@ def build_black_picture_command(
         *black_picture_input(picture_seconds, box),
         "-i", source_path,
         "-filter_complex",
-        f"[0:v]{picture_chain(box)}[v];[1:a]{sound_chain(sound)}[a]",
+        f"[0:v]{picture_chain(box, mode)}[v];[1:a]{sound_chain(sound)}[a]",
         "-map", "[v]",
         "-map", "[a]",
         *chosen.video_arguments(),
@@ -1310,7 +1515,7 @@ def probe_recording_tool(
                 encoder=chosen,
                 reason=(
                     f"the recording tool '{tool_path}' could not write a short "
-                    f"test Clip with the {chosen.kind} encoder (status "
+                    f"test Clip with {encoder_identity(chosen)} (status "
                     f"{outcome.return_code}): {outcome.output.strip()}"
                 ),
             )
@@ -1340,5 +1545,8 @@ def probe_recording_tool(
         ready=True,
         identity=identity,
         encoder=chosen,
-        reason=f"the recording tool '{tool_path}' is ready.",
+        reason=(
+            f"the recording tool '{tool_path}' is ready, using "
+            f"{encoder_identity(chosen)}."
+        ),
     )

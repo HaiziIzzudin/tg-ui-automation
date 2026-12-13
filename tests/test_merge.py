@@ -39,6 +39,16 @@ from cleanup_engine import (
 # 2026-01-05 is a Monday. The Day Folder's date and the Clips' dates match it.
 DAY_FOLDER_NAME = "Clips-20260105"
 
+
+def only_reads(commands):
+    """True when every command reads and none of them writes.
+
+    A later pass may read a finished day file for its Picture line; a read never
+    carries the overwrite flag, so this is the honest "nothing changed" test.
+    """
+    return all("-y" not in command for command in commands)
+
+
 # One sound (AAC) frame at 48 kHz: 1024 samples, 21.333 ms. A group join ends its
 # sound on the encoder's own boundary, one frame past the last picture.
 SOUND_FRAME_SECONDS = 0.021333
@@ -1354,7 +1364,7 @@ class TestRepeatSafety:
         second = make_engine(day_folder, tool, bin_box, clock).run()
 
         assert second.exit_code == EXIT_COMPLETE
-        assert len(tool.commands) == commands_before
+        assert only_reads(tool.commands[commands_before:])
         assert (day_folder / "Alif_20260105_230000.mp4").is_file()
 
     def test_a_late_clip_is_left_where_it_is_and_no_second_day_file_is_built(
@@ -1395,10 +1405,11 @@ class TestRepeatSafety:
         write_clip(person, "Alif_260105_235900.mp4", tool)
         make_engine(day_folder, tool, bin_box, clock).run()
 
-        # The merged file is never fed to a build again. A decode that reads it
-        # is a check, not a build, so only the writing commands are asked.
+        # The merged file is never fed to a build again. A decode or a header read
+        # that touches it is a check or a report, not a build, so only the writing
+        # commands are asked.
         for command in tool.commands:
-            if "-progress" in command:
+            if "-progress" in command or "-y" not in command:
                 continue
             assert merged_path not in [
                 command[position + 1]
@@ -1591,7 +1602,7 @@ def test_a_real_mixed_merge_is_one_uniform_file_of_the_right_pictures(tmp_path):
     assert not person.exists()
 
     shape = _probe_shape(final)
-    assert shape["codec_name"] == "h264"
+    assert shape["codec_name"] in ("hevc", "h264")
     assert (shape["width"], shape["height"]) == ("1280", "720")
     assert shape["r_frame_rate"] == "30/1"
 

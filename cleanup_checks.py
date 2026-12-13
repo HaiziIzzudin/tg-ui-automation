@@ -14,11 +14,24 @@ their own numbers rather than on a video file:
 * :func:`check_unit` — one Clip, or one piece cut out of a Clip, before it may
   enter a day (the table rows U1-U5).
 * :func:`check_fixed_copy` — the temporary copy the cleanup writes before it
-  takes a day file's real name (F1-F5).
-* :func:`check_day_file` — the finished day file itself (D1-D7).
+  takes a day file's real name (F1-F6).
+* :func:`check_day_file` — the finished day file itself (D1-D8).
 * :func:`check_salvaged_piece` — a piece cut out of a damaged Clip (S1-S5). It is
   never compared with the stretch it replaced: a piece shorter than the damage is
   a success, and the difference is Missing Time.
+
+The two rows the encoding settings added are frame rows: **F6** says a Fixed
+Copy's picture frame is exactly the day's Day Box, and **D8** says the finished
+day file's is (a day file with no picture is exempt). Both read the size from the
+same decode that counts the pictures — the tool prints the file's own stream line
+while that decode runs — so a frame is never learned by a second read.
+
+**No check in this module may ever assert a bitrate or a file size.** The
+encoding ceiling is a windowed average — a roof of 1000 kbps over a buffer of
+about two seconds — not a per-frame cap, so a piece shorter than the window can
+legitimately sit above the roof on average while a long day file settles at or
+under it. A rate or a size figure would therefore refuse a good short Copy, which
+is why no test of the check set contains such an assertion either.
 
 A few thin adapters run the tool and hand the numbers to those functions. Only
 two of them start a process: :func:`measure_file` (one Clip or one piece, counted
@@ -217,6 +230,13 @@ class UnitMeasurement:
     decode_failures: int = 0
     retimed: bool = False
     damaged: bool = False
+    # The picture new facts of the new settings: the frame size the file really
+    # wears and the codec family it was written in. Both come from the file's own
+    # header — the cheap read that costs no decode — so a check can ask "is this
+    # exactly the Day Box" and a report can say what the file wears without
+    # decoding it a second time. ``None``/empty means "not learned", never "wrong".
+    frame: Optional[object] = None
+    codec: str = ""
 
     @property
     def picture_seconds(self) -> float:
@@ -252,6 +272,10 @@ class CopyMeasurement:
     read_name: str
     readable: bool = True
     picture_copied: bool = True
+    # The day's one box, when the caller knows it. F6 compares the copy's own
+    # measured frame with it; ``None`` means no box was asked for (the stray-day
+    # proof deliberately asks no shape question).
+    day_box: Optional[object] = None
 
     @property
     def encoded_again(self) -> bool:
@@ -340,6 +364,13 @@ class DayMeasurement:
     final_name: str = ""
     readable: bool = True
     merged: bool = True
+    # The day's one box, when the caller knows it. D8 compares the file's own
+    # measured frame with it; ``None`` means no shape question is asked of this
+    # file — a day file with no picture is exempt, and the stray-day proof is
+    # deliberately not extended with the new questions.
+    day_box: Optional[object] = None
+    frame: Optional[object] = None
+    codec: str = ""
 
     @property
     def picture_seconds(self) -> float:
@@ -676,6 +707,28 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
             COPY_SOUND_EARLY_SECONDS if measurement.encoded_again else 0.0
         ),
     )
+
+    # F6: the copy's picture frame is exactly the day's Day Box. A picture one
+    # pixel off would still join, but it would leave the day's one frame quietly
+    # untrue of that Clip, and a damaged run's job is to notice rather than to
+    # accept. A frame nobody could read cannot prove the box, so it fails the
+    # same row.
+    if measurement.day_box is not None:
+        box = measurement.day_box
+        frame = measurement.copy.frame
+        if frame is None:
+            failures.append("F6")
+            reasons.append(
+                f"its picture's size could not be read, so it could not be shown "
+                f"to be the day's own {box.width}x{box.height}"
+            )
+        elif frame.width != box.width or frame.height != box.height:
+            failures.append("F6")
+            reasons.append(
+                f"its picture is {frame.width}x{frame.height} where the day's own "
+                f"frame is {box.width}x{box.height}"
+            )
+
     return _verdict(failures, reasons, notes, measurement)
 
 
@@ -881,6 +934,27 @@ def check_day_file(
             reasons.append(reason)
         elif note:
             notes.append(note)
+
+    # D8: the day file's picture frame is exactly the day's Day Box. A day file
+    # with no picture at all is exempt — there is no frame to compare, and the
+    # sound-only day is a legitimate day. A box the caller did not ask about
+    # (``None``) skips the row entirely: the stray-day proof deliberately asks no
+    # shape question, so an older day file is never blocked over an upgrade.
+    if measurement.day_box is not None and measurement.pictures > 0:
+        box = measurement.day_box
+        frame = measurement.frame
+        if frame is None:
+            failures.append("D8")
+            reasons.append(
+                f"its picture's size could not be read, so it could not be shown "
+                f"to be the day's own {box.width}x{box.height}"
+            )
+        elif frame.width != box.width or frame.height != box.height:
+            failures.append("D8")
+            reasons.append(
+                f"its picture is {frame.width}x{frame.height} where the day's own "
+                f"frame is {box.width}x{box.height}"
+            )
 
     return _verdict(failures, reasons, notes, measurement)
 
@@ -1145,6 +1219,7 @@ def measure_file(
     retimed: bool = False,
     silence_built: bool = False,
     silence_declared: bool = False,
+    shape_reader: Optional[Callable] = None,
 ) -> Optional[UnitMeasurement]:
     """Decode *path* and return what its pictures and its sound really hold.
 
@@ -1184,10 +1259,25 @@ def measure_file(
             else own.frame_count
         )
 
+        # The frame and the codec come from the very decode that counts the
+        # pictures: the tool prints the file's own stream line while that decode
+        # runs, so no second read is made for them. A build that prints none
+        # leaves the frame to the caller's own reading, which is where a Clip's
+        # real (possibly turned) size comes from.
+        identity = cleanup_engine.parse_picture_identity(converted.output)
+
         sound = run(cleanup_engine.build_sound_facts_command(tool_path, path))
         reading = cleanup_engine.parse_sound_reading(
             sound.output, sound.return_code
         )
+
+        frame = identity.frame
+        if frame is None and shape_reader is not None:
+            try:
+                frame = shape_reader(tool_path, path)
+            except Exception as error:
+                logger.debug(f"The shape of '{path}' could not be read: {error}")
+                frame = None
     except tool_watchdog.ToolWentSilent:
         raise
     except Exception as error:  # a tool that cannot be started is not a crash
@@ -1215,6 +1305,7 @@ def measure_file(
         silence_declared=silence_declared,
         damaged=picture.return_code == DAMAGE_STATUS,
         retimed=retimed,
+        frame=frame,
     )
 
 
@@ -1278,6 +1369,8 @@ def measure_fixed_copy(
     picture_copied: bool = True,
     retimed: bool = False,
     original: Optional[UnitMeasurement] = None,
+    day_box: Optional[object] = None,
+    shape_reader: Optional[Callable] = None,
 ) -> Optional[CopyMeasurement]:
     """Decode a Fixed Copy and its Original, and hand both to the copy check.
 
@@ -1289,10 +1382,17 @@ def measure_fixed_copy(
     ``original`` is the Original's own measurement when the caller already holds
     it — the health read always does — so one Clip is never decoded twice for the
     same numbers. It is measured here when it is not given.
+
+    ``day_box`` is the day's one box, which F6 compares the copy's measured frame
+    with. Omitting it asks no shape question at all.
     """
     run = runner or clip_normalizer.run_command
-    copy_unit = measure_file(tool_path, copy_path, run, retimed=retimed)
-    original_unit = original or measure_file(tool_path, original_path, run)
+    copy_unit = measure_file(
+        tool_path, copy_path, run, retimed=retimed, shape_reader=shape_reader
+    )
+    original_unit = original or measure_file(
+        tool_path, original_path, run, shape_reader=shape_reader
+    )
     if original_unit is None:
         return None
     if copy_unit is None:
@@ -1308,6 +1408,7 @@ def measure_fixed_copy(
             read_name=copy_path,
             readable=False,
             picture_copied=picture_copied,
+            day_box=day_box,
         )
     return CopyMeasurement(
         copy=copy_unit,
@@ -1315,6 +1416,7 @@ def measure_fixed_copy(
         day_name=day_name,
         read_name=copy_path,
         picture_copied=picture_copied,
+        day_box=day_box,
     )
 
 
@@ -1331,6 +1433,8 @@ def measure_day_file(
     dead_tail_seconds: float = 0.0,
     final_name: str = "",
     merged: bool = True,
+    day_box: Optional[object] = None,
+    shape_reader: Optional[Callable] = None,
 ) -> DayMeasurement:
     """Decode the finished day file and hand it, with its own numbers, to the check.
 
@@ -1351,7 +1455,7 @@ def measure_day_file(
     step can log one sentence either way.
     """
     run = runner or clip_normalizer.run_command
-    unit = measure_file(tool_path, path, run)
+    unit = measure_file(tool_path, path, run, shape_reader=shape_reader)
     if unit is None or unit.pictures <= 0:
         return DayMeasurement(
             pictures=0,
@@ -1367,6 +1471,7 @@ def measure_day_file(
             final_name=final_name or path,
             readable=False,
             merged=merged,
+            day_box=day_box,
         )
 
     # The file's length is where its sound ends: every copy's sound is cut at its
@@ -1394,6 +1499,9 @@ def measure_day_file(
         final_name=final_name or path,
         readable=True,
         merged=merged,
+        day_box=day_box,
+        frame=unit.frame,
+        codec=unit.codec,
     )
 
 

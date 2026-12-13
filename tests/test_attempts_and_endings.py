@@ -3,8 +3,8 @@
 Three numbers keep one run finite: seven steps for one Clip's ladder, two builds
 for one person's day file, and one pass over each Person Folder. This file drives
 all three through the same fakes the engine's other tests use, plus the endings
-the ladder's own verdict lands — nothing admitted, less than half kept under
-`refuse-thin`, and a second build still wrong — and the fault that ends a day
+the ladder's own verdict lands Ã¢â‚¬â€ nothing admitted, less than half kept under
+`refuse-thin`, and a second build still wrong Ã¢â‚¬â€ and the fault that ends a day
 without being one of them.
 """
 import os
@@ -32,6 +32,7 @@ from test_cleanup_engine import (
     FakeRecordingTool,
     make_engine,
     note_lines,
+    only_reads,
     snapshot,
     summary_payloads,
     write_clip,
@@ -263,8 +264,8 @@ class TestTheStepCountOnARealLadder:
         result = engine.run()
 
         # The drop is the Clip's last step, and it is a verdict: the Clip is
-        # marked lost in the run that decided it, and the day — which has no unit
-        # left — is settled, not unfinished.
+        # marked lost in the run that decided it, and the day Ã¢â‚¬â€ which has no unit
+        # left Ã¢â‚¬â€ is settled, not unfinished.
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert engine.ladder_steps(broken) == ("R0", "R1", "R4", "R5")
         assert note_kinds(day_folder, LOST_LINE) != []
@@ -309,8 +310,9 @@ class TestOnePassPerPersonFolder:
 
         assert again.handled is False
         assert "once" in again.reason
-        # Nothing was read, cut or built a second time.
-        assert tool.commands[before:] == []
+        # Nothing was read, cut or built a second time; a finished day file is at
+        # most read for its Picture line.
+        assert only_reads(tool.commands[before:])
         said = [record.getMessage() for record in caplog.records]
         assert any("walked once" in line for line in said)
 
@@ -617,7 +619,7 @@ class TestAcrossRuns:
 
         assert again.exit_code == EXIT_COMPLETE
         assert third.ladder_steps(source) == ()
-        assert tool.commands[before:] == []
+        assert only_reads(tool.commands[before:])
 
     def test_a_clip_that_is_marked_is_never_read_by_the_ladder_again(
         self, day_folder, tool, bin_folder, clock
@@ -638,7 +640,7 @@ class TestAcrossRuns:
         engine.run()
 
         assert engine.ladder_steps(broken) == ()
-        assert tool.commands[before:] == []
+        assert only_reads(tool.commands[before:])
 
 
 class TestTheLifetimeAttempts:

@@ -33,6 +33,9 @@ from clip_normalizer import (
     FINISHED_METADATA_FLAGS,
     LANDSCAPE,
     PORTRAIT,
+    SQUARE,
+    FIT_AND_PAD,
+    STRETCH,
     NoEncoderAvailable,
     PICTURE_NORMALIZER,
     PROBE_FRAMES,
@@ -59,6 +62,7 @@ from clip_normalizer import (
     clean_creation_time_tag,
     box_for,
     filter_chain_for_input,
+    fitting_mode,
     format_creation_time,
     pick_day_box,
     picture_chain,
@@ -131,30 +135,35 @@ def test_the_target_format_is_the_one_every_merged_clip_shares():
     assert TARGET_AUDIO_BITRATE == "192k"
     assert TARGET_AUDIO_CHANNELS == 2
     assert TARGET_PIXEL_FORMAT == "yuv420p"
-    assert TARGET_VIDEO_CODEC == "h264"
+    # The day aims for H.265, with the H.264 fallback as its second block.
+    assert TARGET_VIDEO_CODEC == "hevc"
     assert TARGET_CONTAINER == "mp4"
     assert SQUARE_PIXEL_FILTER == "setsar=1"
 
 
-def test_the_picture_chain_fits_pads_squares_and_forces_the_rate():
-    assert "scale=1280:720:force_original_aspect_ratio=decrease" in PICTURE_NORMALIZER
-    assert "pad=1280:720:(ow-iw)/2:(oh-ih)/2" in PICTURE_NORMALIZER
+def test_the_picture_chain_stretches_a_one_format_day_to_the_box():
+    # The wide box belongs to a day of one format, so the scale fills it exactly:
+    # no padding step and no aspect-ratio lock.
+    assert "scale=1280:720" in PICTURE_NORMALIZER
+    assert "force_original_aspect_ratio=decrease" not in PICTURE_NORMALIZER
+    assert "pad=1280:720" not in PICTURE_NORMALIZER
     assert "setsar=1" in PICTURE_NORMALIZER
     assert "fps=30" in PICTURE_NORMALIZER
 
 
 class TestPictureOrientation:
-    """A portrait Clip is written portrait; a picture that does not fit is letterboxed.
+    """One Day Box per person, and one fitting mode per day.
 
-    The two questions are separate on purpose. Orientation is decided by comparing
-    width against height, because a source can be any proportions at all. Proportions
-    are handled by fitting the picture inside the box and padding the rest, so
-    nothing is ever stretched to fill it.
+    Orientation is decided by comparing width against height, because a source can
+    be any proportions at all. A day of one format is stretched to fill its box; a
+    square day — a mixture, or a shape nobody could read — is fitted at its true
+    proportions with black bars.
     """
 
     def test_the_box_follows_the_pictures_own_orientation(self):
         assert LANDSCAPE == PictureShape(1280, 720)
         assert PORTRAIT == PictureShape(720, 1280)
+        assert SQUARE == PictureShape(1280, 1280)
         assert box_for(PictureShape(1920, 1080)) == LANDSCAPE
         assert box_for(PictureShape(1080, 1920)) == PORTRAIT
 
@@ -167,33 +176,43 @@ class TestPictureOrientation:
         assert PictureShape(101, 100).portrait is False
         assert PictureShape(1000, 1000).portrait is False
 
-    def test_a_portrait_box_scales_and_pads_in_portrait(self):
+    def test_a_portrait_box_stretches_a_one_format_day(self):
         chain = picture_chain(PORTRAIT)
-        assert "scale=720:1280:force_original_aspect_ratio=decrease" in chain
-        assert "pad=720:1280:(ow-iw)/2:(oh-ih)/2" in chain
+        assert "scale=720:1280" in chain
+        assert "pad=720:1280" not in chain
         assert "setsar=1" in chain and "fps=30" in chain
 
-    def test_a_picture_that_is_not_the_box_shape_keeps_its_ratio_with_bars(self):
-        # The scale never grows the picture past the box, and the pad fills the rest:
-        # those two together are what letterbox a stretched-looking source instead of
-        # squashing it into the box.
-        chain = picture_chain(LANDSCAPE)
-        assert "force_original_aspect_ratio=decrease" in chain
-        assert "pad=1280:720" in chain
+    def test_a_square_box_fits_and_pads_with_bars(self):
+        chain = picture_chain(SQUARE)
+        assert "scale=1280:1280:force_original_aspect_ratio=decrease" in chain
+        assert "pad=1280:1280:(ow-iw)/2:(oh-ih)/2" in chain
+        assert "setsar=1" in chain and "fps=30" in chain
 
-    def test_the_first_clip_decides_the_one_box_for_the_whole_day(self):
-        # A day is one orientation, so every input lands in the same box or the
-        # pictures cannot be joined at all.
-        assert pick_day_box([PORTRAIT, LANDSCAPE]) == PORTRAIT
-        assert pick_day_box([LANDSCAPE, PORTRAIT]) == LANDSCAPE
+    def test_the_fitting_mode_comes_from_the_box(self):
+        assert fitting_mode(LANDSCAPE) == STRETCH
+        assert fitting_mode(PORTRAIT) == STRETCH
+        assert fitting_mode(SQUARE) == FIT_AND_PAD
+
+    def test_a_mixed_day_takes_the_square(self):
+        # One day, one box: a mixture of the two orientations goes to the square,
+        # which is the only box that never crushes either.
+        assert pick_day_box([PORTRAIT, LANDSCAPE]) == SQUARE
+        assert pick_day_box([LANDSCAPE, PORTRAIT]) == SQUARE
+        assert pick_day_box([LANDSCAPE, LANDSCAPE]) == LANDSCAPE
+        assert pick_day_box([PORTRAIT, PORTRAIT]) == PORTRAIT
         assert pick_day_box([]) == LANDSCAPE
         assert pick_day_box(None) == LANDSCAPE
 
-    def test_a_clip_whose_shape_could_not_be_read_still_gets_a_box(self):
-        # An unreadable frame is "nobody measured this Clip", not a crash: the wide
-        # box is what every command produced before a shape could be read.
-        assert pick_day_box([None]) == LANDSCAPE
-        assert pick_day_box([None, PORTRAIT]) == PORTRAIT
+    def test_a_shape_that_could_not_be_read_widens_the_day_to_the_square(self):
+        # An unknown shape is never a guess: the square is the only box that holds
+        # a picture of either orientation at its true proportions.
+        assert pick_day_box([None]) == SQUARE
+        assert pick_day_box([None, PORTRAIT]) == SQUARE
+        assert pick_day_box([None, LANDSCAPE, LANDSCAPE]) == SQUARE
+
+    def test_an_exactly_square_picture_counts_as_wide(self):
+        square_picture = PictureShape(1000, 1000)
+        assert pick_day_box([square_picture, LANDSCAPE]) == LANDSCAPE
 
     def test_a_copy_writes_its_picture_in_the_days_box(self):
         command = build_copy_command(
@@ -207,19 +226,6 @@ class TestPictureOrientation:
         assert "scale=720:1280" in graph
         assert "scale=1280:720" not in graph
 
-    def test_a_copy_without_a_measured_shape_still_gets_a_box(self):
-        # The day's box is decided by the caller from the first Clip; a day whose
-        # shape could not be read gets the wide box, as every command did before.
-        command = build_copy_command(
-            "a.mp4",
-            "copy.mp4",
-            MOMENT,
-            pick_day_box([None]),
-            encoder=CPU_ENCODER,
-        )
-        graph = command[command.index("-filter_complex") + 1]
-        assert "scale=1280:720" in graph
-
     def test_a_copy_of_one_clip_is_the_measured_single_input_graph(self):
         command = build_copy_command(
             "a.mp4", "copy.mp4", MOMENT, LANDSCAPE, encoder=CPU_ENCODER
@@ -232,13 +238,30 @@ class TestPictureOrientation:
         # The copying join, not a filter graph, is what joins copies later.
         assert "-f" not in command
 
-    def test_a_portrait_close_rebuilds_the_picture_instead_of_copying_it(self):
+    def test_a_portrait_close_that_is_not_the_box_rebuilds_the_picture(self):
         command = build_single_clip_command(
-            "in.mp4", "out.mp4", MOMENT, shape=PORTRAIT, encoder=CPU_ENCODER
+            "in.mp4",
+            "out.mp4",
+            MOMENT,
+            shape=PictureShape(960, 1280),
+            box=PORTRAIT,
+            encoder=CPU_ENCODER,
         )
         graph = command[command.index("-filter_complex") + 1]
         assert "scale=720:1280" in graph
         assert "copy" not in command
+
+    def test_a_portrait_close_that_is_exactly_the_box_is_copied_untouched(self):
+        command = build_single_clip_command(
+            "in.mp4",
+            "out.mp4",
+            MOMENT,
+            shape=PORTRAIT,
+            box=PORTRAIT,
+            encoder=CPU_ENCODER,
+        )
+        assert "copy" in command
+        assert "-filter_complex" not in command
 
     def test_a_wide_close_still_copies_the_picture_untouched(self):
         # The wide path is the one that already worked, so it must not change.
@@ -279,37 +302,94 @@ def test_the_audio_chain_resamples_to_stereo_then_treats_loudness():
     assert resample < channels < loudness
 
 
-def test_the_ladder_runs_nvidia_intel_amd_cpu():
+def test_the_ladder_walks_the_h265_block_before_the_h264_fallback():
     assert [encoder.name for encoder in ENCODER_LADDER] == [
+        "hevc_nvenc",
+        "hevc_qsv",
+        "hevc_amf",
+        "libx265",
         "h264_nvenc",
         "h264_qsv",
         "h264_amf",
         "libx264",
     ]
-    assert [encoder.rank for encoder in ENCODER_LADDER] == [1, 2, 3, 4]
+    assert [encoder.rank for encoder in ENCODER_LADDER] == list(range(1, 9))
+    assert [encoder.family for encoder in ENCODER_LADDER] == (
+        [clip_normalizer.FAMILY_H265] * 4 + [clip_normalizer.FAMILY_H264] * 4
+    )
 
 
-def test_each_encoder_carries_the_quality_spelling_of_the_spec():
+def test_each_encoder_carries_the_words_the_spec_froze():
     by_name = {encoder.name: encoder for encoder in ENCODER_LADDER}
-    assert by_name["h264_nvenc"].quality_arguments == (
-        "-preset", "p5",
+    # H.265 first: the maximum preset under the 1000 kbps roof on hardware.
+    assert by_name["hevc_nvenc"].quality_arguments == (
+        "-preset", "p7",
         "-tune", "hq",
         "-rc", "vbr",
         "-cq", "23",
         "-b:v", "0",
+        "-maxrate", "1000k",
+        "-bufsize", "2000k",
+        "-profile:v", "main",
+        "-spatial-aq", "1",
+    )
+    assert by_name["hevc_qsv"].quality_arguments == (
+        "-preset", "veryslow",
+        "-b:v", "800k",
+        "-maxrate", "1000k",
+        "-bufsize", "2000k",
+        "-profile:v", "main",
+    )
+    assert by_name["hevc_amf"].quality_arguments == (
+        "-quality", "high_quality",
+        "-rc", "vbr_peak",
+        "-b:v", "800k",
+        "-maxrate", "1000k",
+        "-bufsize", "2000k",
+        "-profile:v", "main",
+    )
+    # The processor keeps its current words and no ceiling: the roof is a
+    # hardware rule, and `placebo` is deliberately unused.
+    assert by_name["libx265"].quality_arguments == (
+        "-preset", "medium", "-crf", "23", "-profile:v", "main",
+    )
+    # The H.264 fallback runs the same policy with the H.264 profile word.
+    assert by_name["h264_nvenc"].quality_arguments == (
+        "-preset", "p7",
+        "-tune", "hq",
+        "-rc", "vbr",
+        "-cq", "23",
+        "-b:v", "0",
+        "-maxrate", "1000k",
+        "-bufsize", "2000k",
         "-profile:v", "high",
         "-spatial-aq", "1",
     )
     assert by_name["h264_qsv"].quality_arguments == (
-        "-preset", "medium", "-global_quality", "23", "-profile:v", "high",
+        "-preset", "veryslow",
+        "-b:v", "800k",
+        "-maxrate", "1000k",
+        "-bufsize", "2000k",
+        "-profile:v", "high",
     )
     assert by_name["h264_amf"].quality_arguments == (
-        "-quality", "quality", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23",
+        "-quality", "high_quality",
+        "-rc", "vbr_peak",
+        "-b:v", "800k",
+        "-maxrate", "1000k",
+        "-bufsize", "2000k",
         "-profile:v", "high",
     )
     assert by_name["libx264"].quality_arguments == (
         "-preset", "medium", "-crf", "23", "-profile:v", "high",
     )
+
+
+def test_no_writing_command_names_a_colour(monkeypatch):
+    # "Default colours" is honoured by naming none of them.
+    for word in ("-color_primaries", "-color_trc", "-colorspace", "-color_range"):
+        for encoder in ENCODER_LADDER:
+            assert word not in encoder.video_arguments()
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +410,7 @@ def test_the_trial_writes_nothing_to_disk():
 
 
 def test_a_failing_trial_is_the_answer_not_the_encoder_list():
-    runner = FakeRunner(answers={"h264_nvenc": 1})
+    runner = FakeRunner(answers={"hevc_nvenc": 1})
     assert probe_encoder("ffmpeg", ENCODER_LADDER[0], runner) is False
 
 
@@ -346,29 +426,60 @@ def test_a_missing_tool_is_a_failed_trial_and_not_an_exception():
     assert probe_encoder("ffmpeg", CPU_ENCODER, missing) is False
 
 
-def test_the_first_working_rung_wins_in_rank_order():
-    runner = FakeRunner(answers={"h264_nvenc": 1, "h264_amf": 1})
+def test_the_first_working_h265_rung_wins_in_vendor_order():
+    runner = FakeRunner(answers={"hevc_nvenc": 1, "hevc_amf": 1})
     chosen = choose_encoder("ffmpeg", runner)
-    assert chosen.name == "h264_qsv"
+    assert chosen.name == "hevc_qsv"
+
+
+def test_a_h265_rung_always_wins_over_any_h264_rung():
+    # Even when every H.264 rung works, the H.265 block is walked first and the
+    # fallback is never reached.
+    runner = FakeRunner(answers={"hevc_nvenc": 1, "hevc_qsv": 1, "hevc_amf": 1})
+    assert choose_encoder("ffmpeg", runner).name == "libx265"
+
+
+def test_the_fallback_block_runs_only_when_every_h265_rung_failed():
+    runner = FakeRunner(
+        answers={
+            "hevc_nvenc": 1,
+            "hevc_qsv": 1,
+            "hevc_amf": 1,
+            "libx265": 1,
+        }
+    )
+    assert choose_encoder("ffmpeg", runner).name == "h264_nvenc"
+    tried = [" ".join(command) for command in runner.commands]
+    assert len(tried) == 5
+    assert "hevc_nvenc" in tried[0]
+    assert "h264_nvenc" in tried[4]
 
 
 def test_a_listed_but_broken_encoder_is_never_chosen():
-    """The measured case: NVIDIA and AMD are listed and both fail."""
-    runner = FakeRunner(answers={"h264_nvenc": -1, "h264_amf": -1313558101})
-    assert choose_encoder("ffmpeg", runner).name != "h264_nvenc"
-    assert choose_encoder("ffmpeg", runner).name != "h264_amf"
+    """The measured case: the Intel rungs are listed and die at startup."""
+    runner = FakeRunner(answers={"hevc_qsv": -9, "h264_qsv": -9})
+    chosen = choose_encoder("ffmpeg", runner)
+    assert chosen.name == "hevc_nvenc"
 
 
-def test_the_cpu_encoder_is_the_last_resort_and_always_works():
+def test_the_cpu_rung_is_used_when_no_graphics_rung_works():
     runner = FakeRunner(
-        answers={"h264_nvenc": 1, "h264_qsv": 1, "h264_amf": 1}
+        answers={"hevc_nvenc": 1, "hevc_qsv": 1, "hevc_amf": 1}
     )
-    assert choose_encoder("ffmpeg", runner).name == "libx264"
+    assert choose_encoder("ffmpeg", runner).name == "libx265"
 
 
 def test_the_chosen_encoder_is_probed_once_per_run():
     runner = FakeRunner(
-        answers={"h264_nvenc": 1, "h264_qsv": 1, "h264_amf": 1}
+        answers={
+            "hevc_nvenc": 1,
+            "hevc_qsv": 1,
+            "hevc_amf": 1,
+            "libx265": 1,
+            "h264_nvenc": 1,
+            "h264_qsv": 1,
+            "h264_amf": 1,
+        }
     )
     choose_encoder("ffmpeg", runner)
     choose_encoder("ffmpeg", runner)
@@ -387,22 +498,31 @@ def test_a_reset_makes_the_next_call_probe_again():
 def test_a_second_tool_gets_its_own_answer():
     first = FakeRunner()
     second = FakeRunner(
-        answers={"h264_nvenc": 1, "h264_qsv": 1, "h264_amf": 1}
-    )
-    assert choose_encoder("ffmpeg", first).name == "h264_nvenc"
-    assert choose_encoder("C:/other/ffmpeg.exe", second).name == "libx264"
-
-
-def test_when_even_the_cpu_encoder_fails_the_run_is_told_plainly():
-    runner = FakeRunner(
         answers={
-            fragment: 1
-            for fragment in ("h264_nvenc", "h264_qsv", "h264_amf", "libx264")
+            "hevc_nvenc": 1,
+            "hevc_qsv": 1,
+            "hevc_amf": 1,
+            "libx265": 1,
         }
+    )
+    assert choose_encoder("ffmpeg", first).name == "hevc_nvenc"
+    assert choose_encoder("C:/other/ffmpeg.exe", second).name == "h264_nvenc"
+
+
+def test_when_every_rung_of_both_blocks_fails_the_run_is_told_plainly():
+    runner = FakeRunner(
+        answers={fragment: 1 for fragment in (
+            "hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265",
+            "h264_nvenc", "h264_qsv", "h264_amf", "libx264",
+        )}
     )
     with pytest.raises(NoEncoderAvailable) as caught:
         choose_encoder("ffmpeg", runner)
-    assert "libx264" in str(caught.value)
+    message = str(caught.value)
+    # Both blocks' rungs, in the order they were tried.
+    assert "libx264" in message
+    assert "hevc_nvenc" in message
+    assert message.index("libx265") < message.index("h264_nvenc")
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +591,7 @@ def test_the_encoder_is_looked_up_when_none_is_handed_in():
     command = build_normalize_command(
         "in.mp4", "out.mp4", MOMENT, tool_path="ffmpeg", runner=runner
     )
-    assert "h264_nvenc" in command
+    assert "hevc_nvenc" in command
     assert "in.mp4" in command
     assert "out.mp4" in command
     # Looking the encoder up ran a trial first.
@@ -794,7 +914,10 @@ def test_the_capability_is_decided_by_a_real_encode_not_a_version_number():
     """The identity is kept for the report and never compared to anything."""
     runner = FakeRunner(
         answers={
-            fragment: 1 for fragment in ("h264_nvenc", "h264_qsv", "h264_amf")
+            fragment: 1 for fragment in (
+                "hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265",
+                "h264_nvenc", "h264_qsv", "h264_amf",
+            )
         },
         output="ffmpeg version 0.1-not-real Copyright nobody",
         writes_output=True,
@@ -920,7 +1043,9 @@ def test_a_clip_of_any_shape_comes_out_as_the_target_format():
         picture = stream_of("video", probed)
         sound = stream_of("audio", probed)
 
-        assert picture["codec_name"] == "h264"
+        # The picture is whichever family the ladder could really write on this
+        # machine — H.265 wherever it can, H.264 only when nothing else worked.
+        assert picture["codec_name"] in ("hevc", "h264")
         assert (picture["width"], picture["height"]) == (1280, 720)
         assert picture["r_frame_rate"] == "30/1"
         assert picture["pix_fmt"] == "yuv420p"
