@@ -68,6 +68,20 @@ class PictureShape:
         """
         return self.height > self.width
 
+    def matches(self, other: Optional["PictureShape"]) -> bool:
+        """True when this picture has exactly *other*'s width and height.
+
+        One owner for the question the one-Clip copy, the Fixed Copy check and the
+        day's report all ask: is this picture the Day Box already? A pixel of
+        difference is a different picture, because the copying join and the frame
+        check both compare exact numbers.
+        """
+        return (
+            other is not None
+            and self.width == other.width
+            and self.height == other.height
+        )
+
 
 # ---------------------------------------------------------------------------
 # The target format
@@ -133,10 +147,10 @@ def fitting_mode(box: PictureShape) -> str:
     return FIT_AND_PAD if box.width == box.height else STRETCH
 
 
-def picture_chain(box: PictureShape, mode: Optional[str] = None) -> str:
+def picture_chain(box: PictureShape) -> str:
     """Return the filters that put any picture inside *box*.
 
-    One chain, two modes:
+    One chain, two modes, and the box alone decides which:
 
     * **stretch** (a wide or portrait day): the scale fills the box exactly, so
       the picture is reshaped but every part of it is still on screen;
@@ -144,12 +158,9 @@ def picture_chain(box: PictureShape, mode: Optional[str] = None) -> str:
       inside the box and the pad fills whatever is left with black, centred.
 
     The square-pixel and 30-a-second steps run unchanged in both modes, because
-    the copying join depends on them. *mode* is omitted by callers whose box
-    already decides it; passing it explicitly is how a caller proves which mode
-    it meant.
+    the copying join depends on them.
     """
-    chosen = mode or fitting_mode(box)
-    if chosen == STRETCH:
+    if fitting_mode(box) == STRETCH:
         scale = f"scale={box.width}:{box.height}"
     else:
         scale = (
@@ -764,7 +775,6 @@ def filter_chain_for_input(
     sound: Optional[SoundFacts] = None,
     silent_input: Optional[int] = None,
     box: Optional[PictureShape] = None,
-    mode: Optional[str] = None,
 ) -> str:
     """Return the normalizer chains for one copy input, already labelled.
 
@@ -784,9 +794,9 @@ def filter_chain_for_input(
     ``apad``; it does go through the same sound chain, because the picture's
     sound must arrive in one shape by construction rather than by coincidence.
 
-    *box* is the day's one box, and *mode* is that day's one fitting mode.
-    ``None`` for both means the wide box, which is what every caller got before a
-    day's box could be surveyed; the mode then follows the box.
+    *box* is the day's one box, and its fitting mode follows from it. ``None``
+    means the wide box, which is what every caller got before a day's box could
+    be surveyed.
     """
     if sound is None:
         audio = f"[{index}:a]{AUDIO_NORMALIZER}[a{index}]"
@@ -795,7 +805,7 @@ def filter_chain_for_input(
     else:
         audio = f"[{silent_input}:a]{AUDIO_NORMALIZER}[a{index}]"
     target = box or LANDSCAPE
-    return f"[{index}:v]{picture_chain(target, mode)}[v{index}];{audio}"
+    return f"[{index}:v]{picture_chain(target)}[v{index}];{audio}"
 
 
 def build_normalize_command(
@@ -807,7 +817,6 @@ def build_normalize_command(
     runner=None,
     shape: Optional[PictureShape] = None,
     box: Optional[PictureShape] = None,
-    mode: Optional[str] = None,
 ) -> List[str]:
     """Return the command that turns one Clip into the day's box.
 
@@ -819,7 +828,7 @@ def build_normalize_command(
 
     *box* is the Day Box the survey chose for this person's day; when it is
     omitted, the Clip's own orientation picks the box exactly as it did before a
-    day could be surveyed. *mode* is omitted by callers whose box decides it.
+    day could be surveyed.
 
     *encoder* is the rung chosen once per run; it is looked up when omitted. The
     creation time is stamped explicitly and the metadata is asked for by hand,
@@ -828,7 +837,7 @@ def build_normalize_command(
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
     target = box or (box_for(shape) if shape is not None else LANDSCAPE)
-    chain = picture_chain(target, mode)
+    chain = picture_chain(target)
     video = chosen.video_arguments()
     return [
         tool_path,
@@ -861,7 +870,6 @@ def build_single_clip_command(
     encoder: Optional[Encoder] = None,
     runner=None,
     box: Optional[PictureShape] = None,
-    mode: Optional[str] = None,
 ) -> List[str]:
     """Return the command that closes one Clip under the one-box rule.
 
@@ -911,8 +919,7 @@ def build_single_clip_command(
         target = box
         copied = (
             shape is not None
-            and shape.width == box.width
-            and shape.height == box.height
+            and shape.matches(box)
         )
     common = [
         tool_path,
@@ -949,7 +956,7 @@ def build_single_clip_command(
         return [
             *common,
             "-filter_complex",
-            f"[0:v]{picture_chain(target, mode)}[v];"
+            f"[0:v]{picture_chain(target)}[v];"
             f"[{sound_index}:a]{sound_filter}[a]",
             "-map", "[v]",
             "-map", "[a]",
@@ -1003,7 +1010,6 @@ def build_copy_command(
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
     sound: Optional[SoundFacts] = None,
-    mode: Optional[str] = None,
 ) -> List[str]:
     """Return the command that writes one Clip's own copy in the day's format.
 
@@ -1020,8 +1026,8 @@ def build_copy_command(
     it would be a change nobody measured. The finished copies are joined later
     by the copying join, never by another filter graph.
 
-    *box* is the day's one box and *mode* its one fitting mode, both fixed before
-    the first copy is written, so every copy matches every other one.
+    *box* is the day's one box and its fitting mode, both fixed before the first
+    copy is written, so every copy matches every other one.
 
     *sound* carries what the Clip's own decode proved: a usable sound is padded
     and cut at the picture length; a silent or absent one is replaced by a
@@ -1039,11 +1045,9 @@ def build_copy_command(
     inputs: List[str] = ["-i", source_path]
     if sound is not None and not sound.has_usable_sound:
         inputs.extend(silent_sound_input(sound))
-        chain = filter_chain_for_input(
-            0, sound, silent_input=1, box=box, mode=mode
-        )
+        chain = filter_chain_for_input(0, sound, silent_input=1, box=box)
     else:
-        chain = filter_chain_for_input(0, sound, box=box, mode=mode)
+        chain = filter_chain_for_input(0, sound, box=box)
 
     return [
         tool_path,
@@ -1218,7 +1222,6 @@ def build_black_picture_command(
     box: PictureShape,
     encoder: Optional[Encoder] = None,
     runner=None,
-    mode: Optional[str] = None,
 ) -> List[str]:
     """Return the command that builds a black picture under a Clip's real sound.
 
@@ -1231,8 +1234,7 @@ def build_black_picture_command(
     The black picture is built in *box* (the day's own box, fixed after the
     survey), at the day's rate, and at the length of the kept sound rounded onto
     the day's picture grid, so the sound is padded or cut to that same length. It
-    matches the box exactly, so the day's fitting mode is invisible on it; *mode*
-    is carried anyway so every writing command of a day names the same mode. The
+    matches the box exactly, so the day's fitting mode is invisible on it. The
     result is an ordinary unit: the caller checks it, and its copy joins the day
     like any other.
     """
@@ -1250,7 +1252,7 @@ def build_black_picture_command(
         *black_picture_input(picture_seconds, box),
         "-i", source_path,
         "-filter_complex",
-        f"[0:v]{picture_chain(box, mode)}[v];[1:a]{sound_chain(sound)}[a]",
+        f"[0:v]{picture_chain(box)}[v];[1:a]{sound_chain(sound)}[a]",
         "-map", "[v]",
         "-map", "[a]",
         *chosen.video_arguments(),

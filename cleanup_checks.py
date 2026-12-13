@@ -235,7 +235,7 @@ class UnitMeasurement:
     # header — the cheap read that costs no decode — so a check can ask "is this
     # exactly the Day Box" and a report can say what the file wears without
     # decoding it a second time. ``None``/empty means "not learned", never "wrong".
-    frame: Optional[object] = None
+    frame: Optional["clip_normalizer.PictureShape"] = None
     codec: str = ""
 
     @property
@@ -275,7 +275,7 @@ class CopyMeasurement:
     # The day's one box, when the caller knows it. F6 compares the copy's own
     # measured frame with it; ``None`` means no box was asked for (the stray-day
     # proof deliberately asks no shape question).
-    day_box: Optional[object] = None
+    day_box: Optional["clip_normalizer.PictureShape"] = None
 
     @property
     def encoded_again(self) -> bool:
@@ -368,8 +368,8 @@ class DayMeasurement:
     # measured frame with it; ``None`` means no shape question is asked of this
     # file — a day file with no picture is exempt, and the stray-day proof is
     # deliberately not extended with the new questions.
-    day_box: Optional[object] = None
-    frame: Optional[object] = None
+    day_box: Optional["clip_normalizer.PictureShape"] = None
+    frame: Optional["clip_normalizer.PictureShape"] = None
     codec: str = ""
 
     @property
@@ -629,6 +629,34 @@ def _judge_pictures(measurement, failures: list, reasons: list) -> None:
 # F1-F5: the Fixed Copy the cleanup writes before the real name
 # ---------------------------------------------------------------------------
 
+def _judge_frame(
+    frame, box, row: str, subject: str, failures: list, reasons: list
+) -> None:
+    """Judge one picture frame against the day's box, or skip when no box was given.
+
+    One body for F6 and D8, so a copy and the day file can never disagree about
+    what "exactly the Day Box" means or which numbers the sentence names. A frame
+    nobody could read cannot prove the box; a box the caller never asked about
+    skips the row entirely — that is the stray-day proof, which must never block
+    an older day file over an upgrade.
+    """
+    if box is None:
+        return
+    if frame is None:
+        failures.append(row)
+        reasons.append(
+            f"{subject}'s size could not be read, so it could not be shown to be "
+            f"the day's own {box.width}x{box.height}"
+        )
+        return
+    if frame.width != box.width or frame.height != box.height:
+        failures.append(row)
+        reasons.append(
+            f"{subject} is {frame.width}x{frame.height} where the day's own frame "
+            f"is {box.width}x{box.height}"
+        )
+
+
 def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
     """Judge the temporary copy the cleanup writes before the real name.
 
@@ -711,23 +739,15 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
     # F6: the copy's picture frame is exactly the day's Day Box. A picture one
     # pixel off would still join, but it would leave the day's one frame quietly
     # untrue of that Clip, and a damaged run's job is to notice rather than to
-    # accept. A frame nobody could read cannot prove the box, so it fails the
-    # same row.
-    if measurement.day_box is not None:
-        box = measurement.day_box
-        frame = measurement.copy.frame
-        if frame is None:
-            failures.append("F6")
-            reasons.append(
-                f"its picture's size could not be read, so it could not be shown "
-                f"to be the day's own {box.width}x{box.height}"
-            )
-        elif frame.width != box.width or frame.height != box.height:
-            failures.append("F6")
-            reasons.append(
-                f"its picture is {frame.width}x{frame.height} where the day's own "
-                f"frame is {box.width}x{box.height}"
-            )
+    # accept.
+    _judge_frame(
+        measurement.copy.frame,
+        measurement.day_box,
+        "F6",
+        "its picture",
+        failures,
+        reasons,
+    )
 
     return _verdict(failures, reasons, notes, measurement)
 
@@ -937,24 +957,16 @@ def check_day_file(
 
     # D8: the day file's picture frame is exactly the day's Day Box. A day file
     # with no picture at all is exempt — there is no frame to compare, and the
-    # sound-only day is a legitimate day. A box the caller did not ask about
-    # (``None``) skips the row entirely: the stray-day proof deliberately asks no
-    # shape question, so an older day file is never blocked over an upgrade.
-    if measurement.day_box is not None and measurement.pictures > 0:
-        box = measurement.day_box
-        frame = measurement.frame
-        if frame is None:
-            failures.append("D8")
-            reasons.append(
-                f"its picture's size could not be read, so it could not be shown "
-                f"to be the day's own {box.width}x{box.height}"
-            )
-        elif frame.width != box.width or frame.height != box.height:
-            failures.append("D8")
-            reasons.append(
-                f"its picture is {frame.width}x{frame.height} where the day's own "
-                f"frame is {box.width}x{box.height}"
-            )
+    # sound-only day is a legitimate day.
+    if measurement.pictures > 0:
+        _judge_frame(
+            measurement.frame,
+            measurement.day_box,
+            "D8",
+            "its picture",
+            failures,
+            reasons,
+        )
 
     return _verdict(failures, reasons, notes, measurement)
 
@@ -1261,9 +1273,10 @@ def measure_file(
 
         # The frame and the codec come from the very decode that counts the
         # pictures: the tool prints the file's own stream line while that decode
-        # runs, so no second read is made for them. A build that prints none
-        # leaves the frame to the caller's own reading, which is where a Clip's
-        # real (possibly turned) size comes from.
+        # runs, so no second read is made for them. A build that prints no such
+        # line at all leaves the frame to the caller's own reading — that is the
+        # seam a test supplies, and it is also where a Clip's real (possibly
+        # turned) size comes from.
         identity = cleanup_engine.parse_picture_identity(converted.output)
 
         sound = run(cleanup_engine.build_sound_facts_command(tool_path, path))
@@ -1272,6 +1285,7 @@ def measure_file(
         )
 
         frame = identity.frame
+        codec = identity.codec
         if frame is None and shape_reader is not None:
             try:
                 frame = shape_reader(tool_path, path)
@@ -1306,6 +1320,7 @@ def measure_file(
         damaged=picture.return_code == DAMAGE_STATUS,
         retimed=retimed,
         frame=frame,
+        codec=codec,
     )
 
 
@@ -1369,7 +1384,7 @@ def measure_fixed_copy(
     picture_copied: bool = True,
     retimed: bool = False,
     original: Optional[UnitMeasurement] = None,
-    day_box: Optional[object] = None,
+    day_box: Optional["clip_normalizer.PictureShape"] = None,
     shape_reader: Optional[Callable] = None,
 ) -> Optional[CopyMeasurement]:
     """Decode a Fixed Copy and its Original, and hand both to the copy check.
@@ -1433,7 +1448,7 @@ def measure_day_file(
     dead_tail_seconds: float = 0.0,
     final_name: str = "",
     merged: bool = True,
-    day_box: Optional[object] = None,
+    day_box: Optional["clip_normalizer.PictureShape"] = None,
     shape_reader: Optional[Callable] = None,
 ) -> DayMeasurement:
     """Decode the finished day file and hand it, with its own numbers, to the check.

@@ -2428,7 +2428,7 @@ class ClipSurvey:
     readable_seconds: Optional[float] = None
     empty: bool = False
     picture_rescue_seconds: Optional[float] = None
-    shape: Optional[object] = None
+    shape: Optional[clip_normalizer.PictureShape] = None
 
     @property
     def damaged(self) -> bool:
@@ -2496,7 +2496,7 @@ class HealedPerson:
     # The one box the survey fixed for this person's day, and whether at least one
     # counted picture really changed shape to fill it. Both travel with the units
     # so every build path and the day's own report read the same decision.
-    box: Optional[object] = None
+    box: Optional[clip_normalizer.PictureShape] = None
     stretched: bool = False
 
     @property
@@ -2719,7 +2719,26 @@ class PersonDay:
 
 
 @dataclass(frozen=True)
+class DayLook:
+    """What this run knows about a day file it has just finished building.
+
+    The Picture line is measured from the file itself, so none of this replaces
+    that read. It carries only the four things the file cannot say: the Day Box
+    the survey fixed, whether a counted picture really changed shape to fill it,
+    whether the picture was the one copied untouched, and whether this run built
+    the file at all. A day the run merely read has no entry, and so gets its
+    measured facts with no story attached.
+    """
+
+    box: Optional[clip_normalizer.PictureShape] = None
+    stretched: bool = False
+    copied: bool = False
+    built: bool = False
+
+
+@dataclass(frozen=True)
 class PictureReport:
+
     """One person's day file as the Picture line and its warnings say it.
 
     ``frame`` and ``codec`` are the facts the file itself reported, never the
@@ -2921,10 +2940,12 @@ class DaySummary:
         when space was tight, the single screen-Clip count, the accepted limit of
         every recording, and the day block: how many days were healed, one plain
         sentence per healed person, one per day with a Clip left out, how many
-        days were settled, one sentence per settled person, how many day files sit
-        at the top, and the footnote that says what a healed day file holds. Both
-        the note and the console render these exact sentences, which is why the
-        console's messages never repeat the unfinished lines.
+        days were settled, one sentence per settled person, one **Picture** line
+        per person whose day file exists with its two possible warnings directly
+        under it, how many day files sit at the top, and the footnote that says
+        what a healed day file holds. Both the note and the console render these
+        exact sentences, which is why the console's messages never repeat the
+        unfinished lines.
         """
         day_text = self.day.isoformat() if self.day else "unknown"
         lines: List[str] = [
@@ -3276,7 +3297,7 @@ class DayCleanup:
         # and whether the picture was the one copied untouched. The Picture line
         # and its two warning sentences are read from here, so a day an earlier
         # run delivered gets its measured facts and no story.
-        self._day_looks: Dict[str, object] = {}
+        self._day_looks: Dict[str, "DayLook"] = {}
         # Files the front guard read twice at the same size in this run. They
         # have already proved they are settled, so the per-person step does not
         # make a finished day wait a second time.
@@ -5290,11 +5311,11 @@ class DayCleanup:
         survey found a picture whose proportions really changed. A day the run
         only read has no entry here, and so gets its measured facts with no story.
         """
-        self._day_looks[person_name.casefold()] = (
-            box,
-            bool(stretched),
-            bool(copied),
-            bool(built),
+        self._day_looks[person_name.casefold()] = DayLook(
+            box=box,
+            stretched=bool(stretched),
+            copied=bool(copied),
+            built=bool(built),
         )
 
     def _media_identity(self, path: str) -> "PictureIdentity":
@@ -6914,11 +6935,7 @@ class DayCleanup:
         # A copied picture keeps its own frame rate, so its sound is cut at the
         # length its own decode reported; a rebuilt one is laid on the day's grid,
         # so its sound is cut at that picture's length instead.
-        copied_picture = (
-            facts.shape is not None
-            and facts.shape.width == day_box.width
-            and facts.shape.height == day_box.height
-        )
+        copied_picture = facts.shape is not None and facts.shape.matches(day_box)
         sound_facts = (
             facts.copied_sound_facts() if copied_picture else facts.sound_facts()
         )
@@ -7072,9 +7089,7 @@ class DayCleanup:
         reshaped = not (
             before is not None
             and before.shape is not None
-            and box is not None
-            and before.shape.width == box.width
-            and before.shape.height == box.height
+            and before.shape.matches(box)
         )
         measured = cleanup_checks.measure_fixed_copy(
             self._tool_path,
@@ -8613,20 +8628,20 @@ class DayCleanup:
             if path is None:
                 continue
             identity = self._media_identity(path)
-            look = self._day_looks.get(person.casefold())
-            if look is None:
-                box, stretched, copied, built = None, False, False, False
-            else:
-                box, stretched, copied, built = look
+            look = self._day_looks.get(person.casefold()) or DayLook()
             reports.append(
                 PictureReport(
                     person=person,
                     frame=identity.frame,
                     codec=identity.codec,
-                    built=built,
-                    copied=copied,
-                    stretched=stretched,
-                    square=built and box is not None and box.width == box.height,
+                    built=look.built,
+                    copied=look.copied,
+                    stretched=look.stretched,
+                    square=(
+                        look.built
+                        and look.box is not None
+                        and look.box.width == look.box.height
+                    ),
                 )
             )
         return tuple(reports)
