@@ -22,9 +22,12 @@ their own numbers rather than on a video file:
 
 The two rows the encoding settings added are frame rows: **F6** says a Fixed
 Copy's picture frame is exactly the day's Day Box, and **D8** says the finished
-day file's is (a day file with no picture is exempt). Both read the size from the
+day file's is (a day file with no picture is exempt). D8 reads the size from the
 same decode that counts the pictures — the tool prints the file's own stream line
-while that decode runs — so a frame is never learned by a second read.
+while that decode runs. F6 reads the picture a viewer sees, from one written
+frame, because a phone's rotation note can turn a stored 1280x720 into an upright
+720x1280 and the Day Box is fitted to the upright picture; that is one frame, not
+a second decode of the file.
 
 **No check in this module may ever assert a bitrate or a file size.** The
 encoding ceiling is a windowed average — a roof of 1000 kbps over a buffer of

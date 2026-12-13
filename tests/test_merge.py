@@ -190,10 +190,17 @@ class FakeRecordingTool:
         if facts is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
         frames, seconds = facts
+        stream = ""
         if "-vf" in command:
             frames = self.converted_count(source)
+            shape = self.shape(None, source)
+            stream = (
+                f"  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, "
+                f"{shape.width}x{shape.height}, 30 fps\n"
+            )
         return clip_normalizer.CommandOutcome(
             0,
+            f"{stream}"
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\nprogress=end\n",
         )
 

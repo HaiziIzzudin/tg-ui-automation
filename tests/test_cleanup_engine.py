@@ -553,16 +553,27 @@ class FakeRecordingTool:
         if facts is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
         frames, seconds = facts
+        stream = ""
         if "-vf" in command:
             frames = self.converted_count(source)
+            # The tool prints the file's own stream line at the start of this very
+            # decode, which is where the frame checks read the picture's size and
+            # codec from.
+            shape = self.shape(None, source)
+            codec = self._lookup(self.codecs, source) or self.DEFAULT_CODEC
+            stream = (
+                f"  Stream #0:0[0x1](und): Video: {codec} (High), yuv420p, "
+                f"{shape.width}x{shape.height}, 30 fps\n"
+            )
         status = 69 if str(source) in self.damaged_clips else 0
-        return self._picture_answer(frames, seconds, status)
+        return self._picture_answer(frames, seconds, status, stream)
 
     @staticmethod
-    def _picture_answer(frames, seconds, status=0):
+    def _picture_answer(frames, seconds, status=0, stream=""):
         """Return one picture decode's report, in the shape the tool prints."""
         return clip_normalizer.CommandOutcome(
             status,
+            f"{stream}"
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
             f"progress=end\n",
         )

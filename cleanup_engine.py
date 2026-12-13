@@ -8044,7 +8044,6 @@ class DayCleanup:
             final_name=output_path,
             merged=True,
             day_box=healed.box,
-            shape_reader=self._read_shape,
         )
         verdict = cleanup_checks.check_day_file(
             measured, coverage_floor=self._coverage_floor()
