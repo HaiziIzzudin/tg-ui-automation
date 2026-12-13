@@ -684,6 +684,26 @@ SETTLED_PERSON_LABEL = "Settled:        "
 LEFT_OUT_LABEL = "Left out:       "
 DAY_FILES_AT_TOP_LABEL = "Day files at the top: "
 
+# The Picture line and its two warnings. One line per person whose day file
+# exists, in the healed block's person order; the warnings sit directly under it,
+# once per person-day, so they read as that person's.
+PICTURE_LABEL = "Picture:        "
+
+# Fires only when at least one counted picture really differed from the Day Box.
+STRETCHED_SAID = (
+    "the picture was stretched to fill the frame — proportions are not kept "
+    "(people can look wider or narrower)"
+)
+# Fires on a square day. The parenthetical names both square triggers, so the
+# line is never untrue of a particular day. The shorter line is the parked swap:
+# it costs one string and is true only of a day that mixes shapes.
+BARS_SAID = "written square with black bars (the day mixes shapes, or one shape could not be read)"
+BARS_SAID_SHORT = "written square with black bars (the day mixes shapes)"
+
+COPIED_CODEC_SAID = "H.264 (the recorder's own, copied untouched)"
+FALLBACK_CODEC_SAID = "the H.264 fallback"
+SOUND_ONLY_PICTURE_SAID = "no picture (the day holds sound only)"
+
 # The one instruction a run gives when a machine is at fault. It is the only
 # ending that may ask for another run: a verdict about Clips is final, so its
 # own sentence states the fact and stops. It is shared by the note's summary
@@ -1129,6 +1149,41 @@ def clip_word(count: int) -> str:
     return "Clip" if count == 1 else "Clips"
 
 
+# The three frames a day file can wear, in the one set of words the Picture line,
+# the day note and the hand run all use.
+FRAME_WIDE = "wide"
+FRAME_PORTRAIT = "portrait"
+FRAME_SQUARE = "square"
+
+
+def _box_word(box) -> str:
+    """Return ``wide``, ``portrait`` or ``square`` for one picture box."""
+    if box.width == box.height:
+        return FRAME_SQUARE
+    if box.height > box.width:
+        return FRAME_PORTRAIT
+    return FRAME_WIDE
+
+
+def frame_words(frame) -> str:
+    """Return the plain frame phrase for a measured picture size.
+
+    The three Day Box sizes have their own words; any other size — a day file an
+    earlier run wrote, before the box rule existed — is named by its own numbers
+    in the Picture line, never bent into one of the three.
+    """
+    if frame is None:
+        return ""
+    for box, word in (
+        (clip_normalizer.LANDSCAPE, FRAME_WIDE),
+        (clip_normalizer.PORTRAIT, FRAME_PORTRAIT),
+        (clip_normalizer.SQUARE, FRAME_SQUARE),
+    ):
+        if frame.width == box.width and frame.height == box.height:
+            return f"{word} frame {frame.width}x{frame.height}"
+    return f"its own frame {frame.width}x{frame.height}, kept as an earlier run wrote it"
+
+
 # One spoken figure: an optional minute part and an optional seconds part, as
 # :func:`spoken_seconds` writes them. Names are captured so a malformed tail is
 # simply not matched rather than half-read.
@@ -1365,12 +1420,19 @@ def build_converted_count_command(tool_path: str, path: str) -> List[str]:
     the Clip's own decode instead answers a different question: a 25 fps Clip of
     10.2 seconds holds 255 pictures and becomes 306. Asking the conversion is not
     a convenience, it is the only way to predict what the day file will hold.
+
+    The log level is ``info`` on purpose: the tool prints the file's own stream
+    line at the start of this very decode, so the picture's frame size and codec
+    are read here rather than by a second read. That line describes the stored
+    picture, which is what a copy or a day file of this project's own making
+    always is; a Clip's own shape is still read from one written frame, because a
+    phone's rotation note is not visible in the stored numbers.
     """
     return [
         tool_path,
         "-hide_banner",
         "-nostdin",
-        "-v", "error",
+        "-v", "info",
         "-nostats",
         "-progress", "pipe:1",
         "-i", path,
@@ -1555,6 +1617,61 @@ def parse_stream_kinds(output: str) -> frozenset:
     return frozenset(_STREAM_KIND_PATTERN.findall(output))
 
 
+# One line of that header carries both facts a report wants about the picture:
+# ``Stream #0:0: Video: hevc (Main), yuv420p(tv), 1280x720, 30 fps``. The codec
+# name and the frame size are read from that one line; the size is the first
+# ``WxH`` after the word ``Video:``, never a hex stream label in front of it.
+_VIDEO_LINE_PATTERN = re.compile(r"Video:\s*([A-Za-z0-9_]+)[^\n]*")
+_FRAME_SIZE_PATTERN = re.compile(r"\b(\d{2,5})x(\d{2,5})\b")
+
+# The names the tool uses for the two picture families this project writes. The
+# reading is a name, never a version number: the same build can write one family
+# and not the other.
+H265_CODEC_WORDS = ("hevc", "h265", "hev1", "hvc1")
+H264_CODEC_WORDS = ("h264", "avc", "avc1")
+
+
+@dataclass(frozen=True)
+class PictureIdentity:
+    """What one file's own header says about its picture.
+
+    ``frame`` is the picture size the header names, and ``codec`` is the family in
+    the words the reports use — ``H.265``, ``H.264``, or an empty string when the
+    header never named one. Both are facts about the file as it sits on disk, not
+    about what the current run would have written.
+    """
+
+    frame: Optional["clip_normalizer.PictureShape"] = None
+    codec: str = ""
+
+
+def parse_picture_identity(output: str) -> PictureIdentity:
+    """Return the picture frame and codec family one file's header names.
+
+    The header is asked for without an output, so nothing is decoded and nothing
+    is written: this is the cheap read a report uses to say what a day file really
+    wears. A frame nobody printed is ``None``, and a codec nobody named is an
+    empty string — both mean "not learned", never "not there".
+    """
+    matched = _VIDEO_LINE_PATTERN.search(output or "")
+    if matched is None:
+        return PictureIdentity()
+    codec_word = matched.group(1).casefold()
+    if codec_word in H265_CODEC_WORDS:
+        codec = clip_normalizer.FAMILY_H265
+    elif codec_word in H264_CODEC_WORDS:
+        codec = clip_normalizer.FAMILY_H264
+    else:
+        codec = ""
+    size = _FRAME_SIZE_PATTERN.search(matched.group(0))
+    frame = (
+        clip_normalizer.PictureShape(int(size.group(1)), int(size.group(2)))
+        if size is not None
+        else None
+    )
+    return PictureIdentity(frame=frame, codec=codec)
+
+
 def parse_decoded_facts(output: str) -> Optional[DecodedFacts]:
     """Return the frame count and length buried in a progress report.
 
@@ -1688,6 +1805,12 @@ def parse_declared_span(output: str) -> Optional[float]:
     hours, minutes, seconds = matched.groups()
     span = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
     return span if span > 0.0 else None
+
+
+# A value a caller passes to mean "nobody gave me this". It is deliberately not
+# ``None``, because ``None`` is a real answer about a picture shape: the survey
+# looked and could not read it.
+_SHAPE_NOT_GIVEN = object()
 
 
 # ---------------------------------------------------------------------------
@@ -2289,6 +2412,13 @@ class ClipSurvey:
     picture that produced no frame). Its value is the sound's own measured
     length, and it means a black picture is built under that sound; ``None`` means
     this Clip is not a Picture Rescue.
+
+    ``shape`` is the picture's own size, read during the survey for every Clip
+    whose picture can enter the day file — including a damaged one, because a cut
+    never changes a picture's size, so the Original's shape is what the day
+    counts. ``None`` means the survey could not read it, which counts as an
+    unreadable shape and widens the day to the square box. An Empty Clip and a
+    Picture Rescue Clip abstain: their shape is never read and never counted.
     """
 
     path: str
@@ -2298,6 +2428,7 @@ class ClipSurvey:
     readable_seconds: Optional[float] = None
     empty: bool = False
     picture_rescue_seconds: Optional[float] = None
+    shape: Optional[clip_normalizer.PictureShape] = None
 
     @property
     def damaged(self) -> bool:
@@ -2362,6 +2493,11 @@ class HealedPerson:
 
     units: Tuple[PreparedClip, ...] = ()
     clips: Tuple[HealedClip, ...] = ()
+    # The one box the survey fixed for this person's day, and whether at least one
+    # counted picture really changed shape to fill it. Both travel with the units
+    # so every build path and the day's own report read the same decision.
+    box: Optional[clip_normalizer.PictureShape] = None
+    stretched: bool = False
 
     @property
     def originals(self) -> Tuple[str, ...]:
@@ -2583,6 +2719,88 @@ class PersonDay:
 
 
 @dataclass(frozen=True)
+class DayLook:
+    """What this run knows about a day file it has just finished building.
+
+    The Picture line is measured from the file itself, so none of this replaces
+    that read. It carries only the four things the file cannot say: the Day Box
+    the survey fixed, whether a counted picture really changed shape to fill it,
+    whether the picture was the one copied untouched, and whether this run built
+    the file at all. A day the run merely read has no entry, and so gets its
+    measured facts with no story attached.
+    """
+
+    box: Optional[clip_normalizer.PictureShape] = None
+    stretched: bool = False
+    copied: bool = False
+    built: bool = False
+
+
+@dataclass(frozen=True)
+class PictureReport:
+
+    """One person's day file as the Picture line and its warnings say it.
+
+    ``frame`` and ``codec`` are the facts the file itself reported, never the
+    settings the current run would have used: a file an earlier run wrote is
+    named by what it really wears. ``copied`` and ``built`` are what this run
+    knows about how it came to be — a picture copied untouched keeps the
+    recorder's own H.264, a built one was written by the run's one rung — and an
+    adopted file knows neither, so its line carries no story.
+
+    ``stretched`` and ``square`` are the survey's own answers for a day this run
+    built, and both are false for a day it only read: the warnings describe what
+    the run did, and a run that did nothing has nothing to warn about.
+    """
+
+    person: str
+    frame: Optional[object] = None
+    codec: str = ""
+    built: bool = False
+    copied: bool = False
+    stretched: bool = False
+    square: bool = False
+
+    @property
+    def codec_words(self) -> str:
+        """Return the codec phrase the Picture line uses for this file."""
+        if self.frame is None and not self.codec:
+            return ""
+        if self.codec == clip_normalizer.FAMILY_H265:
+            return f"picture {clip_normalizer.FAMILY_H265}"
+        if self.codec == clip_normalizer.FAMILY_H264:
+            if self.built and self.copied:
+                return f"picture {COPIED_CODEC_SAID}"
+            if self.built:
+                return f"picture {FALLBACK_CODEC_SAID}"
+            return f"picture {clip_normalizer.FAMILY_H264}"
+        return "picture of a codec the file did not name"
+
+    def line(self) -> str:
+        """Return the whole Picture line for this person."""
+        if self.frame is None and not self.codec:
+            return f"{PICTURE_LABEL}{self.person} - {SOUND_ONLY_PICTURE_SAID}"
+        if self.frame is None:
+            return (
+                f"{PICTURE_LABEL}{self.person} - its frame could not be read, "
+                f"{self.codec_words}"
+            )
+        return (
+            f"{PICTURE_LABEL}{self.person} - {frame_words(self.frame)}, "
+            f"{self.codec_words}"
+        )
+
+    def warnings(self) -> Tuple[str, ...]:
+        """Return the warning sentences that belong under this person's line."""
+        said: List[str] = []
+        if self.square:
+            said.append(BARS_SAID)
+        elif self.stretched:
+            said.append(STRETCHED_SAID)
+        return tuple(said)
+
+
+@dataclass(frozen=True)
 class LeftOutReport:
     """One person's day that was built, with a Clip that held nothing left out.
 
@@ -2687,6 +2905,7 @@ class DaySummary:
     unfinished: Tuple[str, ...] = ()
     action: str = ""
     machine_fault: bool = False
+    pictures: Tuple["PictureReport", ...] = ()
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -2726,10 +2945,12 @@ class DaySummary:
         when space was tight, the single screen-Clip count, the accepted limit of
         every recording, and the day block: how many days were healed, one plain
         sentence per healed person, one per day with a Clip left out, how many
-        days were settled, one sentence per settled person, how many day files sit
-        at the top, and the footnote that says what a healed day file holds. Both
-        the note and the console render these exact sentences, which is why the
-        console's messages never repeat the unfinished lines.
+        days were settled, one sentence per settled person, one **Picture** line
+        per person whose day file exists with its two possible warnings directly
+        under it, how many day files sit at the top, and the footnote that says
+        what a healed day file holds. Both the note and the console render these
+        exact sentences, which is why the console's messages never repeat the
+        unfinished lines.
         """
         day_text = self.day.isoformat() if self.day else "unknown"
         lines: List[str] = [
@@ -2748,6 +2969,13 @@ class DaySummary:
         lines.append(f"{SETTLED_DAYS_LABEL}{self.settled}")
         for item in self.settled_days:
             lines.append(f"{SETTLED_PERSON_LABEL}{item}")
+        # The Picture line sits directly after the healed/settled per-person
+        # lines and before the screen-Clip count, one line per person whose day
+        # file exists, each with its own warnings directly beneath it.
+        for picture in self.pictures:
+            lines.append(picture.line())
+            for warning in picture.warnings():
+                lines.append(f"{'':16}{warning}")
         lines.append(f"screen Clips left untouched: {self.screen_clips}")
         lines.append(f"{DAY_FILES_AT_TOP_LABEL}{self.promoted}")
         for item in self.left_behind:
@@ -3069,6 +3297,12 @@ class DayCleanup:
         # beside its Fixed Copy, a Clip's recorded span) is never paid for twice.
         self._measured_units: Dict[str, object] = {}
         self._declared_spans: Dict[str, Optional[float]] = {}
+        # What this run knows about each day file it built: the Day Box it was
+        # written in, whether a counted picture really changed shape to fill it,
+        # and whether the picture was the one copied untouched. The Picture line
+        # and its two warning sentences are read from here, so a day an earlier
+        # run delivered gets its measured facts and no story.
+        self._day_looks: Dict[str, "DayLook"] = {}
         # Files the front guard read twice at the same size in this run. They
         # have already proved they are settled, so the per-person step does not
         # make a finished day wait a second time.
@@ -3774,7 +4008,19 @@ class DayCleanup:
                     person_name, room_problem, refuses_run=True, machine_fault=True
                 )
 
-            healed = self._from_survey(person_name, survey, scratch)
+            # The Day Box is fixed now, from the survey alone: before the first
+            # Fixed Copy, the first cut piece and the first Built Picture. Every
+            # write of this run follows it, and it is never re-decided Clip by
+            # Clip.
+            day_box, stretched = self._box_and_stretch(survey)
+            logger.info(
+                f"{person_name}: the day is written in its "
+                f"{_box_word(day_box)} box ({day_box.width}x{day_box.height})."
+            )
+
+            healed = self._from_survey(
+                person_name, survey, scratch, box=day_box, stretched=stretched
+            )
 
             if not healed.units:
                 # Every Clip was settled, so no day file can be built. That is
@@ -4916,7 +5162,15 @@ class DayCleanup:
     def _survey_clip(
         self, person_name: str, path: str, name: ClipName, relative: str
     ) -> "ClipSurvey":
-        """Take R0, then R1 only when R0 failed, and hold both answers."""
+        """Take R0, then R1 only when R0 failed, and hold both answers.
+
+        The picture's shape is read here too, at the survey, for every Clip whose
+        picture can enter the day file. That is what lets the Day Box be fixed
+        once, before the first copy, the first cut piece or the first built
+        picture exists — the late picks ("the first picture kept", "the first
+        unit") are gone. A Clip that holds nothing and a Picture Rescue Clip
+        abstain: they never vote on the box, so their shape is never read.
+        """
         steps = self._steps_for(path, person_name)
         steps.enter(RUNG_HEALTH_READ)
         healthy = self._health_read(path)
@@ -4938,7 +5192,11 @@ class DayCleanup:
             )
         if healthy is not None:
             return ClipSurvey(
-                path=path, relative=relative, name=name, healthy=healthy
+                path=path,
+                relative=relative,
+                name=name,
+                healthy=healthy,
+                shape=self._surveyed_shape(path),
             )
 
         rescue_seconds = self._picture_rescue_seconds(path, healthy)
@@ -4981,14 +5239,114 @@ class DayCleanup:
                 f"for {spoken_seconds(readable)} of it; the rest is damaged."
             )
         return ClipSurvey(
-            path=path, relative=relative, name=name, readable_seconds=readable
+            path=path,
+            relative=relative,
+            name=name,
+            readable_seconds=readable,
+            # A damaged Clip still counts once, by its Original's shape: cutting
+            # never changes a picture's size, so the Original is what the day's
+            # box must fit. An unreadable shape counts as unknown and widens.
+            shape=self._surveyed_shape(path),
         )
+
+    def _surveyed_shape(self, path: str) -> Optional["clip_normalizer.PictureShape"]:
+        """Return this Clip's picture size, read once at the survey, or ``None``.
+
+        A shape nobody could read is ``None``, which the box rule treats as an
+        unknown shape — never as a reason to drop the Clip and never as a guess.
+        """
+        return self._attempt(
+            f"reading the picture's shape of '{os.path.basename(path)}'",
+            lambda: self._read_shape(self._tool_path, path),
+            None,
+        )
+
+    @staticmethod
+    def _counted_shapes(survey: Sequence["ClipSurvey"]) -> List[object]:
+        """Return the shapes the Day Box is decided from.
+
+        Counted, per person, are the picture shapes of that person's own Clips
+        whose pictures can enter the day file. Three abstain, never counted and
+        never "unreadable": a Clip that holds nothing (it has nothing to fit), a
+        Picture Rescue Clip (its Built Picture is written in the Day Box itself),
+        and anything the folder reader never offered as a Clip at all (a screen
+        Clip, a file whose name fits no Clip shape). A ``None`` inside the list is
+        a counted shape the survey could not read.
+        """
+        return [
+            entry.shape
+            for entry in survey
+            if not entry.empty and entry.picture_rescue_seconds is None
+        ]
+
+    def _box_and_stretch(
+        self, survey: Sequence["ClipSurvey"]
+    ) -> Tuple[object, bool]:
+        """Return the Day Box this person's survey fixes, and whether it stretches.
+
+        The box is fixed here, once, and the stretch answer is taken with it: the
+        day note warns only when at least one counted picture's proportions really
+        differed from that box, so an exact-match day stays quiet. A square day is
+        the bars day, never the stretch day.
+        """
+        shapes = self._counted_shapes(survey)
+        box = clip_normalizer.pick_day_box(shapes)
+        stretched = False
+        if box.width != box.height:
+            stretched = any(
+                shape is not None
+                and shape.width * box.height != shape.height * box.width
+                for shape in shapes
+            )
+        return box, stretched
+
+    def _remember_day_look(
+        self,
+        person_name: str,
+        box,
+        stretched: bool,
+        copied: bool = False,
+        built: bool = True,
+    ) -> None:
+        """Keep what this run knows about a day file it has just finished.
+
+        The Picture line is measured from the file itself, so this is never a
+        replacement for that read: it only carries the two things the file cannot
+        say — whether the picture was the one copied untouched, and whether the
+        survey found a picture whose proportions really changed. A day the run
+        only read has no entry here, and so gets its measured facts with no story.
+        """
+        self._day_looks[person_name.casefold()] = DayLook(
+            box=box,
+            stretched=bool(stretched),
+            copied=bool(copied),
+            built=bool(built),
+        )
+
+    def _media_identity(self, path: str) -> "PictureIdentity":
+        """Return the frame and codec one file's own header names, or nothing.
+
+        This is the cheap read the Picture line uses: the header is asked for
+        without an output, so the file is never decoded for a question about its
+        size. A header that will not print leaves both facts unlearned, which the
+        line says honestly rather than inventing.
+        """
+        outcome = self._attempt(
+            f"reading the picture's frame and codec of '{os.path.basename(path)}'",
+            lambda: self._run(build_declared_span_command(self._tool_path, path)),
+            None,
+        )
+        if outcome is None:
+            return PictureIdentity()
+        return parse_picture_identity(outcome.output)
 
     def _from_survey(
         self,
         person_name: str,
         survey: Sequence["ClipSurvey"],
         scratch: List[str],
+        box: Optional[object] = None,
+        stretched: bool = False,
     ) -> HealedPerson:
         """Take every surveyed Clip through the rungs that write, and admit units.
 
@@ -4997,12 +5355,20 @@ class DayCleanup:
         survey only because the survey must be finished, and the room it implies
         asked about, before the first copy of a damaged Clip is written.
 
+        *box* is the Day Box the survey fixed, and it is the one box every write
+        of this day uses — a rescued Clip's black picture included, which is why
+        the rescues wait until the survey is done rather than being built among
+        the copies. *stretched* is the survey's answer to "did any counted picture
+        really change shape", carried for the day note. When *box* is omitted the
+        old late pick is used (the kept pictures' own shapes), which keeps a
+        caller that surveyed nothing on the shape it always had.
+
         The units come back in recording order, because that is the order the day
         is built in and a person's Clips are not necessarily in it.
         """
         clips: List[Optional[HealedClip]] = []
         # Clips whose black picture is built after the others, because the whole
-        # day has one box and that box is decided from the pictures really kept.
+        # day has one box and that box is fixed by the survey.
         pending: List[Tuple[int, "ClipSurvey", HealedClip]] = []
         for entry in survey:
             if entry.empty:
@@ -5032,7 +5398,9 @@ class DayCleanup:
                 unit = PreparedClip(
                     path=entry.path,
                     name=entry.name,
-                    facts=self._facts_from_measurement(entry.path, entry.healthy),
+                    facts=self._facts_from_measurement(
+                        entry.path, entry.healthy, shape=entry.shape
+                    ),
                 )
                 clips.append(HealedClip(relative=entry.relative, units=(unit,)))
                 continue
@@ -5045,17 +5413,16 @@ class DayCleanup:
             else:
                 clips.append(outcome)
 
-        # The day's box comes from the pictures that were really kept, in
-        # recording order, so a rescued Clip is built into the same box its
-        # neighbours use. A day with no real picture at all is built wide, which
-        # is the box every command produced before a shape could be read.
-        standing = sorted(
-            (unit for clip in clips if clip is not None for unit in clip.units),
-            key=lambda unit: clip_moment(unit.name),
-        )
-        box = clip_normalizer.pick_day_box(
-            [unit.facts.shape for unit in standing]
-        )
+        if box is None:
+            # No survey handed a box in: fall back to the pictures that were
+            # really kept, which is the shape every earlier caller relied on.
+            standing = sorted(
+                (unit for clip in clips if clip is not None for unit in clip.units),
+                key=lambda unit: clip_moment(unit.name),
+            )
+            box = clip_normalizer.pick_day_box(
+                [unit.facts.shape for unit in standing]
+            )
         for index, entry, answer in pending:
             clips[index] = self._rescue_clip(
                 person_name, entry, answer, scratch, box
@@ -5064,7 +5431,12 @@ class DayCleanup:
         built = [clip for clip in clips if clip is not None]
         units = [unit for clip in built for unit in clip.units]
         units.sort(key=lambda unit: clip_moment(unit.name))
-        return HealedPerson(units=tuple(units), clips=tuple(built))
+        return HealedPerson(
+            units=tuple(units),
+            clips=tuple(built),
+            box=box,
+            stretched=stretched,
+        )
 
     def _heal_clip(
         self,
@@ -5896,16 +6268,25 @@ class DayCleanup:
             path=piece_path, name=piece_name, facts=facts, origin=origin, piece=True
         )
 
-    def _facts_from_measurement(self, path: str, measured) -> DecodedFacts:
-        """Turn one measurement into the facts the day's builders already read."""
+    def _facts_from_measurement(
+        self,
+        path: str,
+        measured,
+        shape=_SHAPE_NOT_GIVEN,
+    ) -> DecodedFacts:
+        """Turn one measurement into the facts the day's builders already read.
+
+        *shape* is the size the survey already read for this Clip, so a healthy
+        Clip is never measured twice for a question the survey answered. A caller
+        that has no survey answer passes nothing and the size is read here, which
+        is what a piece cut out of a damaged Clip does. An explicit ``None`` is
+        kept as it is: it means the survey looked and could not read the shape.
+        """
         import cleanup_checks
 
         own = measured.own_pictures
-        shape = self._attempt(
-            f"reading the picture's shape of '{os.path.basename(path)}'",
-            lambda: self._read_shape(self._tool_path, path),
-            None,
-        )
+        if shape is _SHAPE_NOT_GIVEN:
+            shape = self._surveyed_shape(path)
         return DecodedFacts(
             frame_count=own if own is not None else measured.pictures,
             seconds=measured.recording_seconds,
@@ -6454,7 +6835,7 @@ class DayCleanup:
                 f"from {len(units)} {self._units_word(units)}, "
                 f"{expected_seconds:.1f} seconds"
             )
-        return self._promote_day_file(
+        outcome = self._promote_day_file(
             person_name,
             healed,
             temporary_path,
@@ -6466,6 +6847,11 @@ class DayCleanup:
             ),
             built_pictures=False,
         )
+        if isinstance(outcome, PromotedDay):
+            # A day with no picture has no box to warn about: its Picture line is
+            # the sound-only one, and neither warning sentence applies.
+            self._remember_day_look(person_name, None, False)
+        return outcome
 
     def _verify_sound_only_day(
         self, path: str, expected_seconds: float
@@ -6521,6 +6907,10 @@ class DayCleanup:
         )
         temporary_path = self._day_temporary_path(folder, final_path)
         relative_source = self._relative(unit.original)
+        # The Day Box the survey fixed, and this day's one fitting mode. A Clip
+        # whose shape nobody read has no box of its own to prove, so the survey's
+        # box wins and the picture is rebuilt into it.
+        day_box = healed.box or clip_normalizer.pick_day_box([unit.facts.shape])
 
         facts = unit.facts
         if facts is None or facts.frame_count <= 0:
@@ -6545,13 +6935,14 @@ class DayCleanup:
                 f"{relative_source}: {CORRUPT_SOUND_REASON}; the Original was kept",
             )
 
-        # A wide Clip's picture is copied and keeps its own frame rate, so its
-        # sound is cut at the length its own decode reported. A portrait Clip's
-        # picture is rebuilt through the day's conversion, so its sound is cut at
-        # that picture's length instead.
-        rebuilt_picture = facts.shape is not None and facts.shape.portrait
+        # The picture is copied untouched only when it already *is* the Day Box;
+        # any other picture is rebuilt into the box with the day's fitting mode.
+        # A copied picture keeps its own frame rate, so its sound is cut at the
+        # length its own decode reported; a rebuilt one is laid on the day's grid,
+        # so its sound is cut at that picture's length instead.
+        copied_picture = facts.shape is not None and facts.shape.matches(day_box)
         sound_facts = (
-            facts.sound_facts() if rebuilt_picture else facts.copied_sound_facts()
+            facts.copied_sound_facts() if copied_picture else facts.sound_facts()
         )
         picture_seconds = sound_facts.picture_seconds
 
@@ -6562,6 +6953,7 @@ class DayCleanup:
             self._tool_path,
             sound=sound_facts,
             shape=facts.shape,
+            box=day_box,
         )
         # The day's own accounting is read once for this person, because both the
         # build and the proof at the top judge the same file against it. A copied
@@ -6580,7 +6972,7 @@ class DayCleanup:
                     detail=failure.detail,
                 )
             problem = self._verify_against_original(
-                unit.path, temporary_path, facts, accounting
+                unit.path, temporary_path, facts, accounting, box=day_box
             )
             if problem is not None:
                 self._remove_quietly(temporary_path)
@@ -6603,7 +6995,7 @@ class DayCleanup:
         # recorded, and only then are the Originals recycled. The proof is the
         # same check the build just passed, asked of the file at its new home, so
         # a move can never be granted more room than the build had.
-        return self._promote_day_file(
+        outcome = self._promote_day_file(
             person_name,
             healed,
             temporary_path,
@@ -6617,7 +7009,7 @@ class DayCleanup:
                 f"{picture_seconds:.1f} seconds"
             ),
             lambda path: self._verify_against_original(
-                unit.path, path, facts, accounting
+                unit.path, path, facts, accounting, box=day_box
             ),
             silenced=(
                 [unit.original]
@@ -6625,6 +7017,14 @@ class DayCleanup:
                 else []
             ),
         )
+        if isinstance(outcome, PromotedDay):
+            self._remember_day_look(
+                person_name,
+                day_box,
+                healed.stretched,
+                copied=copied_picture,
+            )
+        return outcome
 
     @staticmethod
     def _units_word(units: Sequence[PreparedClip]) -> str:
@@ -6661,6 +7061,7 @@ class DayCleanup:
         output_path: str,
         before: Optional[DecodedFacts] = None,
         accounting: Optional[object] = None,
+        box: Optional[object] = None,
     ) -> Optional[str]:
         """Return a plain sentence when *output_path* is not a good day file.
 
@@ -6690,8 +7091,10 @@ class DayCleanup:
         """
         import cleanup_checks
 
-        reshaped = (
-            before is not None and before.shape is not None and before.shape.portrait
+        reshaped = not (
+            before is not None
+            and before.shape is not None
+            and before.shape.matches(box)
         )
         measured = cleanup_checks.measure_fixed_copy(
             self._tool_path,
@@ -6704,6 +7107,8 @@ class DayCleanup:
             # The health read already holds the Original's numbers, so a Clip is
             # never decoded twice for the same question.
             original=self._measured_unit(source_path),
+            day_box=box,
+            shape_reader=self._read_shape,
         )
         if measured is None:
             return "the Original could not be decoded before the fix"
@@ -6712,7 +7117,7 @@ class DayCleanup:
         if not verdict.passed:
             return self._copy_problem(verdict)
 
-        day = self._day_measurement_from_copy(measured, accounting)
+        day = self._day_measurement_from_copy(measured, accounting, box=box)
         day_verdict = cleanup_checks.check_day_file(
             day, coverage_floor=self._coverage_floor()
         )
@@ -6762,9 +7167,13 @@ class DayCleanup:
                 f"the fixed copy's sound does not end with its pictures: "
                 f"{verdict.reason}"
             )
+        if row == "F6":
+            return (
+                f"the fixed copy is not the day's own frame: {verdict.reason}"
+            )
         return f"the fixed copy could not be read as a day file: {verdict.reason}"
 
-    def _day_measurement_from_copy(self, measured, accounting) -> object:
+    def _day_measurement_from_copy(self, measured, accounting, box=None) -> object:
         """Return a copied single-Clip day file's numbers as a day measurement.
 
         A one-unit day whose picture was copied *is* the file the Fixed Copy
@@ -6803,6 +7212,9 @@ class DayCleanup:
             final_name=measured.day_name,
             readable=measured.readable,
             merged=False,
+            day_box=box,
+            frame=copy.frame,
+            codec=copy.codec,
         )
 
     @staticmethod
@@ -6870,6 +7282,15 @@ class DayCleanup:
                 plain=(
                     "the day file keeps less than half of what the day recorded, "
                     "so it is not a copy of the day"
+                ),
+                detail=verdict.reason,
+                names_expected=True,
+            )
+        if row == "D8":
+            return Failure(
+                plain=(
+                    "the day file is not the frame the day is written in, so it is "
+                    "not a copy of the day"
                 ),
                 detail=verdict.reason,
                 names_expected=True,
@@ -7114,10 +7535,12 @@ class DayCleanup:
         )
         temporary_path = self._day_temporary_path(folder, final_path)
         creation_moment = clip_moment(first.name)
-        # One box for the whole day, taken from the first unit: a person's day is
-        # one orientation, so every unit is fitted into the same box before the
-        # copies are joined.
-        day_box = clip_normalizer.pick_day_box([first.facts.shape])
+        # One box for the whole day, taken from the survey and never from the
+        # first unit: every copy is written into the same box, so the copies are
+        # joinable by construction and the day wears exactly one frame.
+        day_box = healed.box or clip_normalizer.pick_day_box(
+            [first.facts.shape]
+        )
         expected_pictures = sum(clip.facts.picture_count for clip in units)
 
         batch = CopyBatch()
@@ -7250,6 +7673,12 @@ class DayCleanup:
             ],
         )
         if isinstance(outcome, PromotedDay):
+            self._remember_day_look(
+                person_name,
+                day_box,
+                healed.stretched,
+                copied=False,
+            )
             logger.info(
                 f"{person_name}: {len(batch.survivors)} {unit_word} became one "
                 f"Merged Clip '{os.path.basename(final_path)}' of "
@@ -7315,7 +7744,7 @@ class DayCleanup:
             for attempt in range(1, MAX_COPY_ATTEMPTS + 1):
                 outcome = self._watch(command, discard=(copy_path,))
                 problem, measured = self._copy_result(
-                    cleanup_checks, outcome, copy_path, unit, name
+                    cleanup_checks, outcome, copy_path, unit, name, day_box
                 )
                 if problem is None:
                     break
@@ -7348,6 +7777,7 @@ class DayCleanup:
         copy_path: str,
         unit: "PreparedClip",
         name: str,
+        day_box=None,
     ) -> Tuple[Optional[Failure], Optional[object]]:
         """Return why one written copy is not fit for the day, or ``None``.
 
@@ -7379,6 +7809,8 @@ class DayCleanup:
             # The ladder already measured this file, so it is never decoded
             # twice for the same question.
             original=self._measured_unit(unit.path),
+            day_box=day_box,
+            shape_reader=self._read_shape,
         )
         verdict = (
             cleanup_checks.check_fixed_copy(measured)
@@ -7611,6 +8043,7 @@ class DayCleanup:
             ),
             final_name=output_path,
             merged=True,
+            day_box=healed.box,
         )
         verdict = cleanup_checks.check_day_file(
             measured, coverage_floor=self._coverage_floor()
@@ -8027,7 +8460,7 @@ class DayCleanup:
         note = self._note
         skips = list(self._skip_details(note))
         skipped = note.count(NOTE_SKIPPED) if note else 0
-        healed_reports, left_out, settled = self._day_reports(note, layout)
+        healed_reports, left_out, settled, pictures = self._day_reports(note, layout)
 
         return DaySummary(
             day=layout.day,
@@ -8059,6 +8492,7 @@ class DayCleanup:
             unfinished=tuple(unfinished),
             action="" if complete else action,
             machine_fault=bool(machine_fault) and not complete,
+            pictures=pictures,
         )
 
     def _day_reports(
@@ -8067,6 +8501,7 @@ class DayCleanup:
         Tuple[HealedDayReport, ...],
         Tuple[LeftOutReport, ...],
         Tuple[SettledDayReport, ...],
+        Tuple[PictureReport, ...],
     ]:
         """Return each person's day, split into healed, left-out and settled.
 
@@ -8081,6 +8516,10 @@ class DayCleanup:
         * anyone else is not reported here at all: they are unfinished, and their
           Clips are on disk.
 
+        The fourth answer is the Picture block: one report per person whose day
+        file exists, in the healed block's person order, each naming the frame and
+        codec the file itself measures.
+
         Settled is read from the run's own survey and from the Clips themselves,
         never from a mark in the note: a day built by a later run must never still
         be reported as settled, and a sentence in the note would outlive the day it
@@ -8089,7 +8528,7 @@ class DayCleanup:
         truth.
         """
         if note is None:
-            return (), (), ()
+            return (), (), (), ()
 
         people: Dict[str, PersonDay] = {}
         order: List[str] = []
@@ -8125,9 +8564,13 @@ class DayCleanup:
         healed: List[HealedDayReport] = []
         left_out: List[LeftOutReport] = []
         settled: List[SettledDayReport] = []
+        with_a_day_file: List[str] = []
+        seen: set = set()
         for key in order:
             entry = people[key]
             if self._named_day_file_for(entry.person) is not None:
+                with_a_day_file.append(entry.person)
+                seen.add(key)
                 if entry.damaged or entry.lost or entry.rescued:
                     healed.append(
                         HealedDayReport(
@@ -8152,7 +8595,68 @@ class DayCleanup:
                         dropped=entry.dropped,
                     )
                 )
-        return tuple(healed), tuple(left_out), tuple(settled)
+
+        # A day file can belong to a person the note never had to say anything
+        # about — a clean day, or one an earlier run delivered and this run only
+        # read. Those people still get their Picture line, after the healed
+        # block's order, so one line per person whose day file exists.
+        for person in layout.person_names:
+            key = person.casefold()
+            if key in seen:
+                continue
+            if self._named_day_file_for(person) is not None:
+                with_a_day_file.append(person)
+                seen.add(key)
+
+        return (
+            tuple(healed),
+            tuple(left_out),
+            tuple(settled),
+            self._picture_reports(with_a_day_file),
+        )
+
+    def _picture_reports(
+        self, persons: Sequence[str]
+    ) -> Tuple[PictureReport, ...]:
+        """Return one Picture report per person whose day file exists.
+
+        Each line's frame and codec are measured from the file itself — the cheap
+        header read, never the run's settings — so an adopted day is named by what
+        it really wears. The two warnings use only what this run's own survey
+        knows, which is why a day the run merely read gets no story attached to
+        it.
+        """
+        reports: List[PictureReport] = []
+        for person in persons:
+            path = self._named_day_file_for(person)
+            if path is None:
+                continue
+            identity = self._media_identity(path)
+            look = self._day_looks.get(person.casefold()) or DayLook()
+            # A square frame says the day was written square. That is enough to
+            # fire the bars sentence on a day this run only read: before these
+            # settings no day file was square at all, so a square one was written
+            # under this rule and its reason is the rule's own.
+            square = (
+                look.built
+                and look.box is not None
+                and look.box.width == look.box.height
+            ) or (
+                identity.frame is not None
+                and identity.frame.width == identity.frame.height
+            )
+            reports.append(
+                PictureReport(
+                    person=person,
+                    frame=identity.frame,
+                    codec=identity.codec,
+                    built=look.built,
+                    copied=look.copied,
+                    stretched=look.stretched,
+                    square=square,
+                )
+            )
+        return tuple(reports)
 
     def _settled_without_a_day_file(
         self, entry: "PersonDay", layout: DayLayout

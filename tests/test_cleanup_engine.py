@@ -134,6 +134,9 @@ class FakeRecordingTool:
         self.blackness = {}
         self.pictureless = set()
         self.peaks = {}
+        # The codec word each file's header prints. A file with no entry is H.265,
+        # which is what the live ladder picks when it can.
+        self.codecs = {}
         # The damaged shapes the ladder meets. ``damaged_clips`` is a path whose
         # armed picture decode finishes with the damage detector's status: every
         # picture it could read came out, and its own status says one could not.
@@ -163,8 +166,29 @@ class FakeRecordingTool:
         self.rebuild_outputs = []
 
     def shape(self, tool_path, path):
-        """Answer the picture's size the way one written frame would."""
-        return self.shapes.get(str(path), clip_normalizer.LANDSCAPE)
+        """Answer the picture's size the way one written frame would.
+
+        A file this fake wrote answers the box its own command named, so a day
+        file and a Fixed Copy measure the frame they were really written in. A
+        path the test scripted answers that, and a Clip with no entry is wide,
+        which is what every Clip was written as before a shape was read.
+        """
+        remembered = self._lookup(self.shapes, path)
+        if remembered is not None:
+            return remembered
+        return clip_normalizer.LANDSCAPE
+
+    def _is_pictureless(self, source):
+        """True when the fake knows *source* holds no picture stream.
+
+        The set is keyed by the name the file was written under, so a day file
+        that was renamed at the top answers through the same temporary name its
+        bytes were written as.
+        """
+        if str(source) in self.pictureless:
+            return True
+        table = {path: True for path in self.pictureless}
+        return self._lookup(table, source) is True
 
     @staticmethod
     def _temporary_name(path):
@@ -271,6 +295,11 @@ class FakeRecordingTool:
             content = b"fixed copy"
             frames, seconds = self._lookup(self.media, sources[0])
             self.sound_ends[output] = seconds
+            self.shapes[output] = self.shape(None, sources[0])
+            self.codecs[output] = self._lookup(self.codecs, sources[0]) or "h264"
+            # A copied picture keeps its own frame rate, so its count through the
+            # day's conversion is its own length at 30 a second.
+            converted = int(round(seconds * clip_normalizer.TARGET_FRAME_RATE))
         elif "-filter_complex" in command:
             # The filter merge re-times every input through the conversion, so
             # the file holds exactly the sum of those counts, at 30 a second.
@@ -278,6 +307,11 @@ class FakeRecordingTool:
             frames = sum(self.converted_count(source) for source in sources)
             seconds = frames / clip_normalizer.TARGET_FRAME_RATE
             self.sound_ends[output] = seconds
+            box = self._written_box(command)
+            if box is not None:
+                self.shapes[output] = box
+            self.codecs[output] = self._written_codec(command)
+            converted = frames
         else:
             # The demuxer join copies the groups one after another, each starting
             # where the previous one ended, and adds one final sound frame.
@@ -285,9 +319,17 @@ class FakeRecordingTool:
             frames = sum(self._lookup(self.media, source)[0] for source in sources)
             seconds = sum(self._lookup(self.media, source)[1] for source in sources)
             self.sound_ends[output] = seconds + SOUND_FRAME_SECONDS
+            self.shapes[output] = self.shape(None, sources[0])
+            self.codecs[output] = self._lookup(self.codecs, sources[0]) or "h264"
+            converted = sum(self.converted_count(source) for source in sources)
+            if all(self._is_pictureless(source) for source in sources):
+                self.pictureless.add(str(output))
         Path(output).write_bytes(content)
         self.media[output] = (frames, seconds)
-        self.converted[output] = frames
+        self.converted[output] = converted
+        if "-vn" in command:
+            # The sound-only day writes no picture stream at all.
+            self.pictureless.add(str(output))
         return clip_normalizer.CommandOutcome(0, "")
 
     @staticmethod
@@ -299,6 +341,35 @@ class FakeRecordingTool:
             and "-y" not in command
             and command[-1] != "-"
         )
+
+    # The box a written command names: ``scale=W:H`` in its picture chain. Every
+    # writing command carries exactly one, so the fake can answer the frame a day
+    # file or a copy was really written in.
+    _SCALE = re.compile(r"scale=(\d+):(\d+)")
+
+    def _written_box(self, command):
+        """Return the picture box a writing command's own chain names."""
+        matched = self._SCALE.search(" ".join(str(part) for part in command))
+        if matched is None:
+            return None
+        return clip_normalizer.PictureShape(
+            int(matched.group(1)), int(matched.group(2))
+        )
+
+    # The codec word the fake's header prints. A Clip the recorder wrote is H.264
+    # unless a test says otherwise; a file this fake writes answers the codec of
+    # the rung its own command named.
+    DEFAULT_CODEC = "h264"
+
+    @staticmethod
+    def _written_codec(command):
+        """Return the codec word a writing command's own encoder names."""
+        for argument in command:
+            if argument.startswith("hevc"):
+                return "hevc"
+            if argument.startswith("libx265"):
+                return "hevc"
+        return "h264"
 
     @staticmethod
     def _cuts_pieces(command):
@@ -324,10 +395,12 @@ class FakeRecordingTool:
         minutes, rest = divmod(rest, 60.0)
         stamp = f"{int(hours):02d}:{int(minutes):02d}:{rest:05.2f}"
         streams = ""
-        if str(source) not in self.pictureless:
+        if not self._is_pictureless(source):
+            shape = self.shape(None, source)
+            codec = self._lookup(self.codecs, source) or self.DEFAULT_CODEC
             streams += (
-                "  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 852x480, "
-                "30 fps\n"
+                f"  Stream #0:0[0x1](und): Video: {codec} (High), yuv420p, "
+                f"{shape.width}x{shape.height}, 30 fps\n"
             )
         sound = self.sounds.get(str(source))
         if sound is None or sound != SOUND_ABSENT:
@@ -352,7 +425,7 @@ class FakeRecordingTool:
         """
         source = command[command.index("-i") + 1]
         facts = self._lookup(self.media, source)
-        if facts is None or str(source) in self.pictureless:
+        if facts is None or self._is_pictureless(source):
             return clip_normalizer.CommandOutcome(
                 1, f"Stream map '0:v:0' matches no streams.\n"
             )
@@ -405,6 +478,7 @@ class FakeRecordingTool:
         Path(output).write_bytes(b"rebuilt picture")
         self.media[str(output)] = (frames, seconds)
         self.converted[str(output)] = frames
+        self.shapes[str(output)] = self.shape(None, broken)
         self.rebuild_outputs.append(str(output))
         if str(broken) in self.rebuild_damage:
             self.damaged_clips.add(str(output))
@@ -422,6 +496,10 @@ class FakeRecordingTool:
             Path(piece).write_bytes(b"piece")
             self.media[piece] = (frames, seconds)
             self.converted[piece] = frames
+            # A cut never changes a picture's size: a piece wears its Original's
+            # shape, which is what the day's one box has to fit.
+            self.shapes[piece] = self.shape(None, source)
+            self.codecs[piece] = self._lookup(self.codecs, source) or "h264"
             if index in self.cut_damage.get(str(source), ()):
                 self.damaged_clips.add(piece)
             sound = self.cut_sounds.get((str(source), index))
@@ -475,16 +553,27 @@ class FakeRecordingTool:
         if facts is None:
             return clip_normalizer.CommandOutcome(1, "cannot open the input")
         frames, seconds = facts
+        stream = ""
         if "-vf" in command:
             frames = self.converted_count(source)
+            # The tool prints the file's own stream line at the start of this very
+            # decode, which is where the frame checks read the picture's size and
+            # codec from.
+            shape = self.shape(None, source)
+            codec = self._lookup(self.codecs, source) or self.DEFAULT_CODEC
+            stream = (
+                f"  Stream #0:0[0x1](und): Video: {codec} (High), yuv420p, "
+                f"{shape.width}x{shape.height}, 30 fps\n"
+            )
         status = 69 if str(source) in self.damaged_clips else 0
-        return self._picture_answer(frames, seconds, status)
+        return self._picture_answer(frames, seconds, status, stream)
 
     @staticmethod
-    def _picture_answer(frames, seconds, status=0):
+    def _picture_answer(frames, seconds, status=0, stream=""):
         """Return one picture decode's report, in the shape the tool prints."""
         return clip_normalizer.CommandOutcome(
             status,
+            f"{stream}"
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
             f"progress=end\n",
         )
@@ -546,6 +635,7 @@ class FakeRecordingTool:
         self.converted[output] = frames
         self.sound_ends[output] = length
         self.shapes[output] = clip_normalizer.PictureShape(width, height)
+        self.codecs[output] = self._written_codec(command)
         return clip_normalizer.CommandOutcome(0, "")
 
     def _sources_of(self, command):
@@ -929,6 +1019,17 @@ def snapshot(folder):
             path = os.path.join(root, name)
             found[os.path.relpath(path, str(folder))] = os.path.getsize(path)
     return found
+
+
+def only_reads(commands):
+    """True when every command in *commands* reads and none of them writes.
+
+    A run that finds nothing left to do may still read a finished day file — the
+    Picture line names the frame and codec the file itself reports — but a read
+    never carries the overwrite flag, so "no command here writes" is the honest
+    form of "this run changed nothing".
+    """
+    return all("-y" not in command for command in commands)
 
 
 # The three broken sound shapes, as the real tool's own sound-decode answer.
@@ -1532,9 +1633,10 @@ class TestSingleClipDay:
         # twice: once under its temporary name before the move and once at the top
         # under the day file's real name. Each of those reads the copy's picture,
         # its conversion and its sound, because the day's own sound rule is judged
-        # on the file itself. One header read answers the day's accounting, and one
-        # peak read answers "does this Clip's sound hold anything at all?".
-        assert len(tool.commands) == 12
+        # on the file itself. One header read answers the day's accounting, one
+        # peak read answers "does this Clip's sound hold anything at all?", and one
+        # header read of the finished day file answers the Picture line.
+        assert len(tool.commands) == 13
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock
@@ -1755,7 +1857,10 @@ class TestRepeatSafety:
 
         assert second.exit_code == EXIT_COMPLETE
         assert snapshot(day_folder) == before
-        assert len(tool.commands) == commands_before
+        # A finished day is read and nothing else: the only tool run a later pass
+        # may make is the header read the Picture line needs, never a write.
+        new_commands = tool.commands[commands_before:]
+        assert all("-y" not in command for command in new_commands), new_commands
 
     def test_a_folder_without_the_complete_line_is_resumed_not_restarted(
         self, day_folder, tool, bin_folder, clock
@@ -2279,17 +2384,40 @@ class TestSoundFacts:
 # ---------------------------------------------------------------------------
 
 class TestPortraitDays:
-    """A portrait Clip is written portrait, from the frame it really shows.
+    """One Day Box per person, from the survey, and the pictures follow it.
 
-    Orientation is decided by comparing width with height, and nothing else: a
-    source can be any proportions, so "is it 16:9" is the wrong question. The
-    picture is fitted inside the box and letterboxed, so a source whose pixels
-    were stretched wide keeps its true shape instead of being squashed.
+    Orientation is decided from the shapes surveyed before anything is written:
+    all portrait gives the portrait box, all wide gives the wide one, and a
+    mixture gives the square. A day of one format is stretched to fill its box; a
+    square day is fitted at its true proportions with black bars.
     """
 
-    def test_a_portrait_clip_goes_through_the_portrait_box(
+    def test_a_portrait_clip_that_is_not_the_box_is_rebuilt_into_it(
         self, day_folder, tool, bin_folder, clock
     ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_231500.mp4", tool)
+        # A 3:4 picture is portrait, but it is not the portrait Day Box.
+        tool.shapes[str(source)] = clip_normalizer.PictureShape(960, 1280)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        closing = [
+            command for command in tool.commands
+            if "-filter_complex" in command and "0:v" in " ".join(command)
+        ]
+        assert closing, "a picture that is not the box must be rebuilt, not copied"
+        graph = closing[-1][closing[-1].index("-filter_complex") + 1]
+        assert "scale=720:1280" in graph
+        assert "pad=720:1280" not in graph, "a day of one format is stretched"
+
+    def test_a_portrait_clip_that_is_exactly_the_box_is_copied_untouched(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The free quality win: 720x1280 on a portrait day is the box already, so
+        # it is copied whole and keeps the recorder's own H.264.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, "Alif_260105_231500.mp4", tool)
@@ -2302,11 +2430,13 @@ class TestPortraitDays:
             command for command in tool.commands
             if "-filter_complex" in command and "0:v" in " ".join(command)
         ]
-        assert closing, "a portrait Clip must be rebuilt, not copied"
-        graph = closing[-1][closing[-1].index("-filter_complex") + 1]
-        assert "scale=720:1280" in graph
+        assert not closing, "an exact-match picture must be copied, not rebuilt"
+        assert any(
+            "-c:v" in command and command[command.index("-c:v") + 1] == "copy"
+            for command in tool.commands
+        )
 
-    def test_a_wide_clip_is_still_copied_untouched(
+    def test_a_wide_clip_that_is_exactly_the_box_is_copied_untouched(
         self, day_folder, tool, bin_folder, clock
     ):
         # The wide path is the one that already worked. A shape reading must not
@@ -2341,13 +2471,13 @@ class TestPortraitDays:
             assert "scale=720:1280" in graph
             assert "scale=1280:720" not in graph
 
-    def test_a_mixed_day_takes_the_first_clips_orientation(
+    def test_a_mixed_day_is_written_square_with_bars(
         self, day_folder, tool, bin_folder, clock
     ):
-        # One person's day is one file, so one box. The first Clip decides, and a
-        # later Clip of the other orientation is fitted into the day's box before
-        # the copies are joined - never turned on its side and never joined into a
-        # file of two different shapes.
+        # One person's day is one file, so one box. A day that mixes portrait and
+        # wide takes the square, which is the only box that never crushes either
+        # orientation, and every picture is fitted inside it at its true
+        # proportions with black bars.
         person = day_folder / "Alif"
         person.mkdir()
         first = write_clip(person, "Alif_260105_230000.mp4", tool)
@@ -2362,8 +2492,8 @@ class TestPortraitDays:
         assert len(copies) == 2
         for copy in copies:
             graph = copy[copy.index("-filter_complex") + 1]
-            assert "scale=720:1280" in graph
-            assert "scale=1280:720" not in graph
+            assert "scale=1280:1280:force_original_aspect_ratio=decrease" in graph
+            assert "pad=1280:1280" in graph
 
     def test_a_rebuilt_portrait_copy_is_checked_against_the_conversions_count(
         self, day_folder, tool, bin_folder, clock
@@ -2381,7 +2511,7 @@ class TestPortraitDays:
             seconds=10.0,
             converted=300,
         )
-        tool.shapes[str(source)] = clip_normalizer.PORTRAIT
+        tool.shapes[str(source)] = clip_normalizer.PictureShape(960, 1280)
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
@@ -2400,7 +2530,7 @@ class TestPortraitDays:
             seconds=10.0,
             converted=300,
         )
-        tool.shapes[str(source)] = clip_normalizer.PORTRAIT
+        tool.shapes[str(source)] = clip_normalizer.PictureShape(960, 1280)
         original = tool.__call__
 
         def lose_pictures(command):
@@ -2420,24 +2550,40 @@ class TestPortraitDays:
             "frames a second" in result.summary.unfinished[0]
         )
 
-    def test_a_clip_whose_shape_cannot_be_read_still_finishes_wider(
+    def test_a_day_whose_shapes_cannot_be_read_finishes_in_the_square_box(
         self, day_folder, tool, bin_folder, clock
     ):
-        # The frame could not be read. That is not a broken Clip - its pictures
-        # decoded - so it is still finished, on the wide box every command used
-        # before a shape could be measured.
+        # The frames could not be read. That is not a broken day — the pictures
+        # decoded — so it is still finished, in the square: an unknown shape
+        # widens, because the square is the only box that never crushes either
+        # orientation. The day file must measure that box, or D8 refuses it.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(person, "Alif_260105_230000.mp4", tool)
         second = write_clip(person, "Alif_260105_233000.mp4", tool)
 
         engine = make_engine(day_folder, tool, bin_folder, clock)
-        engine._read_shape = lambda tool_path, path: None
+        unreadable = {str(source), str(second)}
+
+        def shape_of(tool_path, path):
+            # Only the Clips' own frames are unreadable; the files the run writes
+            # are measurable, which is the machine the checks must still serve.
+            if str(path) in unreadable:
+                return None
+            return tool.shape(tool_path, path)
+
+        engine._read_shape = shape_of
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert (day_folder / "Alif_20260105_230000.mp4").is_file()
         assert not source.exists() and not second.exists()
+        copies = tool.merge_commands()
+        assert copies, "the rebuilt pictures must be written"
+        for copy in copies:
+            graph = copy[copy.index("-filter_complex") + 1]
+            assert "scale=1280:1280" in graph
+            assert "pad=1280:1280" in graph
 
     def test_the_shape_reading_asks_for_one_frame_of_the_first_picture(self):
         command = clip_normalizer.build_picture_shape_command("ffmpeg", "clip.mp4")

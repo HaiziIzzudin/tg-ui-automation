@@ -40,6 +40,7 @@ from test_cleanup_engine import (
     FakeRecordingTool,
     make_engine,
     note_lines,
+    only_reads,
     summary_block,
     summary_payloads,
     write_clip,
@@ -196,7 +197,7 @@ class TestTheFinishedDay:
         assert first.exit_code == EXIT_COMPLETE
         assert second.exit_code == EXIT_COMPLETE
         assert sorted_files(day_folder) == before
-        assert len(tool.commands) == commands_before
+        assert only_reads(tool.commands[commands_before:])
 
     def test_a_merged_day_takes_the_same_road(
         self, day_folder, tool, bin_folder, clock

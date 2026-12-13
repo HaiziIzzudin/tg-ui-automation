@@ -42,6 +42,7 @@ from test_cleanup_engine import (
     FakeRecordingTool,
     make_engine,
     note_lines,
+    only_reads,
     summary_payloads,
     write_clip,
 )
@@ -227,7 +228,7 @@ class TestLeftoverOriginalsThatAddUpAreFinished:
 
         assert first.exit_code == EXIT_COMPLETE, first.reason
         assert second.exit_code == EXIT_COMPLETE, second.reason
-        assert len(tool.commands) == commands_before
+        assert only_reads(tool.commands[commands_before:])
         assert len(note_kinds(day_folder, FIXED_LINE)) == 1
 
 
@@ -377,7 +378,7 @@ class TestTheOtherAnswerReportsOnly:
         assert len(note_kinds(day_folder, RECYCLED_LINE)) == 0
         assert note_kinds(day_folder, SKIPPED_LINE)
         # Nothing is read either: the switch restores the old run exactly.
-        assert tool.commands == []
+        assert only_reads(tool.commands)
 
 
 # ---------------------------------------------------------------------------

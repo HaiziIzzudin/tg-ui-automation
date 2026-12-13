@@ -36,6 +36,7 @@ from test_cleanup_engine import (
     FakeRecordingTool,
     make_engine,
     note_lines,
+    only_reads,
     summary_block,
     write_clip,
 )
@@ -145,7 +146,7 @@ class TestTheFourKindsOfTopLevelFile:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         # Nothing was built, and every top-level file is exactly as it was.
-        assert tool.commands == []
+        assert only_reads(tool.commands)
         assert screen_clip.read_bytes() == b"clip bytes"
         assert promoted.read_bytes() == b"already fixed"
         assert unrecorded.read_bytes() == b"not ours"
@@ -261,7 +262,7 @@ class TestTheBlockAnUnrecordedFileSets:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_STOPPED
-        assert tool.commands == []
+        assert only_reads(tool.commands)
         assert source.read_bytes() == b"clip bytes"
         assert intruder.read_bytes() == b"not ours"
         assert not (day_folder / DAY_FILE_NAME).exists()

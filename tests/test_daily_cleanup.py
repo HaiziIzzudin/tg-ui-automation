@@ -31,6 +31,11 @@ from cleanup_engine import (
     DaySummary,
 )
 
+def flat_shape(tool_path, path):
+    """Answer one picture as the wide box, so a faked tool is enough."""
+    return cleanup_engine.clip_normalizer.LANDSCAPE
+
+
 DAY_FOLDER_NAME = "Clips-20260105"
 
 
@@ -356,6 +361,10 @@ class TestHandRun:
 
         def build(*args, **kwargs):
             kwargs["runner"] = Tool()
+            # The picture's size comes from the same reading every run uses;
+            # with the tool faked, every picture is the wide box so no test
+            # starts the video tool for its own bytes.
+            kwargs.setdefault("shape_reader", flat_shape)
             kwargs.setdefault("capability_probe", lambda: Ready())
             kwargs.setdefault("index_check", ready_index_check)
             kwargs.setdefault("recycle", lambda path: os.remove(path))
@@ -477,6 +486,10 @@ class TestHandRun:
 
         def build(*args, **kwargs):
             kwargs["runner"] = Tool()
+            # The picture's size comes from the same reading every run uses;
+            # with the tool faked, every picture is the wide box so no test
+            # starts the video tool for its own bytes.
+            kwargs.setdefault("shape_reader", flat_shape)
             kwargs.setdefault("capability_probe", lambda: Ready())
             kwargs.setdefault("index_check", ready_index_check)
             kwargs.setdefault(
