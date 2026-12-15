@@ -233,6 +233,133 @@ class TestLeftoverOriginalsThatAddUpAreFinished:
 
 
 # ---------------------------------------------------------------------------
+# A stale Clip the note already handled is sent to the bin again
+# ---------------------------------------------------------------------------
+
+class TestStaleHandledOriginalsAreRecycled:
+    """A finished day clears Originals the note already says were handled."""
+
+    def test_a_restored_original_of_a_finished_day_is_recycled_again(
+        self, tmp_path, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, CLIP_NAME, tool, frames=300, seconds=10.0)
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.exit_code == EXIT_COMPLETE, first.reason
+        day_file = day_folder / DAY_FILE_NAME
+        recorded = day_file.read_bytes()
+        builds_before = len(tool.single_clip_commands())
+
+        # The note already says this Original was handled, but the file is
+        # physically back in the person's folder.
+        person.mkdir()
+        source.write_bytes(b"clip bytes")
+        second_bin = tmp_path / "recycle-bin-again"
+        second_bin.mkdir()
+
+        second = make_engine(
+            day_folder, tool, second_bin, clock
+        ).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        assert not source.exists()
+        assert not person.exists()
+        assert bin_names(second_bin) == ["Alif", CLIP_NAME]
+        assert day_file.read_bytes() == recorded
+        assert len(tool.single_clip_commands()) == builds_before
+        assert any(
+            line.startswith("RECYCLED")
+            and CLIP_NAME in line
+            and "back in her folder" in line
+            for line in note_lines(day_folder)
+        )
+        assert len(note_kinds(day_folder, FIXED_LINE)) == 1
+        assert len(note_kinds(day_folder, "COMPLETE")) == 1
+
+    def test_a_stale_original_does_not_stop_a_new_day_from_being_built(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        # The old Original was recorded as recycled, but it is back in her
+        # folder beside a new Clip that still has to be handled. The new day is
+        # built from the new Clip, and the stale Original goes with it.
+        person = day_folder / "Alif"
+        person.mkdir()
+        stale = person / "Alif_260105_225900.mp4"
+        stale.write_bytes(b"old clip bytes")
+        write_clip(person, CLIP_NAME, tool, frames=300, seconds=10.0)
+        (day_folder / "cleanup-day.txt").write_text(
+            "RECYCLED  Alif/Alif_260105_225900.mp4\n", encoding="utf-8"
+        )
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not stale.exists()
+        assert not person.exists()
+        assert bin_names(bin_folder) == ["Alif", stale.name, CLIP_NAME]
+        final = day_folder / "Alif_20260105_231500.mp4"
+        assert final.is_file()
+        assert any(
+            line.startswith("FIXED") and "Alif_20260105_231500.mp4" in line
+            for line in note_lines(day_folder)
+        )
+        assert any(
+            line.startswith("RECYCLED")
+            and stale.name in line
+            and "back in her folder" in line
+            for line in note_lines(day_folder)
+        )
+
+    def test_report_only_leaves_a_stale_original_alone(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, CLIP_NAME, tool, frames=300, seconds=10.0)
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.exit_code == EXIT_COMPLETE, first.reason
+        person.mkdir()
+        source.write_bytes(b"clip bytes")
+
+        second = make_engine(
+            day_folder, tool, bin_folder, clock, leftover_originals="report-only"
+        ).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        assert source.read_bytes() == b"clip bytes"
+        assert person.is_dir()
+
+    def test_a_stale_original_the_bin_refuses_is_named_and_kept(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, CLIP_NAME)
+        put_recorded_day_file(day_folder, tool)
+        with open(day_folder / "cleanup-day.txt", "a", encoding="utf-8") as note:
+            note.write("RECYCLED  Alif/" + CLIP_NAME + "\n")
+
+        def refuse(path):
+            raise OSError("the file is held open by another program")
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, recycle=refuse
+        ).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert source.read_bytes() == b"clip bytes"
+        assert person.is_dir()
+        assert bin_names(bin_folder) == []
+        assert any(
+            line.startswith("SKIPPED")
+            and CLIP_NAME in line
+            and "could not be moved to the recycle bin" in line
+            for line in note_lines(day_folder)
+        )
+
+
+# ---------------------------------------------------------------------------
 # A second batch, or any other mismatch, is left exactly as found
 # ---------------------------------------------------------------------------
 

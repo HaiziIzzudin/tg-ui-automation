@@ -431,6 +431,19 @@ _DONE_KINDS = (
     NOTE_EMPTY,
 )
 
+# The records that say an Original was meant to leave the folder once the day
+# file existed: it was sent to the bin, its parts were used in the day file, or
+# it held nothing and was left out. A file still on disk while its record says
+# one of these is a stale leftover, and is sent to the bin again when the day
+# file is safely recorded at the top. LOST is deliberately not here: a Clip
+# nothing could be read from is kept exactly where it lies.
+_STALE_HANDLED_KINDS = (
+    NOTE_RECYCLED,
+    NOTE_REBUILT,
+    NOTE_SALVAGED,
+    NOTE_EMPTY,
+)
+
 # The width of the record kind column, so the note reads as a table.
 _KIND_WIDTH = 10
 
@@ -1102,6 +1115,18 @@ LEFTOVER_ORIGINALS_FINISHED_SAID = (
     "{person}: the {count} {files} left in her folder add up to her day file "
     "exactly, so they went to the recycle bin and the emptied folder followed "
     "them."
+)
+# A Clip the note already recorded as handled (recycled, salvaged, rebuilt or
+# empty) that is physically in her folder again while her recorded day file sits
+# at the top. It is a stale copy: it goes back to the bin without building or
+# rewriting anything.
+STALE_ORIGINAL_RECYCLED_SAID = (
+    '{person}: "{name}" was already recorded as handled, so the leftover copy '
+    "went to the recycle bin again."
+)
+STALE_ORIGINAL_RECYCLED_DETAIL = (
+    "was back in her folder after being recorded as handled, so it went to the "
+    "recycle bin again"
 )
 DAY_FILE_APPEARED_SAID = (
     'the name "{name}" was taken while the day file was being moved, so the move '
@@ -3702,7 +3727,17 @@ class DayCleanup:
                 path for path in clip_paths if not self._is_handled(path)
             ]
             if not pending_paths:
-                logger.info(f"{person}: every Clip is already in the day note.")
+                promoted = self._named_day_file_for(person)
+                if self._stale_handled_originals(person) and promoted is not None:
+                    if not self._gate_before_person(person):
+                        return self._stopped_at_gate(layout, left)
+                    self._gate_person_started(person)
+                    try:
+                        self._finish_stale_handled_originals(person, promoted)
+                    finally:
+                        self._gate_person_ended(person)
+                else:
+                    logger.info(f"{person}: every Clip is already in the day note.")
                 continue
             # 3.4 and D6: the person's day file is already at the top of the Day
             # Folder, so the day was handed over once. A crash between the record
@@ -4427,7 +4462,10 @@ class DayCleanup:
         read. Any such failure leaves every file exactly as found and names the
         Clips in the note, which is what every earlier release did. The day file
         itself is only ever read: it is never written, moved, renamed or deleted,
-        and nothing the proof did not cover is recycled.
+        and nothing the proof did not cover is recycled. A Clip the note already
+        records as handled (recycled, salvaged, rebuilt or empty) is the one
+        exception, because it is a stale copy: it goes back to the bin when the
+        recorded day file is safely at the top, even if a new batch has to stay.
 
         ``report-only`` is the other answer of the setting and skips the proof
         altogether: the day is reported as finished, and nothing is touched.
@@ -4441,6 +4479,7 @@ class DayCleanup:
         expectation = self._day_file_expectation(person_name, pending)
         if not expectation.measured:
             self._say_already_at_the_top(person_name, day_file, pending)
+            self._recycle_stale_handled_originals(person_name)
             return PersonResult(person=person_name)
 
         proof = cleanup_checks.prove_day_file(
@@ -4457,6 +4496,7 @@ class DayCleanup:
         )
         if not proof.passed:
             self._say_already_at_the_top(person_name, day_file, pending)
+            self._recycle_stale_handled_originals(person_name)
             return PersonResult(person=person_name)
 
         logger.info(
@@ -4479,9 +4519,108 @@ class DayCleanup:
         self._recycle_and_record(
             tuple(pending) + self._empty_originals_for(person_name)
         )
+        self._recycle_stale_handled_originals(person_name)
         promoted = PromotedDay(
             person=person_name,
             person_folder=os.path.dirname(pending[0]),
+            day_file=day_file,
+        )
+        return self._dispose_person_folder(promoted)
+
+    def _stale_handled_originals(self, person_name: str) -> List[str]:
+        """Return Clip files still in her folder that the note already handled.
+
+        Only a file with a Clip-shaped name, physically present in this person's
+        folder, and recorded under a kind that means it was meant to leave the
+        folder once the day file existed counts. ``LOST`` is never included, and
+        the setting's ``report-only`` answer turns this whole path off, so the
+        old report-nothing behaviour is restored exactly.
+        """
+        if self.leftover_originals != LEFTOVER_ORIGINALS_FINISH:
+            return []
+        if self._note is None:
+            return []
+        handled = {
+            record.path.casefold()
+            for kind in _STALE_HANDLED_KINDS
+            for record in self._note.records(kind)
+            if record.path
+        }
+        if not handled:
+            return []
+        folder = day_folders.person_folder_path(self._day_folder, person_name)
+        if not os.path.isdir(folder):
+            return []
+        stale: List[str] = []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in sorted(entries, key=lambda item: item.name.casefold()):
+                    if not entry.is_file() or not is_clip_file_name(entry.name):
+                        continue
+                    if self._relative(entry.path).casefold() in handled:
+                        stale.append(entry.path)
+        except OSError as error:
+            logger.warning(
+                f"{person_name}: her folder could not be read for stale "
+                f"leftovers ({error}); nothing there was touched."
+            )
+            return []
+        return stale
+
+    def _recycle_stale_handled_originals(self, person_name: str) -> None:
+        """Send already-recorded leftover Clip files back to the Recycle Bin.
+
+        The day file is already recorded at the top, and the note already says
+        these Originals were handled. Sending them again clears the folder
+        without rebuilding, rewriting, or touching anything unknown. A file the
+        bin refuses stays where it is and is named with the reason.
+        """
+        stale = self._stale_handled_originals(person_name)
+        if not stale:
+            return
+        recycled, remaining = self._recycle_originals(tuple(stale))
+        for relative in recycled:
+            logger.info(
+                STALE_ORIGINAL_RECYCLED_SAID.format(
+                    person=person_name, name=os.path.basename(relative)
+                )
+            )
+            if self._note is not None:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_RECYCLED,
+                        path=relative,
+                        detail=STALE_ORIGINAL_RECYCLED_DETAIL,
+                    )
+                )
+        for relative, error in remaining:
+            logger.warning(
+                f"{person_name}: '{relative}' was already recorded as handled, "
+                f"but it could not be moved to the recycle bin ({error}), so it "
+                f"is still on disk."
+            )
+            if self._note is not None:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_SKIPPED,
+                        path=relative,
+                        detail=(
+                            f"it could not be moved to the recycle bin ({error}), "
+                            f"so it is still on disk"
+                        ),
+                    )
+                )
+
+    def _finish_stale_handled_originals(
+        self, person_name: str, day_file: str
+    ) -> PersonResult:
+        """Clear a finished person's stale leftovers and dispose of the folder."""
+        self._recycle_stale_handled_originals(person_name)
+        promoted = PromotedDay(
+            person=person_name,
+            person_folder=day_folders.person_folder_path(
+                self._day_folder, person_name
+            ),
             day_file=day_file,
         )
         return self._dispose_person_folder(promoted)
@@ -4561,6 +4700,7 @@ class DayCleanup:
         self._recycle_and_record(
             tuple(pending) + self._empty_originals_for(person_name)
         )
+        self._recycle_stale_handled_originals(person_name)
         promoted = PromotedDay(
             person=person_name,
             person_folder=os.path.dirname(pending[0]),
@@ -4910,6 +5050,7 @@ class DayCleanup:
         self._recycle_and_record(
             healed.originals + self._empty_originals_for(person_name)
         )
+        self._recycle_stale_handled_originals(person_name)
 
         return PromotedDay(
             person=person_name,
@@ -8365,11 +8506,22 @@ class DayCleanup:
         )
 
     def _has_pending_work(self, layout: DayLayout) -> bool:
-        """Return True when any person's Clip is not yet in the note."""
+        """Return True when any person's Clip is not yet in the note.
+
+        A stale Clip the note already records as handled also reopens a finished
+        day when the recorded day file is at the top and the setting allows
+        finishing leftovers: the day was done, but the folder still holds a copy
+        that belongs in the bin.
+        """
         for person in layout.people:
             for clip in layout.clips.get(person, ()):
                 if not self._is_handled(clip.path):
                     return True
+            if (
+                self._stale_handled_originals(person)
+                and self._named_day_file_for(person) is not None
+            ):
+                return True
         return False
 
     def _report_strays(self, layout: DayLayout) -> None:
