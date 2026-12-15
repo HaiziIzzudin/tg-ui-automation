@@ -51,6 +51,9 @@ def quiet_logging(tmp_path, monkeypatch):
     """
     log_path = tmp_path / "logs" / "cleanup.log"
     monkeypatch.setattr(daily_cleanup, "log_file_path", lambda: str(log_path))
+    # The older hand-run tests are about the hand run's report, not the gate:
+    # the force path keeps them from waiting through a real settling stretch.
+    monkeypatch.setenv("CLEANUP_GATE", "off")
     root = logging.getLogger()
     saved_handlers = list(root.handlers)
     saved_level = root.level

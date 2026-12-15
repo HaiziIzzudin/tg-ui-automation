@@ -59,6 +59,7 @@ from cleanup_engine import (
     disk_rule_from_settings,
     recording_day_from_folder_name,
 )
+from cleanup_gate import ProcessingGate
 
 # The log sits beside the program, like the automator's and the List Recorder's.
 LOG_FILE_NAME = "cleanup.log"
@@ -203,6 +204,12 @@ def run_hand_run(day_folder: str) -> int:
     """
     settings = config.Config()
     rule = disk_rule_from_settings()
+    gate = ProcessingGate(
+        mode=settings.cleanup_gate,
+        threshold=settings.cleanup_gate_count,
+        settle_seconds=settings.cleanup_gate_settle_seconds,
+        poll_seconds=settings.cleanup_gate_poll_seconds,
+    )
     engine = DayCleanup(
         day_folder,
         tool_path=tool_path_from_settings(),
@@ -214,6 +221,7 @@ def run_hand_run(day_folder: str) -> int:
         thin_days=settings.thin_days,
         stray_day_file=settings.stray_day_file,
         leftover_originals=settings.leftover_originals,
+        gate=gate,
     )
     result = engine.run()
     print_result(result)
@@ -291,5 +299,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    import cleanup_gate
+
+    cleanup_gate.install_stop_signal()
     load_dotenv()
     sys.exit(main())

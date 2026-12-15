@@ -3167,7 +3167,9 @@ class DayCleanup:
         thin_days: str = THIN_DAYS_KEEP,
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
         leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
+        gate=None,
     ) -> None:
+        self._gate = gate
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
@@ -3402,6 +3404,7 @@ class DayCleanup:
             command,
             window_seconds=self._watchdog_seconds,
             clock=self._clock,
+            tick=self._gate_beat,
         )
 
     def _watch(
@@ -3414,12 +3417,67 @@ class DayCleanup:
         before the machine fault travels up to the person's step. Every file the
         person had before the run is untouched.
         """
+        self._gate_beat()
         try:
             return self._watch_run(command)
         except tool_watchdog.ToolWentSilent:
             for path in discard:
                 self._remove_quietly(path)
             raise
+        finally:
+            self._gate_beat()
+
+    # ------------------------------------------------------------------
+    # The Processing Gate's seam (injected; the engine stays clock-free)
+    # ------------------------------------------------------------------
+
+    def _gate_beat(self) -> None:
+        """Let the gate re-read its facts while a Current Day File is in hand."""
+        gate = self._gate
+        if gate is None:
+            return
+        try:
+            gate.note_activity()
+        except Exception as error:
+            logger.debug(f"The Processing Gate could not be asked: {error}")
+
+    def _gate_before_person(self, person_name: str) -> bool:
+        gate = self._gate
+        if gate is None:
+            return True
+        try:
+            return bool(gate.before_person(person_name))
+        except KeyboardInterrupt:
+            return False
+        except Exception as error:
+            logger.warning(f"The Processing Gate could not answer: {error}")
+            return False
+
+    def _gate_person_started(self, person_name: str) -> None:
+        gate = self._gate
+        if gate is None:
+            return
+        try:
+            gate.person_started(person_name)
+        except Exception as error:
+            logger.debug(f"The Processing Gate could not start a person: {error}")
+
+    def _gate_person_ended(self, person_name: str) -> None:
+        gate = self._gate
+        if gate is None:
+            return
+        try:
+            gate.person_ended(person_name)
+        except Exception as error:
+            logger.debug(f"The Processing Gate could not end a person: {error}")
+
+    def _stopped_at_gate(self, layout: DayLayout, left: Sequence["PersonResult"]) -> DayResult:
+        return self._stopped(
+            layout,
+            reason="the run was stopped while waiting at the Processing Gate",
+            messages=(),
+            unfinished=self._unfinished_lines(left),
+        )
 
     def _bad_input_reason(self) -> Optional[str]:
         """Return one sentence when the day folder cannot be a Day Folder.
@@ -3507,6 +3565,23 @@ class DayCleanup:
                 messages=(bad_input,),
                 reason="the argument does not describe a Day Folder",
             )
+
+        # The Processing Gate asks before the preflight and the day note: a
+        # day held before its first step stays exactly as recording left it.
+        if self._gate is not None:
+            try:
+                may_begin = bool(self._gate.begin())
+            except KeyboardInterrupt:
+                may_begin = False
+            except Exception as error:
+                logger.warning(f"The Processing Gate could not answer: {error}")
+                may_begin = False
+            if not may_begin:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    reason="the run was stopped while waiting at the Processing Gate",
+                )
 
         readiness = self.check_readiness()
         if not readiness.ready:
@@ -3637,7 +3712,13 @@ class DayCleanup:
             # what was left where it is.
             promoted = self._named_day_file_for(person)
             if promoted is not None:
-                self._finish_leftover_originals(person, promoted, pending_paths)
+                if not self._gate_before_person(person):
+                    return self._stopped_at_gate(layout, left)
+                self._gate_person_started(person)
+                try:
+                    self._finish_leftover_originals(person, promoted, pending_paths)
+                finally:
+                    self._gate_person_ended(person)
                 continue
 
             logger.info(
@@ -3656,7 +3737,15 @@ class DayCleanup:
                     unfinished=self._unfinished_lines(left),
                     machine_fault=True,
                 )
-            result = self.finish_person(person, clip_paths)
+            # The disk rule answered first above; only then does the gate ask
+            # whether this person's work may begin or resume.
+            if not self._gate_before_person(person):
+                return self._stopped_at_gate(layout, left)
+            self._gate_person_started(person)
+            try:
+                result = self.finish_person(person, clip_paths)
+            finally:
+                self._gate_person_ended(person)
             if not result.handled:
                 if result.refuses_run:
                     # The person was refused for disk room — the one refusal that
@@ -6704,8 +6793,7 @@ class DayCleanup:
                 f"again."
             )
 
-    @staticmethod
-    def _attempt(what: str, action: Callable, fallback):
+    def _attempt(self, what: str, action: Callable, fallback):
         """Run one rung, logging a fault instead of raising it.
 
         A rung failing is a fact to log and move past: only the disk running out
@@ -6722,6 +6810,7 @@ class DayCleanup:
         through too: a probe nobody could answer decides nothing, so it can never
         become a verdict about a Clip.
         """
+        self._gate_beat()
         try:
             return action()
         except (
@@ -6734,6 +6823,8 @@ class DayCleanup:
         except Exception as error:  # a broken tool is a fact, never a crash
             logger.warning(f"{what} failed ({error}); the ladder moves on.")
             return fallback
+        finally:
+            self._gate_beat()
 
     @staticmethod
     def _day_holds_no_picture(healed: HealedPerson) -> bool:
@@ -8348,6 +8439,7 @@ class DayCleanup:
         sizes = {path: self._size_of(path) for path in paths}
         started = self._clock()
         self._sleep(self._wait_poll_seconds)
+        self._gate_beat()
         growing = self._growing(sizes)
 
         if not growing:
@@ -8361,6 +8453,7 @@ class DayCleanup:
                 f"{', '.join(self._relative(path) for path in growing)}."
             )
             self._sleep(self._wait_poll_seconds)
+            self._gate_beat()
             growing = self._growing(sizes)
 
         return WaitOutcome(stable=True)

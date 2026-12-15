@@ -63,6 +63,24 @@ _VALID_LEFTOVER_ORIGINALS = (
 
 DEFAULT_LEFTOVER_ORIGINALS = LEFTOVER_ORIGINALS_FINISH
 
+# The Processing Gate selector: which rule answers when the Daily Cleanup may
+# process. `count` begins only while fewer recordings than the threshold run;
+# `schedule` holds inside an Allowed Period; `off` holds nothing (the force path).
+CLEANUP_GATE_COUNT = "count"
+CLEANUP_GATE_SCHEDULE = "schedule"
+CLEANUP_GATE_OFF = "off"
+_VALID_CLEANUP_GATE = (
+    CLEANUP_GATE_COUNT,
+    CLEANUP_GATE_SCHEDULE,
+    CLEANUP_GATE_OFF,
+)
+
+DEFAULT_CLEANUP_GATE = CLEANUP_GATE_COUNT
+# Provisional: the owed crash picture will ground this number (§8).
+DEFAULT_CLEANUP_GATE_COUNT = 2
+DEFAULT_CLEANUP_GATE_SETTLE_SECONDS = 300
+DEFAULT_CLEANUP_GATE_POLL_SECONDS = 30
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
@@ -159,15 +177,50 @@ def parse_click_points(value: str, default: List[Tuple[int, int]]) -> List[Tuple
         return default
 
 
-def parse_int(value: str, default: int) -> int:
-    """Parse an integer string, returning default if invalid or non-positive."""
+def parse_int(value: str, default: int, setting_name: Optional[str] = None) -> int:
+    """Parse an integer string, returning default if invalid or non-positive.
+
+    *setting_name*, when given, is the name of the setting being read and is
+    named in the warning along with the accepted values; without it the
+    warning keeps its original wording.
+    """
     try:
         i = int(value)
         if i <= 0:
             raise ValueError("Non-positive value")
         return i
     except (ValueError, AttributeError) as e:
-        logger.warning(f"Invalid integer '{value}': {e}. Using default {default}.")
+        if setting_name:
+            logger.warning(
+                f"Invalid {setting_name} value '{value}': {e}. Accepted values "
+                f"are a whole number, 1 or up. Using default {default}."
+            )
+        else:
+            logger.warning(f"Invalid integer '{value}': {e}. Using default {default}.")
+        return default
+
+
+def parse_count(
+    value: str, default: int, setting_name: Optional[str] = None
+) -> int:
+    """Parse a whole number where zero is a real answer, else return default.
+
+    Used by the gate settings whose zero has a meaning (the always-hold
+    threshold and the immediate settling stretch). Negative numbers, words,
+    fractions and blank values warn once naming the setting (when given), the
+    bad value and the accepted values, then fall back to *default*.
+    """
+    label = f"{setting_name} value" if setting_name else "count value"
+    try:
+        number = int(value.strip())
+        if number < 0:
+            raise ValueError("Negative value")
+        return number
+    except (ValueError, AttributeError) as e:
+        logger.warning(
+            f"Invalid {label} '{value}': {e}. Accepted values are a whole "
+            f"number, 0 or up. Using default {default}."
+        )
         return default
 
 
@@ -669,6 +722,48 @@ class Config:
         self.leftover_originals = parse_leftover_originals(
             os.getenv("CLEANUP_LEFTOVER_ORIGINALS", DEFAULT_LEFTOVER_ORIGINALS),
             DEFAULT_LEFTOVER_ORIGINALS,
+        )
+        # The Processing Gate's four settings. Read once at startup; the
+        # automator reads none of them. An absent line takes the default
+        # silently; a blank or invalid line warns once and falls back.
+        gate_selector = os.getenv("CLEANUP_GATE")
+        self.cleanup_gate = (
+            DEFAULT_CLEANUP_GATE
+            if gate_selector is None
+            else _parse_choice(
+                gate_selector,
+                DEFAULT_CLEANUP_GATE,
+                "CLEANUP_GATE",
+                _VALID_CLEANUP_GATE,
+            )
+        )
+        gate_count = os.getenv("CLEANUP_GATE_COUNT")
+        self.cleanup_gate_count = (
+            DEFAULT_CLEANUP_GATE_COUNT
+            if gate_count is None
+            else parse_count(
+                gate_count, DEFAULT_CLEANUP_GATE_COUNT, "CLEANUP_GATE_COUNT"
+            )
+        )
+        gate_settle = os.getenv("CLEANUP_GATE_SETTLE_SECONDS")
+        self.cleanup_gate_settle_seconds = (
+            DEFAULT_CLEANUP_GATE_SETTLE_SECONDS
+            if gate_settle is None
+            else parse_count(
+                gate_settle,
+                DEFAULT_CLEANUP_GATE_SETTLE_SECONDS,
+                "CLEANUP_GATE_SETTLE_SECONDS",
+            )
+        )
+        gate_poll = os.getenv("CLEANUP_GATE_POLL_SECONDS")
+        self.cleanup_gate_poll_seconds = (
+            DEFAULT_CLEANUP_GATE_POLL_SECONDS
+            if gate_poll is None
+            else parse_int(
+                gate_poll,
+                DEFAULT_CLEANUP_GATE_POLL_SECONDS,
+                "CLEANUP_GATE_POLL_SECONDS",
+            )
         )
         self.broadcast_enabled = parse_bool(
             os.getenv("BROADCAST_ENABLED", "false"),

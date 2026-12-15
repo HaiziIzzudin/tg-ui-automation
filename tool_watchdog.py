@@ -89,6 +89,7 @@ def watch_progress(
     clock: Callable[[], float] = time.monotonic,
     poll_seconds: float = WATCHDOG_POLL_SECONDS,
     stop: Callable[[], None] = lambda: None,
+    tick: Optional[Callable[[], None]] = None,
 ) -> str:
     """Read one run's output until it ends or falls silent, and return it.
 
@@ -112,6 +113,8 @@ def watch_progress(
     last_advance: Optional[float] = None
 
     while True:
+        if tick is not None:
+            tick()
         event = read_event(poll_seconds)
         if event is ENDED:
             # A run that ended said everything it had to say; a short run is a
@@ -193,6 +196,7 @@ def run_watched_command(
     poll_seconds: float = WATCHDOG_POLL_SECONDS,
     spawn: Optional[Callable] = None,
     line_source: Optional[Callable] = None,
+    tick: Optional[Callable[[], None]] = None,
 ) -> clip_normalizer.CommandOutcome:
     """Run one long tool job under the watchdog and return its outcome.
 
@@ -212,6 +216,7 @@ def run_watched_command(
             clock=clock,
             poll_seconds=poll_seconds,
             stop=process.terminate,
+            tick=tick,
         )
     except ToolWentSilent:
         try:

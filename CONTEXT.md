@@ -246,6 +246,14 @@ _Avoid_: Date folder, daily folder
 The end-of-day run that closes every Clip of one Recording Day properly, turns each person's Clips into that day's one file (re-encoding and merging several, or closing a single one), moves that file to the top of the Day Folder, sends the Clips and the emptied folder to the Windows recycle bin, and writes the day note. A day it could not finish is left exactly as it was. The automator runs it after the day's recording session ends, and it can also be run by hand. It is never a space-maker: it recycles Originals but frees nothing until the bin is emptied.
 _Avoid_: Cleanup pass, post-processing
 
+**Processing Gate**:
+The one answer to "may the Daily Cleanup's processing begin now, and may it keep going?", sitting beside the disk rule and never overriding it. One selector setting picks which rule answers: the Schedule rule (hold while the clock is inside an Allowed Period), the Count rule (begin only while fewer recordings are running than the threshold allows), or off (nothing holds and the processing runs unguarded). With no Schedule file the Schedule rule reads "always inside" and always holds. When the gate turns hostile mid-run, the Current Day File is finished first and only then does the processing hold; when it turns light again, the processing waits until the rule has stayed light for a settling stretch (one setting) before it begins or resumes. A hold only ever waits: it never gives a day up, and the hand run stays the only recovery.
+_Avoid_: processing window (collides with windows on screen), cleanup gate, start gate (the gate also says whether the processing may keep going)
+
+**Current Day File**:
+The one person's whole day that the Daily Cleanup is building right now: their Clips of that Recording Day, every piece written for them, and the day file they end with. A person's day is built in one unbroken stretch of work, and the Processing Gate never holds inside one: when the gate turns hostile, the run finishes the Current Day File and only then does the processing hold. A person whose day is settled has a Current Day File too, and no file at the end.
+_Avoid_: current video (the user's own word for it), current Clip (that is the recorder's), job, work item
+
 **Day Box**:
 The one picture size a person's day file is written in — wide (1280×720), portrait (720×1280), or square (1280×1280) — chosen once per person-day from the picture shapes surveyed before anything is written: a day that mixes portrait and landscape, or that holds a picture whose shape could not be read, takes the square, which never crushes either orientation. Every Fixed Copy and every Built Picture follows it, and it is never re-decided Clip by Clip.
 _Avoid_: output size, resolution, frame size, canvas
