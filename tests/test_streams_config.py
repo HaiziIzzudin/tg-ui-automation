@@ -15,8 +15,8 @@ import pytest
 # Add the parent directory to sys.path so we can import streams_config
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import config as config_module
-from streams_config import (
+from core import config as config_module
+from core.streams_config import (
     DEFAULT_LIST_URL,
     DEFAULT_POLL_SECONDS,
     DEFAULT_CLIP_SECONDS,

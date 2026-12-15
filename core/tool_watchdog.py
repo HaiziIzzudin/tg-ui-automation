@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Callable, Optional, Sequence
 
-import clip_normalizer
+from . import clip_normalizer
 
 
 # The locked window: two minutes without new reported time.

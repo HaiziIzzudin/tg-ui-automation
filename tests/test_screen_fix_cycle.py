@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from schedule import parse_schedule
+from core.schedule import parse_schedule
 
 from main import (
     config,

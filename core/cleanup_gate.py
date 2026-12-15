@@ -19,8 +19,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-import config
-import gate_facts
+from . import config
+from . import gate_facts
 
 logger = logging.getLogger(__name__)
 

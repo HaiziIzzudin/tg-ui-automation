@@ -33,7 +33,7 @@ from typing import List, Optional
 
 from dotenv import load_dotenv
 
-from recorder import (
+from core.recorder import (
     STATUS_DISK_STOP,
     STATUS_GAVE_UP,
     STATUS_STOPPED,
@@ -42,15 +42,15 @@ from recorder import (
     classify_free_space,
     ffmpeg_available,
 )
-from schedule import (
+from core.schedule import (
     SCHEDULE_FILENAME,
     Schedule,
     ScheduleError,
     load_schedule,
     recording_day,
 )
-from stream_list import ListedStream, fetch_stream_list_text, parse_stream_list
-from streams_config import StreamsSettings, clean_name, load_streams_settings
+from core.stream_list import ListedStream, fetch_stream_list_text, parse_stream_list
+from core.streams_config import StreamsSettings, clean_name, load_streams_settings
 
 logger = logging.getLogger(__name__)
 

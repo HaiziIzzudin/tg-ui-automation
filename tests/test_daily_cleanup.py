@@ -20,10 +20,10 @@ import pytest
 # Add the parent directory to sys.path so we can import daily_cleanup
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
+from core import cleanup_engine
 import daily_cleanup
-import index_rebuild
-from cleanup_engine import (
+from core import index_rebuild
+from core.cleanup_engine import (
     EXIT_BAD_INPUT,
     EXIT_COMPLETE,
     EXIT_STOPPED,

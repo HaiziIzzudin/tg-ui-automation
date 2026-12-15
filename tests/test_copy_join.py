@@ -22,10 +22,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_checks
-import cleanup_engine
-import clip_normalizer
-from cleanup_engine import (
+from core import cleanup_checks
+from core import cleanup_engine
+from core import clip_normalizer
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_COMPLETE,
     EXIT_STOPPED,
@@ -427,7 +427,7 @@ def clock():
 
 
 def ready_index_check():
-    import index_rebuild
+    from core import index_rebuild
 
     return index_rebuild.ToolCheck(
         ready=True,

@@ -22,8 +22,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-from cleanup_engine import (
+from core import cleanup_engine
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_COMPLETE,
     DayNote,
@@ -353,7 +353,7 @@ class TestTheLog:
         person.mkdir()
         salvaged(person, tool, "Alif_260105_231500.mp4", readable=72.0, declared=144.0)
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -367,7 +367,7 @@ class TestTheLog:
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool)
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         make_engine(day_folder, tool, bin_folder, clock).run()
 
         said = [record.getMessage() for record in caplog.records]
@@ -385,7 +385,7 @@ class TestTheLog:
         )
         damage(tool, source, readable=10.0, declared=10.0, pieces=[(300, 10.0)])
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -403,7 +403,7 @@ class TestTheLog:
         person.mkdir()
         salvaged(person, tool, "Alif_260105_231500.mp4", readable=72.0, declared=144.0)
 
-        caplog.set_level("DEBUG", logger="cleanup_engine")
+        caplog.set_level("DEBUG", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         read = "\n".join(
@@ -444,7 +444,7 @@ class TestTheRecordingStoppedHere:
         )
         tool.declared[str(short)] = 10.0
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason

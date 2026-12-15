@@ -54,10 +54,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
-import day_folders
-import logging_setup
-from clip_names import read_clip_name
-from streams_config import load_streams_settings
+from core import day_folders
+from core import logging_setup
+from core.clip_names import read_clip_name
+from core.streams_config import load_streams_settings
 
 logger = logging.getLogger(__name__)
 

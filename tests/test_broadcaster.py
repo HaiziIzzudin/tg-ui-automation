@@ -17,8 +17,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import broadcaster
-from broadcaster import (
+from core import broadcaster
+from core.broadcaster import (
     BroadcastSettings,
     Broadcaster,
     OBSUnavailable,

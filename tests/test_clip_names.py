@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from clip_names import ClipName, is_clip_name, read_clip_name
+from core.clip_names import ClipName, is_clip_name, read_clip_name
 
 
 class TestBothYearWidths:

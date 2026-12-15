@@ -27,7 +27,7 @@ Nothing here retries, sweeps an older unfinished day, or reads a day note.
 import datetime
 from typing import Optional
 
-from schedule import Schedule
+from .schedule import Schedule
 
 # The Recording Modes that record anything at all. ``off`` means nothing was
 # written, so there is never a day for the cleanup to take.

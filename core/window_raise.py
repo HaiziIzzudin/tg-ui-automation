@@ -332,7 +332,7 @@ def _settings_raise_mode() -> str:
     """
     global _settings
     if _settings is None:
-        import config as project_config
+        from . import config as project_config
 
         _settings = project_config.Config()
     return _settings.window_raise_mode

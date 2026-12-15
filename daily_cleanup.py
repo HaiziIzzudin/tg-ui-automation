@@ -46,11 +46,11 @@ from typing import Optional, Sequence
 
 from dotenv import load_dotenv
 
-import config
-import index_rebuild
-import logging_setup
-import streams_config
-from cleanup_engine import (
+from core import config
+from core import index_rebuild
+from core import logging_setup
+from core import streams_config
+from core.cleanup_engine import (
     EXIT_BAD_INPUT,
     EXIT_COMPLETE,
     EXIT_STOPPED,
@@ -59,7 +59,7 @@ from cleanup_engine import (
     disk_rule_from_settings,
     recording_day_from_folder_name,
 )
-from cleanup_gate import ProcessingGate
+from core.cleanup_gate import ProcessingGate
 
 # The log sits beside the program, like the automator's and the List Recorder's.
 LOG_FILE_NAME = "cleanup.log"
@@ -299,7 +299,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    import cleanup_gate
+    from core import cleanup_gate
 
     cleanup_gate.install_stop_signal()
     load_dotenv()

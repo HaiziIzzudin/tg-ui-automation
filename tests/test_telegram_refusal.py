@@ -23,7 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
-from schedule import parse_schedule
+from core.schedule import parse_schedule
 
 _MONDAY = datetime.datetime(2024, 1, 1)
 

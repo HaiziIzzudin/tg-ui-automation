@@ -11,8 +11,8 @@ from pathlib import Path
 # Add the parent directory to sys.path so we can import day_folders
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import day_folders
-from day_folders import (
+from core import day_folders
+from core.day_folders import (
     DAY_FOLDER_DATE_FORMAT,
     clip_folder_path,
     day_folder_name,

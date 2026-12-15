@@ -28,11 +28,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_checks
-import cleanup_engine
-import clip_normalizer
-import index_rebuild
-from cleanup_engine import (
+from core import cleanup_checks
+from core import cleanup_engine
+from core import clip_normalizer
+from core import index_rebuild
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_COMPLETE,
     EXIT_STOPPED,
@@ -511,7 +511,7 @@ class TestAFamilyAClipIsDroppedWhole:
         del tool.media[str(broken)]
         tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
@@ -783,7 +783,7 @@ class TestTheRungsRunOnce:
             sound=SOUND_CORRUPT,
         )
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         make_engine(day_folder, tool, bin_folder, clock).run()
 
         said = [record.getMessage() for record in caplog.records]
@@ -995,7 +995,7 @@ class TestTheRebuiltIndex:
             bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0
         )
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -1039,7 +1039,7 @@ class TestTheRebuiltIndex:
         bilal.mkdir()
         write_clip(bilal, "Bilal_260105_225000.mp4", tool, frames=300, seconds=10.0)
 
-        caplog.set_level("DEBUG", logger="cleanup_engine")
+        caplog.set_level("DEBUG", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         read = "\n".join(
@@ -1230,7 +1230,7 @@ class TestTheRebuiltIndex:
         rebuild_into(tool, broken, frames=300, seconds=10.0)
         before = snapshot(person)
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -1289,7 +1289,7 @@ class TestAFailedRebuild:
         tool.declared[str(broken)] = None
         tool.rebuilds[str(broken)] = REBUILD_WRITES_NOTHING
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         # The day still compiles from the good Clip, and the broken one is named.
@@ -1325,7 +1325,7 @@ class TestAFailedRebuild:
         tool.cut_plan[str(rebuilt_output)] = [(150, 5.0)]
         tool.declared[str(rebuilt_output)] = 10.0
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -1365,7 +1365,7 @@ class TestAFailedRebuild:
         rebuilt_output = person / (TEMP_PREFIX + "rebuilt-" + broken.name)
         tool.tolerant_reads_return_nothing.add(str(rebuilt_output))
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -1395,7 +1395,7 @@ class TestTheIndexToolStopsAnswering:
         write_clip(bilal, "Bilal_260105_231500.mp4", tool)
         before = snapshot(alif)
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         # The run ends unfinished, and the day note says exactly why.

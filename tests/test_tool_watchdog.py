@@ -15,10 +15,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-import clip_normalizer
-import index_rebuild
-import tool_watchdog
+from core import cleanup_engine
+from core import clip_normalizer
+from core import index_rebuild
+from core import tool_watchdog
 
 
 class FakeClock:

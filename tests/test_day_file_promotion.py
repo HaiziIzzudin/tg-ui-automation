@@ -25,9 +25,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import clip_normalizer
-import cleanup_engine
-from cleanup_engine import (
+from core import clip_normalizer
+from core import cleanup_engine
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_COMPLETE,
     EXIT_STOPPED,

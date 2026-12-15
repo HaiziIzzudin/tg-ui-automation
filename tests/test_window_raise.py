@@ -20,8 +20,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
-import window_raise
-from window_raise import RaiseResult, raise_window
+from core import window_raise
+from core.window_raise import RaiseResult, raise_window
 from window_fakes import (
     STRANGER_HANDLE,
     TELEGRAM_HANDLE,
@@ -583,7 +583,7 @@ class TestTheSettingIsReadFromOnePlace:
         # The default hook asks ``config`` for the setting it already parsed; it
         # never reads the raw line a second time. A stand-in settings object
         # proves which source is asked, without this machine's own file.
-        import config as project_config
+        from core import config as project_config
 
         class StubSettings:
             window_raise_mode = "force"
@@ -631,7 +631,8 @@ class TestTheDefaultSeam:
             [
                 sys.executable,
                 "-c",
-                "import sys, window_raise; assert 'main' not in sys.modules",
+                "import sys; from core import window_raise; "
+                "assert 'main' not in sys.modules",
             ],
             cwd=str(Path(__file__).parent.parent),
             capture_output=True,

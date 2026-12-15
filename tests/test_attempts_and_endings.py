@@ -15,8 +15,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import clip_normalizer
-from cleanup_engine import (
+from core import clip_normalizer
+from core.cleanup_engine import (
     EXIT_COMPLETE,
     EXIT_STOPPED,
     TEMP_PREFIX,
@@ -205,7 +205,7 @@ class TestTheStepCount:
                 first.enter(rung)
 
     def test_the_counter_names_each_step_as_it_is_entered(self, caplog):
-        caplog.set_level("DEBUG", logger="cleanup_engine")
+        caplog.set_level("DEBUG", logger="core.cleanup_engine")
         steps = ClipSteps("Alif", "Alif 2026-11-06 09-12-03.mp4")
 
         steps.enter("R0")
@@ -304,7 +304,7 @@ class TestOnePassPerPersonFolder:
         first = engine.run()
         assert first.exit_code == EXIT_COMPLETE, first.reason
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         before = len(tool.commands)
         again = engine.finish_person("Alif", [str(source)])
 
@@ -334,7 +334,7 @@ class TestOnePassPerPersonFolder:
         spent = clip_steps_with_every_step_used(source)
         engine._steps_for = lambda path, person_name="": spent
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = engine.run()
 
         assert result.exit_code == EXIT_STOPPED
@@ -374,7 +374,7 @@ class TestTwoBuildsPerDay:
                 return clip_normalizer.CommandOutcome(1, "encoder failed")
             return real(command)
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(
             day_folder, tool, bin_folder, clock, runner=fail_the_first_build
         ).run()
@@ -410,7 +410,7 @@ class TestTwoBuildsPerDay:
             return real(command)
 
         before = snapshot(person)
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(
             day_folder, tool, bin_folder, clock, runner=refuse_every_build
         ).run()
@@ -506,7 +506,7 @@ class TestTheCoverageFloor:
         damage(tool, source, readable=4.0, declared=10.0, pieces=[(120, 4.0)])
         before = snapshot(person)
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(
             day_folder, tool, bin_folder, clock, thin_days="refuse-thin"
         ).run()

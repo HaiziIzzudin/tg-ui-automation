@@ -18,9 +18,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-import config
-from cleanup_engine import (
+from core import cleanup_engine
+from core import config
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EMPTY_CLIP_NOTE,
     EXIT_COMPLETE,
@@ -168,7 +168,7 @@ class TestTheThinDaySwitch:
         # which is exactly the day this answer builds anyway.
         damage(tool, source, readable=4.0, declared=10.0, pieces=[(120, 4.0)])
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -230,7 +230,7 @@ class TestADayWithNoUnitIsSettled:
             picture=False,
         )
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason

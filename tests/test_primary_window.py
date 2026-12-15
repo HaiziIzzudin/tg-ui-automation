@@ -24,8 +24,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
-import window_raise
-from config import Config, DEFAULT_PRIMARY_WINDOW_TITLE
+from core import window_raise
+from core.config import Config, DEFAULT_PRIMARY_WINDOW_TITLE
 
 UNSHOWABLE = "The Telegram window is not on screen and could not be shown."
 
@@ -184,17 +184,17 @@ class TestTheSetting:
 
     def test_an_absent_line_uses_telegram(self, monkeypatch):
         monkeypatch.delenv("PRIMARY_WINDOW_TITLE", raising=False)
-        with patch("config.get_scale_factor", return_value=1.0):
+        with patch("core.config.get_scale_factor", return_value=1.0):
             assert Config().primary_window_title == DEFAULT_PRIMARY_WINDOW_TITLE
 
     def test_a_fork_name_is_taken_as_written(self, monkeypatch):
         monkeypatch.setenv("PRIMARY_WINDOW_TITLE", "  Telegram X  ")
-        with patch("config.get_scale_factor", return_value=1.0):
+        with patch("core.config.get_scale_factor", return_value=1.0):
             assert Config().primary_window_title == "Telegram X"
 
     def test_a_blank_line_warns_and_uses_the_default_value(self, monkeypatch, caplog):
         monkeypatch.setenv("PRIMARY_WINDOW_TITLE", "   ")
-        with patch("config.get_scale_factor", return_value=1.0):
+        with patch("core.config.get_scale_factor", return_value=1.0):
             assert Config().primary_window_title == DEFAULT_PRIMARY_WINDOW_TITLE
         assert "PRIMARY_WINDOW_TITLE" in caplog.text
 

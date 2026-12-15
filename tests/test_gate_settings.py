@@ -6,8 +6,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import config as config_module
-from config import (
+from core import config as config_module
+from core.config import (
     Config,
     DEFAULT_CLEANUP_GATE,
     DEFAULT_CLEANUP_GATE_COUNT,

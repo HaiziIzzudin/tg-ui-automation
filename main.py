@@ -14,20 +14,20 @@ import ctypes
 import rotatescreen
 from dotenv import load_dotenv
 from dataclasses import dataclass
-from config import Config
-from schedule import SCHEDULE_FILENAME, ScheduleError, load_schedule
-import recorder
-from recorder import (
+from core.config import Config
+from core.schedule import SCHEDULE_FILENAME, ScheduleError, load_schedule
+from core import recorder
+from core.recorder import (
     Recorder,
     RecorderSettings,
     classify_free_space,
     ffmpeg_available,
 )
-from broadcaster import BroadcastSettings, Broadcaster, check_report
-import cleanup_trigger
-import day_folders
-import window_raise
-from window_raise import (
+from core.broadcaster import BroadcastSettings, Broadcaster, check_report
+from core import cleanup_trigger
+from core import day_folders
+from core import window_raise
+from core.window_raise import (
     NOT_ON_SCREEN,
     ensure_point_uncovered,
     raise_window,
@@ -929,7 +929,7 @@ def set_screen_size(width, height, refresh_rate=None, bit_depth=None):
     which, and a non-zero code means the program itself crashed. Reading is the
     caller's business; this function never raises on a non-zero code.
     """
-    exe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SetResolution.exe")
+    exe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "SetResolution.exe")
     completed = subprocess.run(
         screen_mode_command(exe_path, width, height, refresh_rate, bit_depth),
         capture_output=True,
@@ -946,7 +946,7 @@ def read_screen_mode_list():
     start the program raises, like the size call; the caller decides what to do
     with an empty or unreadable list.
     """
-    exe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SetResolution.exe")
+    exe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "SetResolution.exe")
     completed = subprocess.run(
         [exe_path, "LIST", "-la"],
         capture_output=True,

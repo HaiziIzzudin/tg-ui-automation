@@ -48,7 +48,8 @@ import urllib.request
 from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Tuple
 
-import day_folders
+from . import day_folders
+from .paths import PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +130,7 @@ STATUS_GAVE_UP = "gave-up"
 
 # The automator's own folder, used as the child's working directory exactly as
 # the old script ran next to the Recordings folder.
-_START_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+_START_DIRECTORY = PROJECT_ROOT
 
 
 class StreamCheckError(Exception):

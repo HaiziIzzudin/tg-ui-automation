@@ -18,18 +18,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import record_streams
-import recorder
+from core import recorder
 from record_streams import ListRecorderFarm
-from recorder import (
+from core.recorder import (
     STATUS_DISK_STOP,
     STATUS_GAVE_UP,
     STATUS_RUNNING,
     STATUS_STOPPED,
     STATUS_WAITING,
 )
-from stream_list import ListedStream
-from streams_config import StreamsSettings
-from schedule import parse_schedule
+from core.stream_list import ListedStream
+from core.streams_config import StreamsSettings
+from core.schedule import parse_schedule
 
 GB = 1024 ** 3
 

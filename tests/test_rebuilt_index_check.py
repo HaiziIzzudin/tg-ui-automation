@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_checks
+from core import cleanup_checks
 
 from test_cleanup_checks import unit
 

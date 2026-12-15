@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
-import config
+from . import config
 
 logger = logging.getLogger(__name__)
 

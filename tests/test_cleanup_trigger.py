@@ -22,8 +22,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
-from cleanup_trigger import CleanupTrigger, last_end_of
-from schedule import parse_schedule
+from core.cleanup_trigger import CleanupTrigger, last_end_of
+from core.schedule import parse_schedule
 
 # 2024-01-01 is a Monday.
 _MONDAY = datetime.datetime(2024, 1, 1)

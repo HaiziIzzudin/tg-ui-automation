@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
 import main
-import window_raise
+from core import window_raise
 from window_fakes import FakeWindow, FakeWindowLayer
 
 # The exact sentences this ticket promises.
@@ -647,5 +647,5 @@ class TestTheSourcePromises:
         # fake Windows sentence exists nowhere in the program the tests guard.
         forbidden = "0 - The operation completed " + "successfully"
         root = Path(__file__).parent.parent
-        for name in ("main.py", "window_raise.py"):
+        for name in ("main.py", "core/window_raise.py"):
             assert forbidden not in (root / name).read_text(encoding="utf-8")

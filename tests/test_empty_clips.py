@@ -29,9 +29,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-import config
-from cleanup_engine import (
+from core import cleanup_engine
+from core import config
+from core.cleanup_engine import (
     ATTEMPT_REASON,
     DAY_NOTE_NAME,
     EMPTY_CLIP_NOTE,
@@ -692,7 +692,7 @@ class TestTheEmptyKindAndTheSetting:
         assert any("CLEANUP_EMPTY_CLIPS" in line for line in caplog.text.splitlines())
 
     def test_the_hand_run_hands_its_setting_to_the_engine(self, monkeypatch):
-        import config
+        from core import config
 
         monkeypatch.setenv("CLEANUP_EMPTY_CLIPS", "keep")
         assert config.Config().empty_clips == "keep"

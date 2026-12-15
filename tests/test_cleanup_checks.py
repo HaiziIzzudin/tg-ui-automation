@@ -20,9 +20,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_checks
-import clip_normalizer
-from cleanup_checks import (
+from core import cleanup_checks
+from core import clip_normalizer
+from core.cleanup_checks import (
     SOUND_ABSENT,
     SOUND_BUILT,
     SOUND_KEPT,

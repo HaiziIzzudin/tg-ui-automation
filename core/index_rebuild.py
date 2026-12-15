@@ -35,7 +35,8 @@ import tempfile
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-import clip_normalizer
+from . import clip_normalizer
+from .paths import PROJECT_ROOT
 
 # The folder that ships beside the programs, and the program inside it.
 TOOL_FOLDER_NAME = "untrunc"
@@ -116,7 +117,7 @@ class RebuildAttempt:
 
 def program_folder() -> str:
     """Return the folder the programs live in, never the working directory."""
-    return os.path.dirname(os.path.abspath(__file__))
+    return PROJECT_ROOT
 
 
 def tool_folder() -> str:
@@ -284,7 +285,7 @@ def _rebuilt_is_usable(
     have to hold: it holds pictures, it decoded with no failure the detector
     could see, and its picture timeline sits within one second of the reference's.
     """
-    import cleanup_checks
+    from . import cleanup_checks
 
     rebuilt = cleanup_checks.measure_file(video_tool, output_path, run)
     original = cleanup_checks.measure_file(video_tool, reference_path, run)

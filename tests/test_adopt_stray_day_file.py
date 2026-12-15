@@ -31,10 +31,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-import config
+from core import cleanup_engine
+from core import config
 import daily_cleanup
-from cleanup_engine import (
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_COMPLETE,
     EXIT_STOPPED,

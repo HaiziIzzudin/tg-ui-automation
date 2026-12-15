@@ -24,7 +24,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
-from schedule import parse_schedule
+from core.schedule import parse_schedule
 
 _MONDAY = datetime.datetime(2024, 1, 1)
 
@@ -481,7 +481,7 @@ class TestStop:
         assert _messages(caplog) == []
 
     def test_the_killed_line_follows_the_job_object_when_it_is_there(self):
-        with patch("recorder.job_object_available", MagicMock(return_value=True), create=True):
+        with patch("core.recorder.job_object_available", MagicMock(return_value=True), create=True):
             assert main.job_object_protection_available() is True
         with patch.object(main.recorder, "job_object_available",
                           MagicMock(return_value=False), create=True):

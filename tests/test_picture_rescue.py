@@ -22,10 +22,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-import clip_normalizer
-import config
-from cleanup_engine import (
+from core import cleanup_engine
+from core import clip_normalizer
+from core import config
+from core.cleanup_engine import (
     BLACK_PICTURE_NOTE,
     DAY_NOTE_NAME,
     EXIT_COMPLETE,

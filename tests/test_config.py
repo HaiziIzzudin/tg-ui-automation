@@ -8,9 +8,9 @@ from pathlib import Path
 # Add the parent directory to sys.path so we can import config
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import config as config_module
+from core import config as config_module
 
-from config import (
+from core.config import (
     parse_resolution,
     parse_position,
     parse_click_points,
@@ -566,7 +566,8 @@ class TestParseRecordingsDir:
     def test_default_is_absolute_next_to_the_program(self):
         assert os.path.isabs(DEFAULT_RECORDINGS_DIR)
         expected = os.path.join(
-            os.path.dirname(os.path.abspath(config_module.__file__)), "Recordings"
+            os.path.dirname(os.path.dirname(os.path.abspath(config_module.__file__))),
+            "Recordings",
         )
         assert DEFAULT_RECORDINGS_DIR == expected
 

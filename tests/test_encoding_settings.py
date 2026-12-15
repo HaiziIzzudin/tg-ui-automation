@@ -27,10 +27,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
-import cleanup_checks
-import cleanup_engine
-import clip_normalizer
-from cleanup_engine import (
+from core import cleanup_checks
+from core import cleanup_engine
+from core import clip_normalizer
+from core.cleanup_engine import (
     BARS_SAID,
     BARS_SAID_SHORT,
     EXIT_COMPLETE,
@@ -140,7 +140,7 @@ class TestTheEncoderLadder:
 
     def test_the_identity_line_names_the_rung_and_the_family(self, caplog):
         clip_normalizer.reset_encoder_cache()
-        with caplog.at_level(logging.INFO, logger="clip_normalizer"):
+        with caplog.at_level(logging.INFO, logger="core.clip_normalizer"):
             clip_normalizer.choose_encoder("ffmpeg", FakeRunner())
         said = [record.getMessage() for record in caplog.records]
         assert (
@@ -157,7 +157,7 @@ class TestTheEncoderLadder:
                 "libx265": 1,
             }
         )
-        with caplog.at_level(logging.INFO, logger="clip_normalizer"):
+        with caplog.at_level(logging.INFO, logger="core.clip_normalizer"):
             clip_normalizer.choose_encoder("ffmpeg", failing)
         said = [record.getMessage() for record in caplog.records]
         assert (

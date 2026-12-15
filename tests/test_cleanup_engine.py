@@ -25,10 +25,10 @@ import pytest
 # Add the parent directory to sys.path so we can import cleanup_engine
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-import clip_normalizer
-import index_rebuild
-from cleanup_engine import (
+from core import cleanup_engine
+from core import clip_normalizer
+from core import index_rebuild
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_BAD_INPUT,
     EXIT_COMPLETE,
@@ -1103,7 +1103,7 @@ class TestClipNames:
     def test_the_reading_of_a_name_is_the_one_the_one_off_move_also_uses(self):
         # One reader, not two: the cleanup and the move must never disagree
         # about which files are Clips.
-        import clip_names
+        from core import clip_names
 
         assert cleanup_engine.parse_clip_name is clip_names.read_clip_name
 

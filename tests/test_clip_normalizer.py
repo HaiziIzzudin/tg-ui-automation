@@ -23,8 +23,8 @@ import pytest
 # Add the parent directory to sys.path so we can import clip_normalizer
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import clip_normalizer
-from clip_normalizer import (
+from core import clip_normalizer
+from core.clip_normalizer import (
     AUDIO_NORMALIZER,
     CAPABILITY_SECONDS,
     CPU_ENCODER,

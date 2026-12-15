@@ -25,8 +25,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import clip_normalizer
-import index_rebuild
+from core import clip_normalizer
+from core import index_rebuild
 
 # The three lines the readiness report carries, word for word.
 READY = "Index rebuild tool: ready. It rebuilt a test Clip from its test reference."

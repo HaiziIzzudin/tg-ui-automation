@@ -20,8 +20,8 @@ import pytest
 # Add the parent directory to sys.path so we can import recorder
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import recorder
-from recorder import (
+from core import recorder
+from core.recorder import (
     CHILD_TAIL_LINES,
     CLIP_NAME_PATTERN,
     LIVE_START_INDEX,
@@ -772,7 +772,9 @@ class TestStart:
         spawner = install_spawner(monkeypatch, FakeChild())
         Recorder(make_settings(tmp_path)).start(at())
         kwargs = spawner.calls[0]["kwargs"]
-        assert kwargs["cwd"] == os.path.dirname(os.path.abspath(recorder.__file__))
+        assert kwargs["cwd"] == os.path.dirname(
+            os.path.dirname(os.path.abspath(recorder.__file__))
+        )
 
     def test_empty_address_is_refused_with_a_log(self, tmp_path, monkeypatch, caplog):
         spawner = install_spawner(monkeypatch, FakeChild())

@@ -69,10 +69,10 @@ what failed, so a step can log it and carry on.
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
-import cleanup_engine
-import clip_names
-import clip_normalizer
-import tool_watchdog
+from . import cleanup_engine
+from . import clip_names
+from . import clip_normalizer
+from . import tool_watchdog
 
 logger = cleanup_engine.logger.getChild("checks")
 

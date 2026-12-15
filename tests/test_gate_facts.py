@@ -13,11 +13,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import clip_normalizer
-import gate_facts
-import recorder
-from gate_facts import DEFAULT_SCHEDULE_PATH, ScheduleFacts, count_recordings
-from recorder import RecorderSettings, build_ffmpeg_command
+from core import clip_normalizer
+from core import gate_facts
+from core import recorder
+from core.gate_facts import DEFAULT_SCHEDULE_PATH, ScheduleFacts, count_recordings
+from core.recorder import RecorderSettings, build_ffmpeg_command
 
 
 # 2024-01-01 is a Monday.
@@ -79,7 +79,7 @@ def recording_command(url="https://stream.example/live", output=None):
 
 def test_default_schedule_path_sits_next_to_this_program():
     assert DEFAULT_SCHEDULE_PATH == str(
-        Path(gate_facts.__file__).resolve().parent / "schedule.json"
+        Path(__file__).resolve().parent.parent / "schedule.json"
     )
 
 

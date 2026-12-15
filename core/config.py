@@ -4,6 +4,8 @@ import ctypes
 import datetime
 from typing import Tuple, List, Optional
 
+from .paths import PROJECT_ROOT
+
 logger = logging.getLogger(__name__)
 
 _VALID_ROTATIONS = (0, 90, 180, 270)
@@ -94,9 +96,7 @@ _MAX_PORT = 65535
 # Default Clips folder: the absolute path to "Recordings" next to the program.
 # Computed once at load time so the default is unambiguous and never joined
 # onto anything later.
-DEFAULT_RECORDINGS_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "Recordings"
-)
+DEFAULT_RECORDINGS_DIR = os.path.join(PROJECT_ROOT, "Recordings")
 
 # Default OBS program: the usual install folder on this machine. A copy of the
 # settings file on another computer points BROADCAST_OBS_PATH at its own copy.

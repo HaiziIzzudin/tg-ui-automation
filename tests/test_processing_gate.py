@@ -11,10 +11,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_gate
+from core import cleanup_gate
 import daily_cleanup
-import gate_facts
-from cleanup_gate import (
+from core import gate_facts
+from core.cleanup_gate import (
     GATE_COUNT,
     GATE_OFF,
     GATE_SCHEDULE,
@@ -67,7 +67,7 @@ def lines(caplog):
 def test_off_logs_one_start_line_and_answers_at_once(caplog):
     clock = FakeClock()
     gate, state = make_gate(clock, mode=GATE_OFF)
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True
     assert lines(caplog) == [
         "The Processing Gate is off: nothing is holding the processing."
@@ -78,7 +78,7 @@ def test_off_logs_one_start_line_and_answers_at_once(caplog):
 def test_count_start_line_and_held_line_then_open_and_settle(caplog):
     clock = FakeClock()
     gate, state = make_gate(clock, count=3, threshold=2, settle=300, poll=30)
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         # Light comes after 30 seconds; the hold logs held, then opens.
         clock.now = 0.0
         state["count"] = 3
@@ -121,7 +121,7 @@ def test_count_zero_always_holds_and_hourly_line(caplog):
         return clock.now >= 3600
 
     gate._stop_requested = stop
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is False
     text = lines(caplog)
     assert text[1] == (
@@ -147,7 +147,7 @@ def test_unreadable_is_hostile_and_holds(caplog):
         sleep=clock.sleep,
         stop_requested=lambda: clock.now >= 60 and readings.__setitem__("ok", True),
     )
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True
     text = lines(caplog)
     assert text[1] == (
@@ -172,7 +172,7 @@ def test_hourly_unreadable_still_holding_line(caplog):
         sleep=clock.sleep,
         stop_requested=lambda: clock.now >= 3600,
     )
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is False
     assert (
         "The Processing Gate is still holding the processing: the facts still "
@@ -199,7 +199,7 @@ def test_hostile_reading_resets_the_settling_stretch(caplog):
         on_sleep()
 
     gate._sleep = sleep
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True
     text = lines(caplog)
     # opened at 0, hostile at 30 -> held, light at 60 -> opened again, and
@@ -217,7 +217,7 @@ def test_hostile_reading_resets_the_settling_stretch(caplog):
 def test_zero_settle_logs_both_lines_with_zero(caplog):
     clock = FakeClock()
     gate, state = make_gate(clock, count=0, threshold=2, settle=0, poll=30)
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True
     text = lines(caplog)
     assert "The Processing Gate is open again: the processing goes on in 0 " \
@@ -230,7 +230,7 @@ def test_zero_settle_logs_both_lines_with_zero(caplog):
 def test_before_person_light_stays_open_silently_and_hostile_holds(caplog):
     clock = FakeClock()
     gate, state = make_gate(clock, count=0, threshold=2, settle=0, poll=30)
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True
         before = len(caplog.records)
         assert gate.before_person("Alice") is True
@@ -266,7 +266,7 @@ def test_schedule_no_file_logs_special_start_and_always_holds(tmp_path, caplog):
         sleep=clock.sleep,
         stop_requested=lambda: clock.now >= 30,
     )
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is False
     text = lines(caplog)
     assert text[0] == (
@@ -312,7 +312,7 @@ def test_schedule_holds_inside_and_runs_outside(tmp_path, caplog):
         sleep=clock.sleep,
         stop_requested=stop,
     )
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True
     text = lines(caplog)
     assert text[0] == (
@@ -349,7 +349,7 @@ def test_schedule_hourly_still_holding_line(tmp_path, caplog):
         sleep=clock.sleep,
         stop_requested=lambda: clock.now >= 3600,
     )
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is False
     assert (
         "The Processing Gate is still holding the processing: the clock is "
@@ -384,7 +384,7 @@ def test_schedule_deleted_file_reads_always_inside_again(tmp_path, caplog):
         sleep=clock.sleep,
         stop_requested=lambda: clock.now >= 30,
     )
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True  # outside -> opened at once
         os.remove(path)
         assert gate.before_person("Alice") is False  # deleted -> always inside
@@ -470,7 +470,7 @@ def test_count_rule_never_reads_the_schedule():
 def test_hostile_mid_person_finishes_first_then_holds_once(caplog):
     clock = FakeClock()
     gate, state = make_gate(clock, count=0, threshold=2, settle=0, poll=30)
-    with caplog.at_level(logging.INFO, logger="cleanup_gate"):
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
         assert gate.begin() is True
         gate.person_started("Alice")
         clock.now = 30
@@ -608,7 +608,7 @@ def test_hand_run_wires_gate_settings_into_the_engine(tmp_path, monkeypatch):
             seen.update(kwargs)
 
         def run(self):
-            from cleanup_engine import DayResult, EXIT_COMPLETE
+            from core.cleanup_engine import DayResult, EXIT_COMPLETE
             return DayResult(exit_code=EXIT_COMPLETE, summary=None)
 
     monkeypatch.setenv("CLEANUP_GATE", "off")

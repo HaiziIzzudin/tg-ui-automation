@@ -30,9 +30,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import config
+from core import config
 import daily_cleanup
-from cleanup_engine import (
+from core.cleanup_engine import (
     EXIT_COMPLETE,
 )
 

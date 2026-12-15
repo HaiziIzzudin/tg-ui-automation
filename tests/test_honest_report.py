@@ -23,8 +23,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-from cleanup_engine import (
+from core import cleanup_engine
+from core.cleanup_engine import (
     BLACK_PICTURE_NOTE,
     EMPTY_CLIP_NOTE,
     EXIT_COMPLETE,

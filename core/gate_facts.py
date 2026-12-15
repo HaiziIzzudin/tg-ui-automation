@@ -13,13 +13,12 @@ from typing import Callable, Optional
 
 import psutil
 
-import schedule
-from schedule import SCHEDULE_FILENAME, ScheduleError
+from . import schedule
+from .schedule import SCHEDULE_FILENAME, ScheduleError
+from .paths import PROJECT_ROOT
 
 
-DEFAULT_SCHEDULE_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), SCHEDULE_FILENAME
-)
+DEFAULT_SCHEDULE_PATH = os.path.join(PROJECT_ROOT, SCHEDULE_FILENAME)
 
 _LIVE_STREAM_PREFIXES = (
     "http://",

@@ -25,7 +25,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
-from config import Config
+from core.config import Config
 
 from test_screen_fix import (
     FakeDisplay,

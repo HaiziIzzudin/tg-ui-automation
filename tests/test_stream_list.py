@@ -15,8 +15,8 @@ import pytest
 # Add the parent directory to sys.path so we can import stream_list
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import stream_list
-from stream_list import ListedStream, parse_stream_list
+from core import stream_list
+from core.stream_list import ListedStream, parse_stream_list
 
 LIST_ADDRESS = "http://127.0.0.1:8479/"
 

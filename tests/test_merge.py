@@ -23,9 +23,9 @@ import pytest
 # Add the parent directory to sys.path so we can import cleanup_engine
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import cleanup_engine
-import clip_normalizer
-from cleanup_engine import (
+from core import cleanup_engine
+from core import clip_normalizer
+from core.cleanup_engine import (
     DAY_NOTE_NAME,
     EXIT_STOPPED,
     EXIT_COMPLETE,
@@ -360,7 +360,7 @@ def ready_index_check():
 
     The real check starts the bundled program, which no unit test may do.
     """
-    import index_rebuild
+    from core import index_rebuild
 
     return index_rebuild.ToolCheck(
         ready=True,
@@ -801,7 +801,7 @@ class TestTheCheck:
                 tool.sound_ends[command[-1]] = 20.03
             return outcome
 
-        caplog.set_level("INFO", logger="cleanup_engine")
+        caplog.set_level("INFO", logger="core.cleanup_engine")
         result = make_engine(
             day_folder, tool, bin_box, clock, runner=late_sound
         ).run()

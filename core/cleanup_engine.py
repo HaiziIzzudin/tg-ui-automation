@@ -159,13 +159,13 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-import clip_names
-import clip_normalizer
-import config
-import day_folders
-import index_rebuild
-import streams_config
-import tool_watchdog
+from . import clip_names
+from . import clip_normalizer
+from . import config
+from . import day_folders
+from . import index_rebuild
+from . import streams_config
+from . import tool_watchdog
 
 logger = logging.getLogger(__name__)
 
@@ -4436,7 +4436,7 @@ class DayCleanup:
             self._say_already_at_the_top(person_name, day_file, pending)
             return PersonResult(person=person_name)
 
-        import cleanup_checks
+        from . import cleanup_checks
 
         expectation = self._day_file_expectation(person_name, pending)
         if not expectation.measured:
@@ -4507,7 +4507,7 @@ class DayCleanup:
         had to make, recycles the Originals one by one, and disposes of the
         emptied folder. The file itself is never moved, deleted or renamed.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         found = os.path.basename(stray)
         plausible = {
@@ -4624,7 +4624,7 @@ class DayCleanup:
         is then left exactly as found. A question the tool could not answer is
         the same: no sum is invented from a reading nobody took.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         ordered = sorted(clip_paths, key=self._clip_order_key)
         pieces: List[object] = []
@@ -5699,7 +5699,7 @@ class DayCleanup:
         verdict on the Clip: it stops this person's day with everything as it was
         found rather than dropping material that is really there.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         path = entry.path
         relative = entry.relative
@@ -5790,7 +5790,7 @@ class DayCleanup:
         pictures for nothing. They are judged where they always were: against the
         day file the Clip becomes.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         faults: List[str] = []
 
@@ -5887,7 +5887,7 @@ class DayCleanup:
         means silence cannot be decided, so the answer is "not silence" and no
         Clip is ever left out on a question nobody answered.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         if measured is None:
             reading = self._sound_reading(path)
@@ -6033,7 +6033,7 @@ class DayCleanup:
         the Fixed Copy check, which compares a copy against exactly those
         numbers. A file nobody has read yet is read here.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         key = os.path.abspath(path).casefold()
         found = self._measured_units.get(key)
@@ -6211,7 +6211,7 @@ class DayCleanup:
         unit because it is the only file a later step may recycle and the only
         path a person's note may name — a scratch piece is neither.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         verdict = cleanup_checks.measure_twice(
             lambda: self._piece_numbers(piece_path),
@@ -6256,7 +6256,7 @@ class DayCleanup:
         picture that could not be read, which is exactly what the decode rule
         counts, so it travels as one.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         measured = cleanup_checks.measure_file(
             self._tool_path, piece_path, self._watch
@@ -6276,7 +6276,7 @@ class DayCleanup:
     @staticmethod
     def _sound_is_the_only_fault(verdict) -> bool:
         """True when a piece decodes cleanly and only its sound is rotten."""
-        import cleanup_checks
+        from . import cleanup_checks
 
         measurement = getattr(verdict, "measurement", None)
         return (
@@ -6296,7 +6296,7 @@ class DayCleanup:
         file joins the scratch list before it is checked, because whatever
         happens to it next it is still the ladder's own copy.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         numbers = self._piece_numbers(piece_path)
         if numbers is None or numbers.pictures <= 0:
@@ -6341,7 +6341,7 @@ class DayCleanup:
         self, origin: str, piece_path: str, piece_name: ClipName
     ) -> PreparedClip:
         """Return the unit one admitted piece contributes to the day."""
-        import cleanup_checks
+        from . import cleanup_checks
 
         measured = cleanup_checks.measure_file(
             self._tool_path, piece_path, self._watch
@@ -6371,7 +6371,7 @@ class DayCleanup:
         is what a piece cut out of a damaged Clip does. An explicit ``None`` is
         kept as it is: it means the survey looked and could not read the shape.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         own = measured.own_pictures
         if shape is _SHAPE_NOT_GIVEN:
@@ -6453,7 +6453,7 @@ class DayCleanup:
         steps = self._steps_for(path)
         steps.enter(RUNG_INDEX_REBUILD)
 
-        import cleanup_checks
+        from . import cleanup_checks
 
         reference = self._rebuild_reference(path, survey)
         if reference is None:
@@ -6956,7 +6956,7 @@ class DayCleanup:
         through the encoder, so it earns the same one-picture-frame early
         allowance a re-encoded picture does.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         reading = self._sound_reading(path)
         if reading is None:
@@ -7140,7 +7140,7 @@ class DayCleanup:
         `keep-going` (live) sets no floor at all, because a thin day is built and
         reported rather than refused.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         if self.thin_days == THIN_DAYS_REFUSE:
             return cleanup_checks.COVERAGE_FLOOR
@@ -7180,7 +7180,7 @@ class DayCleanup:
         proof at the new home is therefore a proof of the real name, exactly as
         P3 requires.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         reshaped = not (
             before is not None
@@ -7280,7 +7280,7 @@ class DayCleanup:
         honestly instead of borrowing an allowance a copied picture does not
         need.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         copy = measured.copy
         pictures = copy.own_pictures if copy.own_pictures is not None else copy.pictures
@@ -7434,7 +7434,7 @@ class DayCleanup:
         mark adds a count, never seconds), and a Clip whose own header declares
         no length is never guessed at.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         recorded = 0.0
         dead_tail = 0.0
@@ -7811,7 +7811,7 @@ class DayCleanup:
         owns the only long job in the step and a run that falls silent is stopped
         with its half-written copy discarded before anything else happens.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         base = os.path.basename(temporary_path)
         for index, unit in enumerate(units, start=1):
@@ -8113,7 +8113,7 @@ class DayCleanup:
         the join: a copy that failed its check twice gives the whole day up, so
         there is no dropped copy whose picture time has to be counted as missing.
         """
-        import cleanup_checks
+        from . import cleanup_checks
 
         kept_seconds = sum(measure.picture_seconds for measure in copies)
         accounting = self._day_accounting(healed, kept_seconds=kept_seconds)

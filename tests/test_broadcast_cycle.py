@@ -21,7 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main
-from schedule import parse_schedule
+from core.schedule import parse_schedule
 
 
 # 2024-01-01 is a Monday.

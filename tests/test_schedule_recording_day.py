@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from schedule import load_schedule, parse_schedule, recording_day
+from core.schedule import load_schedule, parse_schedule, recording_day
 
 
 # 2024-01-01 is a Monday.
