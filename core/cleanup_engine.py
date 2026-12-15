@@ -1128,6 +1128,40 @@ STALE_ORIGINAL_RECYCLED_DETAIL = (
     "was back in her folder after being recorded as handled, so it went to the "
     "recycle bin again"
 )
+# Older releases wrote a finished day's record with the person's folder in front
+# of the file name, and left the finished day file inside that folder. The record
+# is still a done mark; the file is the finished day, never an Original. It is
+# moved to the top like any other finished day, and its record is pointed at its
+# new home.
+LEGACY_DAY_FILE_MOVED_SAID = (
+    '{person}: the finished day file "{name}" was still inside her folder from '
+    "an older cleanup, so it was moved to the top of the day folder."
+)
+LEGACY_DAY_FILE_TARGET_TAKEN_SAID = (
+    'the name "{name}" is already taken at the top of the day folder, so the '
+    "older day file inside her folder was left where it lies and nothing was "
+    "sent to the recycle bin"
+)
+LEGACY_DAY_FILE_NOT_MOVED_SAID = (
+    "the older day file inside her folder could not be moved to the top of the "
+    "day folder ({reason}), so it was left where it lies and nothing was sent to "
+    "the recycle bin. Close whatever program is holding that file open and run "
+    "the cleanup again"
+)
+# A finished day file at the top is the day. An older finished day file still in
+# her folder beside it is a leftover copy: it goes to the bin, not the top file.
+LEGACY_DAY_FILE_RECYCLED_SAID = (
+    '{person}: the older day file "{name}" inside her folder went to the recycle '
+    "bin; the finished day file at the top stays."
+)
+LEGACY_DAY_FILE_RECYCLED_DETAIL = (
+    "an older finished day file still in her folder, so it went to the recycle "
+    "bin after the finished day file reached the top"
+)
+LEGACY_DAY_FILE_STUCK_SAID = (
+    "{person}: the older day file '{relative}' inside her folder could not be "
+    "moved to the recycle bin ({error}), so it is still on disk."
+)
 DAY_FILE_APPEARED_SAID = (
     'the name "{name}" was taken while the day file was being moved, so the move '
     "was abandoned; the built file stays inside her folder under its temporary "
@@ -2173,6 +2207,37 @@ class DayNote:
             if record.kind not in (NOTE_SUMMARY, NOTE_COMPLETE)
         ]
         self._rewrite(kept)
+
+    def relocate_finished_day(self, old_path: str, new_path: str) -> bool:
+        """Point a finished day's record at the file's new home.
+
+        An older release recorded a finished day inside the person's folder.
+        When that file is moved to the top of the Day Folder, the same done mark
+        must name the place the file really sits, or the count of finished days
+        and the next run's own reading would disagree. Only the two finished
+        record kinds are touched, and only the record whose path is *old_path*;
+        the rest of the note keeps its order and wording.
+        """
+        updated: List[NoteRecord] = []
+        changed = False
+        wanted = old_path.casefold()
+        for record in self._records:
+            if (
+                record.kind in (NOTE_FIXED, NOTE_MERGED)
+                and record.path.casefold() == wanted
+                and record.path != new_path
+            ):
+                updated.append(
+                    NoteRecord(
+                        kind=record.kind, path=new_path, detail=record.detail
+                    )
+                )
+                changed = True
+            else:
+                updated.append(record)
+        if changed:
+            self._rewrite(updated)
+        return changed
 
     def set_summary(self, records: Sequence[NoteRecord]) -> None:
         """Replace the note's summary block with *records*.
@@ -3728,7 +3793,25 @@ class DayCleanup:
             ]
             if not pending_paths:
                 promoted = self._named_day_file_for(person)
-                if self._stale_handled_originals(person) and promoted is not None:
+                legacy = self._legacy_day_file_for(person)
+                if legacy is not None and promoted is None:
+                    if not self._gate_before_person(person):
+                        return self._stopped_at_gate(layout, left)
+                    self._gate_person_started(person)
+                    try:
+                        result = self._recover_legacy_day_file(person, legacy)
+                    finally:
+                        self._gate_person_ended(person)
+                    if not result.handled:
+                        left.append(result)
+                        logger.error(
+                            f"{person}: the day was left unfinished; the run "
+                            f"carries on with the next person. {result.reason}"
+                        )
+                    continue
+                if promoted is not None and (
+                    legacy is not None or self._stale_handled_originals(person)
+                ):
                     if not self._gate_before_person(person):
                         return self._stopped_at_gate(layout, left)
                     self._gate_person_started(person)
@@ -4534,7 +4617,12 @@ class DayCleanup:
         folder, and recorded under a kind that means it was meant to leave the
         folder once the day file existed counts. ``LOST`` is never included, and
         the setting's ``report-only`` answer turns this whole path off, so the
-        old report-nothing behaviour is restored exactly.
+        old report-nothing behaviour is restored exactly. A file named by a
+        finished day's record (``FIXED`` or ``MERGED``) is never an Original,
+        even when an older note also has a ``RECYCLED`` line for the same path:
+        older releases built the finished day at the first Clip's own path, so
+        that name belongs to the day file and is handled by the old-day-file
+        path instead.
         """
         if self.leftover_originals != LEFTOVER_ORIGINALS_FINISH:
             return []
@@ -4548,6 +4636,7 @@ class DayCleanup:
         }
         if not handled:
             return []
+        finished = self._finished_day_file_paths()
         folder = day_folders.person_folder_path(self._day_folder, person_name)
         if not os.path.isdir(folder):
             return []
@@ -4557,7 +4646,8 @@ class DayCleanup:
                 for entry in sorted(entries, key=lambda item: item.name.casefold()):
                     if not entry.is_file() or not is_clip_file_name(entry.name):
                         continue
-                    if self._relative(entry.path).casefold() in handled:
+                    relative = self._relative(entry.path).casefold()
+                    if relative in handled and relative not in finished:
                         stale.append(entry.path)
         except OSError as error:
             logger.warning(
@@ -4566,6 +4656,157 @@ class DayCleanup:
             )
             return []
         return stale
+
+    def _finished_day_file_paths(self) -> set:
+        """Return every path the note records as a finished day file."""
+        if self._note is None:
+            return set()
+        return {
+            record.path.casefold()
+            for kind in (NOTE_FIXED, NOTE_MERGED)
+            for record in self._note.records(kind)
+            if record.path
+        }
+
+    def _legacy_day_records(self, person_name: str) -> Tuple[NoteRecord, ...]:
+        """Return the old-style finished records for one person's folder.
+
+        Older releases wrote ``FIXED`` / ``MERGED`` with the person's folder in
+        front of the file name. Those records are still done marks for a
+        finished day; only their place spelling is old. ``report-only`` keeps
+        its promise to touch nothing, so it gets no legacy work either.
+        """
+        if self._note is None:
+            return ()
+        if self.leftover_originals == LEFTOVER_ORIGINALS_REPORT:
+            return ()
+        wanted = person_name.casefold()
+        found: List[NoteRecord] = []
+        for kind in (NOTE_FIXED, NOTE_MERGED):
+            for record in self._note.records(kind):
+                if not record.path:
+                    continue
+                relative = record.path.replace("\\", "/")
+                parts = relative.split("/")
+                if len(parts) != 2 or parts[0].casefold() != wanted:
+                    continue
+                if not is_clip_file_name(parts[1]):
+                    continue
+                found.append(record)
+        return tuple(found)
+
+    def _legacy_day_file_for(
+        self, person_name: str
+    ) -> Optional[Tuple[NoteRecord, str]]:
+        """Return one old-style finished day file still inside her folder."""
+        for record in reversed(self._legacy_day_records(person_name)):
+            relative = record.path.replace("\\", "/")
+            path = self._path_of(relative)
+            if os.path.isfile(path):
+                return record, path
+        return None
+
+    def _legacy_day_files_in_folder(self, person_name: str) -> List[str]:
+        """Return every old-style finished day file still inside her folder."""
+        found: List[str] = []
+        seen: set = set()
+        for record in self._legacy_day_records(person_name):
+            relative = record.path.replace("\\", "/")
+            path = self._path_of(relative)
+            key = os.path.abspath(path).casefold()
+            if key in seen or not os.path.isfile(path):
+                continue
+            seen.add(key)
+            found.append(path)
+        return found
+
+    def _recover_legacy_day_file(
+        self, person_name: str, legacy: Tuple[NoteRecord, str]
+    ) -> PersonResult:
+        """Move an older in-folder finished day file to the top and dispose.
+
+        The old record already says the day was finished; the file now has to
+        reach the top of the Day Folder, where every finished day lives, and its
+        record has to name that place. Nothing is re-encoded or proved again, and
+        no Original is touched: older releases had already recycled them. The
+        emptied folder follows the file to the bin, exactly as a newly built day
+        does.
+        """
+        _record, source_path = legacy
+        target = os.path.join(self._day_folder, os.path.basename(source_path))
+        relative_source = self._relative(source_path)
+        name = os.path.basename(target)
+        if os.path.lexists(target):
+            return self._promotion_failed(
+                person_name,
+                LEGACY_DAY_FILE_TARGET_TAKEN_SAID.format(name=name),
+                relative_source,
+            )
+        problem = move_into_place(source_path, target, sleep=self._sleep)
+        if problem is not None:
+            return self._promotion_failed(
+                person_name,
+                LEGACY_DAY_FILE_NOT_MOVED_SAID.format(
+                    reason=_one_line(str(problem))
+                ),
+                relative_source,
+            )
+        if self._note is not None:
+            self._note.relocate_finished_day(
+                relative_source, self._relative(target)
+            )
+        logger.info(
+            LEGACY_DAY_FILE_MOVED_SAID.format(person=person_name, name=name)
+        )
+        promoted = PromotedDay(
+            person=person_name,
+            person_folder=os.path.dirname(source_path),
+            day_file=target,
+        )
+        return self._dispose_person_folder(promoted)
+
+    def _recycle_legacy_day_files(self, person_name: str) -> None:
+        """Recycle older finished day files left in her folder beside the day.
+
+        Called only once the finished day file is safely recorded at the top.
+        Each old file is recorded as recycled with its own wording; a file the
+        bin refuses stays where it is and is named with the reason.
+        """
+        paths = self._legacy_day_files_in_folder(person_name)
+        if not paths:
+            return
+        recycled, remaining = self._recycle_originals(tuple(paths))
+        for relative in recycled:
+            logger.info(
+                LEGACY_DAY_FILE_RECYCLED_SAID.format(
+                    person=person_name, name=os.path.basename(relative)
+                )
+            )
+            if self._note is not None:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_RECYCLED,
+                        path=relative,
+                        detail=LEGACY_DAY_FILE_RECYCLED_DETAIL,
+                    )
+                )
+        for relative, error in remaining:
+            logger.warning(
+                LEGACY_DAY_FILE_STUCK_SAID.format(
+                    person=person_name, relative=relative, error=error
+                )
+            )
+            if self._note is not None:
+                self._note.append_once(
+                    NoteRecord(
+                        NOTE_SKIPPED,
+                        path=relative,
+                        detail=(
+                            f"it could not be moved to the recycle bin ({error}), "
+                            f"so it is still on disk"
+                        ),
+                    )
+                )
 
     def _recycle_stale_handled_originals(self, person_name: str) -> None:
         """Send already-recorded leftover Clip files back to the Recycle Bin.
@@ -5161,6 +5402,14 @@ class DayCleanup:
         expected to be there.
         """
         left_inside = self._files_inside(promoted.person_folder)
+        if left_inside:
+            # The folder still holds something before its own trip to the bin.
+            # An older finished day file left inside a folder whose finished day
+            # file is already at the top is the one leftover this step clears:
+            # it is the day's own old copy, never an Original, and its name in
+            # the note is already a done mark.
+            self._recycle_legacy_day_files(promoted.person)
+            left_inside = self._files_inside(promoted.person_folder)
         if left_inside:
             sentence = TOP_OF_DAY_FOLDER_LEFT_SAID.format(
                 person=promoted.person,
@@ -8514,6 +8763,8 @@ class DayCleanup:
         that belongs in the bin.
         """
         for person in layout.people:
+            if self._legacy_day_file_for(person) is not None:
+                return True
             for clip in layout.clips.get(person, ()):
                 if not self._is_handled(clip.path):
                     return True
@@ -9011,7 +9262,7 @@ class DayCleanup:
             waiting = [
                 clip
                 for clip in layout.clips.get(person, ())
-                if not self._is_handled(clip.path)
+                if not self._is_handled(clip.path) and os.path.exists(clip.path)
             ]
             if not waiting or folded in promoted:
                 finished += 1

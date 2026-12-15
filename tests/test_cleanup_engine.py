@@ -1883,7 +1883,11 @@ class TestRepeatSafety:
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE
-        assert tool.commands == []
+        # The older in-folder finished day file is moved to the top and the
+        # emptied folder leaves; only the Picture line's header read may run.
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+        assert not person.exists()
+        assert only_reads(tool.commands)
         lines = note_lines(day_folder)
         assert lines[-1].startswith("COMPLETE")
         assert sum(1 for line in lines if line.startswith("FIXED")) == 1
@@ -1904,9 +1908,12 @@ class TestRepeatSafety:
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        # The one Clip on disk is listed, so nothing is fixed a second time.
+        # The one Clip on disk is listed, so nothing is fixed a second time; the
+        # older in-folder finished day file moves to the top and the folder goes.
         assert result.exit_code == EXIT_COMPLETE
-        assert tool.commands == []
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+        assert not person.exists()
+        assert only_reads(tool.commands)
         assert sum(
             1 for line in note_lines(day_folder) if line.startswith("FIXED")
         ) == 1
