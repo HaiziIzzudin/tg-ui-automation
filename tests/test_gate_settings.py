@@ -117,7 +117,7 @@ class TestGateSelector:
     def test_the_defaults_are_the_spec_values(self):
         assert DEFAULT_CLEANUP_GATE == "count"
         assert DEFAULT_CLEANUP_GATE_COUNT == 2
-        assert DEFAULT_CLEANUP_GATE_SETTLE_SECONDS == 300
+        assert DEFAULT_CLEANUP_GATE_SETTLE_SECONDS == 30
         assert DEFAULT_CLEANUP_GATE_POLL_SECONDS == 30
 
     def test_an_absent_line_takes_count_without_a_warning(self, caplog):
@@ -181,10 +181,10 @@ class TestGateThreshold:
 class TestGateSettle:
     """CLEANUP_GATE_SETTLE_SECONDS accepts zero (begin at once) and up."""
 
-    def test_an_absent_line_takes_300_without_a_warning(self, caplog):
+    def test_an_absent_line_takes_30_without_a_warning(self, caplog):
         with caplog.at_level("WARNING"):
             config = Config()
-        assert config.cleanup_gate_settle_seconds == 300
+        assert config.cleanup_gate_settle_seconds == 30
         assert not _gate_warnings(caplog, "CLEANUP_GATE_SETTLE_SECONDS")
 
     @pytest.mark.parametrize("good,expected", [("0", 0), ("300", 300), (" 60 ", 60)])
@@ -199,7 +199,7 @@ class TestGateSettle:
         monkeypatch.setenv("CLEANUP_GATE_SETTLE_SECONDS", bad)
         with caplog.at_level("WARNING"):
             config = Config()
-        assert config.cleanup_gate_settle_seconds == 300
+        assert config.cleanup_gate_settle_seconds == 30
         warnings = _gate_warnings(caplog, "CLEANUP_GATE_SETTLE_SECONDS")
         assert len(warnings) == 1
         message = warnings[0].getMessage()
@@ -207,7 +207,7 @@ class TestGateSettle:
             assert bad in message
         assert "whole number" in message
         assert "0 or up" in message
-        assert "300" in message
+        assert "30" in message
 
 
 class TestGatePoll:
