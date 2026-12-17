@@ -254,6 +254,18 @@ class BoundedCollector:
         if self._reducer is not None:
             self._reducer.record(text, truncated)
 
+    def _offer_stream(self, text: str) -> None:
+        """Give the reducer the whole decoded stream, before any record cap.
+
+        Purpose-specific reducers use this bounded hook to scan for literal
+        markers across chunks and oversized records without keeping the text.
+        """
+        if not text or self._reducer is None:
+            return
+        stream = getattr(self._reducer, "stream", None)
+        if stream is not None:
+            stream(text)
+
     def _consume_text(self, text: str) -> None:
         position = 0
         length = len(text)
@@ -294,7 +306,9 @@ class BoundedCollector:
                 self._max_chunk_bytes = len(piece)
             self._keep_diagnostic(piece)
             self._note_peak(len(piece))
-            self._consume_text(self._decoder.decode(piece, final=False))
+            decoded = self._decoder.decode(piece, final=False)
+            self._offer_stream(decoded)
+            self._consume_text(decoded)
             self._note_peak()
 
     def finish(self, *, complete: bool = True) -> None:
@@ -303,7 +317,9 @@ class BoundedCollector:
             return
         self._finished = True
         if complete:
-            self._consume_text(self._decoder.decode(b"", final=True))
+            decoded = self._decoder.decode(b"", final=True)
+            self._offer_stream(decoded)
+            self._consume_text(decoded)
             if self._record_chars or self._record_truncated or self._record_parts:
                 self._emit_record()
         else:
@@ -404,16 +420,26 @@ def _stop_process(process) -> int:
     try:
         return wait(timeout=5)
     except TypeError:
-        return wait()
+        try:
+            return wait()
+        except Exception:
+            return -1
     except subprocess.TimeoutExpired:
         try:
             process.kill()
         except Exception:
             pass
         try:
-            return wait()
+            return wait(timeout=5)
         except TypeError:
-            return wait()
+            try:
+                return wait()
+            except Exception:
+                return -1
+        except Exception:
+            return -1
+    except Exception:
+        return -1
 
 
 def run_bounded_command(
@@ -443,7 +469,7 @@ def run_bounded_command(
                     if not chunk:
                         break
                     collector.feed(chunk)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             feed_complete = False
             read_error = bounded_text(str(error))
         collector.finish(complete=feed_complete)

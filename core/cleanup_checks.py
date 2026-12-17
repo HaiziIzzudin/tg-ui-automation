@@ -69,6 +69,7 @@ what failed, so a step can log it and carry on.
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
+from . import bounded_capture
 from . import cleanup_engine
 from . import clip_names
 from . import clip_normalizer
@@ -1252,20 +1253,36 @@ def measure_file(
     that fell silent: that is a machine fault the person's step must decide, so it
     travels up untouched rather than being read as a damaged Clip.
     """
-    run = runner or clip_normalizer.run_command
+    run = runner or cleanup_engine.run_bounded_cleanup_command
     try:
         picture_command = _armed(
             cleanup_engine.build_decoded_facts_command(tool_path, path)
         )
         picture = run(picture_command)
-        own = cleanup_engine.parse_decoded_facts(picture.output)
+        if isinstance(picture, bounded_capture.CapturedOutcome):
+            own = cleanup_engine.decoded_facts_from_outcome(picture)
+            if (
+                own is not None
+                and picture.return_code not in (0, DAMAGE_STATUS)
+            ):
+                raise cleanup_engine.EvidenceUnavailable(
+                    "the recording tool's picture report ended with an error "
+                    f"(status {picture.return_code})"
+                )
+        else:
+            own = cleanup_engine.parse_decoded_facts(picture.output)
         if own is None:
             return None
 
         converted = run(
             _armed(cleanup_engine.build_converted_count_command(tool_path, path))
         )
-        converted_facts = cleanup_engine.parse_decoded_facts(converted.output)
+        if isinstance(converted, bounded_capture.CapturedOutcome):
+            converted_facts = cleanup_engine.decoded_facts_from_outcome(converted)
+            if converted.return_code not in (0, DAMAGE_STATUS):
+                converted_facts = None
+        else:
+            converted_facts = cleanup_engine.parse_decoded_facts(converted.output)
         # A conversion that cannot be read leaves the file's own count standing in,
         # exactly as the engine does, rather than stopping the day.
         pictures = (
@@ -1282,12 +1299,10 @@ def measure_file(
         # and the day's box is fitted to the upright picture. The header's numbers
         # are the fallback — they describe the stored frame, which is exactly right
         # for a day file this program wrote.
-        identity = cleanup_engine.parse_picture_identity(converted.output)
+        identity = cleanup_engine.picture_identity_from_outcome(converted)
 
         sound = run(cleanup_engine.build_sound_facts_command(tool_path, path))
-        reading = cleanup_engine.parse_sound_reading(
-            sound.output, sound.return_code
-        )
+        reading = cleanup_engine.sound_reading_from_outcome(sound)
 
         frame = None
         if shape_reader is not None:
@@ -1299,7 +1314,10 @@ def measure_file(
         if frame is None:
             frame = identity.frame
         codec = identity.codec
-    except tool_watchdog.ToolWentSilent:
+    except (
+        tool_watchdog.ToolWentSilent,
+        cleanup_engine.ClipUnreadable,
+    ):
         raise
     except Exception as error:  # a tool that cannot be started is not a crash
         logger.warning(f"'{path}' could not be measured: {error}")
@@ -1361,13 +1379,16 @@ def measure_salvaged_piece(
     recording in its own right, so its count is asked through the same conversion
     and its own timeline decides whether it agrees with that count.
     """
-    unit = measure_file(
-        tool_path,
-        path,
-        runner,
-        silence_built=silence_built,
-        silence_declared=silence_declared,
-    )
+    try:
+        unit = measure_file(
+            tool_path,
+            path,
+            runner,
+            silence_built=silence_built,
+            silence_declared=silence_declared,
+        )
+    except cleanup_engine.ClipUnreadable:
+        return None
     if unit is None:
         return None
     return PieceMeasurement(
@@ -1408,13 +1429,22 @@ def measure_fixed_copy(
     ``day_box`` is the day's one box, which F6 compares the copy's measured frame
     with. Omitting it asks no shape question at all.
     """
-    run = runner or clip_normalizer.run_command
-    copy_unit = measure_file(
-        tool_path, copy_path, run, retimed=retimed, shape_reader=shape_reader
-    )
-    original_unit = original or measure_file(
-        tool_path, original_path, run, shape_reader=shape_reader
-    )
+    run = runner or cleanup_engine.run_bounded_cleanup_command
+    try:
+        copy_unit = measure_file(
+            tool_path, copy_path, run, retimed=retimed, shape_reader=shape_reader
+        )
+    except cleanup_engine.ClipUnreadable:
+        copy_unit = None
+    if original is None:
+        try:
+            original_unit = measure_file(
+                tool_path, original_path, run, shape_reader=shape_reader
+            )
+        except cleanup_engine.ClipUnreadable:
+            return None
+    else:
+        original_unit = original
     if original_unit is None:
         return None
     if copy_unit is None:
@@ -1476,8 +1506,11 @@ def measure_day_file(
     measurement, so the day's own name rule has a measurement to speak about and a
     step can log one sentence either way.
     """
-    run = runner or clip_normalizer.run_command
-    unit = measure_file(tool_path, path, run, shape_reader=shape_reader)
+    run = runner or cleanup_engine.run_bounded_cleanup_command
+    try:
+        unit = measure_file(tool_path, path, run, shape_reader=shape_reader)
+    except cleanup_engine.ClipUnreadable:
+        unit = None
     if unit is None or unit.pictures <= 0:
         return DayMeasurement(
             pictures=0,

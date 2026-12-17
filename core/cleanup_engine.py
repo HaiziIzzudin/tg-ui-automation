@@ -159,6 +159,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from . import bounded_capture
 from . import clip_names
 from . import clip_normalizer
 from . import config
@@ -1928,6 +1929,749 @@ class ClipUnreadable(Exception):
     """
 
 
+class EvidenceUnavailable(ClipUnreadable):
+    """Raised when bounded capture could not safely recover a required fact.
+
+    A broken output read or a clipped decision-bearing record is a machine
+    fault, never a complete unanswered measurement: the fallback defaults for a
+    clean but silent tool must not be applied to an incomplete feed.
+    """
+
+
+# ---------------------------------------------------------------------------
+# Bounded evidence reducers for Cleanup tool commands
+# ---------------------------------------------------------------------------
+# Every migrated Cleanup command folds its output into one fixed-size summary as
+# records pass. The diagnostic head/tail is only for humans and is never read
+# back for a decision. Literal failure markers are scanned over the whole stream
+# with a bounded carry, so a marker outside both diagnostic samples is still
+# found and a marker split across chunks is still recognized.
+
+MAX_STREAM_KINDS = 64
+MAX_STREAM_KIND_CHARS = 2048
+MAX_STREAM_KIND_WORD = 128
+
+
+class _MarkerScanner:
+    """Bounds literal marker detection to a rolling suffix of the stream."""
+
+    def __init__(self, disk_signs, empty_signs) -> None:
+        self._disk_signs = tuple(sign.casefold() for sign in disk_signs)
+        self._empty_signs = tuple(sign.casefold() for sign in empty_signs)
+        longest = max(
+            [len(sign) for sign in (*self._disk_signs, *self._empty_signs)] or [1]
+        )
+        self._carry_chars = max(0, longest - 1)
+        self._carry = ""
+        self.disk_full = False
+        self.empty_sound = False
+
+    def observe(self, text: str) -> None:
+        if not text:
+            return
+        haystack = self._carry + text.casefold()
+        if not self.disk_full:
+            self.disk_full = any(sign in haystack for sign in self._disk_signs)
+        if not self.empty_sound:
+            self.empty_sound = any(sign in haystack for sign in self._empty_signs)
+        if self._carry_chars:
+            self._carry = haystack[-self._carry_chars:]
+        else:
+            self._carry = ""
+
+
+@dataclass(frozen=True)
+class FailureEvidence:
+    disk_full: bool = False
+    empty_sound: bool = False
+
+
+@dataclass(frozen=True)
+class HeaderEvidence:
+    declared_found: bool = False
+    declared_span: Optional[float] = None
+    span_unsafe: bool = False
+    stream_kinds: frozenset = frozenset()
+    kinds_unsafe: bool = False
+    identity_seen: bool = False
+    identity_frame: Optional[clip_normalizer.PictureShape] = None
+    identity_codec: str = ""
+    identity_unsafe: bool = False
+    disk_full: bool = False
+    empty_sound: bool = False
+
+
+@dataclass(frozen=True)
+class DecodeEvidence(HeaderEvidence):
+    frame: Optional[int] = None
+    out_time_us: Optional[int] = None
+    frame_unsafe: bool = False
+    time_unsafe: bool = False
+
+
+@dataclass(frozen=True)
+class SoundReadingEvidence:
+    out_time_us: Optional[int] = None
+    time_unsafe: bool = False
+    disk_full: bool = False
+    empty_sound: bool = False
+
+
+@dataclass(frozen=True)
+class SoundPeakEvidence:
+    peak: Optional[float] = None
+    peak_unsafe: bool = False
+    disk_full: bool = False
+    empty_sound: bool = False
+
+
+@dataclass(frozen=True)
+class PictureContentEvidence(DecodeEvidence):
+    black_seconds: float = 0.0
+    pending_freeze_start: Optional[float] = None
+    latest_qualifying_end: Optional[float] = None
+    content_unsafe: bool = False
+
+
+def _truncated_key_at_risk(text: str, keys: Sequence[str]) -> bool:
+    """True when a clipped record's visible part could be a decision key line."""
+    if "=" in text:
+        return text.split("=", 1)[0].strip() in keys
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return any(key == stripped or key.startswith(stripped) for key in keys)
+
+
+def _truncated_keyword_at_risk(text: str, keyword: str) -> bool:
+    """True when a clipped record contains or may continue *keyword*."""
+    if keyword in text:
+        return True
+    limit = min(len(text), len(keyword) - 1)
+    for size in range(1, limit + 1):
+        if text[-size:] == keyword[:size]:
+            return True
+    return False
+
+
+def _parse_progress_value(text: str) -> Tuple[Optional[str], Optional[str]]:
+    key, separator, value = text.partition("=")
+    if not separator:
+        return None, None
+    return key.strip(), value.strip()
+
+
+def _malformed_stream_line(text: str) -> bool:
+    """True for a stream-header-shaped line whose kind could not be read."""
+    return (
+        re.search(
+            r"Stream #\d+:\d+(?:\[[^\]]*\])?(?:\([^)]*\))?\s*:", text
+        )
+        is not None
+        and _STREAM_KIND_PATTERN.search(text) is None
+    )
+
+
+def _unparseable_progress_value(value: str) -> bool:
+    """A bare malformed value is a broken report; ffmpeg's log lines have spaces."""
+    return value != "N/A" and not any(character.isspace() for character in value)
+
+
+class _ToolEvidenceReducer:
+    """Base for purpose reducers: marker scan plus fixed-size facts."""
+
+    def __init__(self) -> None:
+        self._markers = _MarkerScanner(DISK_FULL_SIGNS, EMPTY_SOUND_SIGNS)
+
+    def stream(self, text: str) -> None:
+        self._markers.observe(text)
+
+    def record(self, text: str, truncated: bool) -> None:  # pragma: no cover - base
+        raise NotImplementedError
+
+
+class FailureFactsReducer(_ToolEvidenceReducer):
+    """Only the failure classification markers, no structured measurement."""
+
+    def record(self, text: str, truncated: bool) -> None:
+        return None
+
+    def facts(self) -> FailureEvidence:
+        return FailureEvidence(
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+
+class HeaderFactsReducer(_ToolEvidenceReducer):
+    """The file's own header: declared span, stream kinds and picture identity."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._declared_found = False
+        self._declared_span: Optional[float] = None
+        self._span_unsafe = False
+        self._kinds: set = set()
+        self._kind_chars = 0
+        self._kinds_unsafe = False
+        self._identity_seen = False
+        self._identity_frame = None
+        self._identity_codec = ""
+        self._identity_unsafe = False
+
+    def _record_header(self, text: str, truncated: bool) -> None:
+        if truncated:
+            if not self._declared_found and _truncated_keyword_at_risk(
+                text, "Duration:"
+            ):
+                self._span_unsafe = True
+            if _truncated_keyword_at_risk(text, "Stream #"):
+                self._kinds_unsafe = True
+            if not self._identity_seen and _truncated_keyword_at_risk(
+                text, "Video:"
+            ):
+                self._identity_unsafe = True
+            return
+        if not self._declared_found:
+            matched = _DECLARED_SPAN_PATTERN.search(text)
+            if matched is not None:
+                self._declared_found = True
+                hours, minutes, seconds = matched.groups()
+                span = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                self._declared_span = span if span > 0.0 else None
+            elif "Duration:" in text and "N/A" not in text:
+                self._span_unsafe = True
+        kinds_found = _STREAM_KIND_PATTERN.findall(text)
+        if not kinds_found and _malformed_stream_line(text):
+            self._kinds_unsafe = True
+        for kind in kinds_found:
+            if kind in self._kinds:
+                continue
+            if (
+                len(self._kinds) >= MAX_STREAM_KINDS
+                or len(kind) > MAX_STREAM_KIND_WORD
+                or self._kind_chars + len(kind) > MAX_STREAM_KIND_CHARS
+            ):
+                self._kinds_unsafe = True
+                continue
+            self._kinds.add(kind)
+            self._kind_chars += len(kind)
+        if not self._identity_seen:
+            matched = _VIDEO_LINE_PATTERN.search(text)
+            if matched is not None:
+                self._identity_seen = True
+                codec_word = matched.group(1).casefold()
+                if codec_word in H265_CODEC_WORDS:
+                    self._identity_codec = clip_normalizer.FAMILY_H265
+                elif codec_word in H264_CODEC_WORDS:
+                    self._identity_codec = clip_normalizer.FAMILY_H264
+                else:
+                    self._identity_codec = ""
+                size = _FRAME_SIZE_PATTERN.search(matched.group(0))
+                self._identity_frame = (
+                    clip_normalizer.PictureShape(
+                        int(size.group(1)), int(size.group(2))
+                    )
+                    if size is not None
+                    else None
+                )
+            elif "Video:" in text:
+                self._identity_unsafe = True
+
+    def record(self, text: str, truncated: bool) -> None:
+        self._record_header(text, truncated)
+
+    def _header_fields(self) -> dict:
+        return dict(
+            declared_found=self._declared_found,
+            declared_span=self._declared_span,
+            span_unsafe=self._span_unsafe,
+            stream_kinds=frozenset(self._kinds),
+            kinds_unsafe=self._kinds_unsafe,
+            identity_seen=self._identity_seen,
+            identity_frame=self._identity_frame,
+            identity_codec=self._identity_codec,
+            identity_unsafe=self._identity_unsafe,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def facts(self) -> HeaderEvidence:
+        return HeaderEvidence(**self._header_fields())
+
+
+class _ProgressEvidenceMixin:
+    def _init_progress(self) -> None:
+        self._frame: Optional[int] = None
+        self._out_time_us: Optional[int] = None
+        self._frame_unsafe = False
+        self._time_unsafe = False
+
+    def _record_progress(self, text: str, truncated: bool) -> None:
+        if truncated:
+            if _truncated_key_at_risk(text, ("frame", "out_time_us")):
+                if "=" in text:
+                    key = text.split("=", 1)[0].strip()
+                    if key == "frame":
+                        self._frame_unsafe = True
+                    elif key == "out_time_us":
+                        self._time_unsafe = True
+                else:
+                    stripped = text.strip()
+                    if stripped:
+                        if "frame".startswith(stripped):
+                            self._frame_unsafe = True
+                        if "out_time_us".startswith(stripped):
+                            self._time_unsafe = True
+            return
+        key, value = _parse_progress_value(text)
+        if key is None or value is None:
+            return
+        if key == "frame":
+            if value.isdigit():
+                try:
+                    self._frame = int(value)
+                except ValueError:
+                    self._frame_unsafe = True
+            elif _unparseable_progress_value(value):
+                self._frame_unsafe = True
+        elif key == "out_time_us":
+            if value.isdigit():
+                try:
+                    self._out_time_us = int(value)
+                except ValueError:
+                    self._time_unsafe = True
+            elif _unparseable_progress_value(value):
+                self._time_unsafe = True
+
+
+class DecodeFactsReducer(HeaderFactsReducer, _ProgressEvidenceMixin):
+    """Picture progress plus the stream header printed by the same decode."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._init_progress()
+
+    def record(self, text: str, truncated: bool) -> None:
+        self._record_header(text, truncated)
+        self._record_progress(text, truncated)
+
+    def facts(self) -> DecodeEvidence:
+        return DecodeEvidence(
+            frame=self._frame,
+            out_time_us=self._out_time_us,
+            frame_unsafe=self._frame_unsafe,
+            time_unsafe=self._time_unsafe,
+            **self._header_fields(),
+        )
+
+
+class SoundReadingReducer(_ToolEvidenceReducer, _ProgressEvidenceMixin):
+    """Only the sound decode's own reported time."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._init_progress()
+
+    def record(self, text: str, truncated: bool) -> None:
+        self._record_progress(text, truncated)
+
+    def facts(self) -> SoundReadingEvidence:
+        return SoundReadingEvidence(
+            out_time_us=self._out_time_us,
+            time_unsafe=self._time_unsafe,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+
+class SoundPeakReducer(_ToolEvidenceReducer):
+    """The last max_volume answer, including -inf dB."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._peak: Optional[float] = None
+        self._peak_unsafe = False
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            if _truncated_keyword_at_risk(text, "max_volume:"):
+                self._peak_unsafe = True
+            return
+        for matched in re.finditer(r"max_volume:", text):
+            rest = text[matched.end():].lstrip()
+            if re.match(r"-?(?:\d+(?:\.\d+)?|inf)\s*dB(?![A-Za-z0-9_])", rest) is None:
+                self._peak_unsafe = True
+                break
+        found = _MAX_VOLUME_PATTERN.findall(text)
+        if not found:
+            return
+        value = found[-1]
+        try:
+            if value.lstrip("-").startswith("inf"):
+                self._peak = (
+                    float("-inf") if value.startswith("-") else float("inf")
+                )
+            else:
+                self._peak = float(value)
+        except (ValueError, OverflowError):
+            self._peak_unsafe = True
+
+    def facts(self) -> SoundPeakEvidence:
+        return SoundPeakEvidence(
+            peak=self._peak,
+            peak_unsafe=self._peak_unsafe,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+
+class PictureContentReducer(DecodeFactsReducer):
+    """Picture progress plus black sum and compressed freeze evidence."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._black_seconds = 0.0
+        self._pending_freeze_start: Optional[float] = None
+        self._latest_qualifying_end: Optional[float] = None
+        self._content_unsafe = False
+
+    def record(self, text: str, truncated: bool) -> None:
+        super().record(text, truncated)
+        if truncated:
+            if any(
+                _truncated_keyword_at_risk(text, keyword)
+                for keyword in ("black_duration:", "freeze_start:", "freeze_end:")
+            ):
+                self._content_unsafe = True
+            return
+        for matched in re.finditer(r"black_duration:", text):
+            rest = text[matched.end():].lstrip()
+            if re.match(r"\d+(?:\.\d+)?(?=\s|$)", rest) is None:
+                self._content_unsafe = True
+                break
+        for matched in re.finditer(r"freeze_(?:start|end):", text):
+            rest = text[matched.end():].lstrip()
+            if re.match(r"-?\d+(?:\.\d+)?(?=\s|$)", rest) is None:
+                self._content_unsafe = True
+                break
+        black_found = _BLACK_SECONDS_PATTERN.findall(text)
+        for value in black_found:
+            try:
+                self._black_seconds += float(value)
+            except (ValueError, OverflowError):
+                self._content_unsafe = True
+        freeze_found = _FREEZE_PATTERN.findall(text)
+        for kind, value in freeze_found:
+            try:
+                number = float(value)
+            except (ValueError, OverflowError):
+                self._content_unsafe = True
+                continue
+            if kind == "start":
+                self._pending_freeze_start = number
+            elif self._pending_freeze_start is not None:
+                start = self._pending_freeze_start
+                end = number
+                if start <= EMPTY_FREEZE_START_SECONDS and (
+                    self._latest_qualifying_end is None
+                    or end > self._latest_qualifying_end
+                ):
+                    self._latest_qualifying_end = end
+                self._pending_freeze_start = None
+
+    def facts(self) -> PictureContentEvidence:
+        return PictureContentEvidence(
+            frame=self._frame,
+            out_time_us=self._out_time_us,
+            frame_unsafe=self._frame_unsafe,
+            time_unsafe=self._time_unsafe,
+            black_seconds=self._black_seconds,
+            pending_freeze_start=self._pending_freeze_start,
+            latest_qualifying_end=self._latest_qualifying_end,
+            content_unsafe=self._content_unsafe,
+            **self._header_fields(),
+        )
+
+
+def _is_header_command(command: Sequence[str]) -> bool:
+    return (
+        bool(command)
+        and "-i" in command
+        and "-progress" not in command
+        and "-y" not in command
+        and command[-1] != "-"
+    )
+
+
+def reducer_for_command(command: Sequence[str]) -> _ToolEvidenceReducer:
+    """Return the purpose reducer for one Cleanup media-tool command."""
+    arguments = [str(part) for part in command]
+    if any(
+        argument == "volumedetect"
+        or argument.startswith("volumedetect=")
+        or "volumedetect" in argument.split("=")[0].split(":")
+        for argument in arguments
+    ):
+        return SoundPeakReducer()
+    if any(
+        "blackdetect" in argument
+        for argument in arguments
+        if argument.startswith(("blackdetect", "blackdetect=", "lavfi"))
+        or "blackdetect=" in argument
+    ):
+        return PictureContentReducer()
+    if "-err_detect" in command:
+        return DecodeFactsReducer()
+    if "-progress" in command:
+        if "-vn" in command:
+            return SoundReadingReducer()
+        return DecodeFactsReducer()
+    if _is_header_command(command):
+        return HeaderFactsReducer()
+    return FailureFactsReducer()
+
+
+def run_bounded_cleanup_command(command: Sequence[str]):
+    """Run one ordinary Cleanup command through bounded capture."""
+    return bounded_capture.run_bounded_command(
+        command, reducer=reducer_for_command(command)
+    )
+
+
+def _is_bounded(outcome) -> bool:
+    return isinstance(outcome, bounded_capture.CapturedOutcome)
+
+
+def outcome_diagnostic(outcome) -> str:
+    """Return the bounded diagnostic excerpt of either outcome shape."""
+    if _is_bounded(outcome):
+        return outcome.diagnostic
+    return getattr(outcome, "output", "") or ""
+
+
+def outcome_feed_complete(outcome) -> bool:
+    if _is_bounded(outcome):
+        return bool(outcome.feed_complete)
+    return True
+
+
+def outcome_succeeded(outcome) -> bool:
+    """True only for a clean exit with a cleanly drained output stream."""
+    return outcome.return_code == 0 and outcome_feed_complete(outcome)
+
+
+def _require_bounded_complete(outcome, what: str) -> None:
+    if not outcome_feed_complete(outcome):
+        detail = "output ended early"
+        if _is_bounded(outcome) and outcome.read_error:
+            detail += f": {bounded_capture.bounded_text(outcome.read_error)}"
+        raise EvidenceUnavailable(
+            f"the recording tool's {what} was not complete ({detail})"
+        )
+
+
+def decoded_facts_from_outcome(outcome) -> Optional[DecodedFacts]:
+    if _is_bounded(outcome):
+        _require_bounded_complete(outcome, "picture report")
+        facts = outcome.facts
+        if not isinstance(facts, DecodeEvidence):
+            raise EvidenceUnavailable("the picture report had no usable summary")
+        if facts.frame_unsafe or facts.time_unsafe:
+            raise EvidenceUnavailable(
+                "the picture report's frame or time record was cut short"
+            )
+        if facts.frame is None:
+            return None
+        return DecodedFacts(
+            frame_count=facts.frame,
+            seconds=(facts.out_time_us or 0) / 1_000_000,
+        )
+    return parse_decoded_facts(getattr(outcome, "output", "") or "")
+
+
+def sound_reading_from_outcome(outcome) -> SoundReading:
+    if _is_bounded(outcome):
+        _require_bounded_complete(outcome, "sound report")
+        facts = outcome.facts
+        if not isinstance(facts, SoundReadingEvidence):
+            raise EvidenceUnavailable("the sound report had no usable summary")
+        if facts.time_unsafe:
+            raise EvidenceUnavailable("the sound report's time record was cut short")
+        microseconds = facts.out_time_us
+    else:
+        output = getattr(outcome, "output", "") or ""
+        microseconds = None
+        for line in output.splitlines():
+            key, separator, value = line.partition("=")
+            if not separator:
+                continue
+            if key.strip() == "out_time_us" and value.strip().isdigit():
+                microseconds = int(value.strip())
+    seconds = (microseconds or 0) / 1_000_000
+    decodes = outcome.return_code == 0
+    return SoundReading(
+        decodes=decodes,
+        seconds=seconds,
+        absent_stream=(
+            not decodes
+            and seconds == 0.0
+            and outcome.return_code in (INVALID_ARGUMENT_STATUS, -22)
+        ),
+    )
+
+
+def sound_peak_from_outcome(outcome) -> Optional[float]:
+    if _is_bounded(outcome):
+        _require_bounded_complete(outcome, "loudness report")
+        facts = outcome.facts
+        if not isinstance(facts, SoundPeakEvidence):
+            raise EvidenceUnavailable("the loudness report had no usable summary")
+        if facts.peak_unsafe:
+            raise EvidenceUnavailable("the loudness record was cut short")
+        return facts.peak
+    return parse_sound_peak(getattr(outcome, "output", "") or "")
+
+
+def picture_content_from_outcome(
+    outcome, length_seconds: float
+) -> Optional[PictureContent]:
+    if _is_bounded(outcome):
+        _require_bounded_complete(outcome, "picture content report")
+        facts = outcome.facts
+        if not isinstance(facts, PictureContentEvidence):
+            raise EvidenceUnavailable(
+                "the picture content report had no usable summary"
+            )
+        if (
+            facts.frame_unsafe
+            or facts.time_unsafe
+            or facts.content_unsafe
+        ):
+            raise EvidenceUnavailable(
+                "the picture content report was cut short"
+            )
+        if facts.frame is None or facts.frame <= 0:
+            return None
+        frozen_from_start = (
+            facts.pending_freeze_start is not None
+            and facts.pending_freeze_start <= EMPTY_FREEZE_START_SECONDS
+        ) or (
+            facts.latest_qualifying_end is not None
+            and facts.latest_qualifying_end
+            >= length_seconds - EMPTY_FREEZE_START_SECONDS
+        )
+        return PictureContent(
+            black_seconds=facts.black_seconds,
+            frozen_from_start=frozen_from_start,
+        )
+    return parse_picture_content(getattr(outcome, "output", "") or "", length_seconds)
+
+
+def declared_span_from_outcome(outcome) -> Optional[float]:
+    if _is_bounded(outcome):
+        _require_bounded_complete(outcome, "header report")
+        facts = outcome.facts
+        if not isinstance(facts, (HeaderEvidence, DecodeEvidence)):
+            raise EvidenceUnavailable("the header report had no usable summary")
+        if facts.span_unsafe:
+            raise EvidenceUnavailable("the duration record was cut short")
+        return facts.declared_span if facts.declared_found else None
+    return parse_declared_span(getattr(outcome, "output", "") or "")
+
+
+def stream_kinds_from_outcome(outcome) -> frozenset:
+    if _is_bounded(outcome):
+        _require_bounded_complete(outcome, "header report")
+        facts = outcome.facts
+        if not isinstance(facts, (HeaderEvidence, DecodeEvidence)):
+            raise EvidenceUnavailable("the header report had no usable summary")
+        if facts.kinds_unsafe:
+            raise EvidenceUnavailable("the stream header was cut short")
+        return facts.stream_kinds
+    return parse_stream_kinds(getattr(outcome, "output", "") or "")
+
+
+def picture_identity_from_outcome(outcome) -> PictureIdentity:
+    if _is_bounded(outcome):
+        _require_bounded_complete(outcome, "header report")
+        facts = outcome.facts
+        if not isinstance(facts, (HeaderEvidence, DecodeEvidence)):
+            raise EvidenceUnavailable("the header report had no usable summary")
+        if facts.identity_unsafe:
+            raise EvidenceUnavailable("the picture stream line was cut short")
+        return PictureIdentity(
+            frame=facts.identity_frame, codec=facts.identity_codec
+        )
+    return parse_picture_identity(getattr(outcome, "output", "") or "")
+
+
+def _outcome_failure_markers(outcome) -> Tuple[bool, bool]:
+    if _is_bounded(outcome):
+        facts = outcome.facts
+        if facts is not None and hasattr(facts, "disk_full"):
+            return bool(facts.disk_full), bool(facts.empty_sound)
+        # A direct capture with no purpose reducer still has its bounded
+        # diagnostic only; production Cleanup always passes a reducer.
+        lowered = (outcome.diagnostic or "").casefold()
+    else:
+        lowered = (getattr(outcome, "output", "") or "").casefold()
+    return (
+        any(sign in lowered for sign in DISK_FULL_SIGNS),
+        any(sign in lowered for sign in EMPTY_SOUND_SIGNS),
+    )
+
+
+def _describe_failure(
+    return_code: int,
+    output: str,
+    *,
+    disk_full: bool,
+    empty_sound: bool,
+    complete: bool,
+    doing: str = "",
+) -> Failure:
+    if disk_full:
+        plain = "the drive ran out of room while writing"
+    elif empty_sound:
+        plain = (
+            "the sound track held no sound frames at all, either because it was "
+            "recorded empty or because the Clip was cut off before its sound "
+            "arrived"
+        )
+    elif return_code in (INVALID_ARGUMENT_STATUS, -22):
+        plain = "the recording tool refused the command as invalid"
+    elif return_code == 0 and not complete:
+        plain = "the recording tool stopped before its output ended"
+    elif return_code == 0:
+        plain = "the recording tool wrote no file"
+    else:
+        plain = "the recording tool stopped with an error"
+
+    parts: List[str] = []
+    if doing:
+        parts.append(f"while {doing}")
+    parts.append(f"status {return_code}")
+    if not complete:
+        parts.append("output was incomplete")
+    words = _one_line(output)
+    if words:
+        parts.append(f'the tool said "{words}"')
+    return Failure(plain=plain, detail="; ".join(parts))
+
+
+def describe_tool_failure_outcome(outcome, doing: str = "") -> Failure:
+    disk_full, empty_sound = _outcome_failure_markers(outcome)
+    return _describe_failure(
+        outcome.return_code,
+        outcome_diagnostic(outcome),
+        disk_full=disk_full,
+        empty_sound=empty_sound,
+        complete=outcome_feed_complete(outcome),
+        doing=doing,
+    )
+
+
 # The rungs of one Clip's ladder, named exactly as the design names them.
 RUNG_HEALTH_READ = "R0"
 RUNG_TOLERANT_READ = "R1"
@@ -3263,7 +4007,7 @@ class DayCleanup:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
-        self._run = runner or clip_normalizer.run_command
+        self._run = runner or run_bounded_cleanup_command
         # The index-rebuild program prints no progress at all, so the watchdog has
         # no heartbeat to listen to and must never judge it. It stays on the plain
         # boundary, deliberately, while every video-tool run is watched.
@@ -3488,13 +4232,14 @@ class DayCleanup:
     # The watched tool run
     # ------------------------------------------------------------------
 
-    def _run_watched(self, command: Sequence[str]) -> clip_normalizer.CommandOutcome:
+    def _run_watched(self, command: Sequence[str]):
         """Run one long tool job with its progress lines watched."""
         return tool_watchdog.run_watched_command(
             command,
             window_seconds=self._watchdog_seconds,
             clock=self._clock,
             tick=self._gate_beat,
+            reducer=reducer_for_command(command),
         )
 
     def _watch(
@@ -4171,7 +4916,13 @@ class DayCleanup:
         # decides whether it is), and a file in the way that the note does not
         # name is the one thing that stops the person where they stand. Nothing
         # is read, cut or copied for either answer.
-        closed = self._close_or_block(person_name, pending)
+        try:
+            closed = self._close_or_block(person_name, pending)
+        except ClipUnreadable as error:
+            self._note_attempts(person_name, pending)
+            return PersonResult.failed(
+                person_name, str(error), machine_fault=True
+            )
         if closed is not None:
             return closed
 
@@ -4565,18 +5316,22 @@ class DayCleanup:
             self._recycle_stale_handled_originals(person_name)
             return PersonResult(person=person_name)
 
-        proof = cleanup_checks.prove_day_file(
-            self._tool_path,
-            day_file,
-            expectation.pieces,
-            self._watch,
-            expected_name="",
-            merged=expectation.merged,
-            # A long day is joined in groups, and each join may add one sound
-            # frame. The Clips are the only bound this proof has without the
-            # build's own measurements, so the same grouping cap applies.
-            groups_joined=self._groups_joined(len(expectation.pieces)),
-        )
+        try:
+            proof = cleanup_checks.prove_day_file(
+                self._tool_path,
+                day_file,
+                expectation.pieces,
+                self._watch,
+                expected_name="",
+                merged=expectation.merged,
+                # A long day is joined in groups, and each join may add one sound
+                # frame. The Clips are the only bound this proof has without the
+                # build's own measurements, so the same grouping cap applies.
+                groups_joined=self._groups_joined(len(expectation.pieces)),
+            )
+        except ClipUnreadable:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
         if not proof.passed:
             self._say_already_at_the_top(person_name, day_file, pending)
             self._recycle_stale_handled_originals(person_name)
@@ -4922,18 +5677,21 @@ class DayCleanup:
                 f'"{expectation.name}"',
             )
 
-        proof = cleanup_checks.prove_day_file(
-            self._tool_path,
-            stray,
-            expectation.pieces,
-            self._watch,
-            expected_name=expectation.name,
-            merged=expectation.merged,
-            # A long day is joined in groups, and each join may add one sound
-            # frame. The Clips are the only bound this proof has without the
-            # build's own measurements, so the same grouping cap applies.
-            groups_joined=self._groups_joined(len(expectation.pieces)),
-        )
+        try:
+            proof = cleanup_checks.prove_day_file(
+                self._tool_path,
+                stray,
+                expectation.pieces,
+                self._watch,
+                expected_name=expectation.name,
+                merged=expectation.merged,
+                # A long day is joined in groups, and each join may add one sound
+                # frame. The Clips are the only bound this proof has without the
+                # build's own measurements, so the same grouping cap applies.
+                groups_joined=self._groups_joined(len(expectation.pieces)),
+            )
+        except ClipUnreadable as error:
+            return self._block_stray_day_file(person_name, stray, str(error))
         if not proof.passed:
             return self._block_stray_day_file(person_name, stray, proof.reason)
 
@@ -5234,7 +5992,10 @@ class DayCleanup:
                 self._relative(temporary_path),
             )
 
-        problem = prove(final_path)
+        try:
+            problem = prove(final_path)
+        except ClipUnreadable as error:
+            problem = str(error)
         if problem is not None:
             # P3 failed. The file goes back inside the folder under the temporary
             # name it was built with, so no footage exists only in a doubtful file
@@ -5817,7 +6578,10 @@ class DayCleanup:
         )
         if outcome is None:
             return PictureIdentity()
-        return parse_picture_identity(outcome.output)
+        try:
+            return picture_identity_from_outcome(outcome)
+        except EvidenceUnavailable:
+            return PictureIdentity()
 
     def _from_survey(
         self,
@@ -6119,11 +6883,11 @@ class DayCleanup:
                 f"the black picture of '{relative}' could not be built: "
                 f"{_one_line(str(error))}"
             ) from error
-        if outcome.return_code != 0 or not self._has_content(built_path):
+        if not outcome_succeeded(outcome) or not self._has_content(built_path):
             self._remove_quietly(built_path)
             raise PictureRescueFailed(
                 f"the black picture of '{relative}' was not written: "
-                f"{_one_line(outcome.output)}"
+                f"{_one_line(outcome_diagnostic(outcome))}"
             )
 
         scratch.append(built_path)
@@ -6366,7 +7130,15 @@ class DayCleanup:
                 f"'{self._relative(path)}' could not be decoded for what its "
                 f"picture shows, so the run could not tell black from a fault"
             )
-        return parse_picture_content(outcome.output, length_seconds)
+        content = picture_content_from_outcome(outcome, length_seconds)
+        if outcome.return_code != 0 and (
+            _is_bounded(outcome) or content is not None
+        ):
+            raise EvidenceUnavailable(
+                f"the picture content report for '{self._relative(path)}' "
+                f"ended with an error (status {outcome.return_code})"
+            )
+        return content
 
     def _sound_reading(self, path: str) -> Optional[SoundReading]:
         """Return what *path*'s sound-only decode proves, or ``None`` on a fault."""
@@ -6377,7 +7149,7 @@ class DayCleanup:
         )
         if outcome is None:
             return None
-        return parse_sound_reading(outcome.output, outcome.return_code)
+        return sound_reading_from_outcome(outcome)
 
     def _sound_peak(self, path: str) -> Optional[float]:
         """Return the loudest moment of *path*'s sound in dB, or ``None``."""
@@ -6391,7 +7163,15 @@ class DayCleanup:
                 f"'{self._relative(path)}' could not be decoded for how loud it "
                 f"gets, so the run could not tell silence from a fault"
             )
-        return parse_sound_peak(outcome.output)
+        peak = sound_peak_from_outcome(outcome)
+        if outcome.return_code != 0 and (
+            _is_bounded(outcome) or peak is not None
+        ):
+            raise EvidenceUnavailable(
+                f"the loudness report for '{self._relative(path)}' ended with "
+                f"an error (status {outcome.return_code})"
+            )
+        return peak
 
     def _stream_kinds(self, path: str) -> Optional[frozenset]:
         """Return the stream kinds *path*'s own header names, or ``None`` on a fault.
@@ -6409,7 +7189,7 @@ class DayCleanup:
         )
         if outcome is None:
             return None
-        return parse_stream_kinds(outcome.output)
+        return stream_kinds_from_outcome(outcome)
 
     def _remember_unit(self, path: str, measured) -> None:
         """Keep the numbers *path*'s own decode just reported, for this run."""
@@ -6448,9 +7228,14 @@ class DayCleanup:
         without an index rebuild.
         """
         outcome = self._run(build_tolerant_read_command(self._tool_path, path))
-        facts = parse_decoded_facts(outcome.output)
+        facts = decoded_facts_from_outcome(outcome)
         if facts is None or facts.frame_count <= 0:
             return None
+        if outcome.return_code not in (0, 69):
+            raise EvidenceUnavailable(
+                f"the tolerant read of '{os.path.basename(path)}' ended with an "
+                f"error (status {outcome.return_code})"
+            )
         return facts.seconds
 
     def _declared_span(self, path: str) -> Optional[float]:
@@ -6463,7 +7248,7 @@ class DayCleanup:
         if key in self._declared_spans:
             return self._declared_spans[key]
         outcome = self._run(build_declared_span_command(self._tool_path, path))
-        span = parse_declared_span(outcome.output)
+        span = declared_span_from_outcome(outcome)
         self._declared_spans[key] = span
         return span
 
@@ -6571,6 +7356,13 @@ class DayCleanup:
             for partial in glob.glob(pattern.replace("%03d", "*")):
                 self._remove_quietly(partial)
             raise
+        if not outcome_feed_complete(outcome):
+            for partial in glob.glob(pattern.replace("%03d", "*")):
+                self._remove_quietly(partial)
+            raise EvidenceUnavailable(
+                f"the cut of '{os.path.basename(path)}' ended before its output "
+                f"was drained"
+            )
         written = [
             piece
             for piece in sorted(glob.glob(pattern.replace("%03d", "*")))
@@ -6579,7 +7371,7 @@ class DayCleanup:
         if outcome.return_code != 0 and not written:
             logger.warning(
                 f"The cut of '{os.path.basename(path)}' wrote nothing: "
-                f"{_one_line(outcome.output)}"
+                f"{_one_line(outcome_diagnostic(outcome))}"
             )
         return written
 
@@ -6706,11 +7498,17 @@ class DayCleanup:
             ),
             discard=(built_path,),
         )
+        if not outcome_feed_complete(outcome):
+            self._remove_quietly(built_path)
+            raise EvidenceUnavailable(
+                f"the sound rescue of '{os.path.basename(piece_path)}' ended "
+                f"before its output was drained"
+            )
         if outcome.return_code != 0 or not self._has_content(built_path):
             self._remove_quietly(built_path)
             logger.warning(
                 f"The sound rescue of '{os.path.basename(piece_path)}' wrote "
-                f"nothing: {_one_line(outcome.output)}"
+                f"nothing: {_one_line(outcome_diagnostic(outcome))}"
             )
             return None
 
@@ -7269,11 +8067,9 @@ class DayCleanup:
                     ),
                     discard=(copy_path,),
                 )
-                if outcome.return_code != 0 or not self._has_content(copy_path):
+                if not outcome_succeeded(outcome) or not self._has_content(copy_path):
                     self._remove_quietly(copy_path)
-                    failure = describe_tool_failure(
-                        outcome.return_code, outcome.output
-                    )
+                    failure = describe_tool_failure_outcome(outcome)
                     return self._fail_merge(
                         person_name,
                         originals,
@@ -7303,6 +8099,9 @@ class DayCleanup:
                 return self._fail_merge(
                     person_name, originals, final_path, problem
                 )
+        except BaseException:
+            self._remove_quietly(temporary_path)
+            raise
         finally:
             self._remove_scratch(scratch)
             self._remove_scratch(copies)
@@ -7348,7 +8147,10 @@ class DayCleanup:
         """
         from . import cleanup_checks
 
-        reading = self._sound_reading(path)
+        try:
+            reading = self._sound_reading(path)
+        except ClipUnreadable as error:
+            return f"the day's sound proof was unavailable: {error}"
         if reading is None:
             return "the day's file could not be opened to hear its sound"
         if reading.broken:
@@ -7444,21 +8246,25 @@ class DayCleanup:
 
         def build() -> Optional[Failure]:
             """Write the day's file once, under its temporary name, and check it."""
-            outcome = self._watch(command, discard=(temporary_path,))
-            if outcome.return_code != 0 or not self._has_content(temporary_path):
-                self._remove_quietly(temporary_path)
-                failure = describe_tool_failure(outcome.return_code, outcome.output)
-                return Failure(
-                    plain=f"closing the Clip failed: {failure.plain}",
-                    detail=failure.detail,
+            try:
+                outcome = self._watch(command, discard=(temporary_path,))
+                if not outcome_succeeded(outcome) or not self._has_content(temporary_path):
+                    self._remove_quietly(temporary_path)
+                    failure = describe_tool_failure_outcome(outcome)
+                    return Failure(
+                        plain=f"closing the Clip failed: {failure.plain}",
+                        detail=failure.detail,
+                    )
+                problem = self._verify_against_original(
+                    unit.path, temporary_path, facts, accounting, box=day_box
                 )
-            problem = self._verify_against_original(
-                unit.path, temporary_path, facts, accounting, box=day_box
-            )
-            if problem is not None:
+                if problem is not None:
+                    self._remove_quietly(temporary_path)
+                    return Failure(plain=problem)
+                return None
+            except BaseException:
                 self._remove_quietly(temporary_path)
-                return Failure(plain=problem)
-            return None
+                raise
 
         problem = self._build_day(person_name, build)
         if problem is not None:
@@ -7577,20 +8383,23 @@ class DayCleanup:
             and before.shape is not None
             and before.shape.matches(box)
         )
-        measured = cleanup_checks.measure_fixed_copy(
-            self._tool_path,
-            output_path,
-            source_path,
-            self._watch,
-            day_name=output_path,
-            picture_copied=not reshaped,
-            retimed=reshaped,
-            # The health read already holds the Original's numbers, so a Clip is
-            # never decoded twice for the same question.
-            original=self._measured_unit(source_path),
-            day_box=box,
-            shape_reader=self._read_shape,
-        )
+        try:
+            measured = cleanup_checks.measure_fixed_copy(
+                self._tool_path,
+                output_path,
+                source_path,
+                self._watch,
+                day_name=output_path,
+                picture_copied=not reshaped,
+                retimed=reshaped,
+                # The health read already holds the Original's numbers, so a Clip is
+                # never decoded twice for the same question.
+                original=self._measured_unit(source_path),
+                day_box=box,
+                shape_reader=self._read_shape,
+            )
+        except ClipUnreadable as error:
+            return f"the copy's own proof was unavailable: {error}"
         if measured is None:
             return "the Original could not be decoded before the fix"
 
@@ -7872,9 +8681,10 @@ class DayCleanup:
         is, so this raw count is exactly the number its check wants.
         """
         outcome = self._run(build_decoded_facts_command(self._tool_path, path))
+        facts = decoded_facts_from_outcome(outcome)
         if outcome.return_code != 0:
             return None
-        return parse_decoded_facts(outcome.output)
+        return facts
 
     def _converted_frame_count(self, path: str) -> Optional[int]:
         """Count *path*'s pictures through the day's own conversion, or ``None``.
@@ -7886,13 +8696,13 @@ class DayCleanup:
         Clip's own count standing in rather than stopping the day.
         """
         outcome = self._run(build_converted_count_command(self._tool_path, path))
+        converted = decoded_facts_from_outcome(outcome)
         if outcome.return_code != 0:
             logger.debug(
                 f"Could not count '{os.path.basename(path)}' through the day's "
                 f"conversion (status {outcome.return_code}); its own count stands in."
             )
             return None
-        converted = parse_decoded_facts(outcome.output)
         if converted is None:
             return None
         return converted.frame_count
@@ -7925,7 +8735,7 @@ class DayCleanup:
 
         converted = self._converted_frame_count(path)
         outcome = self._run(build_sound_facts_command(self._tool_path, path))
-        reading = parse_sound_reading(outcome.output, outcome.return_code)
+        reading = sound_reading_from_outcome(outcome)
         shape = self._read_shape(self._tool_path, path)
 
         # The three shapes the sound decode can prove are decided here once, so
@@ -8090,16 +8900,21 @@ class DayCleanup:
             def build() -> Optional[Failure]:
                 """Join the copies once, and check the day file that came out."""
                 before = len(scratch)
-                problem = self._build_copy_join(
-                    batch.copies, groups, temporary_path, creation_moment, scratch
-                )
-                if problem is None:
-                    problem = self._verify_copy_join(
-                        temporary_path,
-                        healed,
-                        batch.measurements,
-                        len(groups),
+                try:
+                    problem = self._build_copy_join(
+                        batch.copies, groups, temporary_path, creation_moment, scratch
                     )
+                    if problem is None:
+                        problem = self._verify_copy_join(
+                            temporary_path,
+                            healed,
+                            batch.measurements,
+                            len(groups),
+                        )
+                except BaseException:
+                    self._remove_quietly(temporary_path)
+                    self._drop_scratch(scratch, before)
+                    raise
                 if problem is not None:
                     self._remove_quietly(temporary_path)
                     self._drop_scratch(scratch, before)
@@ -8268,8 +9083,8 @@ class DayCleanup:
         wrote; both are reported in the same shape, because both mean the same
         thing to the person reading the note.
         """
-        if outcome.return_code != 0 or not self._has_content(copy_path):
-            failure = describe_tool_failure(outcome.return_code, outcome.output)
+        if not outcome_succeeded(outcome) or not self._has_content(copy_path):
+            failure = describe_tool_failure_outcome(outcome)
             return (
                 Failure(
                     plain=f"the copy of '{name}' could not be written: "
@@ -8394,8 +9209,8 @@ class DayCleanup:
             list_path, output_path, creation_moment, self._tool_path
         )
         outcome = self._watch(command, discard=(output_path,))
-        if outcome.return_code != 0 or not self._has_content(output_path):
-            return describe_tool_failure(outcome.return_code, outcome.output)
+        if not outcome_succeeded(outcome) or not self._has_content(output_path):
+            return describe_tool_failure_outcome(outcome)
         return None
 
     @staticmethod
@@ -8507,25 +9322,31 @@ class DayCleanup:
 
         kept_seconds = sum(measure.picture_seconds for measure in copies)
         accounting = self._day_accounting(healed, kept_seconds=kept_seconds)
-        measured = cleanup_checks.measure_day_file(
-            self._tool_path,
-            output_path,
-            self._watch,
-            pieces=[
-                cleanup_checks.PieceVerdict(pictures=measure.pictures)
-                for measure in copies
-            ],
-            groups_joined=groups,
-            recorded_seconds=accounting.recorded_seconds if accounting else 0.0,
-            kept_seconds=accounting.kept_seconds if accounting else 0.0,
-            missing_seconds=accounting.missing_seconds if accounting else 0.0,
-            dead_tail_seconds=(
-                accounting.dead_tail_seconds if accounting else 0.0
-            ),
-            final_name=output_path,
-            merged=True,
-            day_box=healed.box,
-        )
+        try:
+            measured = cleanup_checks.measure_day_file(
+                self._tool_path,
+                output_path,
+                self._watch,
+                pieces=[
+                    cleanup_checks.PieceVerdict(pictures=measure.pictures)
+                    for measure in copies
+                ],
+                groups_joined=groups,
+                recorded_seconds=accounting.recorded_seconds if accounting else 0.0,
+                kept_seconds=accounting.kept_seconds if accounting else 0.0,
+                missing_seconds=accounting.missing_seconds if accounting else 0.0,
+                dead_tail_seconds=(
+                    accounting.dead_tail_seconds if accounting else 0.0
+                ),
+                final_name=output_path,
+                merged=True,
+                day_box=healed.box,
+            )
+        except ClipUnreadable as error:
+            return Failure(
+                plain="the day file's own proof was unavailable",
+                detail=_one_line(str(error)),
+            )
         verdict = cleanup_checks.check_day_file(
             measured, coverage_floor=self._coverage_floor()
         )

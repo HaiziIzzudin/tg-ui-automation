@@ -217,7 +217,7 @@ def test_a_watched_command_returns_what_the_tool_printed():
     )
 
     assert outcome.return_code == 0
-    assert outcome.output.count("out_time_us=") == 2
+    assert outcome.diagnostic.count("out_time_us=") == 2
     # The heartbeat is asked for even when the builder did not ask: a run with
     # no progress lines could never be watched.
     assert "-progress" in seen[0]
