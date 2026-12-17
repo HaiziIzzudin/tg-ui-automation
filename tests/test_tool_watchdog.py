@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import cleanup_engine
 from core import clip_normalizer
 from core import index_rebuild
@@ -290,12 +291,12 @@ class ReadOnlyTool:
         command = list(command)
         self.commands.append(command)
         if "-vn" in command:
-            return clip_normalizer.CommandOutcome(0, "out_time_us=10000000\n")
+            return test_seam.LegacyCommandOutcome(0, "out_time_us=10000000\n")
         if "-vf" in command:
-            return clip_normalizer.CommandOutcome(
+            return test_seam.LegacyCommandOutcome(
                 0, "frame=300\nout_time_us=10000000\n"
             )
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             0, "frame=300\nout_time_us=10000000\nprogress=end\n"
         )
 

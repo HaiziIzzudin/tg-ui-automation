@@ -24,6 +24,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core import clip_normalizer
+from core.test_seam import LegacyCommandOutcome as CommandOutcome
 from core.clip_normalizer import (
     AUDIO_NORMALIZER,
     CAPABILITY_SECONDS,
@@ -51,7 +52,6 @@ from core.clip_normalizer import (
     TARGET_PIXEL_FORMAT,
     TARGET_VIDEO_CODEC,
     TARGET_WIDTH,
-    CommandOutcome,
     build_capability_command,
     build_encoder_probe_command,
     build_copy_command,

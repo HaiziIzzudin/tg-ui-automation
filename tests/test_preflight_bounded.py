@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from core import bounded_capture
 from core import clip_normalizer
 from core import index_rebuild
+from core import test_seam
 from core.bounded_capture import (
     MAX_CHUNK_BYTES,
     MAX_DIAGNOSTIC_HEAD_BYTES,
@@ -30,7 +31,8 @@ from core.bounded_capture import (
     TRUNCATION_MARKER,
 )
 from core.cleanup_engine import DayCleanup, EXIT_COMPLETE, EXIT_STOPPED
-from core.clip_normalizer import CommandOutcome, probe_recording_tool
+from core.clip_normalizer import probe_recording_tool
+from core.test_seam import LegacyCommandOutcome as CommandOutcome
 
 
 TOOL_SCRIPT = r'''
@@ -334,6 +336,10 @@ def test_default_startup_oversized_first_identity_is_not_replaced(tmp_path):
     assert capability.ready is False
     assert capability.identity == ""
     assert "did not identify itself" in capability.reason
+    # The refusal keeps the bounded, marked diagnostic excerpt too.
+    assert TRUNCATION_MARKER in capability.reason
+    assert "x" * 100 in capability.reason
+    assert len(capability.reason) <= MAX_DIAGNOSTIC_TEXT_CHARS + 500
     assert tool.commands() == [["-hide_banner", "-version"]]
 
 
@@ -460,6 +466,7 @@ def test_incomplete_version_output_cannot_become_ready(tmp_path, monkeypatch):
     assert capability.ready is False
     assert "did not identify itself" in capability.reason
     assert "incomplete" in capability.reason
+    assert "version pipe broke" in capability.reason
     assert len(spawned) == 1
 
 
@@ -510,6 +517,7 @@ def test_incomplete_capability_output_cannot_become_ready(tmp_path, monkeypatch)
     assert capability.ready is False
     assert "could not write a short test Clip" in capability.reason
     assert "incomplete" in capability.reason
+    assert "encode pipe broke" in capability.reason
     assert os.listdir(work_dir) == []
 
 
@@ -559,7 +567,10 @@ def test_growing_output_on_success_remains_bounded_per_command(tmp_path, monkeyp
             <= MAX_DIAGNOSTIC_HEAD_BYTES + MAX_DIAGNOSTIC_TAIL_BYTES
         )
         assert len(outcome.diagnostic) <= MAX_DIAGNOSTIC_TEXT_CHARS
-        assert outcome.stats.peak_retained_bytes <= 64 * 1024
+        assert (
+            outcome.stats.peak_retained_bytes
+            <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+        )
     assert len(capability.reason) < 500
     assert os.listdir(work_dir) == []
 
@@ -670,7 +681,7 @@ def test_default_preflight_never_uses_the_unbounded_full_text_runner(
     def forbidden(command):
         raise AssertionError("the default preflight used full text capture")
 
-    monkeypatch.setattr(clip_normalizer, "run_command", forbidden)
+    monkeypatch.setattr(test_seam, "run_legacy_command", forbidden)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     capability = probe_recording_tool(tool.path, str(work_dir))

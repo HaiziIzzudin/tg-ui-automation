@@ -25,6 +25,7 @@ import pytest
 # Add the parent directory to sys.path so we can import cleanup_engine
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import cleanup_engine
 from core import clip_normalizer
 from core import index_rebuild
@@ -272,7 +273,7 @@ class FakeRecordingTool:
         # The encoder trial encodes a few frames to the null sink and writes no
         # file. Only its exit status is an answer.
         if command[-1] == "-":
-            return clip_normalizer.CommandOutcome(0, "")
+            return test_seam.LegacyCommandOutcome(0, "")
 
         # A Picture Rescue builds a black picture from a synthetic source and
         # keeps the Clip's real sound. It is answered from the colour string
@@ -282,11 +283,11 @@ class FakeRecordingTool:
 
         sources = self._sources_of(command)
         if sources is None:
-            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+            return test_seam.LegacyCommandOutcome(1, "cannot open the input")
 
         for source in sources:
             if self._lookup(self.media, source) is None:
-                return clip_normalizer.CommandOutcome(1, "cannot open the input")
+                return test_seam.LegacyCommandOutcome(1, "cannot open the input")
 
         output = command[-1]
         if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
@@ -330,7 +331,7 @@ class FakeRecordingTool:
         if "-vn" in command:
             # The sound-only day writes no picture stream at all.
             self.pictureless.add(str(output))
-        return clip_normalizer.CommandOutcome(0, "")
+        return test_seam.LegacyCommandOutcome(0, "")
 
     @staticmethod
     def _asks_for_the_header(command):
@@ -384,7 +385,7 @@ class FakeRecordingTool:
             facts = self._lookup(self.media, source)
             seconds = facts[1] if facts else None
         if seconds is None:
-            return clip_normalizer.CommandOutcome(
+            return test_seam.LegacyCommandOutcome(
                 1, f"{source}: Invalid data found when processing input\n"
             )
         # The tool prints the length as hours, minutes and seconds, so a Clip
@@ -407,7 +408,7 @@ class FakeRecordingTool:
             streams += (
                 "  Stream #0:1[0x2](und): Audio: aac, 48000 Hz, stereo, fltp\n"
             )
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             1,
             f"Input #0, mov, from '{source}':\n"
             f"  Duration: {stamp}, start: 0.000000, bitrate: 100 kb/s\n"
@@ -426,7 +427,7 @@ class FakeRecordingTool:
         source = command[command.index("-i") + 1]
         facts = self._lookup(self.media, source)
         if facts is None or self._is_pictureless(source):
-            return clip_normalizer.CommandOutcome(
+            return test_seam.LegacyCommandOutcome(
                 1, f"Stream map '0:v:0' matches no streams.\n"
             )
         frames, seconds = facts
@@ -440,7 +441,7 @@ class FakeRecordingTool:
             )
             if frozen_from_start:
                 answer += "lavfi.freezedetect.freeze_start: 0\n"
-        return clip_normalizer.CommandOutcome(0, answer)
+        return test_seam.LegacyCommandOutcome(0, answer)
 
     def _peak_answer(self, command):
         """Answer the loudest moment of the sound, the way ``volumedetect`` does."""
@@ -448,7 +449,7 @@ class FakeRecordingTool:
         peak = self._lookup(self.peaks, source)
         if peak is None:
             peak = -20.0
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             0,
             f"n_samples: 0\n"
             f"mean_volume: {peak:.1f} dB\n"
@@ -472,7 +473,7 @@ class FakeRecordingTool:
         if scripted is REBUILD_VANISHES:
             raise OSError("the index rebuild tool vanished")
         if scripted is REBUILD_WRITES_NOTHING:
-            return clip_normalizer.CommandOutcome(1, "no moov atom found")
+            return test_seam.LegacyCommandOutcome(1, "no moov atom found")
 
         frames, seconds = scripted
         Path(output).write_bytes(b"rebuilt picture")
@@ -482,7 +483,7 @@ class FakeRecordingTool:
         self.rebuild_outputs.append(str(output))
         if str(broken) in self.rebuild_damage:
             self.damaged_clips.add(str(output))
-        return clip_normalizer.CommandOutcome(0, "Info: saving the fixed file")
+        return test_seam.LegacyCommandOutcome(0, "Info: saving the fixed file")
 
     def _cut(self, command):
         """Write the pieces the segmenter would write, and teach them to the fake."""
@@ -507,7 +508,7 @@ class FakeRecordingTool:
                 sound = self.cut_sounds_all.get(str(source))
             if sound is not None:
                 self.sounds[piece] = sound
-        return clip_normalizer.CommandOutcome(0, "")
+        return test_seam.LegacyCommandOutcome(0, "")
 
     def _default_pieces(self, source):
         """Return the five-second pieces a cut of *source* really produces."""
@@ -539,11 +540,11 @@ class FakeRecordingTool:
 
         if "-err_detect" in command:
             if str(source) in self.tolerant_reads_return_nothing:
-                return clip_normalizer.CommandOutcome(1, "moov atom not found")
+                return test_seam.LegacyCommandOutcome(1, "moov atom not found")
             prefix = self._lookup(self.prefixes, source)
             facts = self._lookup(self.media, source)
             if facts is None:
-                return clip_normalizer.CommandOutcome(1, "moov atom not found")
+                return test_seam.LegacyCommandOutcome(1, "moov atom not found")
             if prefix is None:
                 prefix = facts[1]
             frames = int(round(prefix * clip_normalizer.TARGET_FRAME_RATE))
@@ -551,7 +552,7 @@ class FakeRecordingTool:
 
         facts = self._lookup(self.media, source)
         if facts is None:
-            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+            return test_seam.LegacyCommandOutcome(1, "cannot open the input")
         frames, seconds = facts
         stream = ""
         if "-vf" in command:
@@ -571,7 +572,7 @@ class FakeRecordingTool:
     @staticmethod
     def _picture_answer(frames, seconds, status=0, stream=""):
         """Return one picture decode's report, in the shape the tool prints."""
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             status,
             f"{stream}"
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
@@ -593,7 +594,7 @@ class FakeRecordingTool:
         else:
             facts = self._lookup(self.media, source)
             if facts is None:
-                return clip_normalizer.CommandOutcome(1, "cannot open the input")
+                return test_seam.LegacyCommandOutcome(1, "cannot open the input")
             return_code, microseconds = 0, int(facts[1] * 1_000_000)
 
         if microseconds is None:
@@ -602,7 +603,7 @@ class FakeRecordingTool:
         else:
             time_line = f"out_time_us={microseconds}\n"
             extra = ""
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             return_code,
             f"{extra}{time_line}"
             f"out_time_ms=N/A\nprogress=end\n",
@@ -636,7 +637,7 @@ class FakeRecordingTool:
         self.sound_ends[output] = length
         self.shapes[output] = clip_normalizer.PictureShape(width, height)
         self.codecs[output] = self._written_codec(command)
-        return clip_normalizer.CommandOutcome(0, "")
+        return test_seam.LegacyCommandOutcome(0, "")
 
     def _sources_of(self, command):
         """Return the inputs a command reads, following a concat list if any.
@@ -768,7 +769,7 @@ def tool_failing_close_when_full(tool, drive, free_when_full, only_for=None):
         if writing and (only_for is None or os.path.dirname(command[-1]) == only_for):
             Path(command[-1]).write_bytes(b"half written")
             drive.free = free_when_full
-            return clip_normalizer.CommandOutcome(1, "no space left on device")
+            return test_seam.LegacyCommandOutcome(1, "no space left on device")
         return original(command)
 
     return run
@@ -1771,7 +1772,7 @@ class TestSingleClipDay:
 
         def failing_close(command):
             if "-progress" not in command:
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
         engine = DayCleanup(
@@ -1958,7 +1959,7 @@ class TestRepeatSafety:
 
         def failing_close(command):
             if "-progress" not in command:
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
         failing = DayCleanup(
@@ -3264,7 +3265,7 @@ class TestTheSummaryBlock:
 
         def failing_close(command):
             if "-progress" not in command:
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
         engine = make_engine(
@@ -4253,7 +4254,7 @@ class TestPlainFailureWording:
         def run(command):
             if joins_the_day(command):
                 Path(command[-1]).write_bytes(b"half written")
-                return clip_normalizer.CommandOutcome(status, words)
+                return test_seam.LegacyCommandOutcome(status, words)
             return original(command)
 
         return run
@@ -4405,7 +4406,7 @@ class TestPlainFailureWording:
 
         def failing_close(command):
             if "-progress" not in command:
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
         result = make_engine(

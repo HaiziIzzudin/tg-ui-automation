@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import clip_normalizer
 from core.cleanup_engine import (
     EXIT_COMPLETE,
@@ -371,7 +372,7 @@ class TestTwoBuildsPerDay:
             if is_a_day_build(command) and not refused:
                 real(command)
                 refused.append(list(command))
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return real(command)
 
         caplog.set_level("INFO", logger="core.cleanup_engine")
@@ -406,7 +407,7 @@ class TestTwoBuildsPerDay:
         def refuse_every_build(command):
             if is_a_day_build(command):
                 real(command)
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return real(command)
 
         before = snapshot(person)
@@ -464,7 +465,7 @@ class TestTwoBuildsPerDay:
             if is_a_day_build(command) and not refused:
                 real(command)
                 refused.append(list(command))
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return real(command)
 
         result = make_engine(
@@ -591,7 +592,7 @@ class TestAcrossRuns:
         def refuse_every_build(command):
             if is_a_day_build(command):
                 real(command)
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return real(command)
 
         first = make_engine(

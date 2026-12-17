@@ -18,9 +18,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from core import bounded_capture
+from core import cleanup_checks
 from core import cleanup_engine
 from core import clip_normalizer
 from core import index_rebuild
+from core import test_seam
 from core import tool_watchdog
 
 
@@ -74,7 +76,7 @@ def forbid_full_capture(monkeypatch):
     def forbidden(command):
         raise AssertionError("the full-text capture runner was used")
 
-    monkeypatch.setattr(clip_normalizer, "run_command", forbidden)
+    monkeypatch.setattr(test_seam, "run_legacy_command", forbidden)
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +261,10 @@ def assert_bounded_stats(outcome):
     assert outcome.stats.max_chunk_bytes <= bounded_capture.MAX_CHUNK_BYTES
     assert outcome.stats.max_record_chars <= bounded_capture.MAX_RECORD_CHARS
     assert outcome.stats.max_record_bytes <= bounded_capture.MAX_RECORD_BYTES
-    assert outcome.stats.peak_retained_bytes <= 64 * 1024
+    assert (
+        outcome.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
     assert len(outcome.diagnostic) <= bounded_capture.MAX_DIAGNOSTIC_TEXT_CHARS
 
 
@@ -453,6 +458,49 @@ def test_default_check_test_pair_video_read_failure_is_not_ready(
     assert check.found is True and check.ready is False
 
 
+def test_check_test_pair_does_not_swallow_tool_went_silent(tmp_path, monkeypatch):
+    forbid_full_capture(monkeypatch)
+    tool_path = tmp_path / "untrunc.exe"
+    tool_path.write_bytes(b"fake program")
+    pair = ControlledPair()
+    monkeypatch.setattr(bounded_capture, "_start_process", pair.spawn)
+
+    def went_silent(*args, **kwargs):
+        raise tool_watchdog.ToolWentSilent()
+
+    monkeypatch.setattr(cleanup_checks, "measure_file", went_silent)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    stranger = work_dir / "stranger.txt"
+    stranger.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(tool_watchdog.ToolWentSilent):
+        index_rebuild.check_test_pair(str(tool_path), work_dir=str(work_dir))
+
+    # Owned scratch is still removed; unrelated files stay.
+    assert not os.path.exists(pair.destinations[0])
+    assert list(work_dir.iterdir()) == [stranger]
+
+
+def test_check_test_pair_treats_unavailable_or_unreadable_proof_as_not_ready(
+    tmp_path, monkeypatch
+):
+    forbid_full_capture(monkeypatch)
+    tool_path = tmp_path / "untrunc.exe"
+    tool_path.write_bytes(b"fake program")
+    pair = ControlledPair()
+    monkeypatch.setattr(bounded_capture, "_start_process", pair.spawn)
+
+    def unavailable(*args, **kwargs):
+        raise cleanup_engine.EvidenceUnavailable("feed was incomplete")
+
+    monkeypatch.setattr(cleanup_checks, "measure_file", unavailable)
+    check = index_rebuild.check_test_pair(str(tool_path), video_tool="ffmpeg")
+
+    assert check.found is True
+    assert check.ready is False
+
+
 def test_default_rebuild_reports_missing_unstartable_empty_and_valid(
     tmp_path, monkeypatch
 ):
@@ -555,7 +603,10 @@ def test_default_rebuild_noisy_output_is_bounded(tmp_path, monkeypatch):
     assert len(outcomes) == 1
     assert_bounded(outcomes[0])
     assert outcomes[0].diagnostic_truncated is True
-    assert outcomes[0].stats.peak_retained_bytes <= 64 * 1024
+    assert (
+        outcomes[0].stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -685,18 +736,16 @@ def test_cut_and_rebuild_are_status_only_reducers():
     probe = clip_normalizer.build_encoder_probe_command(
         "ffmpeg", clip_normalizer.ENCODER_LADDER[0]
     )
-    assert isinstance(
-        cleanup_engine.reducer_for_command(probe).facts(),
-        cleanup_engine.FailureEvidence,
-    )
+    probe_reducer = cleanup_engine.reducer_for_command(probe)
+    assert isinstance(probe_reducer, cleanup_engine.StatusOnlyReducer)
+    assert probe_reducer.facts() is None
 
     rebuild = index_rebuild.build_rebuild_command(
         "untrunc.exe", "ref.mp4", "broken.mp4", "out.mp4"
     )
-    assert isinstance(
-        cleanup_engine.reducer_for_command(rebuild).facts(),
-        cleanup_engine.FailureEvidence,
-    )
+    rebuild_reducer = cleanup_engine.reducer_for_command(rebuild)
+    assert isinstance(rebuild_reducer, cleanup_engine.StatusOnlyReducer)
+    assert rebuild_reducer.facts() is None
 
     tolerant = cleanup_engine.build_tolerant_read_command("ffmpeg", "in.mp4")
     assert isinstance(
@@ -832,3 +881,141 @@ def test_watched_silence_exception_output_is_bounded_and_marked():
     assert bounded_capture.TRUNCATION_MARKER in stopped.value.output
     assert process.terminated is True
     assert stream.closed is True
+
+
+def test_production_defaults_never_invoke_full_text_capture_on_error_paths(
+    tmp_path, monkeypatch
+):
+    forbid_full_capture(monkeypatch)
+
+    # Missing tool on both preflight routes: the default drains bounded and
+    # reports the start failure without touching the legacy runner.
+    def gone(command):
+        raise OSError("tool vanished")
+
+    monkeypatch.setattr(bounded_capture, "_start_process", gone)
+    capability = clip_normalizer.probe_recording_tool(
+        "ffmpeg", str(tmp_path / "work")
+    )
+    assert capability.ready is False
+    assert "tool vanished" in capability.reason
+    assert (
+        clip_normalizer.probe_encoder("ffmpeg", clip_normalizer.ENCODER_LADDER[0])
+        is False
+    )
+    reference = tmp_path / "ref.mp4"
+    broken = tmp_path / "broken.mp4"
+    reference.write_bytes(b"ref")
+    broken.write_bytes(b"broken")
+    assert index_rebuild.rebuild(
+        str(reference), str(broken), str(tmp_path / "out.mp4")
+    ).started is False
+    missing_program = str(tmp_path / "missing-untrunc.exe")
+    missing_check = index_rebuild.check_test_pair(
+        missing_program, video_tool="ffmpeg"
+    )
+    assert missing_check.found is False
+    assert missing_check.ready is False
+
+    # Incomplete reader failure on a measurement goes through bounded capture
+    # and refuses as unavailable, never through full text.
+    def broken_reader(command):
+        return FakeProcess(
+            [b"frame=300\nout_time_us=10000000\n"],
+            return_code=0,
+            error=OSError("measurement pipe broke"),
+        )
+
+    monkeypatch.setattr(bounded_capture, "_start_process", broken_reader)
+    with pytest.raises(cleanup_engine.EvidenceUnavailable):
+        cleanup_checks.measure_file("ffmpeg", "a.mp4")
+
+    # A forced noisy failure in a real default engine run still only drains
+    # bounded evidence; the full-text seam stays untouched.
+    import test_cleanup_engine as test_engine
+
+    day_folder = tmp_path / "Clips-20260105"
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    tool = test_engine.FakeRecordingTool()
+    test_engine.write_clip(
+        person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+    )
+    noisy_text = "fatal: " + "q" * 200_000
+
+    def noisy_write_failure(command):
+        is_write = (
+            "-progress" not in command
+            and bool(command)
+            and command[-1] != "-"
+            and "-i" in command
+        )
+        if is_write:
+            return test_seam.LegacyCommandOutcome(1, noisy_text)
+        return tool(command)
+
+    from test_bounded_cleanup import fake_spawn_for
+
+    monkeypatch.setattr(
+        bounded_capture,
+        "_start_process",
+        fake_spawn_for(noisy_write_failure, watched=False),
+    )
+    monkeypatch.setattr(
+        tool_watchdog,
+        "_start_process",
+        fake_spawn_for(noisy_write_failure, watched=True),
+    )
+    outcomes = spy_bounded_outcomes(monkeypatch)
+    engine = cleanup_engine.DayCleanup(
+        str(day_folder),
+        tool_path="ffmpeg",
+        capability_probe=lambda: type(
+            "Ready",
+            (),
+            {"ready": True, "reason": "ready", "identity": "ffmpeg", "encoder": None},
+        )(),
+        index_check=lambda: index_rebuild.ToolCheck(
+            ready=True,
+            found=True,
+            path=index_rebuild.default_tool_path(),
+            sentence=index_rebuild.READY_SENTENCE,
+        ),
+        recycle=lambda path: None,
+        recycle_probe=lambda: None,
+        free_space_bytes=lambda folder: 10 ** 13,
+        clock=lambda: 0.0,
+        sleep=lambda seconds: None,
+        growth_check_seconds=0.0,
+        shape_reader=tool.shape,
+    )
+    result = engine.run()
+    assert result.exit_code == cleanup_engine.EXIT_STOPPED
+    assert outcomes
+    assert all(
+        outcome.stats.peak_retained_bytes <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+        for outcome in outcomes
+    )
+    assert any(outcome.diagnostic_truncated for outcome in outcomes)
+
+
+def test_plain_output_object_cannot_select_legacy_full_text():
+    import types
+
+    plain = types.SimpleNamespace(
+        return_code=0,
+        output="frame=300\nout_time_us=10000000\nprogress=end\n",
+    )
+    with pytest.raises(TypeError):
+        cleanup_engine.decoded_facts_from_outcome(plain)
+    with pytest.raises(TypeError):
+        cleanup_engine.outcome_diagnostic(plain)
+    with pytest.raises(TypeError):
+        clip_normalizer.probe_encoder(
+            "ffmpeg",
+            clip_normalizer.ENCODER_LADDER[0],
+            runner=lambda command: plain,
+        )
+    assert not hasattr(clip_normalizer, "run_command")
+    assert not hasattr(clip_normalizer, "CommandOutcome")

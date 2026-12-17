@@ -28,6 +28,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import cleanup_checks
 from core import cleanup_engine
 from core import clip_normalizer
@@ -823,7 +824,7 @@ class TestTheRungsRunOnce:
 
         def refuse_the_day(command):
             if "-filter_complex" in command:
-                return clip_normalizer.CommandOutcome(1, "encoder failed")
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return real(command)
 
         result = make_engine(
