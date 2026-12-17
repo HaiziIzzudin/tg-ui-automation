@@ -875,8 +875,9 @@ class Recorder:
             return False
 
         # Note what is already in the folder: those files belong to an earlier
-        # run and are never announced.
-        self._clips_at_start = set(self._list_clip_names() or [])
+        # run and are never announced. One closing scan builds the set directly,
+        # so no second full listing is taken.
+        self._clips_at_start = self._snapshot_clip_names(folder) or set()
 
         # Stream Check: pick the newest segment that really exists, on the
         # first start and on every reconnection. It never raises and fell back
@@ -1188,40 +1189,49 @@ class Recorder:
         skipped, so only a name appearing afterwards counts. When a Clip-name
         prefix is set, only files led by it count: the folder may hold the
         automator's own Clips or older flat list Clips, and announcing somebody
-        else's file would name the wrong Clip. A folder that cannot be listed
-        is a debug note and gives None; it never raises.
-        """
-        names = self._list_clip_names()
-        if names is None:
-            return None
-
-        fresh = [
-            name
-            for name in names
-            if name not in self._clips_at_start
-            and name.startswith(self._settings.clip_name_prefix)
-        ]
-        if not fresh:
-            return None
-        # Names are timestamps, so the largest name is the newest file. Any
-        # failure while picking it out is the caller's to swallow.
-        return max(fresh)
-
-    def _list_clip_names(self) -> Optional[List[str]]:
-        """Return the file names in the folder in use, or None when unlistable.
-
-        The folder is the one the run latched at its start, so a Day Folder
-        that has since stopped being the newest one is still watched correctly.
-        A missing folder, a folder that is really a file, or a denied read is a
-        quiet debug note: the recorder keeps running either way.
+        else's file would name the wrong Clip. The folder is scanned once,
+        keeping only the lexicographically best fresh name, never a list of all
+        candidates. A failed scan, even partway through, closes the iterator,
+        is a debug note, and gives None; it never raises.
         """
         folder = self._clip_folder or self._settings.output_dir
+        prefix = self._settings.clip_name_prefix
+        newest: Optional[str] = None
         try:
-            return os.listdir(folder)
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name in self._clips_at_start:
+                        continue
+                    if not name.startswith(prefix):
+                        continue
+                    # Names are timestamps, so the largest name is the newest
+                    # file. Keeping the best so far keeps the scan's temporary
+                    # space constant however large the folder is.
+                    if newest is None or name > newest:
+                        newest = name
         except OSError as error:
             logger.debug(
-                f"Could not read the output folder "
-                f"'{folder}': {error}"
+                f"Could not read the output folder '{folder}': {error}"
+            )
+            return None
+        return newest
+
+    def _snapshot_clip_names(self, folder: str) -> Optional[set]:
+        """Return the exact pre-existing names in *folder*, or None.
+
+        The snapshot is built straight from one closing directory scan, so it
+        matches what a full listing would have held without an extra copy of
+        the names. A missing folder, a folder that is really a file, or a
+        denied read is a quiet debug note: the recorder keeps running either
+        way.
+        """
+        try:
+            with os.scandir(folder) as entries:
+                return {entry.name for entry in entries}
+        except OSError as error:
+            logger.debug(
+                f"Could not read the output folder '{folder}': {error}"
             )
             return None
 
