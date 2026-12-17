@@ -7,6 +7,7 @@ network request is made, nothing is read from a real disk, and nothing sleeps.
 Ctrl+C path can be checked without running the loop for real.
 """
 import datetime
+import json
 import logging
 import signal
 import sys
@@ -18,7 +19,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import record_streams
-from core import recorder
+from core import recorder, stream_list
 from record_streams import ListRecorderFarm
 from core.recorder import (
     STATUS_DISK_STOP,
@@ -1134,6 +1135,332 @@ class TestReadingTheReply:
         assert record_streams.read_list_entries("http://bridge.test/", 5.0) is None
         assert any(
             "connection refused" in record.getMessage() for record in caplog.records
+        )
+
+    def test_one_successful_fetch_is_json_decoded_once(self, monkeypatch):
+        calls = []
+        real_loads = stream_list.json.loads
+
+        def counting_loads(text):
+            calls.append(text)
+            return real_loads(text)
+
+        monkeypatch.setattr(stream_list.json, "loads", counting_loads)
+        reply = (
+            '[{"username": "Jevv", '
+            '"stream": "http://bridge.test/1/camera.m3u8"}]'
+        )
+        monkeypatch.setattr(
+            record_streams, "fetch_stream_list_text", lambda address, timeout: reply
+        )
+
+        assert record_streams.read_list_entries("http://bridge.test/", 5.0) == [
+            listed("Jevv")
+        ]
+        assert calls == [reply]
+
+    def test_a_malformed_tail_after_entries_is_unreadable_and_decoded_once(
+        self, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        calls = []
+        real_loads = stream_list.json.loads
+
+        def counting_loads(text):
+            calls.append(text)
+            return real_loads(text)
+
+        monkeypatch.setattr(stream_list.json, "loads", counting_loads)
+        reply = (
+            '[{"username": "Jevv", '
+            '"stream": "http://bridge.test/1/camera.m3u8"},'
+        )
+        monkeypatch.setattr(
+            record_streams, "fetch_stream_list_text", lambda address, timeout: reply
+        )
+
+        assert record_streams.read_list_entries("http://bridge.test/", 5.0) is None
+        assert calls == [reply]
+        assert any(
+            "not a JSON array" in record.getMessage() for record in caplog.records
+        )
+
+    def test_a_valid_array_of_all_skipped_items_is_an_empty_roster(
+        self, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        reply = '[{"username": "Qiqi"}, {"username": "noww"}]'
+        monkeypatch.setattr(
+            record_streams, "fetch_stream_list_text", lambda address, timeout: reply
+        )
+
+        assert record_streams.read_list_entries("http://bridge.test/", 5.0) == []
+        assert sum(
+            "Stream List item" in record.getMessage()
+            and record.levelno == logging.DEBUG
+            for record in caplog.records
+        ) == 2
+
+
+# ---------------------------------------------------------------------------
+# A reply read by the poll, then reconciled for real
+# ---------------------------------------------------------------------------
+
+JEVV_REPLY = (
+    '[{"username": "Jevv", "stream": "http://bridge.test/1/camera.m3u8"}]'
+)
+
+
+def feed_poll(monkeypatch, farm, moment, reply):
+    """Fetch *reply* through the real reader, then reconcile the result."""
+    if isinstance(reply, BaseException):
+        def fetch(address, timeout):
+            raise reply
+    else:
+        def fetch(address, timeout):
+            return reply
+
+    monkeypatch.setattr(record_streams, "fetch_stream_list_text", fetch)
+    entries = record_streams.read_list_entries("http://bridge.test/", 5.0)
+    farm.cycle(moment, entries)
+    return entries
+
+
+class TestPollThroughReconciliation:
+    """The real list reader feeds the real reconciliation rules."""
+
+    def test_duplicates_keep_the_first_case_insensitively_and_keep_order(
+        self, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        farm, factory, _free = build_farm()
+        reply = json.dumps(
+            [
+                {"username": "Qiqi", "stream": "http://bridge.test/first.m3u8"},
+                {"username": "qiqi", "stream": "http://bridge.test/second.m3u8"},
+                {"username": "broken"},
+                {"username": "noww", "stream": "http://bridge.test/third.m3u8"},
+            ]
+        )
+
+        feed_poll(monkeypatch, farm, at(0), reply)
+
+        assert [engine.settings.person_name for engine in factory.made] == [
+            "Qiqi",
+            "noww",
+        ]
+        assert [engine.settings.stream_url for engine in factory.made] == [
+            "http://bridge.test/first.m3u8",
+            "http://bridge.test/third.m3u8",
+        ]
+        assert all(engine.starts == [at(0)] for engine in factory.made)
+        assert any(
+            record.levelno == logging.DEBUG
+            and "item 2" in record.getMessage()
+            and "already listed" in record.getMessage()
+            for record in caplog.records
+        )
+        assert any(
+            record.levelno == logging.DEBUG
+            and "item 3" in record.getMessage()
+            and "no stream" in record.getMessage()
+            for record in caplog.records
+        )
+        assert not any(
+            "Duplicate Stream List entry" in record.getMessage()
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "bad_reply",
+        [
+            '[{"username": "Jevv", "stream": "http://bridge.test/1/camera.m3u8"},',
+            '{"username": "Jevv", "stream": "http://bridge.test/1/camera.m3u8"}',
+            "<html>Not Found</html>",
+            OSError("connection refused"),
+        ],
+        ids=["malformed-tail", "non-array", "not-json", "transport-failed"],
+    )
+    def test_bad_replies_give_no_absence_evidence(
+        self, monkeypatch, bad_reply
+    ):
+        farm, factory, _free = build_farm()
+        feed_poll(monkeypatch, farm, at(0), JEVV_REPLY)
+        engine = factory.made[0]
+
+        feed_poll(monkeypatch, farm, at(5), bad_reply)
+
+        assert engine.stops == 0
+        assert engine.is_running()
+
+        # Only the first valid empty reply is one miss; the bad reply before it
+        # neither advanced the Absence Grace nor caused a stop.
+        feed_poll(monkeypatch, farm, at(10), "[]")
+        assert engine.stops == 0
+        assert engine.is_running()
+
+        feed_poll(monkeypatch, farm, at(15), "[]")
+        assert engine.stops == 1
+        assert not engine.is_running()
+
+    def test_bad_reply_warning_repeat_and_recovery_match_existing_logs(
+        self, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        farm, factory, _free = build_farm()
+        feed_poll(monkeypatch, farm, at(0), JEVV_REPLY)
+        bad_reply = (
+            '[{"username": "Jevv", "stream": "http://bridge.test/1/camera.m3u8"},'
+        )
+
+        feed_poll(monkeypatch, farm, at(5), bad_reply)
+        feed_poll(monkeypatch, farm, at(10), bad_reply)
+        caplog.clear()
+        feed_poll(monkeypatch, farm, at(15), JEVV_REPLY)
+
+        caplog.clear()
+        feed_poll(monkeypatch, farm, at(20), bad_reply)
+        feed_poll(monkeypatch, farm, at(25), bad_reply)
+        feed_poll(monkeypatch, farm, at(30), JEVV_REPLY)
+
+        warnings = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+            and "could not be read" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        debug_repeats = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.DEBUG
+            and "could not be read" in record.getMessage()
+        ]
+        assert len(debug_repeats) == 1
+        assert "2 times in a row" in debug_repeats[0].getMessage()
+        recovered = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.INFO
+            and "answering again" in record.getMessage()
+        ]
+        assert len(recovered) == 1
+
+    def test_valid_empty_and_all_skipped_replies_keep_absence_grace_effect(
+        self, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        farm, factory, _free = build_farm()
+        feed_poll(monkeypatch, farm, at(0), JEVV_REPLY)
+        engine = factory.made[0]
+
+        feed_poll(monkeypatch, farm, at(5), "[]")
+        assert engine.stops == 0
+        assert engine.is_running()
+
+        # A valid array whose only item is skipped still reconciles as an empty
+        # roster, so this is the second miss and Jevv stops.
+        feed_poll(monkeypatch, farm, at(10), '[{"username": "Qiqi"}]')
+
+        assert engine.stops == 1
+        assert not engine.is_running()
+        assert any(
+            "missing from the Stream List once" in text
+            for text in messages(caplog)
+        )
+        assert any("left the Stream List" in text for text in messages(caplog))
+        assert any(
+            record.levelno == logging.DEBUG
+            and "item 1" in record.getMessage()
+            and "no stream" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_a_valid_reply_between_misses_forgets_the_miss(
+        self, monkeypatch
+    ):
+        farm, factory, _free = build_farm()
+        feed_poll(monkeypatch, farm, at(0), JEVV_REPLY)
+        engine = factory.made[0]
+
+        feed_poll(monkeypatch, farm, at(5), "[]")
+        feed_poll(monkeypatch, farm, at(10), JEVV_REPLY)
+        feed_poll(monkeypatch, farm, at(15), "[]")
+
+        assert engine.stops == 0
+        assert engine.is_running()
+
+        feed_poll(monkeypatch, farm, at(20), "[]")
+        assert engine.stops == 1
+
+    def test_large_valid_arrays_keep_full_recording_coverage(
+        self, monkeypatch
+    ):
+        farm, factory, _free = build_farm()
+        people = [
+            {
+                "username": "Person%04d" % number,
+                "stream": "http://bridge.test/%d/camera.m3u8" % number,
+            }
+            for number in range(1000)
+        ]
+
+        entries = feed_poll(monkeypatch, farm, at(0), json.dumps(people))
+
+        assert len(entries) == 1000
+        assert len(factory.made) == 1000
+        assert [engine.settings.person_name for engine in factory.made] == [
+            "Person%04d" % number for number in range(1000)
+        ]
+        assert [engine.settings.stream_url for engine in factory.made] == [
+            "http://bridge.test/%d/camera.m3u8" % number
+            for number in range(1000)
+        ]
+        assert all(engine.starts == [at(0)] for engine in factory.made)
+
+    def test_folder_identity_and_address_change_match_existing_behavior(
+        self, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        farm, factory, _free = build_farm()
+        feed_poll(
+            monkeypatch,
+            farm,
+            at(0),
+            '[{"username": "Alif Naim", '
+            '"stream": "http://bridge.test/1/camera.m3u8"}]',
+        )
+        first = factory.made[0]
+        first_folder = recorder.clip_folder_for(
+            first.settings, at(0).date()
+        )
+        assert first_folder == r"D:\Clips\20240101\Alif_Naim"
+        assert first.settings.clip_name_prefix == "Alif_Naim_"
+
+        # Same person, different letter case, changed address: same folder
+        # identity, old child closed, fresh child on the new address.
+        feed_poll(
+            monkeypatch,
+            farm,
+            at(5),
+            '[{"username": "alif naim", '
+            '"stream": "http://bridge.test/2/camera.m3u8"}]',
+        )
+        second = factory.made[1]
+        second_folder = recorder.clip_folder_for(
+            second.settings, at(0).date()
+        )
+
+        assert first.stops == 1
+        assert not first.is_running()
+        assert second.starts == [at(5)]
+        assert second.settings.person_name == "Alif_Naim"
+        assert second.settings.clip_name_prefix == "Alif_Naim_"
+        assert second.settings.stream_url == "http://bridge.test/2/camera.m3u8"
+        assert second_folder == first_folder
+        assert any(
+            "stream address for Alif_Naim changed" in text
+            for text in messages(caplog)
         )
 
 

@@ -22,7 +22,6 @@ Ctrl+C closes every open Clip so it stays playable, then the program exits.
 
 import ctypes
 import datetime
-import json
 import logging
 import os
 import shutil
@@ -49,7 +48,11 @@ from core.schedule import (
     load_schedule,
     recording_day,
 )
-from core.stream_list import ListedStream, fetch_stream_list_text, parse_stream_list
+from core.stream_list import (
+    ListedStream,
+    fetch_stream_list_text,
+    parse_stream_list_reply,
+)
 from core.streams_config import StreamsSettings, clean_name, load_streams_settings
 
 logger = logging.getLogger(__name__)
@@ -622,8 +625,9 @@ def read_list_entries(
     down, refused the connection, or was too slow) and a reply that is not a
     JSON array. Both prove nothing about who is streaming, so both reach the
     caller as None: every recording keeps running, and the caller writes the
-    one warning and the recovery line. Problems with single items are logged
-    at debug, and the rest of that reply is still handled.
+    one warning and the recovery line. The reply is decoded once; that same
+    parse says whether it was a valid array. Problems with single items are
+    logged at debug, and the rest of that reply is still handled.
     """
     try:
         text = fetch_stream_list_text(address, timeout)
@@ -633,12 +637,12 @@ def read_list_entries(
         logger.debug(f"Could not read the Stream List at '{address}': {error}")
         return None
 
-    entries, problems = parse_stream_list(text)
-    for problem in problems:
+    parsed = parse_stream_list_reply(text)
+    for problem in parsed.problems:
         logger.debug(problem)
-    if not _is_json_array(text):
+    if not parsed.is_array:
         return None
-    return entries
+    return parsed.entries
 
 
 def install_stop_signal() -> None:
@@ -801,14 +805,6 @@ def _sleep_rest_of_poll(poll_seconds: float, started: float) -> None:
     remaining = poll_seconds - (time.monotonic() - started)
     if remaining > 0:
         time.sleep(remaining)
-
-
-def _is_json_array(text: str) -> bool:
-    """Return True when *text* is a JSON array, whatever is inside it."""
-    try:
-        return isinstance(json.loads(text), list)
-    except (ValueError, TypeError):
-        return False
 
 
 def _gigabytes(free_bytes: int) -> str:
