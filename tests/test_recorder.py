@@ -11,6 +11,8 @@ import logging
 import os
 import subprocess
 import sys
+import time
+import tracemalloc
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -2125,6 +2127,470 @@ class TestChildOutput:
         rec = Recorder(make_settings(tmp_path))
         rec.start(at())
         assert rec._reader is None
+
+
+class FailingScan:
+    """A fake ``os.scandir`` result that yields entries, then fails.
+
+    It records whether the recorder closed it, either through the context
+    manager or through ``close()``, so a failed scan cannot leak the folder
+    handle.
+    """
+
+    def __init__(self, names, error):
+        self._names = list(names)
+        self._error = error
+        self._index = 0
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._index < len(self._names):
+            name = self._names[self._index]
+            self._index += 1
+            return _ScanEntry(name)
+        raise self._error
+
+    def close(self):
+        self.closed = True
+
+
+class _ScanEntry:
+    """One fake directory entry: only the name, as the recorder uses it."""
+
+    def __init__(self, name):
+        self.name = name
+
+
+def bulk_scandir(count):
+    """A fake ``os.scandir`` that yields *count* Clip names one at a time.
+
+    No list of the names is built by the fake, so a constant-space scan stays
+    small no matter how large *count* grows.
+    """
+
+    class BulkScan:
+        def __init__(self):
+            self._index = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if self._index >= count:
+                raise StopIteration
+            name = f"20240101_{self._index:09d}.mp4"
+            self._index += 1
+            return _ScanEntry(name)
+
+    return lambda folder: BulkScan()
+
+
+class TestCurrentClipFolderScan:
+    """Current Clip discovery scans the folder once, closes the scan, and
+    never announces a partial or failed scan."""
+
+    def test_an_error_partway_through_a_scan_gives_no_result_and_closes_it(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at())
+        folder = day_folder(tmp_path, at())
+        scan = FailingScan(
+            ["20240101_000100.mp4", "20240101_000200.mp4"],
+            FileNotFoundError("the folder vanished mid-scan"),
+        )
+        monkeypatch.setattr(recorder.os, "scandir", lambda folder_path: scan)
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        rec.supervise(at(1))
+
+        assert rec.is_running() is True
+        assert rec.current_clip() is None
+        assert clip_names_in(caplog) == []
+        assert scan.closed is True
+        assert any(
+            record.levelno == logging.DEBUG
+            and "Could not read the output folder" in record.getMessage()
+            for record in caplog.records
+        )
+        assert not [
+            record for record in caplog.records if record.levelno >= logging.INFO
+        ]
+        assert folder.is_dir()
+
+    def test_a_successful_scan_closes_its_iterator_and_announces_the_best(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at())
+        scan = FailingScan(
+            ["20240101_000100.mp4", "20240101_000200.mp4"], StopIteration()
+        )
+        monkeypatch.setattr(recorder.os, "scandir", lambda folder_path: scan)
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        rec.supervise(at(1))
+
+        assert scan.closed is True
+        assert rec.current_clip() == "20240101_000200.mp4"
+        announced = clip_names_in(caplog)
+        assert len(announced) == 1
+        assert "20240101_000200.mp4" in announced[0]
+
+    def test_an_empty_folder_announces_nothing(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at())
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        rec.supervise(at(1))
+
+        assert rec.is_running() is True
+        assert rec.current_clip() is None
+        assert clip_names_in(caplog) == []
+        assert not [
+            record for record in caplog.records if record.levelno >= logging.INFO
+        ]
+
+    def test_an_unreadable_folder_is_a_debug_note_only(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at())
+
+        def denied(folder_path):
+            raise PermissionError("access denied")
+
+        monkeypatch.setattr(recorder.os, "scandir", denied)
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        rec.supervise(at(1))
+
+        assert rec.is_running() is True
+        assert rec.current_clip() is None
+        assert clip_names_in(caplog) == []
+        assert any(
+            record.levelno == logging.DEBUG
+            and "Could not read the output folder" in record.getMessage()
+            for record in caplog.records
+        )
+        assert not [
+            record for record in caplog.records if record.levelno >= logging.INFO
+        ]
+
+    def test_start_snapshot_uses_one_closing_scan_and_keeps_exact_names(
+        self, tmp_path, monkeypatch
+    ):
+        names = [
+            "20231231_235900.mp4",
+            "Jevv_20231231_235900.mp4",
+            "notes.txt",
+            "subdir",
+        ]
+        scan = FailingScan(names, StopIteration())
+        calls = []
+
+        def counting_scandir(folder_path):
+            calls.append(folder_path)
+            return scan
+
+        monkeypatch.setattr(recorder.os, "scandir", counting_scandir)
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path, clip_name_prefix="Jevv_"))
+        assert rec.start(at()) is True
+
+        assert len(calls) == 1
+        assert scan.closed is True
+        assert rec._clips_at_start == set(names)
+
+    def test_a_failed_snapshot_starts_empty_and_logs_debug_only(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        scan = FailingScan(
+            ["20240101_000100.mp4", "20240101_000200.mp4"],
+            OSError("the folder vanished mid-scan"),
+        )
+        monkeypatch.setattr(recorder.os, "scandir", lambda folder_path: scan)
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        assert rec.start(at()) is True
+
+        assert rec.is_running() is True
+        assert scan.closed is True
+        assert rec._clips_at_start == set()
+        assert any(
+            record.levelno == logging.DEBUG
+            and "Could not read the output folder" in record.getMessage()
+            for record in caplog.records
+        )
+        assert not [
+            record for record in caplog.records if record.levelno >= logging.ERROR
+        ]
+
+    def test_a_pre_existing_name_stays_excluded_even_when_reused(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        folder = day_folder(tmp_path, at())
+        folder.mkdir(parents=True)
+        old_name = folder / "20231231_235900.mp4"
+        old_name.write_text("from an earlier run")
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at())
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        old_name.unlink()
+        old_name.write_text("same exact name written again")
+        rec.supervise(at(1))
+
+        assert rec.current_clip() is None
+        assert clip_names_in(caplog) == []
+
+        (folder / "20240101_000100.mp4").write_text("")
+        rec.supervise(at(2))
+        announced = clip_names_in(caplog)
+        assert len(announced) == 1
+        assert "20240101_000100.mp4" in announced[0]
+        assert rec.current_clip() == "20240101_000100.mp4"
+
+    def test_moved_copied_and_folder_entries_follow_name_rules_only(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        folder = day_folder(tmp_path, at())
+        folder.mkdir(parents=True)
+        (folder / "20231231_235900.mp4").write_text("from an earlier run")
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at())
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        # A copied entry reusing a pre-existing exact name stays excluded.
+        (folder / "20231231_235900.mp4").write_text("copied")
+        # A folder matching the name rules counts by name, like before.
+        (folder / "20240101_000300.mp4").mkdir()
+        rec.supervise(at(1))
+        assert rec.current_clip() == "20240101_000300.mp4"
+
+        # A moved-in entry with a fresh name counts without any date, stat or
+        # extension check.
+        loose = tmp_path / "loose.bin"
+        loose.write_text("moved")
+        os.replace(loose, folder / "20240101_000400.mp4")
+        rec.supervise(at(2))
+        assert rec.current_clip() == "20240101_000400.mp4"
+
+    def test_a_prefixed_recorder_includes_legacy_names_and_keeps_lexicographic_best(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path, clip_name_prefix="Jevv_"))
+        rec.start(at())
+        folder = day_folder(tmp_path, at())
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        (folder / "Qiqi_20240101_010000.mp4").write_text("")
+        (folder / "20240101_020000.mp4").write_text("")
+        (folder / "Jevv_20240101_000100.mp4").write_text("")
+        rec.supervise(at(1))
+        assert rec.current_clip() == "Jevv_20240101_000100.mp4"
+
+        # An older-style short-year name that still carries the prefix counts,
+        # and raw lexicographic order keeps it above the four-digit-year name.
+        (folder / "Jevv_240101_000200.mp4").write_text("")
+        rec.supervise(at(2))
+        assert rec.current_clip() == "Jevv_240101_000200.mp4"
+
+        (folder / "Jevv_20240101_000300.mp4").write_text("")
+        rec.supervise(at(3))
+        assert rec.current_clip() == "Jevv_240101_000200.mp4"
+        assert len(clip_names_in(caplog)) == 2
+
+    def test_an_empty_prefix_considers_mixed_and_legacy_names_the_same_way(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path))
+        rec.start(at())
+        folder = day_folder(tmp_path, at())
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        (folder / "20240101_000100.mp4").write_text("")
+        rec.supervise(at(1))
+        assert rec.current_clip() == "20240101_000100.mp4"
+
+        (folder / "Jevv_20240101_000200.mp4").write_text("")
+        rec.supervise(at(2))
+        assert rec.current_clip() == "Jevv_20240101_000200.mp4"
+
+        (folder / "Zed_240101_000300.mp4").write_text("")
+        rec.supervise(at(3))
+        assert rec.current_clip() == "Zed_240101_000300.mp4"
+
+    def test_a_reconnection_takes_a_fresh_snapshot_of_the_same_folder(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        first, second = FakeChild(), FakeChild()
+        spawner = install_spawner(monkeypatch, first, second)
+        rec = Recorder(make_settings(tmp_path, reconnect_seconds=0.0))
+        rec.start(at(0))
+        folder = day_folder(tmp_path, at(0))
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        (folder / "20240101_000100.mp4").write_text("")
+        rec.supervise(at(1))
+        assert rec.current_clip() == "20240101_000100.mp4"
+
+        first.die()
+        rec.supervise(at(2))  # notices the drop and schedules reconnection
+        (folder / "20240101_000200.mp4").write_text("")
+        rec.supervise(at(2))  # reconnects in the same folder
+        assert len(spawner.calls) == 2
+        rec.supervise(at(3))
+        assert len(clip_names_in(caplog)) == 1
+        assert rec.current_clip() == "20240101_000100.mp4"
+
+        (folder / "20240101_000300.mp4").write_text("")
+        rec.supervise(at(4))
+        announced = clip_names_in(caplog)
+        assert len(announced) == 2
+        assert "20240101_000300.mp4" in announced[1]
+        assert rec.current_clip() == "20240101_000300.mp4"
+
+    def test_a_day_change_watches_the_new_folders_snapshot_only(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        rule = FakeDayRule(_MONDAY_DAY)
+        monday_child, tuesday_child = FakeChild(), FakeChild()
+        install_spawner(monkeypatch, monday_child, tuesday_child)
+        rec = Recorder(make_settings(tmp_path, recording_day_rule=rule))
+        rec.start(datetime.datetime(2024, 1, 1, 23, 40))
+        monday_folder = folder_named(tmp_path, _MONDAY_DAY)
+        tuesday_folder = folder_named(tmp_path, _TUESDAY_DAY)
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        (monday_folder / "20240101_234500.mp4").write_text("")
+        rec.supervise(datetime.datetime(2024, 1, 1, 23, 41))
+        assert rec.current_clip() == "20240101_234500.mp4"
+
+        rule.day = _TUESDAY_DAY
+        tuesday_folder.mkdir(parents=True)
+        (tuesday_folder / "20240102_000001.mp4").write_text("pre-existing")
+        assert rec.begin_new_day_if_needed(
+            datetime.datetime(2024, 1, 2, 0, 5)
+        ) is True
+
+        caplog.clear()
+        # A fresh name in the old day's folder is no longer watched.
+        (monday_folder / "20240101_235959.mp4").write_text("")
+        rec.supervise(datetime.datetime(2024, 1, 2, 0, 6))
+        assert rec.current_clip() is None
+        assert clip_names_in(caplog) == []
+
+        (tuesday_folder / "20240102_000200.mp4").write_text("")
+        rec.supervise(datetime.datetime(2024, 1, 2, 0, 7))
+        announced = clip_names_in(caplog)
+        assert len(announced) == 1
+        assert "20240102_000200.mp4" in announced[0]
+        assert rec.current_clip() == "20240102_000200.mp4"
+
+    def test_supervision_candidate_space_stays_constant_as_folder_grows(
+        self, tmp_path, monkeypatch
+    ):
+        def peak_for(count):
+            install_spawner(monkeypatch, FakeChild())
+            rec = Recorder(make_settings(tmp_path))
+            rec.start(at())
+            with monkeypatch.context() as patch:
+                patch.setattr(recorder.os, "scandir", bulk_scandir(count))
+                patch.setattr(
+                    recorder.os,
+                    "listdir",
+                    lambda folder: [
+                        f"20240101_{index:09d}.mp4" for index in range(count)
+                    ],
+                )
+                tracemalloc.start()
+                rec.supervise(at(1))
+                _, peak = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+            assert rec.current_clip() == f"20240101_{count - 1:09d}.mp4"
+            rec.stop()
+            return peak
+
+        small_peak = peak_for(200)
+        large_peak = peak_for(20000)
+        assert large_peak - small_peak < 64 * 1024
+
+    def test_spawn_snapshot_stays_folder_sized(self, tmp_path, monkeypatch):
+        count = 5000
+        monkeypatch.setattr(recorder.os, "scandir", bulk_scandir(count))
+        install_spawner(monkeypatch, FakeChild())
+        rec = Recorder(make_settings(tmp_path, clip_name_prefix="2024"))
+        rec.start(at())
+
+        expected = {f"20240101_{index:09d}.mp4" for index in range(count)}
+        assert rec._clips_at_start == expected
+
+        rec.supervise(at(1))
+        assert rec.current_clip() is None
+
+    def test_supervision_scan_time_stays_linear(self, tmp_path, monkeypatch):
+        def elapsed_for(count):
+            install_spawner(monkeypatch, FakeChild())
+            rec = Recorder(make_settings(tmp_path))
+            rec.start(at())
+            with monkeypatch.context() as patch:
+                patch.setattr(recorder.os, "scandir", bulk_scandir(count))
+                patch.setattr(
+                    recorder.os,
+                    "listdir",
+                    lambda folder: [
+                        f"20240101_{index:09d}.mp4" for index in range(count)
+                    ],
+                )
+                started = time.perf_counter()
+                rec.supervise(at(1))
+                spent = time.perf_counter() - started
+            assert rec.current_clip() == f"20240101_{count - 1:09d}.mp4"
+            rec.stop()
+            return spent
+
+        small = elapsed_for(2000)
+        large = elapsed_for(40000)
+        assert large <= small * 80 + 0.05
 
 
 # ==============================================================================
