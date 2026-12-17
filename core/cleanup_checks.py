@@ -516,6 +516,13 @@ def build_source_timing(header, packets) -> SourceTiming:
         return SourceTiming(
             problem="the picture intervals overlap each other without explanation"
         )
+    if getattr(packets, "non_tiling", False):
+        return SourceTiming(
+            problem=(
+                "the picture intervals have a gap or overlap that does not tile "
+                "together"
+            )
+        )
 
     container_end = container_start + declared
     if (

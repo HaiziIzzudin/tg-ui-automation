@@ -189,6 +189,18 @@ def test_missing_and_contradictory_source_timing_is_unusable():
     assert not cleanup_checks.build_source_timing(good_header, overlap).usable
 
 
+def test_canceling_picture_gap_and_overlap_is_rejected_as_non_tiling():
+    # The durations total the same as the span, but an overlap (0-4 and 2-4)
+    # cancels a gap (4-6). It is still contradictory presentation timing.
+    timing = cleanup_checks.build_source_timing(
+        _header(0, 8, audio=(0, 8)),
+        _packets([(0, 4), (2, 2), (6, 2)]),
+    )
+    assert not timing.usable
+    assert "gap" in timing.problem
+    assert "overlap" in timing.problem
+
+
 def test_day_check_reports_source_time_unverified_as_d7_and_keeps_old_d7_wording():
     base = dict(
         pictures=300,
@@ -371,6 +383,20 @@ def test_bounded_source_reducers_are_fixed_size_and_stream_split_records():
 
     # A clipped or interrupted report is unsafe and refuses as unavailable,
     # never becoming a measured zero.
+    # Out-of-order B-frame-like records still tile cleanly; a canceling
+    # overlap/gap pair is marked non-tiling from the fixed-size summary.
+    out_of_order = cleanup_engine.parse_source_packets(
+        "packet|pts=4000|duration=4000\npacket|pts=0|duration=4000\n"
+    )
+    assert not out_of_order.non_tiling
+    canceling = cleanup_engine.parse_source_packets(
+        "packet|pts=0|duration=4000\n"
+        "packet|pts=2000|duration=2000\n"
+        "packet|pts=6000|duration=2000\n"
+    )
+    assert canceling.non_tiling
+    assert canceling.gap_ticks == 0 and canceling.overlap_ticks == 0
+
     clipped = bounded_capture.run_bounded_command(
         packet_command,
         reducer=cleanup_engine.reducer_for_command(packet_command),
@@ -613,6 +639,37 @@ def test_unavailable_source_timing_is_not_healed_or_promoted(
         for command in tool.commands
     )
     assert not any("SALVAGED" in line for line in note_lines(day_folder))
+
+
+def test_direct_picture_rescue_does_not_hide_healthy_time_disagreement(
+    day_folder, tool, bin_folder, clock
+):
+    person = day_folder / "Alif"
+    person.mkdir()
+    healthy = write_clip(
+        person,
+        "Alif_260105_230000.mp4",
+        tool,
+        frames=300,
+        seconds=10.0,
+    )
+    tool.declared[str(healthy)] = 8.5
+    voice = write_clip(
+        person,
+        "Alif_260105_233000.mp4",
+        tool,
+        frames=0,
+        seconds=10.0,
+    )
+    tool.pictureless.add(str(voice))
+    tool.peaks[str(voice)] = -20.0
+
+    result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert healthy.is_file()
+    assert not list(day_folder.glob("Alif_2026*.mp4"))
+    assert "against the day's 18.50" in result.summary.unfinished[0]
 
 
 def test_a_lost_clip_does_not_hide_another_healthy_clips_missing_proof(
