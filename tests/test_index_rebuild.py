@@ -25,6 +25,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import clip_normalizer
 from core import index_rebuild
 
@@ -79,10 +80,10 @@ class FakePair:
             destination = command[command.index("-dst") + 1]
             self.destinations.append(destination)
             if not self.writes:
-                return clip_normalizer.CommandOutcome(1, "no moov atom found")
+                return test_seam.LegacyCommandOutcome(1, "no moov atom found")
             Path(destination).write_bytes(b"rebuilt picture")
             self.learn(destination, self.rebuilt_seconds, self.rebuilt_damaged)
-            return clip_normalizer.CommandOutcome(0, "Info: saving the fixed file")
+            return test_seam.LegacyCommandOutcome(0, "Info: saving the fixed file")
 
         source = command[command.index("-i") + 1]
         facts = self.facts.get(source)
@@ -95,15 +96,15 @@ class FakePair:
                 self.reference_damaged,
             )
         if facts is None:
-            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+            return test_seam.LegacyCommandOutcome(1, "cannot open the input")
         frames, seconds, damaged = facts
         status = 69 if damaged else 0
         report = f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
         if "-vn" in command:
-            return clip_normalizer.CommandOutcome(
+            return test_seam.LegacyCommandOutcome(
                 status, f"out_time_us={int(seconds * 1_000_000)}\nprogress=end\n"
             )
-        return clip_normalizer.CommandOutcome(status, report + "progress=end\n")
+        return test_seam.LegacyCommandOutcome(status, report + "progress=end\n")
 
 
 # ---------------------------------------------------------------------------

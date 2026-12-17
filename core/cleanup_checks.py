@@ -69,7 +69,6 @@ what failed, so a step can log it and carry on.
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
-from . import bounded_capture
 from . import cleanup_engine
 from . import clip_names
 from . import clip_normalizer
@@ -1259,30 +1258,23 @@ def measure_file(
             cleanup_engine.build_decoded_facts_command(tool_path, path)
         )
         picture = run(picture_command)
-        if isinstance(picture, bounded_capture.CapturedOutcome):
-            own = cleanup_engine.decoded_facts_from_outcome(picture)
-            if (
-                own is not None
-                and picture.return_code not in (0, DAMAGE_STATUS)
-            ):
-                raise cleanup_engine.EvidenceUnavailable(
-                    "the recording tool's picture report ended with an error "
-                    f"(status {picture.return_code})"
-                )
-        else:
-            own = cleanup_engine.parse_decoded_facts(picture.output)
+        own = cleanup_engine.decoded_facts_from_outcome(picture)
+        picture_status = cleanup_engine.outcome_return_code(picture)
+        if own is not None and picture_status not in (0, DAMAGE_STATUS):
+            raise cleanup_engine.EvidenceUnavailable(
+                "the recording tool's picture report ended with an error "
+                f"(status {picture_status})"
+            )
         if own is None:
             return None
 
         converted = run(
             _armed(cleanup_engine.build_converted_count_command(tool_path, path))
         )
-        if isinstance(converted, bounded_capture.CapturedOutcome):
+        converted_status = cleanup_engine.outcome_return_code(converted)
+        converted_facts = None
+        if converted_status in (0, DAMAGE_STATUS):
             converted_facts = cleanup_engine.decoded_facts_from_outcome(converted)
-            if converted.return_code not in (0, DAMAGE_STATUS):
-                converted_facts = None
-        else:
-            converted_facts = cleanup_engine.parse_decoded_facts(converted.output)
         # A conversion that cannot be read leaves the file's own count standing in,
         # exactly as the engine does, rather than stopping the day.
         pictures = (
@@ -1342,7 +1334,7 @@ def measure_file(
         sound=shape,
         own_pictures=own.frame_count,
         silence_declared=silence_declared,
-        damaged=picture.return_code == DAMAGE_STATUS,
+        damaged=picture_status == DAMAGE_STATUS,
         retimed=retimed,
         frame=frame,
         codec=codec,

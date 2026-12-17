@@ -166,6 +166,7 @@ from . import config
 from . import day_folders
 from . import index_rebuild
 from . import streams_config
+from . import tool_outcome
 from . import tool_watchdog
 
 logger = logging.getLogger(__name__)
@@ -1979,15 +1980,29 @@ class _MarkerScanner:
         else:
             self._carry = ""
 
+    def retained_bytes(self) -> int:
+        return (
+            len(self._carry) * bounded_capture.TEXT_BYTES_PER_CHAR
+            + bounded_capture.STRING_OVERHEAD_BYTES
+            + 128
+        )
+
 
 @dataclass(frozen=True)
-class FailureEvidence:
+class _FailureMarkers:
+    """The two failure-classification markers shared by evidence shapes."""
+
     disk_full: bool = False
     empty_sound: bool = False
 
 
 @dataclass(frozen=True)
-class HeaderEvidence:
+class FailureEvidence(_FailureMarkers):
+    """Only the failure classification markers."""
+
+
+@dataclass(frozen=True)
+class HeaderEvidence(_FailureMarkers):
     declared_found: bool = False
     declared_span: Optional[float] = None
     span_unsafe: bool = False
@@ -1997,8 +2012,6 @@ class HeaderEvidence:
     identity_frame: Optional[clip_normalizer.PictureShape] = None
     identity_codec: str = ""
     identity_unsafe: bool = False
-    disk_full: bool = False
-    empty_sound: bool = False
 
 
 @dataclass(frozen=True)
@@ -2010,19 +2023,15 @@ class DecodeEvidence(HeaderEvidence):
 
 
 @dataclass(frozen=True)
-class SoundReadingEvidence:
+class SoundReadingEvidence(_FailureMarkers):
     out_time_us: Optional[int] = None
     time_unsafe: bool = False
-    disk_full: bool = False
-    empty_sound: bool = False
 
 
 @dataclass(frozen=True)
-class SoundPeakEvidence:
+class SoundPeakEvidence(_FailureMarkers):
     peak: Optional[float] = None
     peak_unsafe: bool = False
-    disk_full: bool = False
-    empty_sound: bool = False
 
 
 @dataclass(frozen=True)
@@ -2088,6 +2097,9 @@ class _ToolEvidenceReducer:
 
     def record(self, text: str, truncated: bool) -> None:  # pragma: no cover - base
         raise NotImplementedError
+
+    def retained_bytes(self) -> int:
+        return self._markers.retained_bytes() + 128
 
 
 class FailureFactsReducer(_ToolEvidenceReducer):
@@ -2199,6 +2211,14 @@ class HeaderFactsReducer(_ToolEvidenceReducer):
     def facts(self) -> HeaderEvidence:
         return HeaderEvidence(**self._header_fields())
 
+    def retained_bytes(self) -> int:
+        kinds = sum(
+            len(kind) * bounded_capture.TEXT_BYTES_PER_CHAR
+            + bounded_capture.STRING_OVERHEAD_BYTES
+            for kind in self._kinds
+        )
+        return super().retained_bytes() + 512 + kinds + len(self._kinds) * 16
+
 
 class _ProgressEvidenceMixin:
     def _init_progress(self) -> None:
@@ -2265,6 +2285,9 @@ class DecodeFactsReducer(HeaderFactsReducer, _ProgressEvidenceMixin):
             **self._header_fields(),
         )
 
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 128
+
 
 class SoundReadingReducer(_ToolEvidenceReducer, _ProgressEvidenceMixin):
     """Only the sound decode's own reported time."""
@@ -2283,6 +2306,9 @@ class SoundReadingReducer(_ToolEvidenceReducer, _ProgressEvidenceMixin):
             disk_full=self._markers.disk_full,
             empty_sound=self._markers.empty_sound,
         )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 128
 
 
 class SoundPeakReducer(_ToolEvidenceReducer):
@@ -2324,6 +2350,9 @@ class SoundPeakReducer(_ToolEvidenceReducer):
             disk_full=self._markers.disk_full,
             empty_sound=self._markers.empty_sound,
         )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 128
 
 
 class PictureContentReducer(DecodeFactsReducer):
@@ -2393,6 +2422,9 @@ class PictureContentReducer(DecodeFactsReducer):
             **self._header_fields(),
         )
 
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 256
+
 
 def _is_header_command(command: Sequence[str]) -> bool:
     return (
@@ -2404,7 +2436,26 @@ def _is_header_command(command: Sequence[str]) -> bool:
     )
 
 
-def reducer_for_command(command: Sequence[str]) -> _ToolEvidenceReducer:
+StatusOnlyReducer = bounded_capture.StatusOnlyReducer
+
+
+def _is_rebuild_command(arguments: Sequence[str]) -> bool:
+    return (
+        index_rebuild.QUIET_FLAG in arguments
+        and index_rebuild.DESTINATION_FLAG in arguments
+    )
+
+
+def _is_encoder_probe_command(arguments: Sequence[str]) -> bool:
+    return (
+        bool(arguments)
+        and arguments[-1] == "-"
+        and "-progress" not in arguments
+        and "-frames:v" in arguments
+    )
+
+
+def reducer_for_command(command: Sequence[str]):
     """Return the purpose reducer for one Cleanup media-tool command."""
     arguments = [str(part) for part in command]
     if any(
@@ -2421,10 +2472,12 @@ def reducer_for_command(command: Sequence[str]) -> _ToolEvidenceReducer:
         or "blackdetect=" in argument
     ):
         return PictureContentReducer()
-    if "-progress" in command:
-        if "-vn" in command:
+    if "-progress" in arguments:
+        if "-vn" in arguments:
             return SoundReadingReducer()
         return DecodeFactsReducer()
+    if _is_rebuild_command(arguments) or _is_encoder_probe_command(arguments):
+        return StatusOnlyReducer()
     if _is_header_command(command):
         return HeaderFactsReducer()
     return FailureFactsReducer()
@@ -2437,44 +2490,37 @@ def run_bounded_cleanup_command(command: Sequence[str]):
     )
 
 
-def _is_bounded(outcome) -> bool:
-    return isinstance(outcome, bounded_capture.CapturedOutcome)
-
-
-def outcome_diagnostic(outcome) -> str:
-    """Return the bounded diagnostic excerpt of either outcome shape."""
-    if _is_bounded(outcome):
-        return outcome.diagnostic
-    return getattr(outcome, "output", "") or ""
-
-
-def outcome_feed_complete(outcome) -> bool:
-    if _is_bounded(outcome):
-        return bool(outcome.feed_complete)
-    return True
-
-
-def outcome_succeeded(outcome) -> bool:
-    """True only for a clean exit with a cleanly drained output stream."""
-    return outcome.return_code == 0 and outcome_feed_complete(outcome)
+_is_bounded = tool_outcome.is_captured
+outcome_diagnostic = tool_outcome.outcome_diagnostic
+outcome_return_code = tool_outcome.outcome_return_code
+outcome_feed_complete = tool_outcome.outcome_feed_complete
+outcome_read_error = tool_outcome.outcome_read_error
+outcome_succeeded = tool_outcome.outcome_succeeded
 
 
 def _require_bounded_complete(outcome, what: str) -> None:
     if not outcome_feed_complete(outcome):
         detail = "output ended early"
-        if _is_bounded(outcome) and outcome.read_error:
-            detail += f": {bounded_capture.bounded_text(outcome.read_error)}"
+        read_error = outcome_read_error(outcome)
+        if read_error:
+            detail += f": {bounded_capture.bounded_text(read_error)}"
         raise EvidenceUnavailable(
             f"the recording tool's {what} was not complete ({detail})"
         )
 
 
+def _bounded_facts(outcome, expected_type, report: str):
+    """Return the validated complete summary of one bounded outcome."""
+    _require_bounded_complete(outcome, report)
+    facts = outcome.facts
+    if not isinstance(facts, expected_type):
+        raise EvidenceUnavailable(f"the {report} had no usable summary")
+    return facts
+
+
 def decoded_facts_from_outcome(outcome) -> Optional[DecodedFacts]:
     if _is_bounded(outcome):
-        _require_bounded_complete(outcome, "picture report")
-        facts = outcome.facts
-        if not isinstance(facts, DecodeEvidence):
-            raise EvidenceUnavailable("the picture report had no usable summary")
+        facts = _bounded_facts(outcome, DecodeEvidence, "picture report")
         if facts.frame_unsafe or facts.time_unsafe:
             raise EvidenceUnavailable(
                 "the picture report's frame or time record was cut short"
@@ -2485,20 +2531,18 @@ def decoded_facts_from_outcome(outcome) -> Optional[DecodedFacts]:
             frame_count=facts.frame,
             seconds=(facts.out_time_us or 0) / 1_000_000,
         )
-    return parse_decoded_facts(getattr(outcome, "output", "") or "")
+    return parse_decoded_facts(tool_outcome.legacy_output(outcome))
 
 
 def sound_reading_from_outcome(outcome) -> SoundReading:
     if _is_bounded(outcome):
-        _require_bounded_complete(outcome, "sound report")
-        facts = outcome.facts
-        if not isinstance(facts, SoundReadingEvidence):
-            raise EvidenceUnavailable("the sound report had no usable summary")
+        facts = _bounded_facts(outcome, SoundReadingEvidence, "sound report")
         if facts.time_unsafe:
             raise EvidenceUnavailable("the sound report's time record was cut short")
         microseconds = facts.out_time_us
+        return_code = outcome_return_code(outcome)
     else:
-        output = getattr(outcome, "output", "") or ""
+        output = tool_outcome.legacy_output(outcome)
         microseconds = None
         for line in output.splitlines():
             key, separator, value = line.partition("=")
@@ -2506,41 +2550,36 @@ def sound_reading_from_outcome(outcome) -> SoundReading:
                 continue
             if key.strip() == "out_time_us" and value.strip().isdigit():
                 microseconds = int(value.strip())
+        return_code = outcome_return_code(outcome)
     seconds = (microseconds or 0) / 1_000_000
-    decodes = outcome.return_code == 0
+    decodes = return_code == 0
     return SoundReading(
         decodes=decodes,
         seconds=seconds,
         absent_stream=(
             not decodes
             and seconds == 0.0
-            and outcome.return_code in (INVALID_ARGUMENT_STATUS, -22)
+            and return_code in (INVALID_ARGUMENT_STATUS, -22)
         ),
     )
 
 
 def sound_peak_from_outcome(outcome) -> Optional[float]:
     if _is_bounded(outcome):
-        _require_bounded_complete(outcome, "loudness report")
-        facts = outcome.facts
-        if not isinstance(facts, SoundPeakEvidence):
-            raise EvidenceUnavailable("the loudness report had no usable summary")
+        facts = _bounded_facts(outcome, SoundPeakEvidence, "loudness report")
         if facts.peak_unsafe:
             raise EvidenceUnavailable("the loudness record was cut short")
         return facts.peak
-    return parse_sound_peak(getattr(outcome, "output", "") or "")
+    return parse_sound_peak(tool_outcome.legacy_output(outcome))
 
 
 def picture_content_from_outcome(
     outcome, length_seconds: float
 ) -> Optional[PictureContent]:
     if _is_bounded(outcome):
-        _require_bounded_complete(outcome, "picture content report")
-        facts = outcome.facts
-        if not isinstance(facts, PictureContentEvidence):
-            raise EvidenceUnavailable(
-                "the picture content report had no usable summary"
-            )
+        facts = _bounded_facts(
+            outcome, PictureContentEvidence, "picture content report"
+        )
         if (
             facts.frame_unsafe
             or facts.time_unsafe
@@ -2563,57 +2602,47 @@ def picture_content_from_outcome(
             black_seconds=facts.black_seconds,
             frozen_from_start=frozen_from_start,
         )
-    return parse_picture_content(getattr(outcome, "output", "") or "", length_seconds)
+    return parse_picture_content(
+        tool_outcome.legacy_output(outcome), length_seconds
+    )
 
 
 def declared_span_from_outcome(outcome) -> Optional[float]:
     if _is_bounded(outcome):
-        _require_bounded_complete(outcome, "header report")
-        facts = outcome.facts
-        if not isinstance(facts, (HeaderEvidence, DecodeEvidence)):
-            raise EvidenceUnavailable("the header report had no usable summary")
+        facts = _bounded_facts(outcome, HeaderEvidence, "header report")
         if facts.span_unsafe:
             raise EvidenceUnavailable("the duration record was cut short")
         return facts.declared_span if facts.declared_found else None
-    return parse_declared_span(getattr(outcome, "output", "") or "")
+    return parse_declared_span(tool_outcome.legacy_output(outcome))
 
 
 def stream_kinds_from_outcome(outcome) -> frozenset:
     if _is_bounded(outcome):
-        _require_bounded_complete(outcome, "header report")
-        facts = outcome.facts
-        if not isinstance(facts, (HeaderEvidence, DecodeEvidence)):
-            raise EvidenceUnavailable("the header report had no usable summary")
+        facts = _bounded_facts(outcome, HeaderEvidence, "header report")
         if facts.kinds_unsafe:
             raise EvidenceUnavailable("the stream header was cut short")
         return facts.stream_kinds
-    return parse_stream_kinds(getattr(outcome, "output", "") or "")
+    return parse_stream_kinds(tool_outcome.legacy_output(outcome))
 
 
 def picture_identity_from_outcome(outcome) -> PictureIdentity:
     if _is_bounded(outcome):
-        _require_bounded_complete(outcome, "header report")
-        facts = outcome.facts
-        if not isinstance(facts, (HeaderEvidence, DecodeEvidence)):
-            raise EvidenceUnavailable("the header report had no usable summary")
+        facts = _bounded_facts(outcome, HeaderEvidence, "header report")
         if facts.identity_unsafe:
             raise EvidenceUnavailable("the picture stream line was cut short")
         return PictureIdentity(
             frame=facts.identity_frame, codec=facts.identity_codec
         )
-    return parse_picture_identity(getattr(outcome, "output", "") or "")
+    return parse_picture_identity(tool_outcome.legacy_output(outcome))
 
 
 def _outcome_failure_markers(outcome) -> Tuple[bool, bool]:
-    if _is_bounded(outcome):
-        facts = outcome.facts
-        if facts is not None and hasattr(facts, "disk_full"):
-            return bool(facts.disk_full), bool(facts.empty_sound)
-        # A direct capture with no purpose reducer still has its bounded
-        # diagnostic only; production Cleanup always passes a reducer.
-        lowered = (outcome.diagnostic or "").casefold()
-    else:
-        lowered = (getattr(outcome, "output", "") or "").casefold()
+    facts = tool_outcome.outcome_facts(outcome)
+    if facts is not None and hasattr(facts, "disk_full"):
+        return bool(facts.disk_full), bool(facts.empty_sound)
+    # A direct capture with no purpose reducer (or the explicit test seam)
+    # has only its diagnostic to scan; production Cleanup passes a reducer.
+    lowered = outcome_diagnostic(outcome).casefold()
     return (
         any(sign in lowered for sign in DISK_FULL_SIGNS),
         any(sign in lowered for sign in EMPTY_SOUND_SIGNS),
@@ -2661,7 +2690,7 @@ def _describe_failure(
 def describe_tool_failure_outcome(outcome, doing: str = "") -> Failure:
     disk_full, empty_sound = _outcome_failure_markers(outcome)
     return _describe_failure(
-        outcome.return_code,
+        outcome_return_code(outcome),
         outcome_diagnostic(outcome),
         disk_full=disk_full,
         empty_sound=empty_sound,
@@ -4243,7 +4272,7 @@ class DayCleanup:
 
     def _watch(
         self, command: Sequence[str], *, discard: Sequence[str] = ()
-    ) -> Union[bounded_capture.CapturedOutcome, clip_normalizer.CommandOutcome]:
+    ):
         """Run one long tool job under the watch, discarding a stopped run's file.
 
         A job stopped for silence wrote nothing that may stay: whatever
@@ -7130,12 +7159,11 @@ class DayCleanup:
                 f"picture shows, so the run could not tell black from a fault"
             )
         content = picture_content_from_outcome(outcome, length_seconds)
-        if outcome.return_code != 0 and (
-            _is_bounded(outcome) or content is not None
-        ):
+        return_code = outcome_return_code(outcome)
+        if return_code != 0 and (_is_bounded(outcome) or content is not None):
             raise EvidenceUnavailable(
                 f"the picture content report for '{self._relative(path)}' "
-                f"ended with an error (status {outcome.return_code})"
+                f"ended with an error (status {return_code})"
             )
         return content
 
@@ -7163,12 +7191,11 @@ class DayCleanup:
                 f"gets, so the run could not tell silence from a fault"
             )
         peak = sound_peak_from_outcome(outcome)
-        if outcome.return_code != 0 and (
-            _is_bounded(outcome) or peak is not None
-        ):
+        return_code = outcome_return_code(outcome)
+        if return_code != 0 and (_is_bounded(outcome) or peak is not None):
             raise EvidenceUnavailable(
                 f"the loudness report for '{self._relative(path)}' ended with "
-                f"an error (status {outcome.return_code})"
+                f"an error (status {return_code})"
             )
         return peak
 
@@ -7230,10 +7257,11 @@ class DayCleanup:
         facts = decoded_facts_from_outcome(outcome)
         if facts is None or facts.frame_count <= 0:
             return None
-        if outcome.return_code not in (0, 69):
+        return_code = outcome_return_code(outcome)
+        if return_code not in (0, 69):
             raise EvidenceUnavailable(
                 f"the tolerant read of '{os.path.basename(path)}' ended with an "
-                f"error (status {outcome.return_code})"
+                f"error (status {return_code})"
             )
         return facts.seconds
 
@@ -7367,7 +7395,7 @@ class DayCleanup:
             for piece in sorted(glob.glob(pattern.replace("%03d", "*")))
             if self._has_content(piece)
         ]
-        if outcome.return_code != 0 and not written:
+        if outcome_return_code(outcome) != 0 and not written:
             logger.warning(
                 f"The cut of '{os.path.basename(path)}' wrote nothing: "
                 f"{_one_line(outcome_diagnostic(outcome))}"
@@ -7503,7 +7531,7 @@ class DayCleanup:
                 f"the sound rescue of '{os.path.basename(piece_path)}' ended "
                 f"before its output was drained"
             )
-        if outcome.return_code != 0 or not self._has_content(built_path):
+        if outcome_return_code(outcome) != 0 or not self._has_content(built_path):
             self._remove_quietly(built_path)
             logger.warning(
                 f"The sound rescue of '{os.path.basename(piece_path)}' wrote "
@@ -8681,25 +8709,28 @@ class DayCleanup:
         """
         outcome = self._run(build_decoded_facts_command(self._tool_path, path))
         facts = decoded_facts_from_outcome(outcome)
-        if outcome.return_code != 0:
+        if outcome_return_code(outcome) != 0:
             return None
         return facts
 
     def _converted_frame_count(self, path: str) -> Optional[int]:
-        """Count *path*'s pictures through the day's own conversion, or ``None``.
+        """Count *path*'s pictures through the day's own conversion.
 
         This is a separate decode from :meth:`_decoded_facts` on purpose: the
         two answers are different numbers for any Clip that is not already at 30
-        a second, and only this one may enter a day's claim. A conversion that
-        cannot be read is logged and answered with ``None``, which leaves the
-        Clip's own count standing in rather than stopping the day.
+        a second, and only this one may enter a day's claim. A cleanly ended
+        conversion that answers with a nonzero status is logged and treated as
+        unanswered (``None``), so the Clip's own count stands in; an incomplete
+        or unsafe bounded feed is not a clean unanswered conversion and raises
+        :class:`EvidenceUnavailable` instead.
         """
         outcome = self._run(build_converted_count_command(self._tool_path, path))
         converted = decoded_facts_from_outcome(outcome)
-        if outcome.return_code != 0:
+        return_code = outcome_return_code(outcome)
+        if return_code != 0:
             logger.debug(
                 f"Could not count '{os.path.basename(path)}' through the day's "
-                f"conversion (status {outcome.return_code}); its own count stands in."
+                f"conversion (status {return_code}); its own count stands in."
             )
             return None
         if converted is None:

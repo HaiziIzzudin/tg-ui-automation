@@ -27,6 +27,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
+from core import test_seam
 from core import cleanup_checks
 from core import cleanup_engine
 from core import clip_normalizer
@@ -684,10 +685,10 @@ class _StoredFrameTool:
                     f"  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, "
                     f"{self.stored}, 30 fps\n"
                 )
-            return clip_normalizer.CommandOutcome(
+            return test_seam.LegacyCommandOutcome(
                 0, f"frame=300\nout_time_us=10000000\n{line}"
             )
-        return clip_normalizer.CommandOutcome(0, "")
+        return test_seam.LegacyCommandOutcome(0, "")
 
 
 class TestTheFrameChecks:
@@ -984,7 +985,7 @@ class TestThePictureLine:
             if command[-1] == "-" and any(
                 name in text for name in ("hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265")
             ):
-                return clip_normalizer.CommandOutcome(1, "no H.265 here")
+                return test_seam.LegacyCommandOutcome(1, "no H.265 here")
             return real(command)
 
         result = make_engine(

@@ -20,6 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import cleanup_checks
 from core import clip_normalizer
 from core.cleanup_checks import (
@@ -1103,11 +1104,11 @@ class FakeTool:
         if "-vn" in command:
             return_code, microseconds = self.sound
             if microseconds is None:
-                return clip_normalizer.CommandOutcome(
+                return test_seam.LegacyCommandOutcome(
                     return_code,
                     "out_time_us=N/A\nout_time_ms=N/A\nprogress=end\n",
                 )
-            return clip_normalizer.CommandOutcome(
+            return test_seam.LegacyCommandOutcome(
                 return_code,
                 f"out_time_us={microseconds}\nout_time_ms=N/A\nprogress=end\n",
             )
@@ -1115,13 +1116,13 @@ class FakeTool:
         if "-vf" in command:
             count = self.converted
             if count is None:
-                return clip_normalizer.CommandOutcome(1, "cannot open the input")
-            return clip_normalizer.CommandOutcome(
+                return test_seam.LegacyCommandOutcome(1, "cannot open the input")
+            return test_seam.LegacyCommandOutcome(
                 0, f"frame={count}\nout_time_us=0\nprogress=end\n"
             )
 
         frames, seconds = self.pictures
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             0,
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
             f"progress=end\n",
@@ -1170,7 +1171,7 @@ class TestMeasuringAFile:
         class Unreadable(FakeTool):
             def __call__(self, command):
                 self.commands.append(list(command))
-                return clip_normalizer.CommandOutcome(1, "moov atom not found")
+                return test_seam.LegacyCommandOutcome(1, "moov atom not found")
 
         assert cleanup_checks.measure_file("ffmpeg", "a.mp4", Unreadable()) is None
 
@@ -1366,7 +1367,7 @@ class TestMeasuringTheOtherFiles:
     def test_a_salvaged_piece_that_could_not_be_read_is_no_measurement(self):
         class Unreadable(FakeTool):
             def __call__(self, command):
-                return clip_normalizer.CommandOutcome(1, "moov atom not found")
+                return test_seam.LegacyCommandOutcome(1, "moov atom not found")
 
         assert cleanup_checks.measure_salvaged_piece(
             "ffmpeg", "piece.mp4", Unreadable(), kept_seconds=4.2
@@ -1395,7 +1396,7 @@ class TestMeasuringTheOtherFiles:
         class OnlyTheOriginal(FakeTool):
             def __call__(self, command):
                 self.commands.append(list(command))
-                return clip_normalizer.CommandOutcome(1, "cannot open the input")
+                return test_seam.LegacyCommandOutcome(1, "cannot open the input")
 
         assert cleanup_checks.measure_fixed_copy(
             "ffmpeg",
@@ -1451,7 +1452,7 @@ class TestMeasuringTheOtherFiles:
         # this, and it needs a measurement to say that nothing could be read.
         class Unreadable(FakeTool):
             def __call__(self, command):
-                return clip_normalizer.CommandOutcome(1, "moov atom not found")
+                return test_seam.LegacyCommandOutcome(1, "moov atom not found")
 
         measured = cleanup_checks.measure_day_file(
             "ffmpeg",

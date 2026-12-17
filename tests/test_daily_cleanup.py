@@ -20,6 +20,7 @@ import pytest
 # Add the parent directory to sys.path so we can import daily_cleanup
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import cleanup_engine
 import daily_cleanup
 from core import index_rebuild
@@ -351,14 +352,14 @@ class TestHandRun:
             def __call__(self, command):
                 command = list(command)
                 if "-progress" in command:
-                    return cleanup_engine.clip_normalizer.CommandOutcome(
+                    return test_seam.LegacyCommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
                     )
                 # A read that writes nothing ends its command with the null
                 # sink; only a real output path is a file this fake writes.
                 if command[-1] != "-":
                     Path(command[-1]).write_bytes(b"fixed")
-                return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
+                return test_seam.LegacyCommandOutcome(0, "")
 
         original = daily_cleanup.DayCleanup
 
@@ -476,14 +477,14 @@ class TestHandRun:
             def __call__(self, command):
                 command = list(command)
                 if "-progress" in command:
-                    return cleanup_engine.clip_normalizer.CommandOutcome(
+                    return test_seam.LegacyCommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
                     )
                 # A read that writes nothing ends its command with the null
                 # sink; only a real output path is a file this fake writes.
                 if command[-1] != "-":
                     Path(command[-1]).write_bytes(b"fixed")
-                return cleanup_engine.clip_normalizer.CommandOutcome(0, "")
+                return test_seam.LegacyCommandOutcome(0, "")
 
         original = daily_cleanup.DayCleanup
 

@@ -22,6 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import cleanup_checks
 from core import cleanup_engine
 from core import clip_normalizer
@@ -232,16 +233,16 @@ class FakeRecordingTool:
         if "-progress" in command:
             return self._decode(command)
         if command[-1] == "-":
-            return clip_normalizer.CommandOutcome(0, "")
+            return test_seam.LegacyCommandOutcome(0, "")
         if self._asks_for_the_header(command):
             return self._header(command)
 
         sources = self._sources_of(command)
         if sources is None:
-            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+            return test_seam.LegacyCommandOutcome(1, "cannot open the input")
         for source in sources:
             if self._lookup(self.media, source) is None:
-                return clip_normalizer.CommandOutcome(1, "cannot open the input")
+                return test_seam.LegacyCommandOutcome(1, "cannot open the input")
 
         output = command[-1]
         joined = "-f" in command and command[command.index("-f") + 1] == "concat"
@@ -259,21 +260,21 @@ class FakeRecordingTool:
         Path(output).write_bytes(self._content_for(command))
         self.media[output] = (frames, seconds)
         self.converted[output] = frames
-        return clip_normalizer.CommandOutcome(0, "")
+        return test_seam.LegacyCommandOutcome(0, "")
 
     def _decode(self, command):
         source = command[command.index("-i") + 1]
         if "-vn" in command:
             sound_end = self._lookup(self.sound_ends, source)
             if sound_end is not None:
-                return clip_normalizer.CommandOutcome(
+                return test_seam.LegacyCommandOutcome(
                     0,
                     f"out_time_us={int(sound_end * 1_000_000)}\n"
                     f"progress=end\n",
                 )
         facts = self._lookup(self.media, source)
         if facts is None:
-            return clip_normalizer.CommandOutcome(1, "cannot open the input")
+            return test_seam.LegacyCommandOutcome(1, "cannot open the input")
         frames, seconds = facts
         stream = ""
         if "-vf" in command:
@@ -283,7 +284,7 @@ class FakeRecordingTool:
                 f"  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, "
                 f"{shape.width}x{shape.height}, 30 fps\n"
             )
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             0,
             f"{stream}"
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\n"
@@ -303,13 +304,13 @@ class FakeRecordingTool:
         source = command[command.index("-i") + 1]
         facts = self._lookup(self.media, source)
         if facts is None:
-            return clip_normalizer.CommandOutcome(
+            return test_seam.LegacyCommandOutcome(
                 1, f"{source}: Invalid data found when processing input\n"
             )
         hours, rest = divmod(facts[1], 3600.0)
         minutes, rest = divmod(rest, 60.0)
         stamp = f"{int(hours):02d}:{int(minutes):02d}:{rest:05.2f}"
-        return clip_normalizer.CommandOutcome(
+        return test_seam.LegacyCommandOutcome(
             1,
             f"Input #0, mov, from '{source}':\n"
             f"  Duration: {stamp}, start: 0.000000, bitrate: 100 kb/s\n"

@@ -15,6 +15,7 @@ from core import bounded_capture
 from core import cleanup_engine
 from core import cleanup_checks
 from core import clip_normalizer
+from core import test_seam
 
 
 class FakeStream:
@@ -202,6 +203,41 @@ def test_disk_full_and_empty_sound_markers_found_after_diagnostic_sample():
     assert "the sound track held no sound frames at all" in empty_failure.plain
 
 
+def test_status_only_probes_keep_no_evidence_facts_but_cut_markers_keep_precedence():
+    cut = clip_normalizer.build_piece_cut_command(
+        "ffmpeg", "in.mp4", "piece-%03d.mp4"
+    )
+    cut_reducer = cleanup_engine.reducer_for_command(cut)
+    assert isinstance(cut_reducer.facts(), cleanup_engine.FailureEvidence)
+    outcome, _ = run_bounded(
+        [
+            b"no space left on device\n",
+            b"Could not open encoder before EOF\n",
+        ],
+        cut,
+        return_code=1,
+    )
+    failure = cleanup_engine.describe_tool_failure_outcome(outcome)
+    assert "the drive ran out of room while writing" in failure.plain
+
+    for command in (
+        clip_normalizer.build_encoder_probe_command(
+            "ffmpeg", clip_normalizer.ENCODER_LADDER[0]
+        ),
+        cleanup_engine.index_rebuild.build_rebuild_command(
+            "untrunc.exe", "ref.mp4", "broken.mp4", "out.mp4"
+        ),
+    ):
+        reducer = cleanup_engine.reducer_for_command(command)
+        assert isinstance(reducer, cleanup_engine.StatusOnlyReducer)
+        status_outcome, _ = run_bounded(
+            [b"no space left on device\n"], command, return_code=1
+        )
+        assert status_outcome.facts is None
+        assert bounded_capture.TRUNCATION_MARKER not in status_outcome.diagnostic
+        assert cleanup_engine.outcome_diagnostic(status_outcome)
+
+
 def test_markers_recognized_across_chunk_boundaries():
     command = clip_normalizer.build_group_join_command(
         "list.txt", "out.mp4", cleanup_engine.datetime.datetime(2024, 1, 1), "ffmpeg"
@@ -294,7 +330,7 @@ def test_measure_file_default_uses_bounded_capture_and_rejects_incomplete_feed(m
     monkeypatch.setattr(bounded_capture, "run_bounded_command", spy)
     monkeypatch.setattr(bounded_capture, "_start_process", fake_spawn)
     monkeypatch.setattr(
-        clip_normalizer, "run_command", lambda command: (_ for _ in ()).throw(
+        test_seam, "run_legacy_command", lambda command: (_ for _ in ()).throw(
             AssertionError("full text capture used")
         )
     )
@@ -406,7 +442,10 @@ def test_watched_worker_bounds_noisy_output_and_slow_gate_ticks():
     assert outcome.return_code == 0
     assert outcome.stats.bytes_drained == total
     assert outcome.stats.max_chunk_bytes <= bounded_capture.MAX_CHUNK_BYTES
-    assert outcome.stats.peak_retained_bytes <= 64 * 1024
+    assert (
+        outcome.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
     assert outcome.diagnostic_truncated is True
     assert len(outcome.diagnostic) <= bounded_capture.MAX_DIAGNOSTIC_TEXT_CHARS
     assert bounded_capture.TRUNCATION_MARKER in outcome.diagnostic
@@ -773,6 +812,610 @@ def test_default_bounded_engine_matches_injected_legacy_runner(
 
 
 # ---------------------------------------------------------------------------
+# Extra engine parity: large counts, failures, resume and promotion order
+# ---------------------------------------------------------------------------
+
+import datetime
+
+
+def _normalized_lines(lines, day_folder):
+    import re
+
+    root = str(Path(day_folder).parent)
+    normalized = []
+    for line in lines:
+        line = line.replace(root, "<ROOT>")
+        line = re.sub(r"\.daycleanup-tmp-[0-9a-f]{8}-", ".daycleanup-tmp-TOKEN-", line)
+        normalized.append(line)
+    return normalized
+
+
+def _stable_note_lines(day_folder, test_engine):
+    return _normalized_lines(
+        [
+            line
+            for line in test_engine.note_lines(day_folder)
+            if line.split(None, 1)
+            and line.split(None, 1)[0] not in ("SUMMARY", "COMPLETE")
+        ],
+        day_folder,
+    )
+
+
+def _assert_parity(
+    legacy_day,
+    bounded_day,
+    legacy_bin,
+    bounded_bin,
+    legacy_result,
+    bounded_result,
+    test_engine,
+):
+    assert bounded_result.exit_code == legacy_result.exit_code, bounded_result.reason
+    assert (
+        bounded_result.summary.complete_line()
+        == legacy_result.summary.complete_line()
+    )
+    assert _stable_note_lines(bounded_day, test_engine) == _stable_note_lines(
+        legacy_day, test_engine
+    )
+    assert _normalized_lines(
+        test_engine.summary_payloads(bounded_day), bounded_day
+    ) == _normalized_lines(test_engine.summary_payloads(legacy_day), legacy_day)
+    assert sorted(os.listdir(bounded_day)) == sorted(os.listdir(legacy_day))
+    assert sorted(os.listdir(bounded_bin)) == sorted(os.listdir(legacy_bin))
+
+
+def _pair_roots(tmp_path):
+    legacy_root = tmp_path / "legacy"
+    bounded_root = tmp_path / "bounded"
+    legacy_root.mkdir()
+    bounded_root.mkdir()
+    legacy_bin = tmp_path / "legacy-bin"
+    bounded_bin = tmp_path / "bounded-bin"
+    legacy_bin.mkdir()
+    bounded_bin.mkdir()
+    return legacy_root, bounded_root, legacy_bin, bounded_bin
+
+
+def _day_and_person(root, test_engine):
+    day_folder = root / test_engine.DAY_FOLDER_NAME
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    return day_folder, person
+
+
+def test_default_bounded_large_count_day_matches_legacy_runner(
+    tmp_path, monkeypatch
+):
+    import test_cleanup_engine as test_engine
+
+    legacy_root, bounded_root, legacy_bin, bounded_bin = _pair_roots(tmp_path)
+    legacy_day, legacy_person = _day_and_person(legacy_root, test_engine)
+    bounded_day, bounded_person = _day_and_person(bounded_root, test_engine)
+    legacy_tool = test_engine.FakeRecordingTool()
+    bounded_tool = test_engine.FakeRecordingTool()
+    for tool, person in (
+        (legacy_tool, legacy_person),
+        (bounded_tool, bounded_person),
+    ):
+        for index in range(cleanup_engine.MERGE_GROUP_MAX_CLIPS + 1):
+            moment = datetime.datetime(2026, 1, 5, 21, 0, 0) + datetime.timedelta(
+                minutes=2 * index
+            )
+            test_engine.write_clip(
+                person,
+                "Alif_260105_" + moment.strftime("%H%M%S") + ".mp4",
+                tool,
+                frames=90,
+                seconds=3.0,
+            )
+    monkeypatch.setattr(
+        bounded_capture,
+        "_start_process",
+        fake_spawn_for(bounded_tool, watched=False),
+    )
+    monkeypatch.setattr(
+        tool_watchdog,
+        "_start_process",
+        fake_spawn_for(bounded_tool, watched=True),
+    )
+    legacy_engine = test_engine.make_engine(
+        legacy_day, legacy_tool, legacy_bin, test_engine.FakeClock()
+    )
+    bounded = bounded_engine(
+        bounded_day,
+        bounded_tool,
+        bounded_bin,
+        test_engine.FakeClock(),
+        test_engine,
+    )
+
+    legacy_result = legacy_engine.run()
+    bounded_result = bounded.run()
+
+    assert legacy_result.exit_code == cleanup_engine.EXIT_COMPLETE, legacy_result.reason
+    _assert_parity(
+        legacy_day,
+        bounded_day,
+        legacy_bin,
+        bounded_bin,
+        legacy_result,
+        bounded_result,
+        test_engine,
+    )
+    assert legacy_person.is_dir() is False
+    assert bounded_person.is_dir() is False
+    assert any(
+        line.startswith("MERGED")
+        for line in test_engine.note_lines(bounded_day)
+    )
+    assert len(
+        [name for name in os.listdir(bounded_bin) if name.endswith(".mp4")]
+    ) == cleanup_engine.MERGE_GROUP_MAX_CLIPS + 1
+
+
+def _scripted_final_proof_tool(tool, final_path, *, unavailable=False):
+    """Wrap *tool* so the proof at the final name fails once."""
+    fired = {"done": False}
+    final = str(final_path)
+
+    def scripted(command):
+        outcome = tool(command)
+        if not fired["done"] and "-progress" not in command and outcome.return_code == 0:
+            if command and command[-1] != "-":
+                tool.media[final] = (250, 10.0)
+                tool.converted[final] = 250
+                fired["done"] = True
+                if unavailable:
+                    # The final proof read reports an error status even though
+                    # its output carries the picture count.
+                    pass
+        if unavailable and "-i" in command:
+            try:
+                source = command[command.index("-i") + 1]
+            except ValueError:
+                source = ""
+            if source == final and "-progress" in command:
+                return test_seam.LegacyCommandOutcome(1, outcome.output)
+        return outcome
+
+    return scripted
+
+
+def _run_promotion_failure_pair(tmp_path, monkeypatch, *, unavailable=False):
+    import test_cleanup_engine as test_engine
+
+    legacy_root, bounded_root, legacy_bin, bounded_bin = _pair_roots(tmp_path)
+    legacy_day, legacy_person = _day_and_person(legacy_root, test_engine)
+    bounded_day, bounded_person = _day_and_person(bounded_root, test_engine)
+    legacy_tool = test_engine.FakeRecordingTool()
+    bounded_tool = test_engine.FakeRecordingTool()
+    test_engine.write_clip(
+        legacy_person, "Alif_260105_231500.mp4", legacy_tool
+    )
+    test_engine.write_clip(
+        bounded_person, "Alif_260105_231500.mp4", bounded_tool
+    )
+    final_name = "Alif_20260105_231500.mp4"
+    legacy_script = _scripted_final_proof_tool(
+        legacy_tool, legacy_day / final_name, unavailable=unavailable
+    )
+    bounded_script = _scripted_final_proof_tool(
+        bounded_tool, bounded_day / final_name, unavailable=unavailable
+    )
+    monkeypatch.setattr(
+        bounded_capture,
+        "_start_process",
+        fake_spawn_for(bounded_script, watched=False),
+    )
+    monkeypatch.setattr(
+        tool_watchdog,
+        "_start_process",
+        fake_spawn_for(bounded_script, watched=True),
+    )
+    legacy_engine = test_engine.make_engine(
+        legacy_day,
+        legacy_tool,
+        legacy_bin,
+        test_engine.FakeClock(),
+        runner=legacy_script,
+    )
+    bounded = bounded_engine(
+        bounded_day,
+        bounded_tool,
+        bounded_bin,
+        test_engine.FakeClock(),
+        test_engine,
+    )
+    return (
+        test_engine,
+        legacy_day,
+        bounded_day,
+        legacy_person,
+        bounded_person,
+        legacy_bin,
+        bounded_bin,
+        legacy_engine,
+        bounded,
+        legacy_script,
+        bounded_script,
+        legacy_tool,
+        bounded_tool,
+    )
+
+
+def test_default_bounded_failed_final_name_proof_matches_legacy_runner(
+    tmp_path, monkeypatch
+):
+    (
+        test_engine,
+        legacy_day,
+        bounded_day,
+        legacy_person,
+        bounded_person,
+        legacy_bin,
+        bounded_bin,
+        legacy_engine,
+        bounded,
+        _legacy_script,
+        _bounded_script,
+        _legacy_tool,
+        _bounded_tool,
+    ) = _run_promotion_failure_pair(tmp_path, monkeypatch)
+    final_name = "Alif_20260105_231500.mp4"
+
+    legacy_result = legacy_engine.run()
+    bounded_result = bounded.run()
+
+    assert legacy_result.exit_code == cleanup_engine.EXIT_STOPPED
+    _assert_parity(
+        legacy_day,
+        bounded_day,
+        legacy_bin,
+        bounded_bin,
+        legacy_result,
+        bounded_result,
+        test_engine,
+    )
+    for day, person, bin_folder in (
+        (legacy_day, legacy_person, legacy_bin),
+        (bounded_day, bounded_person, bounded_bin),
+    ):
+        assert not (day / final_name).exists()
+        assert list(person.glob(".daycleanup-tmp-*" + final_name))
+        assert (person / "Alif_260105_231500.mp4").read_bytes() == b"clip bytes"
+        assert os.listdir(bin_folder) == []
+        note = test_engine.note_lines(day)
+        assert not any(
+            line.startswith(("FIXED", "MERGED", "RECYCLED")) for line in note
+        )
+
+
+def test_default_bounded_originals_preserved_when_final_proof_unavailable(
+    tmp_path, monkeypatch
+):
+    (
+        test_engine,
+        legacy_day,
+        bounded_day,
+        legacy_person,
+        bounded_person,
+        legacy_bin,
+        bounded_bin,
+        legacy_engine,
+        bounded,
+        _legacy_script,
+        _bounded_script,
+        _legacy_tool,
+        _bounded_tool,
+    ) = _run_promotion_failure_pair(
+        tmp_path, monkeypatch, unavailable=True
+    )
+    final_name = "Alif_20260105_231500.mp4"
+
+    legacy_result = legacy_engine.run()
+    bounded_result = bounded.run()
+
+    assert bounded_result.exit_code == cleanup_engine.EXIT_STOPPED
+    _assert_parity(
+        legacy_day,
+        bounded_day,
+        legacy_bin,
+        bounded_bin,
+        legacy_result,
+        bounded_result,
+        test_engine,
+    )
+    for day, person, bin_folder in (
+        (legacy_day, legacy_person, legacy_bin),
+        (bounded_day, bounded_person, bounded_bin),
+    ):
+        assert not (day / final_name).exists()
+        assert (person / "Alif_260105_231500.mp4").read_bytes() == b"clip bytes"
+        assert os.listdir(bin_folder) == []
+        assert not any(
+            line.startswith(("FIXED", "MERGED", "RECYCLED"))
+            for line in test_engine.note_lines(day)
+        )
+        assert any(
+            line.startswith("SKIPPED") and "could not be read as a day file" in line
+            for line in test_engine.note_lines(day)
+        )
+
+
+def test_default_bounded_incomplete_final_proof_feed_preserves_originals(
+    tmp_path, monkeypatch
+):
+    import test_cleanup_engine as test_engine
+
+    root = tmp_path / "bounded"
+    root.mkdir()
+    bin_folder = tmp_path / "bin"
+    bin_folder.mkdir()
+    day, person = _day_and_person(root, test_engine)
+    tool = test_engine.FakeRecordingTool()
+    test_engine.write_clip(person, "Alif_260105_231500.mp4", tool)
+    final_name = "Alif_20260105_231500.mp4"
+    final_path = str(day / final_name)
+    base_spawn = fake_spawn_for(tool, watched=True)
+
+    def broken_final_proof(command):
+        process = base_spawn(command)
+        if "-i" in command:
+            try:
+                source = command[command.index("-i") + 1]
+            except ValueError:
+                source = ""
+            if source == final_path and "-progress" in command:
+                return FakeProcess(
+                    [process.stdout.data],
+                    return_code=process.return_code,
+                    error=OSError("final proof pipe broke"),
+                )
+        return process
+
+    monkeypatch.setattr(tool_watchdog, "_start_process", broken_final_proof)
+    monkeypatch.setattr(
+        bounded_capture, "_start_process", fake_spawn_for(tool, watched=False)
+    )
+    engine = bounded_engine(
+        day, tool, bin_folder, test_engine.FakeClock(), test_engine
+    )
+
+    result = engine.run()
+
+    assert result.exit_code == cleanup_engine.EXIT_STOPPED
+    assert not (day / final_name).exists()
+    assert (person / "Alif_260105_231500.mp4").read_bytes() == b"clip bytes"
+    assert list(person.glob(".daycleanup-tmp-*" + final_name))
+    assert os.listdir(bin_folder) == []
+    assert not any(
+        line.startswith(("FIXED", "MERGED", "RECYCLED"))
+        for line in test_engine.note_lines(day)
+    )
+    assert any(
+        line.startswith("SKIPPED") and "could not be read as a day file" in line
+        for line in test_engine.note_lines(day)
+    )
+
+
+def test_default_bounded_interrupted_promotion_resumes_like_legacy(
+    tmp_path, monkeypatch
+):
+    (
+        test_engine,
+        legacy_day,
+        bounded_day,
+        legacy_person,
+        bounded_person,
+        legacy_bin,
+        bounded_bin,
+        legacy_engine,
+        bounded,
+        legacy_script,
+        bounded_script,
+        legacy_tool,
+        bounded_tool,
+    ) = _run_promotion_failure_pair(tmp_path, monkeypatch)
+    final_name = "Alif_20260105_231500.mp4"
+    first_legacy = legacy_engine.run()
+    first_bounded = bounded.run()
+    assert first_legacy.exit_code == cleanup_engine.EXIT_STOPPED
+    assert first_bounded.exit_code == cleanup_engine.EXIT_STOPPED
+    _assert_parity(
+        legacy_day,
+        bounded_day,
+        legacy_bin,
+        bounded_bin,
+        first_legacy,
+        first_bounded,
+        test_engine,
+    )
+
+    # The retry sees the same folder a real second run would see: the doubtful
+    # file went back to its temporary name, the Original is still there, and
+    # the final-name proof now answers honestly.
+    for tool, day in ((legacy_tool, legacy_day), (bounded_tool, bounded_day)):
+        tool.media.pop(str(day / final_name), None)
+        tool.converted.pop(str(day / final_name), None)
+    legacy_retry = test_engine.make_engine(
+        legacy_day,
+        legacy_tool,
+        legacy_bin,
+        test_engine.FakeClock(),
+        runner=legacy_script,
+    )
+    bounded_retry = bounded_engine(
+        bounded_day, bounded_tool, bounded_bin, test_engine.FakeClock(), test_engine
+    )
+    second_legacy = legacy_retry.run()
+    second_bounded = bounded_retry.run()
+
+    assert second_legacy.exit_code == cleanup_engine.EXIT_COMPLETE, second_legacy.reason
+    _assert_parity(
+        legacy_day,
+        bounded_day,
+        legacy_bin,
+        bounded_bin,
+        second_legacy,
+        second_bounded,
+        test_engine,
+    )
+    for day, person, bin_folder in (
+        (legacy_day, legacy_person, legacy_bin),
+        (bounded_day, bounded_person, bounded_bin),
+    ):
+        assert (day / final_name).is_file()
+        assert (person / "Alif_260105_231500.mp4").exists() is False
+        assert "Alif_260105_231500.mp4" in os.listdir(bin_folder)
+        note = test_engine.note_lines(day)
+        assert any(line.startswith("FIXED") for line in note)
+        assert any(line.startswith("RECYCLED") for line in note)
+
+
+def test_default_bounded_normal_promotion_proof_record_recycle_order_matches_legacy(
+    tmp_path, monkeypatch
+):
+    import test_cleanup_engine as test_engine
+
+    legacy_root, bounded_root, legacy_bin, bounded_bin = _pair_roots(tmp_path)
+    legacy_day, legacy_person = _day_and_person(legacy_root, test_engine)
+    bounded_day, bounded_person = _day_and_person(bounded_root, test_engine)
+    legacy_tool = test_engine.FakeRecordingTool()
+    bounded_tool = test_engine.FakeRecordingTool()
+    test_engine.write_clip(legacy_person, "Alif_260105_231500.mp4", legacy_tool)
+    test_engine.write_clip(bounded_person, "Alif_260105_231500.mp4", bounded_tool)
+    final_name = "Alif_20260105_231500.mp4"
+
+    def order_events(day_folder, tool, bin_folder):
+        events = []
+        final = day_folder / final_name
+        original_call = tool.__call__
+
+        def recording_tool(command):
+            outcome = original_call(command)
+            if "-i" in command and "-progress" in command:
+                try:
+                    source = command[command.index("-i") + 1]
+                except ValueError:
+                    source = ""
+                if source == str(final):
+                    events.append(
+                        (
+                            "final_proof",
+                            final.is_file(),
+                            not list(
+                                (day_folder / "Alif").glob(
+                                    ".daycleanup-tmp-*" + final_name
+                                )
+                            ),
+                        )
+                    )
+            return outcome
+
+        def recording_recycle(path):
+            note = day_folder / cleanup_engine.DAY_NOTE_NAME
+            lines = (
+                note.read_text(encoding="utf-8").splitlines()
+                if note.is_file()
+                else []
+            )
+            done_marks = [
+                line
+                for line in lines
+                if line.startswith(("FIXED", "MERGED"))
+            ]
+            events.append(("recycle", os.path.basename(path), bool(done_marks)))
+            target = os.path.join(str(bin_folder), os.path.basename(path))
+            if os.path.isdir(path):
+                shutil.move(path, target)
+            else:
+                shutil.move(path, target)
+
+        return recording_tool, recording_recycle, events
+
+    legacy_tool_fn, legacy_recycle, legacy_events = order_events(
+        legacy_day, legacy_tool, legacy_bin
+    )
+    bounded_tool_fn, bounded_recycle, bounded_events = order_events(
+        bounded_day, bounded_tool, bounded_bin
+    )
+    monkeypatch.setattr(
+        bounded_capture,
+        "_start_process",
+        fake_spawn_for(bounded_tool_fn, watched=False),
+    )
+    monkeypatch.setattr(
+        tool_watchdog,
+        "_start_process",
+        fake_spawn_for(bounded_tool_fn, watched=True),
+    )
+    legacy_engine = test_engine.make_engine(
+        legacy_day,
+        legacy_tool,
+        legacy_bin,
+        test_engine.FakeClock(),
+        runner=legacy_tool_fn,
+        recycle=legacy_recycle,
+    )
+    bounded = cleanup_engine.DayCleanup(
+        str(bounded_day),
+        tool_path="ffmpeg",
+        shape_reader=bounded_tool.shape,
+        capability_probe=lambda: test_engine.Settings(),
+        index_check=test_engine.ready_index_check,
+        recycle=bounded_recycle,
+        recycle_probe=lambda: None,
+        free_space_bytes=lambda folder: 10 ** 13,
+        clock=lambda: 0.0,
+        sleep=lambda seconds: None,
+        growth_check_seconds=0.0,
+    )
+
+    legacy_result = legacy_engine.run()
+    bounded_result = bounded.run()
+
+    assert legacy_result.exit_code == cleanup_engine.EXIT_COMPLETE
+    _assert_parity(
+        legacy_day,
+        bounded_day,
+        legacy_bin,
+        bounded_bin,
+        legacy_result,
+        bounded_result,
+        test_engine,
+    )
+    for day, events in ((legacy_day, legacy_events), (bounded_day, bounded_events)):
+        first_recycle = next(
+            index for index, event in enumerate(events) if event[0] == "recycle"
+        )
+        assert first_recycle > 0
+        assert all(
+            event == ("final_proof", True, True)
+            for event in events[:first_recycle]
+        )
+        assert all(
+            event[0] == "recycle" and event[2] is True
+            for event in events[first_recycle:]
+        )
+        note = test_engine.note_lines(day)
+        done_index = next(
+            index
+            for index, line in enumerate(note)
+            if line.startswith(("FIXED", "MERGED"))
+        )
+        recycle_indexes = [
+            index
+            for index, line in enumerate(note)
+            if line.startswith("RECYCLED")
+        ]
+        assert recycle_indexes
+        assert done_index < min(recycle_indexes)
+
+
+# ---------------------------------------------------------------------------
 # Memory instrumentation: retained bytes and peak Python scratch
 # ---------------------------------------------------------------------------
 
@@ -823,7 +1466,10 @@ def test_memory_does_not_scale_with_ten_times_output_or_long_noise(which):
         assert outcome.stats.max_chunk_bytes <= bounded_capture.MAX_CHUNK_BYTES
         assert outcome.stats.max_record_chars <= bounded_capture.MAX_RECORD_CHARS
         assert outcome.stats.max_record_bytes <= bounded_capture.MAX_RECORD_BYTES
-        assert outcome.stats.peak_retained_bytes <= 64 * 1024
+        assert (
+        outcome.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
         assert outcome.diagnostic_truncated is True
         assert len(outcome.diagnostic) <= bounded_capture.MAX_DIAGNOSTIC_TEXT_CHARS
     assert large.stats.peak_retained_bytes <= small.stats.peak_retained_bytes + 4096

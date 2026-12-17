@@ -205,7 +205,10 @@ def test_oversized_records_keep_draining_and_limits_hold():
     assert outcome.diagnostic_truncated is True
     assert bounded_capture.TRUNCATION_MARKER in outcome.diagnostic
     assert len(outcome.diagnostic) <= bounded_capture.MAX_DIAGNOSTIC_TEXT_CHARS
-    assert outcome.stats.peak_retained_bytes <= 64 * 1024
+    assert (
+        outcome.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
 
 
 def test_growing_output_does_not_grow_retained_state():
@@ -220,7 +223,10 @@ def test_growing_output_does_not_grow_retained_state():
     assert outcome.diagnostic_truncated is True
     assert len(outcome.diagnostic) <= bounded_capture.MAX_DIAGNOSTIC_TEXT_CHARS
     assert outcome.diagnostic.startswith("noise-")
-    assert outcome.stats.peak_retained_bytes <= 64 * 1024
+    assert (
+        outcome.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
 
 
 def test_multibyte_record_stays_within_char_and_byte_budgets():
@@ -240,6 +246,44 @@ def test_small_output_is_complete_and_unmarked():
     assert outcome.diagnostic == "first line\nsecond line\n"
     assert outcome.diagnostic_truncated is False
     assert bounded_capture.TRUNCATION_MARKER not in outcome.diagnostic
+
+
+def test_peak_accounts_for_text_expansion_formatting_and_reducer_state():
+    # Four-byte characters expand in Python's str storage; the peak must
+    # reflect decoded copies, not only raw bytes.
+    emoji = "\U0001f600" * 60_000
+    expanded, _, _ = run_with(
+        [emoji.encode("utf-8")], reducer=MeasuringReducer()
+    )
+    assert expanded.stats.bytes_drained == len(emoji.encode("utf-8"))
+    assert expanded.stats.peak_retained_bytes > 64 * 1024
+    assert (
+        expanded.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
+
+    # The first-identity reducer holds its own text, the record assembly holds
+    # a joined copy, and formatting holds raw and decoded copies together.
+    identity = bounded_capture.FirstNonBlank()
+    stored, _, _ = run_with([b"x" * 16_000 + b"\n"], reducer=identity)
+    assert identity.facts().text == "x" * 16_000
+    assert stored.stats.peak_retained_bytes > 64 * 1024
+    assert (
+        stored.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
+
+    # Formatting a diagnostic while a full record is still held and the reducer
+    # already keeps an identity stays inside the documented worst-case bound.
+    collector = bounded_capture.BoundedCollector(reducer=bounded_capture.FirstNonBlank())
+    collector.feed(b"y" * 16_000 + b"\n")
+    collector.feed(b"z" * 16_000)
+    collector.feed(b"\xff" * 100_000)
+    assert collector.diagnostic
+    assert (
+        collector.stats.peak_retained_bytes
+        <= bounded_capture.MAX_PEAK_RETAINED_BYTES
+    )
 
 
 def test_diagnostic_truncates_at_the_byte_budget_with_a_visible_marker():

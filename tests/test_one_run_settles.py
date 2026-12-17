@@ -18,6 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core import test_seam
 from core import cleanup_engine
 from core import config
 from core.cleanup_engine import (
@@ -106,7 +107,7 @@ def builds_failing_runner(tool):
 
     def refuse_the_join(command):
         if joins_the_day(command):
-            return cleanup_engine.clip_normalizer.CommandOutcome(1, "encoder failed")
+            return test_seam.LegacyCommandOutcome(1, "encoder failed")
         return real(command)
 
     return refuse_the_join

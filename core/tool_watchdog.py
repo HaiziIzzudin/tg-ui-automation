@@ -168,45 +168,14 @@ def _start_process(command: Sequence[str]) -> subprocess.Popen:
     )
 
 
-def _close_stream(process) -> None:
+def _close_process_stream(process) -> None:
     """Close the pipe a run was read from, when it has one and still can."""
-    stream = getattr(process, "stdout", None)
-    if stream is None:
-        return
-    try:
-        stream.close()
-    except Exception:  # already closed, or never opened
-        pass
+    bounded_capture.close_stream(getattr(process, "stdout", None))
 
 
 def _reap_process(process, timeout: float = CLEANUP_WAIT_SECONDS) -> int:
-    """Wait for a child within a bound, terminating and killing it if needed."""
-    wait = getattr(process, "wait", None)
-    if wait is None:
-        return -1
-    try:
-        return wait(timeout=timeout)
-    except TypeError:
-        try:
-            return wait()
-        except Exception:
-            return -1
-    except subprocess.TimeoutExpired:
-        try:
-            process.kill()
-        except Exception:
-            pass
-        try:
-            return wait(timeout=timeout)
-        except TypeError:
-            try:
-                return wait()
-            except Exception:
-                return -1
-        except Exception:
-            return -1
-    except Exception:
-        return -1
+    """Wait for a child within a bound, killing it if needed."""
+    return bounded_capture.reap_process(process, timeout)
 
 
 def _stop_child(process, stream) -> None:
@@ -215,12 +184,9 @@ def _stop_child(process, stream) -> None:
         process.terminate()
     except Exception:
         pass
-    _close_stream(process)
+    _close_process_stream(process)
     if getattr(process, "stdout", None) is not stream and stream is not None:
-        try:
-            stream.close()
-        except Exception:
-            pass
+        bounded_capture.close_stream(stream)
     _reap_process(process)
 
 
@@ -285,15 +251,14 @@ class _ProgressTapReducer:
             return None
         return self._inner.facts()
 
+    def retained_bytes(self) -> int:
+        inner = getattr(self._inner, "retained_bytes", None)
+        estimate = inner() if callable(inner) else 0
+        # The fixed _WatchState plus this tap's references.
+        return int(estimate) + 256
 
-def _read_chunk(stream, size: int) -> bytes:
-    read1 = getattr(stream, "read1", None)
-    if read1 is not None:
-        return read1(size)
-    return stream.read(size)
 
-
-def _finish_outcome(process, collector, tap, *, return_code: int, feed_complete: bool, read_error: str):
+def _finish_outcome(collector, tap, *, return_code: int, feed_complete: bool, read_error: str):
     return bounded_capture.CapturedOutcome(
         return_code=return_code,
         feed_complete=feed_complete,
@@ -306,7 +271,6 @@ def _finish_outcome(process, collector, tap, *, return_code: int, feed_complete:
 
 
 def _run_bounded_watched(
-    prepared: Sequence[str],
     *,
     reducer: Optional[Any],
     limits: bounded_capture.CaptureLimits,
@@ -328,7 +292,7 @@ def _run_bounded_watched(
         try:
             if stream is not None:
                 while True:
-                    chunk = _read_chunk(stream, chunk_size)
+                    chunk = bounded_capture.read_chunk(stream, chunk_size)
                     if not chunk:
                         break
                     if isinstance(chunk, str):
@@ -385,17 +349,12 @@ def _run_bounded_watched(
                 _join_reader(worker)
                 raise ToolWentSilent(output=collector.diagnostic)
         _join_reader(worker)
-        _close_stream(process)
+        _close_process_stream(process)
         if feed_complete:
             return_code = process.wait()
         else:
-            try:
-                process.terminate()
-            except Exception:
-                pass
-            return_code = _reap_process(process)
+            return_code = bounded_capture.stop_process(process, CLEANUP_WAIT_SECONDS)
         return _finish_outcome(
-            process,
             collector,
             tap,
             return_code=return_code,
@@ -426,18 +385,6 @@ def _run_legacy_source(
     last_advance: Optional[float] = None
     feed_complete = True
     read_error = ""
-
-    def finish():
-        facts = reducer.facts() if reducer is not None else None
-        return bounded_capture.CapturedOutcome(
-            return_code=0,
-            feed_complete=feed_complete,
-            diagnostic=collector.diagnostic,
-            diagnostic_truncated=collector.diagnostic_truncated,
-            read_error=read_error,
-            facts=facts,
-            stats=collector.stats,
-        )
 
     try:
         while True:
@@ -476,32 +423,27 @@ def _run_legacy_source(
         if feed_complete:
             return_code = process.wait()
         else:
-            try:
-                process.terminate()
-            except Exception:
-                pass
-            return_code = _reap_process(process)
-        _close_stream(process)
-        outcome = finish()
+            return_code = bounded_capture.stop_process(process, CLEANUP_WAIT_SECONDS)
+        _close_process_stream(process)
         return bounded_capture.CapturedOutcome(
             return_code=return_code,
             feed_complete=feed_complete,
-            diagnostic=outcome.diagnostic,
-            diagnostic_truncated=outcome.diagnostic_truncated,
+            diagnostic=collector.diagnostic,
+            diagnostic_truncated=collector.diagnostic_truncated,
             read_error=read_error,
-            facts=outcome.facts,
-            stats=outcome.stats,
+            facts=reducer.facts() if reducer is not None else None,
+            stats=collector.stats,
         )
     except ToolWentSilent:
         _reap_process(process)
-        _close_stream(process)
+        _close_process_stream(process)
         raise
     except BaseException:
         try:
             process.terminate()
         except Exception:
             pass
-        _close_stream(process)
+        _close_process_stream(process)
         _reap_process(process)
         raise
 
@@ -544,7 +486,6 @@ def run_watched_command(
             tick=tick,
         )
     return _run_bounded_watched(
-        prepared,
         reducer=reducer,
         limits=limits,
         process=process,

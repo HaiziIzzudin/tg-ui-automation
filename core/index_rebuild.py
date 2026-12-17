@@ -298,13 +298,16 @@ def _rebuilt_is_usable(
     could see, and its picture timeline sits within one second of the reference's.
     """
     from . import cleanup_checks
+    from . import cleanup_engine
 
     try:
         rebuilt = cleanup_checks.measure_file(video_tool, output_path, run)
         original = cleanup_checks.measure_file(video_tool, reference_path, run)
-    except Exception:
-        # An interrupted or unreadable bounded feed cannot prove the rebuilt
-        # pair usable; the availability answer is simply "not ready".
+    except (cleanup_engine.ClipUnreadable, OSError):
+        # An unreadable or unavailable feed cannot prove the rebuilt pair
+        # usable; the availability answer is simply "not ready". A silent tool
+        # (ToolWentSilent) or a programming error is a machine fault and still
+        # travels up untouched.
         return False
     if rebuilt is None or original is None:
         return False
