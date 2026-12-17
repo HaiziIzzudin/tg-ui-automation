@@ -2421,8 +2421,6 @@ def reducer_for_command(command: Sequence[str]) -> _ToolEvidenceReducer:
         or "blackdetect=" in argument
     ):
         return PictureContentReducer()
-    if "-err_detect" in command:
-        return DecodeFactsReducer()
     if "-progress" in command:
         if "-vn" in command:
             return SoundReadingReducer()
@@ -4009,8 +4007,9 @@ class DayCleanup:
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
         self._run = runner or run_bounded_cleanup_command
         # The index-rebuild program prints no progress at all, so the watchdog has
-        # no heartbeat to listen to and must never judge it. It stays on the plain
-        # boundary, deliberately, while every video-tool run is watched.
+        # no heartbeat to listen to and must never judge it. It stays on the
+        # ordinary bounded boundary, deliberately, while every video-tool run is
+        # watched.
         self._rebuild_run = rebuild_runner or self._run
         self._watchdog_seconds = watchdog_seconds
         # The seam every long tool run goes through. When no runner was supplied,
@@ -4244,7 +4243,7 @@ class DayCleanup:
 
     def _watch(
         self, command: Sequence[str], *, discard: Sequence[str] = ()
-    ) -> clip_normalizer.CommandOutcome:
+    ) -> Union[bounded_capture.CapturedOutcome, clip_normalizer.CommandOutcome]:
         """Run one long tool job under the watch, discarding a stopped run's file.
 
         A job stopped for silence wrote nothing that may stay: whatever
