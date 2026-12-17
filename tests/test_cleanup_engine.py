@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import pytest
+from fractions import Fraction
 
 # Add the parent directory to sys.path so we can import cleanup_engine
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -147,6 +148,14 @@ class FakeRecordingTool:
         self.damaged_clips = set()
         self.prefixes = {}
         self.declared = {}
+        # Exact source timing facts for healthy Clips, keyed by path. A Clip
+        # without an entry answers the same defaults every older test expects:
+        # declared span = declared override else media seconds, picture endpoint
+        # = media seconds, contiguous picture interval, sound end = media
+        # seconds. A knob may override start_time, duration, video_time_base,
+        # video_start_time, video_duration, audio (None or (start, duration)),
+        # audio_start_time, audio_duration, or packets=[(start, duration), ...].
+        self.source_timings = {}
         # The cut is scripted per Clip: a list of ``(frames, seconds)`` the
         # segmenter really writes. Without a script the cut is derived from the
         # readable prefix, in five-second pieces, which is what the segmenter does
@@ -250,6 +259,13 @@ class FakeRecordingTool:
         if index_rebuild.QUIET_FLAG in command and "-dst" in command:
             return self._rebuild(command)
 
+        # The source timing probes are ffprobe commands with compact output.
+        if "-show_entries" in command:
+            entries = command[command.index("-show_entries") + 1]
+            if "packet=" in entries:
+                return self._source_packets_answer(command)
+            return self._source_header_answer(command)
+
         # The content probes: the two questions the Empty Clip test asks about a
         # Clip's own picture and its own sound.
         if "blackdetect" in " ".join(command):
@@ -332,6 +348,124 @@ class FakeRecordingTool:
             # The sound-only day writes no picture stream at all.
             self.pictureless.add(str(output))
         return test_seam.LegacyCommandOutcome(0, "")
+
+    @staticmethod
+    def _source_time_base(knob):
+        value = knob.get("video_time_base", (1, 1_000_000))
+        if isinstance(value, str):
+            numerator, denominator = value.split("/")
+            return Fraction(int(numerator), int(denominator))
+        return Fraction(value[0], value[1])
+
+    @staticmethod
+    def _source_seconds(value):
+        if isinstance(value, Fraction):
+            return value
+        return Fraction(str(value))
+
+    def _source_header_answer(self, command):
+        """Answer the exact ffprobe header probe from declared/media facts."""
+        source = command[-1]
+        facts = self._lookup(self.media, source)
+        declared_override = self._lookup(self.declared, source)
+        if facts is None and declared_override is None:
+            return test_seam.LegacyCommandOutcome(
+                1, f"{source}: No such file or directory\n"
+            )
+        media_seconds = Fraction(str(facts[1])) if facts else Fraction(0)
+        if declared_override is not None:
+            declared = Fraction(str(declared_override))
+        else:
+            declared = media_seconds
+        knob = self._lookup(self.source_timings, source) or {}
+        start = self._source_seconds(knob.get("start_time", 0))
+        declared = self._source_seconds(knob.get("duration", declared))
+        time_base = self._source_time_base(knob)
+        video_start = self._source_seconds(knob.get("video_start_time", start))
+        video_duration = self._source_seconds(
+            knob.get("video_duration", media_seconds)
+        )
+
+        def stamp(seconds):
+            return f"{float(seconds):.6f}"
+
+        def ticks(seconds):
+            return int(seconds / time_base)
+
+        lines = [
+            "stream|index=0|codec_type=video|time_base=%d/%d|start_pts=%d|"
+            "start_time=%s|duration_ts=%d|duration=%s"
+            % (
+                time_base.numerator,
+                time_base.denominator,
+                ticks(video_start),
+                stamp(video_start),
+                ticks(video_duration),
+                stamp(video_duration),
+            )
+        ]
+        if "audio" in knob:
+            audio = knob["audio"]
+            if audio is not None:
+                audio_start = self._source_seconds(audio[0])
+                audio_duration = self._source_seconds(audio[1])
+            else:
+                audio_start = audio_duration = None
+        else:
+            if self._lookup(self.sounds, source) == SOUND_ABSENT:
+                audio_start = audio_duration = None
+            else:
+                audio_start = self._source_seconds(
+                    knob.get("audio_start_time", start)
+                )
+                audio_duration = self._source_seconds(
+                    knob.get("audio_duration", media_seconds)
+                )
+        if audio_start is not None:
+            audio_base = Fraction(1, 1_000_000)
+            lines.append(
+                "stream|index=1|codec_type=audio|time_base=1/1000000|"
+                "start_pts=%d|start_time=%s|duration_ts=%d|duration=%s"
+                % (
+                    int(audio_start / audio_base),
+                    stamp(audio_start),
+                    int(audio_duration / audio_base),
+                    stamp(audio_duration),
+                )
+            )
+        lines.append(
+            "format|start_time=%s|duration=%s" % (stamp(start), stamp(declared))
+        )
+        return test_seam.LegacyCommandOutcome(0, "\n".join(lines) + "\n")
+
+    def _source_packets_answer(self, command):
+        """Answer the exact ffprobe packet probe from media or timing knobs."""
+        source = command[-1]
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return test_seam.LegacyCommandOutcome(
+                1, f"{source}: No such file or directory\n"
+            )
+        knob = self._lookup(self.source_timings, source) or {}
+        time_base = self._source_time_base(knob)
+        if "packets" in knob:
+            intervals = [
+                (self._source_seconds(pts), self._source_seconds(duration))
+                for pts, duration in knob["packets"]
+            ]
+        else:
+            start = self._source_seconds(
+                knob.get("picture_start_time", knob.get("start_time", 0))
+            )
+            intervals = [(start, self._source_seconds(facts[1]))]
+        lines = []
+        for pts, duration in intervals:
+            pts_ticks = int(pts / time_base)
+            duration_ticks = int(duration / time_base)
+            lines.append(
+                f"packet|pts={pts_ticks}|duration={duration_ticks}\n"
+            )
+        return test_seam.LegacyCommandOutcome(0, "".join(lines))
 
     @staticmethod
     def _asks_for_the_header(command):
@@ -689,6 +823,7 @@ class FakeRecordingTool:
             if "-progress" not in command
             and not self._asks_for_the_header(command)
             and not self._asks_for_content(command)
+            and not self._asks_for_source(command)
         ]
 
     @staticmethod
@@ -696,6 +831,11 @@ class FakeRecordingTool:
         """True for the two Empty Clip content probes, which read and write nothing."""
         joined = " ".join(command)
         return "volumedetect" in joined or "blackdetect" in joined
+
+    @staticmethod
+    def _asks_for_source(command):
+        """True for the two ffprobe source-time reads, which write nothing."""
+        return "-show_entries" in command
 
     def merge_commands(self):
         """Return the commands that write one unit's own copy.
@@ -765,7 +905,11 @@ def tool_failing_close_when_full(tool, drive, free_when_full, only_for=None):
     original = tool.__call__
 
     def run(command):
-        writing = "-progress" not in command and command[-1] != "-"
+        writing = (
+            "-progress" not in command
+            and "-show_entries" not in command
+            and command[-1] != "-"
+        )
         if writing and (only_for is None or os.path.dirname(command[-1]) == only_for):
             Path(command[-1]).write_bytes(b"half written")
             drive.free = free_when_full
@@ -1634,10 +1778,10 @@ class TestSingleClipDay:
         # twice: once under its temporary name before the move and once at the top
         # under the day file's real name. Each of those reads the copy's picture,
         # its conversion and its sound, because the day's own sound rule is judged
-        # on the file itself. One header read answers the day's accounting, one
-        # peak read answers "does this Clip's sound hold anything at all?", and one
-        # header read of the finished day file answers the Picture line.
-        assert len(tool.commands) == 13
+        # on the file itself. Two source-time probes answer the day's accounting,
+        # one peak read answers "does this Clip's sound hold anything at all?", and
+        # one header read of the finished day file answers the Picture line.
+        assert len(tool.commands) == 14
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock
@@ -1652,7 +1796,11 @@ class TestSingleClipDay:
         # too: one file cannot hold 250 pictures and convert them into 300.
         def lose_frames(command):
             outcome = original_call(command)
-            if "-progress" not in command and outcome.return_code == 0:
+            if (
+                "-progress" not in command
+                and "-show_entries" not in command
+                and outcome.return_code == 0
+            ):
                 tool.media[command[-1]] = (250, 10.0)
                 tool.converted[command[-1]] = 250
             return outcome
@@ -1771,7 +1919,7 @@ class TestSingleClipDay:
         source = write_clip(person, "Alif_260105_231500.mp4", tool)
 
         def failing_close(command):
-            if "-progress" not in command:
+            if "-progress" not in command and "-show_entries" not in command:
                 return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
@@ -1958,7 +2106,7 @@ class TestRepeatSafety:
         source = write_clip(person, "Alif_260105_231500.mp4", tool)
 
         def failing_close(command):
-            if "-progress" not in command:
+            if "-progress" not in command and "-show_entries" not in command:
                 return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
@@ -2091,7 +2239,7 @@ class TestScreenClipsAndSummary:
         assert screen.is_file() and nameless.is_file()
         assert result.summary.screen_clips == 2
         assert not any(
-            str(screen) == command[command.index("-i") + 1]
+            "-i" in command and str(screen) == command[command.index("-i") + 1]
             for command in tool.commands
         )
 
@@ -3201,7 +3349,11 @@ class TestTheSummaryBlock:
 
         def drain(command):
             outcome = original(command)
-            if "-progress" not in command and command[-1] != "-":
+            if (
+                "-progress" not in command
+                and "-show_entries" not in command
+                and command[-1] != "-"
+            ):
                 drive.free = 5
             return outcome
 
@@ -3264,7 +3416,7 @@ class TestTheSummaryBlock:
         )
 
         def failing_close(command):
-            if "-progress" not in command:
+            if "-progress" not in command and "-show_entries" not in command:
                 return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
@@ -3895,7 +4047,11 @@ class TestDiskPressureDuringRun:
 
         def alif_eats_room(command):
             outcome = original(command)
-            if "-progress" not in command and command[-1] != "-":
+            if (
+                "-progress" not in command
+                and "-show_entries" not in command
+                and command[-1] != "-"
+            ):
                 drive.free = 1_700
             return outcome
 
@@ -3935,7 +4091,11 @@ class TestDiskPressureDuringRun:
 
         def drain(command):
             outcome = original(command)
-            if "-progress" not in command and command[-1] != "-":
+            if (
+                "-progress" not in command
+                and "-show_entries" not in command
+                and command[-1] != "-"
+            ):
                 drive.free = 5
             return outcome
 
@@ -4029,7 +4189,11 @@ class TestDiskPressureDuringRun:
 
         def drain(command):
             outcome = original(command)
-            if "-progress" not in command and command[-1] != "-":
+            if (
+                "-progress" not in command
+                and "-show_entries" not in command
+                and command[-1] != "-"
+            ):
                 drive.free = 5
             return outcome
 
@@ -4405,7 +4569,7 @@ class TestPlainFailureWording:
         write_clip(person, "Alif_260105_231500.mp4", tool)
 
         def failing_close(command):
-            if "-progress" not in command:
+            if "-progress" not in command and "-show_entries" not in command:
                 return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 

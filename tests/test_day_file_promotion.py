@@ -367,7 +367,11 @@ class TestNoTrashBeforeTheProof:
 
         def intrude_while_building(command):
             outcome = real(command)
-            if "-progress" not in command and outcome.return_code == 0:
+            if (
+                "-progress" not in command
+                and "-show_entries" not in command
+                and outcome.return_code == 0
+            ):
                 # The name is taken after it was found free, while the day file
                 # is already built under its temporary name.
                 intruder.write_bytes(b"someone else's file")
@@ -397,7 +401,11 @@ class TestNoTrashBeforeTheProof:
 
         def lose_pictures_at_the_top(command):
             outcome = real(command)
-            if "-progress" not in command and outcome.return_code == 0:
+            if (
+                "-progress" not in command
+                and "-show_entries" not in command
+                and outcome.return_code == 0
+            ):
                 # The same bytes read back at the new home report the wrong
                 # picture count, which is exactly what must not be trusted. The
                 # conversion follows the file it is asked about, so it loses the

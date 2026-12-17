@@ -355,6 +355,21 @@ class TestHandRun:
                     return test_seam.LegacyCommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
                     )
+                if "-show_entries" in command:
+                    if "packet=" in command[command.index("-show_entries") + 1]:
+                        return test_seam.LegacyCommandOutcome(
+                            0, "packet|pts=0|duration=10000000\n"
+                        )
+                    return test_seam.LegacyCommandOutcome(
+                        0,
+                        "stream|index=0|codec_type=video|time_base=1/1000000|"
+                        "start_pts=0|start_time=0.000000|duration_ts=10000000|"
+                        "duration=10.000000\n"
+                        "stream|index=1|codec_type=audio|time_base=1/1000000|"
+                        "start_pts=0|start_time=0.000000|duration_ts=10000000|"
+                        "duration=10.000000\n"
+                        "format|start_time=0.000000|duration=10.000000\n",
+                    )
                 # A read that writes nothing ends its command with the null
                 # sink; only a real output path is a file this fake writes.
                 if command[-1] != "-":
@@ -479,6 +494,21 @@ class TestHandRun:
                 if "-progress" in command:
                     return test_seam.LegacyCommandOutcome(
                         0, "frame=300\nout_time_us=10000000\n"
+                    )
+                if "-show_entries" in command:
+                    if "packet=" in command[command.index("-show_entries") + 1]:
+                        return test_seam.LegacyCommandOutcome(
+                            0, "packet|pts=0|duration=10000000\n"
+                        )
+                    return test_seam.LegacyCommandOutcome(
+                        0,
+                        "stream|index=0|codec_type=video|time_base=1/1000000|"
+                        "start_pts=0|start_time=0.000000|duration_ts=10000000|"
+                        "duration=10.000000\n"
+                        "stream|index=1|codec_type=audio|time_base=1/1000000|"
+                        "start_pts=0|start_time=0.000000|duration_ts=10000000|"
+                        "duration=10.000000\n"
+                        "format|start_time=0.000000|duration=10.000000\n",
                     )
                 # A read that writes nothing ends its command with the null
                 # sink; only a real output path is a file this fake writes.

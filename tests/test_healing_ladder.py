@@ -213,7 +213,7 @@ class TestAHealthyClipCostsNothing:
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert len(tool.commands) == 13
+        assert len(tool.commands) == 14
 
 
 # ---------------------------------------------------------------------------
