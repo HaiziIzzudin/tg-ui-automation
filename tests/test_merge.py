@@ -299,17 +299,52 @@ class FakeRecordingTool:
                 1, f"{source}: No such file or directory\n"
             )
         knob = self._lookup(self.source_timings, source) or {}
-        time_base = self._source_time_base(knob)
-        if "packets" in knob:
-            intervals = [
-                (self._source_seconds(pts), self._source_seconds(duration))
-                for pts, duration in knob["packets"]
-            ]
+        audio_probe = (
+            "-select_streams" in command
+            and command[command.index("-select_streams") + 1] == "a:0"
+        )
+        if audio_probe:
+            time_base = Fraction(1, 1_000_000)
+            if "audio_packets" in knob:
+                intervals = [
+                    (self._source_seconds(pts), self._source_seconds(duration))
+                    for pts, duration in knob["audio_packets"]
+                ]
+            elif "audio" in knob:
+                audio = knob["audio"]
+                intervals = (
+                    []
+                    if audio is None
+                    else [
+                        (
+                            self._source_seconds(audio[0]),
+                            self._source_seconds(audio[1]),
+                        )
+                    ]
+                )
+            else:
+                intervals = [
+                    (
+                        self._source_seconds(
+                            knob.get("audio_start_time", knob.get("start_time", 0))
+                        ),
+                        self._source_seconds(
+                            knob.get("audio_duration", facts[1])
+                        ),
+                    )
+                ]
         else:
-            start = self._source_seconds(
-                knob.get("picture_start_time", knob.get("start_time", 0))
-            )
-            intervals = [(start, self._source_seconds(facts[1]))]
+            time_base = self._source_time_base(knob)
+            if "packets" in knob:
+                intervals = [
+                    (self._source_seconds(pts), self._source_seconds(duration))
+                    for pts, duration in knob["packets"]
+                ]
+            else:
+                start = self._source_seconds(
+                    knob.get("picture_start_time", knob.get("start_time", 0))
+                )
+                intervals = [(start, self._source_seconds(facts[1]))]
         lines = []
         for pts, duration in intervals:
             pts_ticks = int(pts / time_base)

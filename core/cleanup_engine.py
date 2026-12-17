@@ -1924,6 +1924,18 @@ def build_source_packets_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
+def build_source_audio_packets_command(tool_path: str, path: str) -> List[str]:
+    """Return the ffprobe command that streams the first sound stream's packets."""
+    return [
+        resolve_ffprobe_path(tool_path),
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "packet=pts,duration",
+        "-of", "compact",
+        path,
+    ]
+
+
 def _parse_exact_decimal(text: str) -> Optional[Fraction]:
     """Parse an ffprobe decimal second string as an exact Fraction."""
     if text is None:
@@ -2222,10 +2234,6 @@ class SourcePacketsEvidence(_FailureMarkers):
     truncated: bool = False
     malformed: bool = False
     unsafe: bool = False
-
-
-SourceHeaderFacts = SourceHeaderEvidence
-SourcePacketsFacts = SourcePacketsEvidence
 
 
 def _truncated_key_at_risk(text: str, keys: Sequence[str]) -> bool:
@@ -3090,42 +3098,29 @@ def picture_identity_from_outcome(outcome) -> PictureIdentity:
     return parse_picture_identity(tool_outcome.legacy_output(outcome))
 
 
+def _source_facts_from_outcome(outcome, expected_type, report: str, parser):
+    """Read one complete, safe source-timing summary from either outcome shape."""
+    if _is_bounded(outcome):
+        facts = _bounded_facts(outcome, expected_type, report)
+    else:
+        facts = parser(tool_outcome.legacy_output(outcome))
+    if facts.unsafe:
+        raise EvidenceUnavailable(f"the {report} was malformed or cut short")
+    return facts
+
+
 def source_header_from_outcome(outcome) -> SourceHeaderEvidence:
     """Return exact source header facts from a bounded or legacy outcome."""
-    if _is_bounded(outcome):
-        facts = _bounded_facts(
-            outcome, SourceHeaderEvidence, "source header report"
-        )
-        if facts.unsafe:
-            raise EvidenceUnavailable(
-                "the source header report was malformed or cut short"
-            )
-        return facts
-    facts = parse_source_header(tool_outcome.legacy_output(outcome))
-    if facts.unsafe:
-        raise EvidenceUnavailable(
-            "the source header report was malformed or cut short"
-        )
-    return facts
+    return _source_facts_from_outcome(
+        outcome, SourceHeaderEvidence, "source header report", parse_source_header
+    )
 
 
 def source_packets_from_outcome(outcome) -> SourcePacketsEvidence:
-    """Return exact picture packet summary from a bounded or legacy outcome."""
-    if _is_bounded(outcome):
-        facts = _bounded_facts(
-            outcome, SourcePacketsEvidence, "source packet report"
-        )
-        if facts.unsafe:
-            raise EvidenceUnavailable(
-                "the source packet report was malformed or cut short"
-            )
-        return facts
-    facts = parse_source_packets(tool_outcome.legacy_output(outcome))
-    if facts.unsafe:
-        raise EvidenceUnavailable(
-            "the source packet report was malformed or cut short"
-        )
-    return facts
+    """Return exact packet-interval summary from a bounded or legacy outcome."""
+    return _source_facts_from_outcome(
+        outcome, SourcePacketsEvidence, "source packet report", parse_source_packets
+    )
 
 
 def _outcome_failure_markers(outcome) -> Tuple[bool, bool]:
@@ -7828,8 +7823,43 @@ class DayCleanup:
                     )
                 else:
                     packets = source_packets_from_outcome(packet_outcome)
-                    timing = cleanup_checks.build_source_timing(header, packets)
+                    audio_packets = None
+                    audio_problem = ""
+                    if header.audio_seen:
+                        audio_outcome = self._run(
+                            build_source_audio_packets_command(
+                                self._tool_path, path
+                            )
+                        )
+                        audio_status = outcome_return_code(audio_outcome)
+                        if audio_status != 0:
+                            audio_problem = (
+                                "the sound packet probe failed "
+                                f"(status {audio_status})"
+                            )
+                        else:
+                            try:
+                                audio_packets = source_packets_from_outcome(
+                                    audio_outcome
+                                )
+                            except Exception as error:
+                                audio_problem = (
+                                    "the sound packet timing was unavailable "
+                                    f"({_one_line(str(error))})"
+                                )
+                    if audio_problem:
+                        timing = cleanup_checks.SourceTiming(
+                            problem=audio_problem
+                        )
+                    else:
+                        timing = cleanup_checks.build_source_timing(
+                            header, packets, audio_packets
+                        )
         except Exception as error:  # tool gone, failed, timeout or bad evidence
+            logger.warning(
+                f"Could not measure exact source timing of "
+                f"'{os.path.basename(path)}' ({_one_line(str(error))})."
+            )
             timing = cleanup_checks.SourceTiming(
                 problem=(
                     "the source timing could not be measured "
@@ -9259,10 +9289,12 @@ class DayCleanup:
         recorder stopped. Its own header's claim is never read, because a Clip
         that recorded nothing cannot owe anything.
 
-        A genuinely LOST Clip still leaves the aggregate unknown (``None``) as
-        before, but the loop never returns early: every other healthy contributor
-        is still checked, so one LOST Clip cannot hide another Clip's missing
-        timing proof.
+        A genuinely LOST Clip or a Clip with no unit contributes no known span,
+        so the partial accounting of the known contributors is still returned
+        and D7 checks their disagreement instead of skipping D7 for everyone. A
+        cut, rebuilt or rescued Clip whose own declared span is missing leaves
+        the aggregate unavailable (``None``) as before; a healthy contributor's
+        missing timing proof always produces the source-time problem.
         """
         from . import cleanup_checks
 
@@ -9272,13 +9304,12 @@ class DayCleanup:
         sound_only = Fraction(0)
         kept_override: Optional[Fraction] = None
         source_problems: List[str] = []
-        unavailable = False
+        unknown_declaration = False
 
         for clip in healed.clips:
             if clip.empty:
                 continue
             if clip.lost or not clip.units:
-                unavailable = True
                 continue
             origin = clip.units[0].original
             if self._is_healthy_contributor(clip):
@@ -9298,7 +9329,7 @@ class DayCleanup:
                 None,
             )
             if declared is None or declared <= 0.0:
-                unavailable = True
+                unknown_declaration = True
                 continue
             recorded += Fraction(str(declared))
             if clip.cut or clip.rebuilt:
@@ -9323,7 +9354,7 @@ class DayCleanup:
                 sound_only_seconds=float(sound_only),
                 source_time_problem="; ".join(source_problems),
             )
-        if unavailable:
+        if unknown_declaration:
             return None
         if recorded <= 0:
             return None

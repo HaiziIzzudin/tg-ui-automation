@@ -439,7 +439,7 @@ class FakeRecordingTool:
         return test_seam.LegacyCommandOutcome(0, "\n".join(lines) + "\n")
 
     def _source_packets_answer(self, command):
-        """Answer the exact ffprobe packet probe from media or timing knobs."""
+        """Answer the exact ffprobe picture or sound packet probe."""
         source = command[-1]
         facts = self._lookup(self.media, source)
         if facts is None:
@@ -447,17 +447,53 @@ class FakeRecordingTool:
                 1, f"{source}: No such file or directory\n"
             )
         knob = self._lookup(self.source_timings, source) or {}
-        time_base = self._source_time_base(knob)
-        if "packets" in knob:
-            intervals = [
-                (self._source_seconds(pts), self._source_seconds(duration))
-                for pts, duration in knob["packets"]
-            ]
+        audio_probe = (
+            "-select_streams" in command
+            and command[command.index("-select_streams") + 1] == "a:0"
+        )
+        if audio_probe:
+            time_base = Fraction(1, 1_000_000)
+            if "audio_packets" in knob:
+                intervals = [
+                    (self._source_seconds(pts), self._source_seconds(duration))
+                    for pts, duration in knob["audio_packets"]
+                ]
+            elif "audio" in knob:
+                audio = knob["audio"]
+                if audio is None:
+                    intervals = []
+                else:
+                    intervals = [
+                        (
+                            self._source_seconds(audio[0]),
+                            self._source_seconds(audio[1]),
+                        )
+                    ]
+            elif self._lookup(self.sounds, source) == SOUND_ABSENT:
+                intervals = []
+            else:
+                intervals = [
+                    (
+                        self._source_seconds(
+                            knob.get("audio_start_time", knob.get("start_time", 0))
+                        ),
+                        self._source_seconds(
+                            knob.get("audio_duration", facts[1])
+                        ),
+                    )
+                ]
         else:
-            start = self._source_seconds(
-                knob.get("picture_start_time", knob.get("start_time", 0))
-            )
-            intervals = [(start, self._source_seconds(facts[1]))]
+            time_base = self._source_time_base(knob)
+            if "packets" in knob:
+                intervals = [
+                    (self._source_seconds(pts), self._source_seconds(duration))
+                    for pts, duration in knob["packets"]
+                ]
+            else:
+                start = self._source_seconds(
+                    knob.get("picture_start_time", knob.get("start_time", 0))
+                )
+                intervals = [(start, self._source_seconds(facts[1]))]
         lines = []
         for pts, duration in intervals:
             pts_ticks = int(pts / time_base)
@@ -1778,10 +1814,10 @@ class TestSingleClipDay:
         # twice: once under its temporary name before the move and once at the top
         # under the day file's real name. Each of those reads the copy's picture,
         # its conversion and its sound, because the day's own sound rule is judged
-        # on the file itself. Two source-time probes answer the day's accounting,
+        # on the file itself. Three source-time probes answer the day's accounting,
         # one peak read answers "does this Clip's sound hold anything at all?", and
         # one header read of the finished day file answers the Picture line.
-        assert len(tool.commands) == 14
+        assert len(tool.commands) == 15
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock

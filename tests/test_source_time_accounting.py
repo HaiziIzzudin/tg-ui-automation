@@ -27,6 +27,7 @@ from test_cleanup_engine import (
     DAY_FOLDER_NAME,
     EXIT_COMPLETE,
     EXIT_STOPPED,
+    REBUILD_WRITES_NOTHING,
     FakeClock,
     FakeRecordingTool,
     make_engine,
@@ -136,6 +137,10 @@ def _packets(intervals, tb=(1, 1000)):
     return cleanup_engine.parse_source_packets("\n".join(lines))
 
 
+def _audio_packets(intervals, tb=(1, 1000)):
+    return _packets(intervals, tb=tb)
+
+
 def test_held_last_picture_extends_source_coverage_to_its_full_interval():
     header = _header(
         0,
@@ -147,7 +152,9 @@ def test_held_last_picture_extends_source_coverage_to_its_full_interval():
         [(0, Fraction(28366667, 1000000)), (Fraction(28366667, 1000000), Fraction(39, 10))],
         tb=(1, 30000),
     )
-    timing = cleanup_checks.build_source_timing(header, packets)
+    timing = cleanup_checks.build_source_timing(
+        header, packets, _audio_packets([(0, Fraction(3227, 100))])
+    )
 
     assert timing.usable
     assert timing.declared == Fraction(3227, 100)
@@ -160,7 +167,9 @@ def test_held_last_picture_extends_source_coverage_to_its_full_interval():
 def test_sound_only_extension_and_recorder_stop_tail_are_separate():
     header = _header(0, 15, audio=(0, 12))
     packets = _packets([(0, 10)])
-    timing = cleanup_checks.build_source_timing(header, packets)
+    timing = cleanup_checks.build_source_timing(
+        header, packets, _audio_packets([(0, 12)])
+    )
 
     assert timing.usable
     assert timing.sound_only == 2
@@ -170,6 +179,7 @@ def test_sound_only_extension_and_recorder_stop_tail_are_separate():
 def test_missing_and_contradictory_source_timing_is_unusable():
     good_header = _header(0, 10, audio=(0, 10))
     good_packets = _packets([(0, 10)])
+    good_audio = _audio_packets([(0, 10)])
 
     no_declaration = cleanup_engine.parse_source_header(
         "stream|index=0|codec_type=video|time_base=1/1000|start_pts=0|"
@@ -177,16 +187,20 @@ def test_missing_and_contradictory_source_timing_is_unusable():
         "format|start_time=0.000000|duration=N/A\n"
     )
     assert not cleanup_checks.build_source_timing(
-        no_declaration, good_packets
+        no_declaration, good_packets, good_audio
     ).usable
     assert not cleanup_checks.build_source_timing(
-        good_header, cleanup_engine.parse_source_packets("")
+        good_header, cleanup_engine.parse_source_packets(""), good_audio
     ).usable
 
     gap = _packets([(0, 4), (5, 5)])
-    assert not cleanup_checks.build_source_timing(good_header, gap).usable
+    assert not cleanup_checks.build_source_timing(
+        good_header, gap, good_audio
+    ).usable
     overlap = _packets([(0, 6), (4, 6)])
-    assert not cleanup_checks.build_source_timing(good_header, overlap).usable
+    assert not cleanup_checks.build_source_timing(
+        good_header, overlap, good_audio
+    ).usable
 
 
 def test_canceling_picture_gap_and_overlap_is_rejected_as_non_tiling():
@@ -195,6 +209,7 @@ def test_canceling_picture_gap_and_overlap_is_rejected_as_non_tiling():
     timing = cleanup_checks.build_source_timing(
         _header(0, 8, audio=(0, 8)),
         _packets([(0, 4), (2, 2), (6, 2)]),
+        _audio_packets([(0, 8)]),
     )
     assert not timing.usable
     assert "gap" in timing.problem
@@ -305,6 +320,7 @@ def test_shorter_or_absent_sound_never_shortens_picture_coverage():
         timing = cleanup_checks.build_source_timing(
             _header(0, 10, audio=audio),
             _packets([(0, 10)]),
+            _audio_packets([audio]) if audio is not None else None,
         )
         assert timing.usable
         assert timing.picture_span == picture_end
@@ -316,6 +332,7 @@ def test_nonzero_and_negative_starts_align_on_the_source_clock():
     shifted = cleanup_checks.build_source_timing(
         _header(100, 10, video_start=100, audio=(100, 10)),
         _packets([(100, 10)]),
+        _audio_packets([(100, 10)]),
     )
     assert shifted.usable
     assert shifted.picture_span == 10
@@ -325,6 +342,7 @@ def test_nonzero_and_negative_starts_align_on_the_source_clock():
     negative = cleanup_checks.build_source_timing(
         _header(-1, 10, video_start=-1, audio=(-1, 10)),
         _packets([(-1, 10)]),
+        _audio_packets([(-1, 10)]),
     )
     assert negative.usable
     assert negative.picture_span == 10
@@ -715,6 +733,182 @@ def test_a_lost_clip_does_not_hide_another_healthy_clips_missing_proof(
     assert "source time could not be verified" in result.summary.unfinished[0]
 
 
+def test_out_of_span_picture_timing_is_rejected_and_valid_shapes_stay_usable():
+    header = _header(0, 10, audio=(0, 10))
+    audio = _audio_packets([(0, 10)])
+
+    before_origin = cleanup_checks.build_source_timing(
+        header, _packets([(-1, 10)]), audio
+    )
+    assert not before_origin.usable
+    assert "before" in before_origin.problem
+
+    shifted_late = cleanup_checks.build_source_timing(
+        header, _packets([(2, 10)]), audio
+    )
+    assert not shifted_late.usable
+    assert "does not line up" in shifted_late.problem
+
+    # Declaration shorter than coverage at the origin stays a numeric D7 case.
+    shorter = cleanup_checks.build_source_timing(
+        _header(0, 8, audio=(0, 10)),
+        _packets([(0, 10)]),
+        _audio_packets([(0, 10)]),
+    )
+    assert shorter.usable
+    assert shorter.picture_span == 10
+    assert shorter.sound_only == 0
+    assert shorter.dead_tail == 0
+
+    # A late start that ends at/before the declared end is a shortfall, not
+    # a contradiction and not an invented tail.
+    late = cleanup_checks.build_source_timing(
+        _header(0, 10, audio=(2, 8)),
+        _packets([(2, 8)]),
+        _audio_packets([(2, 8)]),
+    )
+    assert late.usable
+    assert late.picture_span == 8
+    assert late.sound_only == 0
+    assert late.dead_tail == 0
+
+
+def test_sound_overrun_is_rejected_but_origin_short_declaration_stays_numeric():
+    overrun = cleanup_checks.build_source_timing(
+        _header(0, 10, audio=(0, 12)),
+        _packets([(0, 10)]),
+        _audio_packets([(0, 12)]),
+    )
+    assert not overrun.usable
+    assert "sound timing runs past" in overrun.problem
+
+    shorter = cleanup_checks.build_source_timing(
+        _header(0, 8, audio=(0, 10)),
+        _packets([(0, 10)]),
+        _audio_packets([(0, 10)]),
+    )
+    assert shorter.usable
+    assert shorter.picture_span == 10
+    assert shorter.sound_only == 0
+    assert shorter.dead_tail == 0
+
+
+def test_independent_audio_packets_override_rounded_header_sound_duration():
+    timing = cleanup_checks.build_source_timing(
+        _header(0, 15, audio=(0, Fraction(21, 2))),
+        _packets([(0, 10)]),
+        _audio_packets([(0, 12)]),
+    )
+    assert timing.usable
+    assert timing.sound_end == 12
+    assert timing.sound_only == 2
+    assert timing.dead_tail == 3
+
+
+def test_audio_packet_timing_missing_bad_or_non_tiling_is_unavailable():
+    header = _header(0, 10, audio=(0, 10))
+    picture = _packets([(0, 10)])
+
+    missing = cleanup_checks.build_source_timing(header, picture)
+    assert not missing.usable
+    assert "sound packet timing" in missing.problem
+
+    empty = cleanup_checks.build_source_timing(
+        header, picture, _audio_packets([])
+    )
+    assert not empty.usable
+
+    malformed = cleanup_engine.parse_source_packets(
+        "packet|pts=bad|duration=1000\n"
+    )
+    assert not cleanup_checks.build_source_timing(
+        header, picture, malformed
+    ).usable
+
+    canceling_audio = cleanup_checks.build_source_timing(
+        _header(0, 8, audio=(0, 8)),
+        _packets([(0, 8)]),
+        _audio_packets([(0, 4), (2, 2), (6, 2)]),
+    )
+    assert not canceling_audio.usable
+    assert "gap" in canceling_audio.problem
+    assert "overlap" in canceling_audio.problem
+
+    priming = cleanup_checks.build_source_timing(
+        _header(0, 2, audio=(0, 2)),
+        _packets([(0, 2)]),
+        _audio_packets([(-0.1, 2.1)]),
+    )
+    assert priming.usable
+    assert priming.sound_start == Fraction(-1, 10)
+    assert priming.sound_end == 2
+    assert priming.sound_only == 0
+    assert priming.dead_tail == 0
+
+
+def test_a_lost_sibling_does_not_hide_healthy_accounting_disagreement(
+    day_folder, tool, bin_folder, clock
+):
+    person = day_folder / "Alif"
+    person.mkdir()
+    healthy = write_clip(
+        person,
+        "Alif_260105_230000.mp4",
+        tool,
+        frames=300,
+        seconds=10.0,
+    )
+    tool.declared[str(healthy)] = 8.5
+    lost = write_clip(
+        person,
+        "Alif_260105_233000.mp4",
+        tool,
+        frames=300,
+        seconds=10.0,
+    )
+    del tool.media[str(lost)]
+    tool.rebuilds[str(lost)] = REBUILD_WRITES_NOTHING
+
+    result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert healthy.is_file() and lost.is_file()
+    assert not list(day_folder.glob("Alif_2026*.mp4"))
+    sentence = result.summary.unfinished[0]
+    assert "own numbers do not add up" in sentence
+    assert "against the day's 8.50" in sentence
+    assert any(line.startswith("LOST") for line in note_lines(day_folder))
+
+
+def test_a_balanced_day_with_a_lost_sibling_still_passes(
+    day_folder, tool, bin_folder, clock
+):
+    person = day_folder / "Alif"
+    person.mkdir()
+    healthy = write_clip(
+        person,
+        "Alif_260105_230000.mp4",
+        tool,
+        frames=300,
+        seconds=10.0,
+    )
+    lost = write_clip(
+        person,
+        "Alif_260105_233000.mp4",
+        tool,
+        frames=300,
+        seconds=10.0,
+    )
+    del tool.media[str(lost)]
+    tool.rebuilds[str(lost)] = REBUILD_WRITES_NOTHING
+
+    result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    assert (day_folder / "Alif_20260105_230000.mp4").is_file()
+    assert lost.is_file()
+
+
 @pytest.mark.skipif(
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="no recording tool on this machine",
@@ -743,6 +937,9 @@ def test_real_ffprobe_source_timing_reads_a_generated_clip(tmp_path):
     packet_command = cleanup_engine.build_source_packets_command(
         shutil.which("ffmpeg"), str(clip)
     )
+    audio_command = cleanup_engine.build_source_audio_packets_command(
+        shutil.which("ffmpeg"), str(clip)
+    )
     header_outcome = bounded_capture.run_bounded_command(
         header_command,
         reducer=cleanup_engine.reducer_for_command(header_command),
@@ -751,9 +948,14 @@ def test_real_ffprobe_source_timing_reads_a_generated_clip(tmp_path):
         packet_command,
         reducer=cleanup_engine.reducer_for_command(packet_command),
     )
+    audio_outcome = bounded_capture.run_bounded_command(
+        audio_command,
+        reducer=cleanup_engine.reducer_for_command(audio_command),
+    )
     header = cleanup_engine.source_header_from_outcome(header_outcome)
     packets = cleanup_engine.source_packets_from_outcome(packet_outcome)
-    timing = cleanup_checks.build_source_timing(header, packets)
+    audio_packets = cleanup_engine.source_packets_from_outcome(audio_outcome)
+    timing = cleanup_checks.build_source_timing(header, packets, audio_packets)
 
     assert timing.usable
     assert Fraction(19, 10) <= timing.declared <= Fraction(21, 10)
