@@ -10,10 +10,13 @@ resolutions and frame rates. It proves the output really is one 1280x720, 30 fps
 file of the right decoded length and frame count, and it skips cleanly when the
 tool is absent.
 """
+import colorsys
 import datetime
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from fractions import Fraction
@@ -1915,3 +1918,657 @@ def test_a_phone_clip_stored_sideways_is_written_upright(tmp_path):
     final = day_folder / "Alif_20260105_230000.mp4"
     probed = _probe_shape(final)
     assert (probed["width"], probed["height"]) == ("720", "1280")
+
+# ---------------------------------------------------------------------------
+# Ticket 14-04: merge order, exact count checks and equal-count seam controls
+# ---------------------------------------------------------------------------
+
+def _write_accounted_clip(folder, name, tool, frames, seconds=None):
+    """Write a clip whose exact source timing is valid and contiguous.
+
+    The bare decode and the re-timed conversion both count *frames* pictures;
+    the container declares exactly that many 30 fps frames as its recording
+    span, with one contiguous picture packet and matching sound. D7 is therefore
+    already satisfied before any candidate count is injected.
+    """
+    declared = Fraction(frames, 30)
+    if seconds is None:
+        seconds = float(declared)
+    path = write_clip(folder, name, tool, frames=frames, seconds=seconds)
+    tool.source_timings[str(path)] = {
+        "duration": declared,
+        "video_time_base": (1, 30),
+        "video_duration": declared,
+        "packets": [(0, declared)],
+        "audio": (0, declared),
+    }
+    return path
+
+
+def _replace_joined_candidate(
+    tool, *, stored_pictures, timeline_seconds, counted_pictures, sound_end
+):
+    """Return a runner that rewrites what the copying join wrote.
+
+    *stored_pictures* is the ordinary decoded count the file holds.
+    *counted_pictures* is what the day's 30 fps conversion counts. They differ
+    when a seam gap or overlap changes presentation timing without adding or
+    removing stored pictures. *sound_end* keeps the length and sound checks
+    plausible so the count row is judged on its own where a test says so.
+    """
+    real = tool.__call__
+
+    def runner(command):
+        outcome = real(command)
+        if joins_the_day(command) and outcome.return_code == 0:
+            output = command[-1]
+            tool.media[output] = (stored_pictures, timeline_seconds)
+            tool.converted[output] = counted_pictures
+            tool.sound_ends[output] = sound_end
+        return outcome
+
+    return runner
+
+
+def _assert_originals_kept(day_folder, person, bin_box, originals):
+    for original in originals:
+        assert original.is_file()
+        assert original.read_bytes() == b"clip bytes"
+    assert bin_box.recycled == []
+    assert not list(day_folder.glob("Alif_2026*.mp4"))
+    assert not list(person.glob(TEMP_PREFIX + "*"))
+    assert not [
+        line
+        for line in note_lines(day_folder)
+        if line.startswith(("FIXED", "MERGED", "RECYCLED", "LOST", "EMPTY"))
+    ]
+
+
+class TestCandidateCountMismatch:
+    """One extra or one fewer candidate picture fails neutrally, even with valid time."""
+
+    @pytest.mark.parametrize("candidate_pictures", [599, 601])
+    def test_one_extra_or_fewer_candidate_picture_fails_both_counts_neutrally(
+        self, candidate_pictures, day_folder, person, tool, bin_box, clock
+    ):
+        first = _write_accounted_clip(
+            person, "Alif_260105_230000.mp4", tool, frames=300
+        )
+        second = _write_accounted_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=300
+        )
+        candidate_seconds = candidate_pictures / 30
+        runner = _replace_joined_candidate(
+            tool,
+            # Both the ordinary decode and the conversion see the injected count:
+            # a real one-picture change in the stored stream, not a recount shift.
+            stored_pictures=candidate_pictures,
+            timeline_seconds=candidate_seconds,
+            counted_pictures=candidate_pictures,
+            # Plausible length and sound end, so only the exact count can refuse it.
+            sound_end=candidate_seconds + 0.010,
+        )
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=runner
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        detail = result.summary.unfinished[0]
+        assert (
+            f"the day file has {candidate_pictures} pictures where the Clips it "
+            f"was built from have 600" in detail
+        )
+        # Length, sound and source accounting were all plausible: the count row
+        # alone refused it, so the failure is not hiding a time or sound cause.
+        assert "wrong length" not in detail
+        assert "numbers do not add up" not in detail
+        assert "source time could not be verified" not in detail
+        lowered = detail.lower()
+        for direction in (
+            "lost", "gained", "extra", "missing", "fewer", "more",
+        ):
+            assert direction not in lowered
+        assert "lost pictures" not in (result.reason or "").lower()
+
+        skipped = [
+            line for line in note_lines(day_folder) if line.startswith("SKIPPED")
+        ]
+        assert len(skipped) == 1
+        assert (
+            f"the day file has {candidate_pictures} pictures where the Clips it "
+            f"was built from have 600" in skipped[0]
+        )
+        assert "lost pictures" not in "\n".join(note_lines(day_folder)).lower()
+        _assert_originals_kept(day_folder, person, bin_box, (first, second))
+
+
+class TestJoinRecountControls:
+    """A seam gap or overlap that keeps the stored count is still a bad join.
+
+    Documented existing recount behaviour: measure_day_file counts the day file
+    through the day's own 30-frames-a-second conversion, never its bare stored
+    count. Changing only where the second copy starts by eight 30 fps steps
+    leaves the 2,293 stored pictures untouched, yet the re-conversion counts
+    2,301 with a gap and 2,285 with an overlap. The exact D2 rule compares that
+    recounted figure against the sum of the checked copies (2,293) and refuses
+    both. The time-only source fix changes D7, not D2, D3 or D4; these controls
+    stand in for the previously rejected joins and must not become promotable.
+    """
+
+    def _nobody_shaped_day(self, person, tool):
+        # Two healthy Clips whose re-timed copies total the supplied Nobody
+        # candidate's 2,293 pictures: 1,325 + 968.
+        first = _write_accounted_clip(
+            person, "Alif_260105_230000.mp4", tool, frames=1325
+        )
+        second = _write_accounted_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=968
+        )
+        return (first, second)
+
+    @pytest.mark.parametrize(
+        "counted_pictures, timeline_delta",
+        [(2301, Fraction(8, 30)), (2285, Fraction(-8, 30))],
+        ids=["gap", "overlap"],
+    )
+    def test_equal_stored_count_gap_and_overlap_are_refused_by_exact_recount(
+        self, counted_pictures, timeline_delta, day_folder, person, tool,
+        bin_box, clock,
+    ):
+        originals = self._nobody_shaped_day(person, tool)
+        timeline_seconds = float(Fraction(2293, 30) + timeline_delta)
+        runner = _replace_joined_candidate(
+            tool,
+            stored_pictures=2293,
+            timeline_seconds=timeline_seconds,
+            counted_pictures=counted_pictures,
+            # Plausible for the recounted picture length, so D2 alone decides.
+            sound_end=timeline_seconds + 0.010,
+        )
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=runner
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        detail = result.summary.unfinished[0]
+        assert (
+            f"the day file has {counted_pictures} pictures where the Clips it "
+            f"was built from have 2293" in detail
+        )
+        # The recount difference is the whole fault: the stored count stayed
+        # 2293, while length and sound looked plausible for the recounted figure.
+        assert "wrong length" not in detail
+        assert "numbers do not add up" not in detail
+        assert "source time could not be verified" not in detail
+        assert "lost pictures" not in "\n".join(note_lines(day_folder)).lower()
+        _assert_originals_kept(day_folder, person, bin_box, originals)
+
+    @pytest.mark.parametrize(
+        "timeline_delta", [Fraction(8, 30), Fraction(-8, 30)],
+        ids=["gap", "overlap"],
+    )
+    def test_an_equal_count_join_gap_or_overlap_is_still_refused_by_length(
+        self, timeline_delta, day_folder, person, tool, bin_box, clock
+    ):
+        # Count agreement is not timing agreement: keep the stored and recounted
+        # count both at 2,293, but make the presentation timeline longer (gap) or
+        # shorter (overlap). D2 passes; D3/D4 must still refuse the bad join.
+        originals = self._nobody_shaped_day(person, tool)
+        timeline_seconds = float(Fraction(2293, 30) + timeline_delta)
+        runner = _replace_joined_candidate(
+            tool,
+            stored_pictures=2293,
+            timeline_seconds=timeline_seconds,
+            counted_pictures=2293,
+            sound_end=timeline_seconds + 0.010,
+        )
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=runner
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        detail = result.summary.unfinished[0]
+        assert "wrong length" in detail
+        assert "seconds long where its pictures are" in detail
+        # The count row passed; a separate timing/sound row refused the join.
+        assert "where the Clips it was built from have" not in detail
+        assert "lost pictures" not in "\n".join(note_lines(day_folder)).lower()
+        _assert_originals_kept(day_folder, person, bin_box, originals)
+
+    def test_a_count_match_never_bypasses_the_sound_end_check(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        first = _write_accounted_clip(
+            person, "Alif_260105_230000.mp4", tool, frames=300
+        )
+        second = _write_accounted_clip(
+            person, "Alif_260105_233000.mp4", tool, frames=300
+        )
+        runner = _replace_joined_candidate(
+            tool,
+            stored_pictures=600,
+            timeline_seconds=20.0,
+            counted_pictures=600,
+            sound_end=20.07,
+        )
+
+        result = make_engine(
+            day_folder, tool, bin_box, clock, runner=runner
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        detail = result.summary.unfinished[0]
+        assert "70.0 ms after its pictures" in detail
+        assert "past the accepted limit of 50.0 ms" in detail
+        assert "where the Clips it was built from have" not in detail
+        assert "lost pictures" not in "\n".join(note_lines(day_folder)).lower()
+        _assert_originals_kept(day_folder, person, bin_box, (first, second))
+
+
+# Generated media with visible colour markers and audible tone markers, used
+# only by the real-tool merge verification below.
+
+def _make_marked_clip(path, rate, picture_seconds, color, frequency, sound_seconds):
+    """Write one synthetic Clip with a solid colour and one pure tone.
+
+    The colour marks the picture's place in the day; the frequency marks its
+    sound. *sound_seconds* may be shorter or longer than *picture_seconds* to
+    exercise the per-copy sound padding and cutting.
+    """
+    completed = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi",
+            "-i", f"color=c={color}:s=320x240:r={rate}:d={picture_seconds}",
+            "-f", "lavfi",
+            "-i",
+            f"sine=frequency={frequency}:sample_rate=48000:"
+            f"duration={sound_seconds}",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return completed.returncode == 0
+
+
+def _marked_palette(count):
+    """Return (ffmpeg colour, expected RGB) pairs with well-separated hues."""
+    palette = []
+    for index in range(count):
+        red, green, blue = colorsys.hsv_to_rgb(index / count, 0.95, 0.95)
+        rgb = (round(red * 255), round(green * 255), round(blue * 255))
+        palette.append(
+            (f"0x{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}", rgb)
+        )
+    return palette
+
+
+def _marked_frame_rgb(path, indices):
+    """Return {frame_index: (r, g, b)} for the requested decoded frame numbers."""
+    ordered = sorted(indices)
+    expression = "+".join(f"eq(n\\,{index})" for index in ordered)
+    completed = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error",
+            "-i", str(path),
+            "-vf", f"select='{expression}',scale=1:1",
+            "-fps_mode", "passthrough",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+    data = completed.stdout
+    assert len(data) == 3 * len(ordered)
+    return {
+        index: tuple(data[offset:offset + 3])
+        for index, offset in zip(ordered, range(0, len(data), 3))
+    }
+
+
+def _assert_marked_color(actual, palette, expected_index, max_distance=60):
+    """Assert *actual* RGB is nearest to the expected palette entry."""
+    distances = [
+        sum((actual[channel] - rgb[channel]) ** 2 for channel in range(3))
+        for _color, rgb in palette
+    ]
+    nearest = min(range(len(palette)), key=lambda index: distances[index])
+    assert nearest == expected_index, (
+        f"frame colour {actual} is nearest to marker {nearest}, "
+        f"expected {expected_index}: {distances}"
+    )
+    assert distances[expected_index] <= max_distance ** 2
+
+
+def _marked_audio_samples(path):
+    """Return mono 48 kHz PCM laid on the file's packet timeline.
+
+    Timestamp-aware resampling places each segment by its packet timestamps, the
+    way a player lays sound on the presentation clock. A plain raw decode
+    concatenates packet payloads and would count each AAC segment's priming as
+    accumulating drift even when the file's own timeline is aligned.
+    """
+    completed = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error",
+            "-i", str(path), "-vn", "-ac", "1", "-ar", "48000",
+            "-af", "aresample=async=1:min_hard_comp=0.0001:first_pts=0",
+            "-f", "s16le", "-",
+        ],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+    count = len(completed.stdout) // 2
+    return struct.unpack(
+        "<" + "h" * count, completed.stdout[:count * 2]
+    )
+
+
+def _marked_dominant_tone(samples, start_seconds, duration_seconds, frequencies):
+    """Return (dominant candidate frequency, RMS) for one time window."""
+    sample_rate = 48000
+    start = max(0, int(start_seconds * sample_rate))
+    end = min(
+        len(samples),
+        int((start_seconds + duration_seconds) * sample_rate),
+    )
+    segment = samples[start:end]
+    if not segment:
+        return None, 0.0
+    rms = math.sqrt(sum(value * value for value in segment) / len(segment))
+    best_frequency = None
+    best_magnitude = -1.0
+    for frequency in frequencies:
+        omega = 2.0 * math.pi * frequency / sample_rate
+        cosine_step = math.cos(omega)
+        sine_step = math.sin(omega)
+        cosine = 1.0
+        sine = 0.0
+        real = 0.0
+        imaginary = 0.0
+        for value in segment:
+            real += value * cosine
+            imaginary -= value * sine
+            cosine, sine = (
+                cosine * cosine_step - sine * sine_step,
+                sine * cosine_step + cosine * sine_step,
+            )
+        magnitude = math.hypot(real, imaginary) / len(segment)
+        if magnitude > best_magnitude:
+            best_magnitude = magnitude
+            best_frequency = frequency
+    return best_frequency, rms
+
+
+def _assert_marked_tone(samples, start_seconds, expected, frequencies,
+                        duration_seconds=0.05):
+    actual, rms = _marked_dominant_tone(
+        samples, start_seconds, duration_seconds, frequencies
+    )
+    assert rms > 100.0, (
+        f"no sound marker at {start_seconds:.2f} s (RMS {rms:.1f})"
+    )
+    assert actual == expected, (
+        f"expected {expected} Hz at {start_seconds:.2f} s, heard {actual} Hz"
+    )
+
+
+def _marked_transition_time(
+    samples, old_frequency, new_frequency, frequencies, near_seconds,
+    span_seconds=0.15, step_seconds=0.005, window_seconds=0.04,
+):
+    """Return when the new tone first dominates near a join boundary."""
+    assert _marked_dominant_tone(
+        samples, near_seconds - span_seconds, window_seconds, frequencies
+    )[0] == old_frequency
+    time = max(0.0, near_seconds - span_seconds)
+    stop = near_seconds + span_seconds
+    while time <= stop:
+        actual, rms = _marked_dominant_tone(
+            samples, time, window_seconds, frequencies
+        )
+        if rms > 100.0 and actual == new_frequency:
+            return time
+        time += step_seconds
+    raise AssertionError(
+        f"tone never changed from {old_frequency} to {new_frequency} Hz "
+        f"near {near_seconds:.2f} s"
+    )
+
+
+def _run_real_day(day_folder, bin_box, runner=None):
+    options = dict(
+        index_check=ready_index_check,
+        recycle=bin_box,
+        recycle_probe=lambda: None,
+        growth_check_seconds=0.1,
+        wait_poll_seconds=0.1,
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
+    )
+    if runner is not None:
+        options["runner"] = runner
+    return DayCleanup(str(day_folder), **options).run()
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_a_real_one_group_mixed_rate_day_keeps_order_sound_and_exact_count(tmp_path):
+    """Generated 30/25/50 fps Clips with short sound mismatches join in order.
+
+    Clip 1 is 30 fps with matching picture and sound. Clip 2 is 25 fps with
+    sound 0.1 s longer than its picture and an awkward 34-to-41 picture rate
+    conversion. Clip 3 is 50 fps with sound 0.1 s shorter than its picture. The
+    join must preserve every picture marker, cut Clip 2's extra sound at the
+    join, pad Clip 3's shorter sound, and total the exact converted count.
+    """
+    day_folder = tmp_path / DAY_FOLDER_NAME
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    clip_normalizer.reset_encoder_cache()
+    day_clips = (
+        ("Alif_260105_230000.mp4", 30, 1.2, "0xff0000", 440, 1.2, 36),
+        ("Alif_260105_230200.mp4", 25, 1.36, "0x00ff00", 880, 1.46, 41),
+        ("Alif_260105_230400.mp4", 50, 1.02, "0x0000ff", 1320, 0.92, 31),
+    )
+    expected_pictures = 0
+    for name, rate, picture_seconds, color, frequency, sound_seconds, expected in day_clips:
+        path = person / name
+        if not _make_marked_clip(
+            path, rate, picture_seconds, color, frequency, sound_seconds
+        ):
+            pytest.skip("the recording tool could not write a synthetic Clip")
+        assert _decoded_with_conversion(path).frame_count == expected
+        expected_pictures += expected
+    assert expected_pictures == 108
+
+    bin_box = FakeBin(tmp_path / "recycle-bin")
+    result = _run_real_day(day_folder, bin_box)
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = day_folder / "Alif_20260105_230000.mp4"
+    assert final.is_file()
+    assert not person.exists()
+    assert _decode(final).frame_count == 108
+    assert _decoded_with_conversion(final).frame_count == 108
+
+    # Picture order and markers on both sides of each awkward join boundary.
+    palette = [
+        ("red", (255, 0, 0)),
+        ("green", (0, 255, 0)),
+        ("blue", (0, 0, 255)),
+    ]
+    colors = _marked_frame_rgb(final, [0, 35, 36, 76, 77, 107])
+    for frame, expected_index in (
+        (0, 0), (35, 0), (36, 1), (76, 1), (77, 2), (107, 2),
+    ):
+        _assert_marked_color(colors[frame], palette, expected_index)
+
+    # Sound markers, sound cut at the join and padded short sound.
+    frequencies = [440, 880, 1320]
+    samples = _marked_audio_samples(final)
+    first_boundary = 36 / 30
+    second_boundary = (36 + 41) / 30
+    _assert_marked_tone(samples, 0.60, 440, frequencies)
+    _assert_marked_tone(samples, first_boundary + (41 / 30) / 2, 880, frequencies)
+    _assert_marked_tone(samples, second_boundary + 0.5, 1320, frequencies)
+    # Clip 2's sound was 0.1 s longer than its picture; just after the join the
+    # new marker must already be playing, not Clip 2's overrun.
+    _assert_marked_tone(samples, second_boundary + 0.10, 1320, frequencies)
+    transition_one = _marked_transition_time(
+        samples, 440, 880, frequencies, first_boundary
+    )
+    transition_two = _marked_transition_time(
+        samples, 880, 1320, frequencies, second_boundary
+    )
+    assert -0.03 <= transition_one - first_boundary <= 0.09
+    assert -0.03 <= transition_two - second_boundary <= 0.09
+    # Clip 3's 0.92 s sound on a 1.033 s picture is padded quiet at its end.
+    _assert_marked_tone(samples, second_boundary + 0.75, 1320, frequencies)
+    _quiet, quiet_rms = _marked_dominant_tone(
+        samples, second_boundary + 0.97, 0.05, frequencies
+    )
+    assert quiet_rms < 100.0
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_a_real_multi_group_day_keeps_order_sound_and_exact_count(tmp_path):
+    """Twenty-one tiny Clips force two Group Files, then one day join.
+
+    Rates alternate 30/25/50 fps and every Clip converts to 12 pictures, so the
+    exact total is 252 over 8.4 seconds. The last Clip of the first group has
+    sound 0.1 s longer than its picture and the second group's only Clip has
+    sound 0.1 s shorter, putting a mismatched, awkward join right on the group
+    boundary. Frame colours and tone frequencies identify every Clip's order.
+    """
+    day_folder = tmp_path / DAY_FOLDER_NAME
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    clip_normalizer.reset_encoder_cache()
+    palette = _marked_palette(21)
+    frequencies = [440 + 80 * index for index in range(21)]
+    rates = [30, 25, 50]
+    for index in range(21):
+        moment = datetime.datetime(2026, 1, 5, 21, 0, 0) + datetime.timedelta(
+            seconds=20 * index
+        )
+        name = "Alif_260105_" + moment.strftime("%H%M%S") + ".mp4"
+        sound_seconds = 0.4
+        if index == 19:
+            sound_seconds = 0.5
+        elif index == 20:
+            sound_seconds = 0.3
+        if not _make_marked_clip(
+            person / name,
+            rates[index % 3],
+            0.4,
+            palette[index][0],
+            frequencies[index],
+            sound_seconds,
+        ):
+            pytest.skip("the recording tool could not write a synthetic Clip")
+
+    joins = []
+
+    def recording_runner(command):
+        outcome = cleanup_engine.run_bounded_cleanup_command(command)
+        if is_a_join(command):
+            list_path = command[command.index("-i") + 1]
+            listed = [
+                line.strip()[len("file '"):-1].replace("/", os.sep)
+                for line in Path(list_path).read_text(encoding="utf-8").splitlines()
+                if line.strip().startswith("file '")
+            ]
+            joins.append(
+                (
+                    command[-1],
+                    listed,
+                    command[command.index("-c") + 1]
+                    if "-c" in command else "",
+                )
+            )
+        return outcome
+
+    bin_box = FakeBin(tmp_path / "recycle-bin")
+    result = _run_real_day(day_folder, bin_box, runner=recording_runner)
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = day_folder / "Alif_20260105_210000.mp4"
+    assert final.is_file()
+    assert not person.exists()
+    assert result.summary.merged == 1
+
+    # Exact converted and stored counts.
+    assert _decode(final).frame_count == 252
+    assert _decoded_with_conversion(final).frame_count == 252
+    streams = _probe_streams(final)
+    # The copying join may carry one sound frame's timestamp offset from each
+    # group; the exact picture count is already asserted above.
+    assert 8.4 - 0.002 <= streams["video"] <= 8.4 + 2 * SOUND_FRAME_SECONDS + 0.002
+
+    # Real multiple Group Files: two group joins of 20 and 1 copy, then the day
+    # join of those two Group Files; every join copies streams.
+    assert len(joins) == 3
+    assert all(flag == "copy" for _output, _listed, flag in joins)
+    group_joins = [
+        item for item in joins if "group-" in os.path.basename(item[0])
+    ]
+    day_joins = [
+        item for item in joins if "group-" not in os.path.basename(item[0])
+    ]
+    assert len(group_joins) == 2
+    assert [len(item[1]) for item in group_joins] == [20, 1]
+    assert len(day_joins) == 1
+    assert len(day_joins[0][1]) == 2
+    assert all(
+        "group-" in os.path.basename(path) for path in day_joins[0][1]
+    )
+    assert all(
+        "group-" not in os.path.basename(path)
+        for item in group_joins for path in item[1]
+    )
+
+    # Colour markers at every Clip's middle, plus both sides of the group seam.
+    midpoint_frames = [12 * index + 6 for index in range(21)]
+    colors = _marked_frame_rgb(final, midpoint_frames)
+    for index, frame in enumerate(midpoint_frames):
+        _assert_marked_color(colors[frame], palette, index)
+    seam_colors = _marked_frame_rgb(final, [239, 240])
+    _assert_marked_color(seam_colors[239], palette, 19)
+    _assert_marked_color(seam_colors[240], palette, 20)
+
+    # Tone markers at every Clip's middle; the group seam joins Clip 19 to 20.
+    samples = _marked_audio_samples(final)
+    for index in range(21):
+        _assert_marked_tone(
+            samples, (12 * index + 6) / 30, frequencies[index], frequencies
+        )
+    group_boundary = 20 * 12 / 30
+    transition = _marked_transition_time(
+        samples, frequencies[19], frequencies[20], frequencies, group_boundary
+    )
+    assert -0.03 <= transition - group_boundary <= 0.09
+    # Clip 19's longer sound was cut at the boundary; Clip 20's shorter sound
+    # fills to its picture end with quiet padding.
+    _assert_marked_tone(samples, group_boundary + 0.12, frequencies[20], frequencies)
+    _quiet, quiet_rms = _marked_dominant_tone(
+        samples, group_boundary + 0.37, 0.04, frequencies
+    )
+    assert quiet_rms < 100.0
