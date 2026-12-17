@@ -178,6 +178,18 @@ def build_rebuild_command(
     ]
 
 
+def _default_bounded_runner():
+    """Return the Cleanup bounded runner for the default process boundaries.
+
+    The import is local because the engine imports this module at load time. A
+    test can still pass its own *runner*; only the omitted-runner default is
+    pinned to bounded capture, so no Cleanup path can silently select full text.
+    """
+    from . import cleanup_engine
+
+    return cleanup_engine.run_bounded_cleanup_command
+
+
 def check_test_pair(
     tool_path: Optional[str] = None,
     *,
@@ -192,7 +204,7 @@ def check_test_pair(
     writes (the system temporary folder by default), so a caller can prove that no
     file of its own was touched; the output is removed either way.
     """
-    run = runner or clip_normalizer.run_command
+    run = runner or _default_bounded_runner()
     video = video_tool or clip_normalizer.DEFAULT_VIDEO_TOOL
     resolved = resolve_tool_path(tool_path)
 
@@ -287,8 +299,13 @@ def _rebuilt_is_usable(
     """
     from . import cleanup_checks
 
-    rebuilt = cleanup_checks.measure_file(video_tool, output_path, run)
-    original = cleanup_checks.measure_file(video_tool, reference_path, run)
+    try:
+        rebuilt = cleanup_checks.measure_file(video_tool, output_path, run)
+        original = cleanup_checks.measure_file(video_tool, reference_path, run)
+    except Exception:
+        # An interrupted or unreadable bounded feed cannot prove the rebuilt
+        # pair usable; the availability answer is simply "not ready".
+        return False
     if rebuilt is None or original is None:
         return False
     if rebuilt.pictures <= 0 or rebuilt.damaged:
@@ -317,7 +334,7 @@ def rebuild(
     remove is known: the program's own default name would land the result beside
     the Original under a suffix of its choosing.
     """
-    run = runner or clip_normalizer.run_command
+    run = runner or _default_bounded_runner()
     resolved = resolve_tool_path(tool_path)
     found = find_tool(resolved)
     if found is None:
@@ -327,14 +344,20 @@ def rebuild(
         found, reference_path, broken_path, output_path
     )
     try:
-        run(command)
+        outcome = run(command)
     except OSError:
         # The bytes are not a program any more: antivirus, a half-finished copy,
         # or an operator who moved the folder. That is a machine fault, and it is
         # told apart from "it ran and produced nothing" on purpose.
         return RebuildAttempt(started=False, wrote=False)
+    # The output is status-only and the exit code is deliberately left to the
+    # ladder's independent decode proof. A broken feed is not positive evidence:
+    # a file it happened to leave is not called written, so the rung never
+    # admits it on an unfinished read.
+    feed_complete = bool(getattr(outcome, "feed_complete", True))
     return RebuildAttempt(
-        started=True, wrote=clip_normalizer.has_content(output_path)
+        started=True,
+        wrote=feed_complete and clip_normalizer.has_content(output_path),
     )
 
 

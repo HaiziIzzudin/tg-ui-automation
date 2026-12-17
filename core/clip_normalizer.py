@@ -19,10 +19,11 @@ The module deliberately owns no policy beyond that: it does not decide which
 Clips to touch, where scratch files live, whether an output is good enough, or
 when a day is finished. It reads no clock; a creation time is handed to every
 builder by the caller. It never deletes or renames anything it did not create.
-The one full-text process boundary is :func:`run_command`, which tests replace
-with a fake, so the command shapes are checked without starting the video tool.
-The default recording-tool capability preflight already drains through
-:mod:`core.bounded_capture`, which keeps only bounded records and diagnostics.
+The legacy full-text test seam is :func:`run_command`, kept only for a test
+that explicitly injects it; no Cleanup default uses it. Every production
+Cleanup route drains through :mod:`core.bounded_capture`, which keeps only
+bounded records and diagnostics, and tests may still inject a fake runner
+explicitly so command shapes are checked without starting the video tool.
 
 Every command stamps ``creation_time`` explicitly. A plain re-encode drops it
 silently, and a short-clip remux drops it unless the metadata is asked for by
@@ -480,10 +481,11 @@ class CommandOutcome:
 def run_command(command: Sequence[str]) -> CommandOutcome:
     """Run *command* and return its exit status and combined output.
 
-    This is the only place a process is started. Tests replace this function so
-    every command shape can be checked without a video tool on the machine. The
-    window flag keeps a console from flashing when the cleanup runs unattended,
-    and the input stream is closed because nothing here ever waits for a key.
+    This is the legacy full-text seam kept for an explicit test double that
+    compares old parsing; no Cleanup default selects it. Production Cleanup
+    routes drain through :mod:`core.bounded_capture` instead. The window flag
+    keeps a console from flashing when the cleanup runs unattended, and the
+    input stream is closed because nothing here ever waits for a key.
     """
     completed = subprocess.run(
         list(command),
@@ -601,7 +603,9 @@ def probe_encoder(tool_path: str, encoder: Encoder, runner=None) -> bool:
     at debug, bounded and marked if it was cut, so a surprise can be read
     afterwards without turning a normal fall back into noise.
     """
-    run = runner or run_command
+    # The trial is status-only; draining it bounded keeps only the exit status,
+    # a complete-feed answer and the bounded diagnostic for a debug line.
+    run = runner or bounded_capture.run_bounded_command
     command = build_encoder_probe_command(tool_path, encoder)
     try:
         outcome = run(command)
@@ -1393,10 +1397,10 @@ def read_picture_shape(tool_path: str, source_path: str) -> Optional[PictureShap
     """Measure *source_path*'s picture by writing one frame and reading its size.
 
     This is the only place the pipeline starts a process for its own picture
-    bytes rather than a text answer, so the pipe is opened directly here instead
-    of through :func:`run_command`, which decodes its output as text. A tool that
-    cannot start, or writes nothing, gives ``None``: the caller decides what an
-    unreadable picture means for its own kind of Clip.
+    bytes rather than a text answer, so the pipe is opened directly here and
+    kept outside the text-capture change. A tool that cannot start, or writes
+    nothing, gives ``None``: the caller decides what an unreadable picture means
+    for its own kind of Clip.
     """
     try:
         completed = subprocess.run(
