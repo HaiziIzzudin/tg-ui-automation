@@ -2201,7 +2201,10 @@ class SourcePacketsEvidence(_FailureMarkers):
     No per-picture record is retained: only whether any packet was seen, its
     count, the earliest start and latest end (``pts + duration`` for the last
     presented picture), the sum of durations, and the gaps or overlaps implied
-    by comparing the span with that sum.
+    by comparing the span with that sum. Two deterministic 64-bit endpoint hashes
+    make an order-independent multiset invariant over starts against ends, so
+    overlapping and gapped intervals that cancel in total duration are still
+    marked ``non_tiling``.
     """
 
     seen: bool = False
@@ -2211,6 +2214,11 @@ class SourcePacketsEvidence(_FailureMarkers):
     total_duration_ticks: Optional[int] = None
     gap_ticks: int = 0
     overlap_ticks: int = 0
+    endpoint_hash_a: int = 0
+    endpoint_hash_b: int = 0
+    expected_hash_a: int = 0
+    expected_hash_b: int = 0
+    non_tiling: bool = False
     truncated: bool = False
     malformed: bool = False
     unsafe: bool = False
@@ -2733,6 +2741,21 @@ class SourceHeaderReducer(_ToolEvidenceReducer):
         return super().retained_bytes() + 384
 
 
+_ENDPOINT_HASH_MASK = (1 << 64) - 1
+_ENDPOINT_HASH_SEEDS = (0x9E3779B97F4A7C15, 0xD1B54A32D192ED03)
+
+
+def _packet_endpoint_hash(value: int, seed: int) -> int:
+    """Return a deterministic 64-bit hash of one integer endpoint tick."""
+    x = (int(value) + seed) & _ENDPOINT_HASH_MASK
+    x ^= x >> 30
+    x = (x * 0xBF58476D1CE4E5B9) & _ENDPOINT_HASH_MASK
+    x ^= x >> 27
+    x = (x * 0x94D049BB133111EB) & _ENDPOINT_HASH_MASK
+    x ^= x >> 31
+    return x & _ENDPOINT_HASH_MASK
+
+
 class SourcePacketsReducer(_ToolEvidenceReducer):
     """Folds the picture packet stream into one fixed-size interval summary."""
 
@@ -2743,6 +2766,8 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         self._min_start: Optional[int] = None
         self._max_end: Optional[int] = None
         self._total_duration = 0
+        self._endpoint_diff_a = 0
+        self._endpoint_diff_b = 0
         self._truncated = False
         self._malformed = False
 
@@ -2770,6 +2795,17 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         if self._max_end is None or end > self._max_end:
             self._max_end = end
         self._total_duration += duration
+        seed_a, seed_b = _ENDPOINT_HASH_SEEDS
+        self._endpoint_diff_a = (
+            self._endpoint_diff_a
+            + _packet_endpoint_hash(pts, seed_a)
+            - _packet_endpoint_hash(end, seed_a)
+        ) & _ENDPOINT_HASH_MASK
+        self._endpoint_diff_b = (
+            self._endpoint_diff_b
+            + _packet_endpoint_hash(pts, seed_b)
+            - _packet_endpoint_hash(end, seed_b)
+        ) & _ENDPOINT_HASH_MASK
 
     def facts(self) -> SourcePacketsEvidence:
         if self._count > 0 and self._min_start is not None and self._max_end is not None:
@@ -2777,9 +2813,24 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
             total = self._total_duration
             gap = max(0, span - total)
             overlap = max(0, total - span)
+            seed_a, seed_b = _ENDPOINT_HASH_SEEDS
+            expected_a = (
+                _packet_endpoint_hash(self._min_start, seed_a)
+                - _packet_endpoint_hash(self._max_end, seed_a)
+            ) & _ENDPOINT_HASH_MASK
+            expected_b = (
+                _packet_endpoint_hash(self._min_start, seed_b)
+                - _packet_endpoint_hash(self._max_end, seed_b)
+            ) & _ENDPOINT_HASH_MASK
+            non_tiling = (
+                self._endpoint_diff_a != expected_a
+                or self._endpoint_diff_b != expected_b
+            )
         else:
             gap = 0
             overlap = 0
+            expected_a = expected_b = 0
+            non_tiling = False
         return SourcePacketsEvidence(
             seen=self._seen,
             count=self._count,
@@ -2788,6 +2839,11 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
             total_duration_ticks=self._total_duration if self._seen else None,
             gap_ticks=gap,
             overlap_ticks=overlap,
+            endpoint_hash_a=self._endpoint_diff_a,
+            endpoint_hash_b=self._endpoint_diff_b,
+            expected_hash_a=expected_a,
+            expected_hash_b=expected_b,
+            non_tiling=non_tiling,
             truncated=self._truncated,
             malformed=self._malformed,
             unsafe=self._truncated or self._malformed,
@@ -2796,7 +2852,7 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         )
 
     def retained_bytes(self) -> int:
-        return super().retained_bytes() + 320
+        return super().retained_bytes() + 448
 
 
 def parse_source_header(output: str) -> SourceHeaderEvidence:
@@ -9248,7 +9304,15 @@ class DayCleanup:
             if clip.cut or clip.rebuilt:
                 missing += Fraction(str(max(0.0, clip.missing_seconds)))
                 continue
-            unavailable = True
+            # A direct health-read Picture Rescue is picture_built without a cut
+            # or rebuild. Keep its recorded declaration and the original intact
+            # tail treatment against the built picture's own measured timeline,
+            # rather than making the whole day's accounting unavailable.
+            timeline = max(
+                (unit.facts.seconds for unit in clip.units), default=0.0
+            )
+            if declared > timeline:
+                dead_tail += Fraction(str(declared - timeline))
 
         if source_problems:
             return cleanup_checks.DayAccounting(
