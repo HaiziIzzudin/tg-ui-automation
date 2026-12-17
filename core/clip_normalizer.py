@@ -19,8 +19,10 @@ The module deliberately owns no policy beyond that: it does not decide which
 Clips to touch, where scratch files live, whether an output is good enough, or
 when a day is finished. It reads no clock; a creation time is handed to every
 builder by the caller. It never deletes or renames anything it did not create.
-The one process boundary is :func:`run_command`, which tests replace with a
-fake, so the command shapes are checked without starting the video tool.
+The one full-text process boundary is :func:`run_command`, which tests replace
+with a fake, so the command shapes are checked without starting the video tool.
+The default recording-tool capability preflight already drains through
+:mod:`core.bounded_capture`, which keeps only bounded records and diagnostics.
 
 Every command stamps ``creation_time`` explicitly. A plain re-encode drops it
 silently, and a short-clip remux drops it unless the metadata is asked for by
@@ -35,6 +37,8 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
+
+from . import bounded_capture
 
 logger = logging.getLogger(__name__)
 
@@ -572,27 +576,56 @@ def build_encoder_probe_command(tool_path: str, encoder: Encoder) -> List[str]:
     ]
 
 
+def _command_diagnostic(outcome) -> str:
+    """Return the bounded diagnostic excerpt of either outcome shape."""
+    if isinstance(outcome, bounded_capture.CapturedOutcome):
+        return outcome.diagnostic
+    return getattr(outcome, "output", "") or ""
+
+
+def _command_feed_complete(outcome) -> bool:
+    """Return whether the output reached a clean end of stream."""
+    return bool(getattr(outcome, "feed_complete", True))
+
+
+def _command_read_error(outcome) -> str:
+    """Return the read failure text of a bounded outcome, or an empty string."""
+    return str(getattr(outcome, "read_error", "") or "")
+
+
 def probe_encoder(tool_path: str, encoder: Encoder, runner=None) -> bool:
     """Return True when *encoder* really encoded the trial frames.
 
-    Only the exit status counts. A message from the tool is logged at debug so a
-    surprise can be read afterwards without turning a normal fall back into
-    noise.
+    The exit status and a complete feed both count: a broken output read cannot
+    be taken as proof that the encoder worked. A message from the tool is logged
+    at debug, bounded and marked if it was cut, so a surprise can be read
+    afterwards without turning a normal fall back into noise.
     """
     run = runner or run_command
     command = build_encoder_probe_command(tool_path, encoder)
     try:
         outcome = run(command)
     except OSError as error:
-        logger.debug(f"Could not try the {encoder.kind} encoder: {error}")
+        logger.debug(
+            f"Could not try the {encoder.kind} encoder: "
+            f"{bounded_capture.bounded_text(str(error))}"
+        )
         return False
 
-    if outcome.return_code == 0:
+    complete = _command_feed_complete(outcome)
+    if outcome.return_code == 0 and complete:
         return True
 
+    suffix = ""
+    if not complete:
+        suffix = (
+            " (output was incomplete: "
+            f"{bounded_capture.bounded_text(_command_read_error(outcome))})"
+        )
     logger.debug(
         f"The {encoder.kind} encoder ({encoder.name}) failed its trial with "
-        f"status {outcome.return_code}: {outcome.output.strip()}"
+        f"status {outcome.return_code}{suffix}: "
+        f"{bounded_capture.bounded_text(_command_diagnostic(outcome).strip())}"
     )
     return False
 
@@ -1467,10 +1500,15 @@ def probe_recording_tool(
     Folder. Nothing here raises on a missing or broken tool; the answer says so
     in plain words instead, which is what the preflight reports.
     """
-    run = runner or run_command
-
+    version_command = [tool_path, "-hide_banner", "-version"]
     try:
-        identity_outcome = run([tool_path, "-hide_banner", "-version"])
+        if runner is None:
+            identity_outcome = bounded_capture.run_bounded_command(
+                version_command,
+                reducer=bounded_capture.FirstNonBlank(),
+            )
+        else:
+            identity_outcome = runner(version_command)
     except OSError as error:
         return ToolCapability(
             ready=False,
@@ -1478,23 +1516,49 @@ def probe_recording_tool(
             encoder=None,
             reason=(
                 f"the recording tool '{tool_path}' could not be started "
-                f"({error})."
+                f"({bounded_capture.bounded_text(str(error))})."
             ),
         )
-    identity = _describe_tool_identity(_first_line(identity_outcome.output))
-    if identity_outcome.return_code != 0 or not identity:
+
+    if runner is None:
+        facts = identity_outcome.facts
+        identity_text = facts.text if facts.usable else ""
+    else:
+        identity_text = _first_line(_command_diagnostic(identity_outcome))
+    identity = _describe_tool_identity(identity_text)
+    feed_complete = _command_feed_complete(identity_outcome)
+    if (
+        identity_outcome.return_code != 0
+        or not identity
+        or not feed_complete
+    ):
+        if not feed_complete:
+            logger.debug(
+                f"The recording tool '{tool_path}' version output was "
+                f"incomplete: "
+                f"{bounded_capture.bounded_text(_command_read_error(identity_outcome))}"
+            )
+        reason = (
+            f"the recording tool '{tool_path}' did not identify itself "
+            f"(status {identity_outcome.return_code}"
+        )
+        if not feed_complete:
+            reason += "; output was incomplete"
+        reason += ")."
         return ToolCapability(
             ready=False,
             identity=identity,
             encoder=None,
-            reason=(
-                f"the recording tool '{tool_path}' did not identify itself "
-                f"(status {identity_outcome.return_code})."
-            ),
+            reason=reason,
         )
 
+    run = (
+        bounded_capture.run_bounded_command
+        if runner is None
+        else runner
+    )
     try:
-        chosen = choose_encoder(tool_path, runner)
+        chosen = choose_encoder(tool_path, run)
     except NoEncoderAvailable as error:
         return ToolCapability(
             ready=False,
@@ -1510,15 +1574,19 @@ def probe_recording_tool(
         os.makedirs(folder, exist_ok=True)
         outcome = run(build_capability_command(tool_path, chosen, probe_path))
         wrote_a_file = os.path.isfile(probe_path) and os.path.getsize(probe_path) > 0
-        if outcome.return_code != 0 or not wrote_a_file:
+        feed_complete = _command_feed_complete(outcome)
+        if outcome.return_code != 0 or not wrote_a_file or not feed_complete:
+            status = f"status {outcome.return_code}"
+            if not feed_complete:
+                status += "; output was incomplete"
             return ToolCapability(
                 ready=False,
                 identity=identity,
                 encoder=chosen,
                 reason=(
                     f"the recording tool '{tool_path}' could not write a short "
-                    f"test Clip with {encoder_identity(chosen)} (status "
-                    f"{outcome.return_code}): {outcome.output.strip()}"
+                    f"test Clip with {encoder_identity(chosen)} ({status}): "
+                    f"{bounded_capture.bounded_text(_command_diagnostic(outcome).strip())}"
                 ),
             )
     except OSError as error:
@@ -1528,7 +1596,7 @@ def probe_recording_tool(
             encoder=chosen,
             reason=(
                 f"the recording tool '{tool_path}' could not write its test "
-                f"Clip ({error})."
+                f"Clip ({bounded_capture.bounded_text(str(error))})."
             ),
         )
     finally:
