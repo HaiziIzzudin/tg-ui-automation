@@ -402,9 +402,9 @@ class PieceVerdict:
     passed: bool = True
 
 
-# How much disagreement between exact source facts is treated as material. The
-# facts themselves are exact Fractions; this only ignores representation dust
-# well below the microsecond precision a probe can print.
+# Tiny representation dust for exact probe decimals (one microsecond), never a
+# display or acceptance tolerance. The existing acceptance bands stay in their
+# own constants and are not widened by this value.
 SOURCE_TIME_SLOP = Fraction(1, 1_000_000)
 
 
@@ -465,13 +465,17 @@ class SourceTiming:
         return float(self.dead_tail)
 
 
-def build_source_timing(header, packets) -> SourceTiming:
+def build_source_timing(header, packets, audio_packets=None) -> SourceTiming:
     """Build exact source-time terms from ffprobe header and packet facts.
 
-    The whole calculation uses Fractions on the common source clock. Material
-    contradictions (a gap or overlap between picture intervals, or intervals
-    that cannot be put on the declared container's clock) make the timing
-    unusable rather than turning a missing fact into measured zero.
+    The whole calculation uses Fractions on the common source clock. Sound
+    presentation is measured from *audio_packets* on the header's audio time
+    base; when the header names an audio stream, missing or unusable sound
+    packets make the timing unavailable rather than falling back to the header's
+    rounded stream duration. Material contradictions (a gap or overlap between
+    intervals, or intervals that cannot be put on the declared container's
+    clock) make the timing unusable rather than turning a missing fact into
+    measured zero.
     """
     if getattr(header, "unsafe", False) or getattr(header, "truncated", False) or getattr(header, "malformed", False):
         return SourceTiming(problem="the source header report was incomplete or malformed")
@@ -525,9 +529,13 @@ def build_source_timing(header, packets) -> SourceTiming:
         )
 
     container_end = container_start + declared
+    if picture_start < container_start - SOURCE_TIME_SLOP:
+        return SourceTiming(
+            problem="the picture timing starts before the container's declared span"
+        )
     if (
-        picture_end < container_start - SOURCE_TIME_SLOP
-        or picture_start > container_end + SOURCE_TIME_SLOP
+        picture_start > container_start + SOURCE_TIME_SLOP
+        and picture_end > container_end + SOURCE_TIME_SLOP
     ):
         return SourceTiming(
             problem="the picture timing does not line up with the container's declared span"
@@ -538,20 +546,66 @@ def build_source_timing(header, packets) -> SourceTiming:
     sound_only = Fraction(0)
     dead_tail = Fraction(0)
     if getattr(header, "audio_seen", False):
-        audio_start = getattr(header, "audio_start", None)
-        audio_duration = getattr(header, "audio_duration", None)
-        if audio_start is None or audio_duration is None or audio_duration < 0:
+        audio_time_base = getattr(header, "audio_time_base", None)
+        if audio_time_base is None or audio_time_base <= 0:
             return SourceTiming(
-                problem="the sound stream timing was missing or invalid"
+                problem="the sound stream time base was missing or invalid"
             )
-        sound_start = audio_start
-        sound_end = audio_start + audio_duration
+        if (
+            audio_packets is None
+            or getattr(audio_packets, "unsafe", False)
+            or getattr(audio_packets, "truncated", False)
+            or getattr(audio_packets, "malformed", False)
+        ):
+            return SourceTiming(
+                problem="the sound packet timing was missing or incomplete"
+            )
+        if (
+            not getattr(audio_packets, "seen", False)
+            or getattr(audio_packets, "count", 0) <= 0
+            or getattr(audio_packets, "min_start_ticks", None) is None
+            or getattr(audio_packets, "max_end_ticks", None) is None
+        ):
+            return SourceTiming(
+                problem="the sound packet timing held no packets"
+            )
+        sound_gap = Fraction(getattr(audio_packets, "gap_ticks", 0)) * audio_time_base
+        sound_overlap = (
+            Fraction(getattr(audio_packets, "overlap_ticks", 0)) * audio_time_base
+        )
+        if sound_gap > SOURCE_TIME_SLOP:
+            return SourceTiming(
+                problem="the sound packet timing has an unexplained gap between its packets"
+            )
+        if sound_overlap > SOURCE_TIME_SLOP:
+            return SourceTiming(
+                problem="the sound packet intervals overlap each other without explanation"
+            )
+        if getattr(audio_packets, "non_tiling", False):
+            return SourceTiming(
+                problem=(
+                    "the sound packet timing has a gap or overlap that does not "
+                    "tile together"
+                )
+            )
+        sound_start = Fraction(audio_packets.min_start_ticks) * audio_time_base
+        sound_end = Fraction(audio_packets.max_end_ticks) * audio_time_base
         if (
             sound_end < container_start - SOURCE_TIME_SLOP
             or sound_start > container_end + SOURCE_TIME_SLOP
         ):
             return SourceTiming(
                 problem="the sound timing does not line up with the container's declared span"
+            )
+        if (
+            picture_end <= container_end + SOURCE_TIME_SLOP
+            and sound_end > container_end + SOURCE_TIME_SLOP
+        ):
+            return SourceTiming(
+                problem=(
+                    "the sound timing runs past the container's declared span "
+                    "while the picture ends inside it"
+                )
             )
         if sound_end > picture_end and sound_start < container_end:
             low = max(picture_end, sound_start, container_start)
@@ -607,8 +661,6 @@ def _as_exact(value) -> Fraction:
     """Return *value* as an exact Fraction, preserving an existing Fraction."""
     if isinstance(value, Fraction):
         return value
-    if isinstance(value, int):
-        return Fraction(value)
     try:
         return Fraction(value)
     except (TypeError, ValueError, OverflowError):

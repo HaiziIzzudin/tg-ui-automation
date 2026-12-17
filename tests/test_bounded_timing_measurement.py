@@ -69,11 +69,23 @@ def source_probe_kind(command):
     return "packets" if "packet=" in entries else "header"
 
 
+def source_probe_stream(command):
+    if "-select_streams" not in command:
+        return ""
+    return command[command.index("-select_streams") + 1]
+
+
 def valid_header_facts():
     return cleanup_engine.parse_source_header(header_bytes().decode())
 
 
 def valid_packets_for_declared_span():
+    return cleanup_engine.parse_source_packets(
+        "packet|pts=0|duration=4100000\n"
+    )
+
+
+def valid_audio_packets_for_declared_span():
     return cleanup_engine.parse_source_packets(
         "packet|pts=0|duration=4100000\n"
     )
@@ -154,8 +166,9 @@ def test_packet_reducer_is_bounded_for_substantially_more_records_and_keeps_inte
         assert facts.malformed is False
 
     header = valid_header_facts()
-    small_timing = cleanup_checks.build_source_timing(header, small)
-    large_timing = cleanup_checks.build_source_timing(header, large)
+    audio = valid_audio_packets_for_declared_span()
+    small_timing = cleanup_checks.build_source_timing(header, small, audio)
+    large_timing = cleanup_checks.build_source_timing(header, large, audio)
     for timing in (small_timing, large_timing):
         assert timing.usable is True
         assert timing.declared == Fraction(41, 10)
@@ -224,7 +237,9 @@ def test_header_reducer_is_bounded_for_many_stream_records_and_keeps_timing():
     assert large.audio_duration == Fraction(41, 10)
     assert large.unsafe is False
     timing = cleanup_checks.build_source_timing(
-        large, valid_packets_for_declared_span()
+        large,
+        valid_packets_for_declared_span(),
+        valid_audio_packets_for_declared_span(),
     )
     assert timing.usable is True
     assert timing.picture_span == Fraction(41, 10)
@@ -315,7 +330,9 @@ def test_malformed_packet_records_are_unavailable_not_zero_tail_or_success(
     assert facts.malformed is True
     with pytest.raises(cleanup_engine.EvidenceUnavailable):
         cleanup_engine.source_packets_from_outcome(outcome)
-    timing = cleanup_checks.build_source_timing(valid_header_facts(), facts)
+    timing = cleanup_checks.build_source_timing(
+        valid_header_facts(), facts, valid_audio_packets_for_declared_span()
+    )
     assert timing.usable is False
     assert timing.problem
     assert timing.declared is None
@@ -408,13 +425,19 @@ def test_truncated_records_are_unsafe_and_cannot_silently_pass_proof(
         with pytest.raises(cleanup_engine.EvidenceUnavailable):
             cleanup_engine.source_header_from_outcome(outcome)
         timing = cleanup_checks.build_source_timing(
-            facts, valid_packets_for_declared_span()
+            facts,
+            valid_packets_for_declared_span(),
+            valid_audio_packets_for_declared_span(),
         )
     else:
         assert facts.malformed is False
         with pytest.raises(cleanup_engine.EvidenceUnavailable):
             cleanup_engine.source_packets_from_outcome(outcome)
-        timing = cleanup_checks.build_source_timing(valid_header_facts(), facts)
+        timing = cleanup_checks.build_source_timing(
+            valid_header_facts(),
+            facts,
+            valid_audio_packets_for_declared_span(),
+        )
     assert timing.usable is False
     assert timing.problem
     assert timing.declared is None
@@ -485,6 +508,7 @@ def test_default_bounded_engine_passes_with_many_packet_records_and_bounded_evid
     def spawn(command):
         if (
             source_probe_kind(command) == "packets"
+            and source_probe_stream(command) == "v:0"
             and command[-1] == str(source)
         ):
             return FakeProcess([large_packets], return_code=0)
@@ -519,14 +543,28 @@ def test_default_bounded_engine_passes_with_many_packet_records_and_bounded_evid
         for command, outcome in outcomes
         if source_probe_kind(command) == "packets"
     ]
+    video_packet_outcomes = [
+        outcome
+        for command, outcome in outcomes
+        if source_probe_kind(command) == "packets"
+        and source_probe_stream(command) == "v:0"
+    ]
+    audio_packet_outcomes = [
+        outcome
+        for command, outcome in outcomes
+        if source_probe_kind(command) == "packets"
+        and source_probe_stream(command) == "a:0"
+    ]
     header_outcomes = [
         outcome
         for command, outcome in outcomes
         if source_probe_kind(command) == "header"
     ]
-    assert len(packet_outcomes) == 1
+    assert len(packet_outcomes) == 2
+    assert len(video_packet_outcomes) == 1
+    assert len(audio_packet_outcomes) == 1
     assert len(header_outcomes) == 1
-    packet_outcome = packet_outcomes[0]
+    packet_outcome = video_packet_outcomes[0]
     assert packet_outcome.feed_complete is True
     assert packet_outcome.stats.bytes_drained == len(large_packets)
     assert packet_outcome.stats.records == 100_001
@@ -543,7 +581,10 @@ def test_default_bounded_engine_passes_with_many_packet_records_and_bounded_evid
     )
     header = cleanup_engine.source_header_from_outcome(header_outcomes[0])
     packets = cleanup_engine.source_packets_from_outcome(packet_outcome)
-    timing = cleanup_checks.build_source_timing(header, packets)
+    audio_packets = cleanup_engine.source_packets_from_outcome(
+        audio_packet_outcomes[0]
+    )
+    timing = cleanup_checks.build_source_timing(header, packets, audio_packets)
     assert timing.usable is True
     assert timing.declared == Fraction(10)
     assert timing.picture_start == Fraction(0)

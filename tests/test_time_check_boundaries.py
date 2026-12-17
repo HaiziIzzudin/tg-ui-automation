@@ -105,6 +105,22 @@ def _packets(interval_ticks, *, time_base):
     return cleanup_engine.parse_source_packets("\n".join(lines))
 
 
+def _audio_for(header):
+    """Build matching first-sound-stream packet facts from a header's sound span."""
+    if not header.audio_seen:
+        return None
+    base = header.audio_time_base
+    start_ticks = _ticks(header.audio_start, base)
+    duration_ticks = _ticks(header.audio_duration, base)
+    return cleanup_engine.parse_source_packets(
+        "packet|pts=%d|duration=%d" % (start_ticks, duration_ticks)
+    )
+
+
+def _build_timing(header, packets):
+    return cleanup_checks.build_source_timing(header, packets, _audio_for(header))
+
+
 def _day(
     *,
     pieces=(300,),
@@ -181,7 +197,7 @@ class TestSourcePresentationIntervals:
     def test_varying_picture_rates_and_time_bases_keep_exact_span(
         self, time_base, interval_ticks, declared, expected_span, expected_count
     ):
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(
                 start=0,
                 duration=declared,
@@ -201,7 +217,7 @@ class TestSourcePresentationIntervals:
     def test_held_last_picture_covers_its_full_display_interval(self):
         time_base = Fraction(1, 30000)
         nine_regular = [(index * 1000, 1000) for index in range(9)]
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(
                 start=0,
                 duration=Fraction(4, 5),
@@ -227,7 +243,7 @@ class TestSourcePresentationIntervals:
     def test_shifted_and_negative_origins_align_picture_and_sound(self, origin):
         time_base = Fraction(1, 1000)
         picture_tick = _ticks(origin, time_base)
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(
                 start=origin,
                 duration=10,
@@ -248,7 +264,7 @@ class TestSourcePresentationIntervals:
 
     def test_declaration_shorter_than_proved_coverage_fails_d7_without_a_tail(self):
         time_base = Fraction(1, 1000)
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(start=0, duration=8, time_base=time_base, audio=(0, 10)),
             _packets([(0, 10000)], time_base=time_base),
         )
@@ -286,7 +302,7 @@ class TestSourcePresentationIntervals:
         self, interval_ticks, problem_word
     ):
         time_base = Fraction(1, 1000)
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(start=0, duration=10, time_base=time_base, audio=(0, 10)),
             _packets(interval_ticks, time_base=time_base),
         )
@@ -298,7 +314,7 @@ class TestSourcePresentationIntervals:
 
     def test_picture_timing_outside_the_declared_container_is_unusable(self):
         time_base = Fraction(1, 1000)
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(start=0, duration=10, time_base=time_base, audio=(0, 10)),
             _packets([(12000, 5000)], time_base=time_base),
         )
@@ -310,7 +326,7 @@ class TestSourcePresentationIntervals:
 
     def test_late_start_is_a_shortfall_not_an_invented_tail(self):
         time_base = Fraction(1, 1000)
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(start=0, duration=10, time_base=time_base, audio=(2, 8)),
             _packets([(2000, 8000)], time_base=time_base),
         )
@@ -363,7 +379,7 @@ class TestTimeAfterTheLastPicture:
         self, case, audio, declared, expected_sound_only, expected_dead_tail
     ):
         time_base = Fraction(1, 1000)
-        timing = cleanup_checks.build_source_timing(
+        timing = _build_timing(
             _header(
                 start=0,
                 duration=declared,
