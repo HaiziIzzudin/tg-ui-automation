@@ -49,16 +49,32 @@ def fetch_stream_list_text(address: str, timeout: float) -> str:
         return reply.read().decode("utf-8", errors="replace")
 
 
-def parse_stream_list(text: str) -> Tuple[List[ListedStream], List[str]]:
-    """Parse a Stream List reply into entries plus one problem per skip.
+@dataclass(frozen=True)
+class StreamListParse:
+    """The result of decoding one Stream List reply a single time.
 
-    The reply must be a JSON array; anything else gives no entries and exactly
-    one problem saying what arrived instead. Items are kept in reply order and
-    trimmed. An item is skipped, with a problem naming its position, when it is
-    not an object, lacks a field, holds a non-string value, or is blank. A
-    duplicate username (compared without case) keeps the first entry and
-    reports each later one; nothing is merged or renamed. An empty array means
-    nobody is streaming and gives no problems.
+    ``is_array`` says whether the complete reply is a valid top-level JSON
+    array. Only then are ``entries`` a roster the caller may reconcile; a
+    malformed or non-array reply carries no entries and one problem. Problems
+    name every skipped item, and a valid array with every item skipped is still
+    a valid array.
+    """
+
+    is_array: bool
+    entries: List[ListedStream]
+    problems: List[str]
+
+
+def parse_stream_list_reply(text: str) -> StreamListParse:
+    """Decode a Stream List reply once into validity, entries, and problems.
+
+    The reply must be a JSON array; anything else gives no entries, no array,
+    and exactly one problem saying what arrived instead. Items are kept in
+    reply order and trimmed. An item is skipped, with a problem naming its
+    position, when it is not an object, lacks a field, holds a non-string
+    value, or is blank. A duplicate username (compared without case) keeps the
+    first entry and reports each later one; nothing is merged or renamed. An
+    empty array means nobody is streaming and gives no problems.
 
     This function never raises for bad content, and it does not log: the
     problems are returned so the caller can log them at the level it chooses.
@@ -66,10 +82,12 @@ def parse_stream_list(text: str) -> Tuple[List[ListedStream], List[str]]:
     try:
         payload = json.loads(text)
     except (json.JSONDecodeError, TypeError):
-        return [], [_not_a_list_problem("text that is not JSON")]
+        return StreamListParse(
+            False, [], [_not_a_list_problem("text that is not JSON")]
+        )
 
     if not isinstance(payload, list):
-        return [], [_not_a_list_problem(_describe(payload))]
+        return StreamListParse(False, [], [_not_a_list_problem(_describe(payload))])
 
     entries: List[ListedStream] = []
     problems: List[str] = []
@@ -95,7 +113,18 @@ def parse_stream_list(text: str) -> Tuple[List[ListedStream], List[str]]:
         seen_usernames.add(username_key)
         entries.append(entry)
 
-    return entries, problems
+    return StreamListParse(True, entries, problems)
+
+
+def parse_stream_list(text: str) -> Tuple[List[ListedStream], List[str]]:
+    """Parse a Stream List reply into entries plus one problem per skip.
+
+    This wrapper keeps the original callers' two-value result while delegating
+    to the one decode in :func:`parse_stream_list_reply`; callers that need to
+    know whether the reply was a valid array use that function directly.
+    """
+    parsed = parse_stream_list_reply(text)
+    return parsed.entries, parsed.problems
 
 
 def _parse_item(

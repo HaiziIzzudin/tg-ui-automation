@@ -16,7 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core import stream_list
-from core.stream_list import ListedStream, parse_stream_list
+from core.stream_list import ListedStream, parse_stream_list, parse_stream_list_reply
 
 LIST_ADDRESS = "http://127.0.0.1:8479/"
 
@@ -250,6 +250,90 @@ def test_unknown_extra_keys_are_ignored():
     )
 
     assert entries == [ListedStream("Jevv", "http://example.test/a.m3u8")]
+
+
+# ---------------------------------------------------------------------------
+# One parse reports array validity together with entries and problems
+# ---------------------------------------------------------------------------
+
+def test_reply_parse_reports_a_valid_array_with_its_entries_in_order():
+    parsed = parse_stream_list_reply(GOOD_REPLY)
+
+    assert parsed.is_array is True
+    assert parsed.entries == [
+        ListedStream("Jevv", "http://127.0.0.1:8479/668453130/camera.m3u8"),
+        ListedStream("Alif Naim", "http://127.0.0.1:8479/8198214155/camera.m3u8"),
+        ListedStream("محمد", "http://127.0.0.1:8479/1670812362/camera.m3u8"),
+    ]
+    assert parsed.problems == []
+
+
+def test_reply_parse_reports_an_empty_array_as_a_valid_array():
+    parsed = parse_stream_list_reply("[]")
+
+    assert parsed.is_array is True
+    assert parsed.entries == []
+    assert parsed.problems == []
+
+
+def test_reply_parse_keeps_an_all_skipped_array_valid():
+    parsed = parse_stream_list_reply('[{"username": "Qiqi"}, 7]')
+
+    assert parsed.is_array is True
+    assert parsed.entries == []
+    assert len(parsed.problems) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "<html>Not Found</html>",
+        '{"username": "Jevv", "stream": "http://example.test/a.m3u8"}',
+        "null",
+        # A valid-looking prefix followed by a malformed tail is not an array.
+        '[{"username": "Jevv", "stream": "http://example.test/a.m3u8"},',
+        '[{"username": "Jevv", "stream": "http://example.test/a.m3u8"}] trailing',
+    ],
+)
+def test_reply_parse_reports_a_broken_or_non_array_reply(text):
+    parsed = parse_stream_list_reply(text)
+
+    assert parsed.is_array is False
+    assert parsed.entries == []
+    assert len(parsed.problems) == 1
+
+
+def test_reply_parse_reports_duplicates_keeping_first_without_case():
+    parsed = parse_stream_list_reply(
+        """
+        [
+          {"username": "Qiqi", "stream": "http://example.test/first.m3u8"},
+          {"username": "qiqi", "stream": "http://example.test/second.m3u8"},
+          {"username": "noww", "stream": "http://example.test/third.m3u8"}
+        ]
+        """
+    )
+
+    assert parsed.is_array is True
+    assert parsed.entries == [
+        ListedStream("Qiqi", "http://example.test/first.m3u8"),
+        ListedStream("noww", "http://example.test/third.m3u8"),
+    ]
+    assert len(parsed.problems) == 1
+    assert "2" in parsed.problems[0]
+
+
+def test_existing_parser_wrapper_returns_the_same_results_and_problems():
+    text = (
+        '[{"username": "Qiqi", "stream": "http://example.test/a.m3u8"},'
+        ' {"username": "qiqi", "stream": "http://example.test/b.m3u8"},'
+        ' {"username": "noww"}]'
+    )
+
+    parsed = parse_stream_list_reply(text)
+
+    assert parse_stream_list(text) == (parsed.entries, parsed.problems)
 
 
 # ---------------------------------------------------------------------------
