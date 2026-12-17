@@ -157,6 +157,8 @@ import shutil
 import time
 import uuid
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import bounded_capture
@@ -1868,6 +1870,130 @@ def parse_declared_span(output: str) -> Optional[float]:
     return span if span > 0.0 else None
 
 
+# ---------------------------------------------------------------------------
+# Reading exact source timing through ffprobe
+# ---------------------------------------------------------------------------
+# The source's declared span and its picture presentation intervals are read
+# separately from the decode measurements. The header probe gives exact decimal
+# seconds and integer ticks with their time base; the packet probe gives one
+# compact record per picture packet. Both are reduced to a fixed-size summary.
+
+def resolve_ffprobe_path(tool_path: str) -> str:
+    """Return the ffprobe beside the configured ffmpeg tool, or bare ffprobe.
+
+    A configured tool with a folder keeps its folder and executable tail, so a
+    spilled ffmpeg.exe finds the ffprobe.exe installed beside it. A bare tool
+    name has no folder to resolve and asks the system for ``ffprobe``.
+    """
+    tool = str(tool_path or "")
+    directory = os.path.dirname(tool)
+    if not directory:
+        return "ffprobe"
+    _stem, extension = os.path.splitext(os.path.basename(tool))
+    candidate = os.path.join(directory, "ffprobe" + extension)
+    if os.path.exists(candidate):
+        return candidate
+    plain = os.path.join(directory, "ffprobe")
+    if extension and os.path.exists(plain):
+        return plain
+    return candidate
+
+
+def build_source_header_command(tool_path: str, path: str) -> List[str]:
+    """Return the ffprobe command that prints exact container and stream timing."""
+    return [
+        resolve_ffprobe_path(tool_path),
+        "-v", "error",
+        "-show_entries",
+        "format=start_time,duration:"
+        "stream=index,codec_type,time_base,start_pts,start_time,duration_ts,duration",
+        "-of", "compact",
+        path,
+    ]
+
+
+def build_source_packets_command(tool_path: str, path: str) -> List[str]:
+    """Return the ffprobe command that streams the selected picture packets."""
+    return [
+        resolve_ffprobe_path(tool_path),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "packet=pts,duration",
+        "-of", "compact",
+        path,
+    ]
+
+
+def _parse_exact_decimal(text: str) -> Optional[Fraction]:
+    """Parse an ffprobe decimal second string as an exact Fraction."""
+    if text is None:
+        return None
+    stripped = str(text).strip()
+    if not stripped or stripped == "N/A":
+        return None
+    try:
+        decimal = Decimal(stripped)
+    except (InvalidOperation, ValueError):
+        return None
+    if not decimal.is_finite():
+        return None
+    return Fraction(decimal)
+
+
+def _parse_time_base(text: str) -> Optional[Fraction]:
+    """Parse an ffprobe time base such as ``1/1000`` as an exact Fraction."""
+    if text is None:
+        return None
+    pieces = str(text).strip().split("/")
+    if len(pieces) != 2:
+        return None
+    try:
+        numerator = int(pieces[0])
+        denominator = int(pieces[1])
+    except (TypeError, ValueError):
+        return None
+    if numerator <= 0 or denominator <= 0:
+        return None
+    return Fraction(numerator, denominator)
+
+
+def _parse_exact_integer(text: str) -> Optional[int]:
+    """Parse an ffprobe integer field, returning None for N/A or malformed."""
+    if text is None:
+        return None
+    stripped = str(text).strip()
+    if not stripped or stripped == "N/A":
+        return None
+    try:
+        return int(stripped)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_source_record(
+    text: str,
+) -> Tuple[Optional[str], Dict[str, str], bool]:
+    """Parse one compact ffprobe record into its section and key/value fields."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return None, {}, False
+    pieces = stripped.split("|")
+    section = pieces[0].strip()
+    if section not in ("format", "stream", "packet"):
+        return None, {}, True
+    fields: Dict[str, str] = {}
+    malformed = False
+    for piece in pieces[1:]:
+        if piece == "":
+            continue
+        key, separator, value = piece.partition("=")
+        if not separator:
+            malformed = True
+            continue
+        fields[key.strip()] = value.strip()
+    return section, fields, malformed
+
+
 # A value a caller passes to mean "nobody gave me this". It is deliberately not
 # ``None``, because ``None`` is a real answer about a picture shape: the survey
 # looked and could not read it.
@@ -2040,6 +2166,58 @@ class PictureContentEvidence(DecodeEvidence):
     pending_freeze_start: Optional[float] = None
     latest_qualifying_end: Optional[float] = None
     content_unsafe: bool = False
+
+
+@dataclass(frozen=True)
+class SourceHeaderEvidence(_FailureMarkers):
+    """Fixed-size exact source timing from the ffprobe header probe.
+
+    All times are exact Fractions in seconds: container start and span, the
+    selected picture stream's time base/start/duration, and the first sound
+    stream's start/duration when a sound stream exists. ``unsafe`` says the
+    report was malformed or cut short and therefore proves nothing.
+    """
+
+    format_seen: bool = False
+    container_start: Optional[Fraction] = None
+    container_duration: Optional[Fraction] = None
+    video_seen: bool = False
+    video_time_base: Optional[Fraction] = None
+    video_start: Optional[Fraction] = None
+    video_duration: Optional[Fraction] = None
+    audio_seen: bool = False
+    audio_time_base: Optional[Fraction] = None
+    audio_start: Optional[Fraction] = None
+    audio_duration: Optional[Fraction] = None
+    truncated: bool = False
+    malformed: bool = False
+    unsafe: bool = False
+
+
+@dataclass(frozen=True)
+class SourcePacketsEvidence(_FailureMarkers):
+    """Fixed-size summary of the picture presentation packets, in stream ticks.
+
+    No per-picture record is retained: only whether any packet was seen, its
+    count, the earliest start and latest end (``pts + duration`` for the last
+    presented picture), the sum of durations, and the gaps or overlaps implied
+    by comparing the span with that sum.
+    """
+
+    seen: bool = False
+    count: int = 0
+    min_start_ticks: Optional[int] = None
+    max_end_ticks: Optional[int] = None
+    total_duration_ticks: Optional[int] = None
+    gap_ticks: int = 0
+    overlap_ticks: int = 0
+    truncated: bool = False
+    malformed: bool = False
+    unsafe: bool = False
+
+
+SourceHeaderFacts = SourceHeaderEvidence
+SourcePacketsFacts = SourcePacketsEvidence
 
 
 def _truncated_key_at_risk(text: str, keys: Sequence[str]) -> bool:
@@ -2426,6 +2604,219 @@ class PictureContentReducer(DecodeFactsReducer):
         return super().retained_bytes() + 256
 
 
+class SourceHeaderReducer(_ToolEvidenceReducer):
+    """Folds the compact ffprobe header report into exact fixed-size facts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._format_seen = False
+        self._container_start: Optional[Fraction] = None
+        self._container_duration: Optional[Fraction] = None
+        self._video_seen = False
+        self._video_time_base: Optional[Fraction] = None
+        self._video_start: Optional[Fraction] = None
+        self._video_duration: Optional[Fraction] = None
+        self._audio_seen = False
+        self._audio_time_base: Optional[Fraction] = None
+        self._audio_start: Optional[Fraction] = None
+        self._audio_duration: Optional[Fraction] = None
+        self._truncated = False
+        self._malformed = False
+
+    def _stream_timing(
+        self, fields: Dict[str, str]
+    ) -> Tuple[Optional[Fraction], Optional[Fraction], Optional[Fraction], bool]:
+        malformed = False
+        time_base = _parse_time_base(fields.get("time_base", ""))
+        if time_base is None and "time_base" in fields and fields.get("time_base") != "N/A":
+            malformed = True
+        start: Optional[Fraction] = None
+        start_pts_raw = fields.get("start_pts")
+        if start_pts_raw is not None and start_pts_raw != "N/A":
+            ticks = _parse_exact_integer(start_pts_raw)
+            if ticks is not None and time_base is not None:
+                start = ticks * time_base
+            else:
+                malformed = True
+        if start is None and "start_time" in fields and fields.get("start_time") != "N/A":
+            start = _parse_exact_decimal(fields["start_time"])
+            if start is None:
+                malformed = True
+        duration: Optional[Fraction] = None
+        duration_ts_raw = fields.get("duration_ts")
+        if duration_ts_raw is not None and duration_ts_raw != "N/A":
+            ticks = _parse_exact_integer(duration_ts_raw)
+            if ticks is not None and time_base is not None:
+                duration = ticks * time_base
+            else:
+                malformed = True
+        if duration is None and "duration" in fields and fields.get("duration") != "N/A":
+            duration = _parse_exact_decimal(fields["duration"])
+            if duration is None:
+                malformed = True
+        if duration is not None and duration < 0:
+            malformed = True
+        return time_base, start, duration, malformed
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            self._truncated = True
+            return
+        section, fields, malformed = _parse_source_record(text)
+        if malformed:
+            self._malformed = True
+        if section is None:
+            return
+        if section == "format":
+            self._format_seen = True
+            if "start_time" in fields:
+                if fields["start_time"] == "N/A":
+                    pass
+                else:
+                    value = _parse_exact_decimal(fields["start_time"])
+                    if value is None:
+                        self._malformed = True
+                    else:
+                        self._container_start = value
+            if "duration" in fields:
+                if fields["duration"] == "N/A":
+                    pass
+                else:
+                    value = _parse_exact_decimal(fields["duration"])
+                    if value is None:
+                        self._malformed = True
+                    else:
+                        self._container_duration = value
+            return
+        if section != "stream":
+            return
+        codec_type = fields.get("codec_type", "").casefold()
+        if not codec_type:
+            self._malformed = True
+            return
+        if codec_type == "video" and not self._video_seen:
+            self._video_seen = True
+            tb, start, duration, bad = self._stream_timing(fields)
+            self._video_time_base = tb
+            self._video_start = start
+            self._video_duration = duration
+            self._malformed = self._malformed or bad
+        elif codec_type == "audio" and not self._audio_seen:
+            self._audio_seen = True
+            tb, start, duration, bad = self._stream_timing(fields)
+            self._audio_time_base = tb
+            self._audio_start = start
+            self._audio_duration = duration
+            self._malformed = self._malformed or bad
+
+    def facts(self) -> SourceHeaderEvidence:
+        return SourceHeaderEvidence(
+            format_seen=self._format_seen,
+            container_start=self._container_start,
+            container_duration=self._container_duration,
+            video_seen=self._video_seen,
+            video_time_base=self._video_time_base,
+            video_start=self._video_start,
+            video_duration=self._video_duration,
+            audio_seen=self._audio_seen,
+            audio_time_base=self._audio_time_base,
+            audio_start=self._audio_start,
+            audio_duration=self._audio_duration,
+            truncated=self._truncated,
+            malformed=self._malformed,
+            unsafe=self._truncated or self._malformed,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 384
+
+
+class SourcePacketsReducer(_ToolEvidenceReducer):
+    """Folds the picture packet stream into one fixed-size interval summary."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen = False
+        self._count = 0
+        self._min_start: Optional[int] = None
+        self._max_end: Optional[int] = None
+        self._total_duration = 0
+        self._truncated = False
+        self._malformed = False
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            self._truncated = True
+            return
+        section, fields, malformed = _parse_source_record(text)
+        if malformed:
+            self._malformed = True
+        if section is None:
+            return
+        if section != "packet":
+            return
+        pts = _parse_exact_integer(fields.get("pts"))
+        duration = _parse_exact_integer(fields.get("duration"))
+        if pts is None or duration is None or duration <= 0:
+            self._malformed = True
+            return
+        end = pts + duration
+        self._seen = True
+        self._count += 1
+        if self._min_start is None or pts < self._min_start:
+            self._min_start = pts
+        if self._max_end is None or end > self._max_end:
+            self._max_end = end
+        self._total_duration += duration
+
+    def facts(self) -> SourcePacketsEvidence:
+        if self._count > 0 and self._min_start is not None and self._max_end is not None:
+            span = self._max_end - self._min_start
+            total = self._total_duration
+            gap = max(0, span - total)
+            overlap = max(0, total - span)
+        else:
+            gap = 0
+            overlap = 0
+        return SourcePacketsEvidence(
+            seen=self._seen,
+            count=self._count,
+            min_start_ticks=self._min_start,
+            max_end_ticks=self._max_end,
+            total_duration_ticks=self._total_duration if self._seen else None,
+            gap_ticks=gap,
+            overlap_ticks=overlap,
+            truncated=self._truncated,
+            malformed=self._malformed,
+            unsafe=self._truncated or self._malformed,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 320
+
+
+def parse_source_header(output: str) -> SourceHeaderEvidence:
+    """Parse a legacy full-text compact ffprobe header report."""
+    reducer = SourceHeaderReducer()
+    reducer.stream(output or "")
+    for line in (output or "").splitlines():
+        reducer.record(line, False)
+    return reducer.facts()
+
+
+def parse_source_packets(output: str) -> SourcePacketsEvidence:
+    """Parse a legacy full-text compact ffprobe packet report."""
+    reducer = SourcePacketsReducer()
+    reducer.stream(output or "")
+    for line in (output or "").splitlines():
+        reducer.record(line, False)
+    return reducer.facts()
+
+
 def _is_header_command(command: Sequence[str]) -> bool:
     return (
         bool(command)
@@ -2458,6 +2849,13 @@ def _is_encoder_probe_command(arguments: Sequence[str]) -> bool:
 def reducer_for_command(command: Sequence[str]):
     """Return the purpose reducer for one Cleanup media-tool command."""
     arguments = [str(part) for part in command]
+    if "-show_entries" in arguments:
+        index = arguments.index("-show_entries")
+        entries = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if "packet=" in entries:
+            return SourcePacketsReducer()
+        if "format=" in entries or "stream=" in entries:
+            return SourceHeaderReducer()
     if any(
         argument == "volumedetect"
         or argument.startswith("volumedetect=")
@@ -2634,6 +3032,44 @@ def picture_identity_from_outcome(outcome) -> PictureIdentity:
             frame=facts.identity_frame, codec=facts.identity_codec
         )
     return parse_picture_identity(tool_outcome.legacy_output(outcome))
+
+
+def source_header_from_outcome(outcome) -> SourceHeaderEvidence:
+    """Return exact source header facts from a bounded or legacy outcome."""
+    if _is_bounded(outcome):
+        facts = _bounded_facts(
+            outcome, SourceHeaderEvidence, "source header report"
+        )
+        if facts.unsafe:
+            raise EvidenceUnavailable(
+                "the source header report was malformed or cut short"
+            )
+        return facts
+    facts = parse_source_header(tool_outcome.legacy_output(outcome))
+    if facts.unsafe:
+        raise EvidenceUnavailable(
+            "the source header report was malformed or cut short"
+        )
+    return facts
+
+
+def source_packets_from_outcome(outcome) -> SourcePacketsEvidence:
+    """Return exact picture packet summary from a bounded or legacy outcome."""
+    if _is_bounded(outcome):
+        facts = _bounded_facts(
+            outcome, SourcePacketsEvidence, "source packet report"
+        )
+        if facts.unsafe:
+            raise EvidenceUnavailable(
+                "the source packet report was malformed or cut short"
+            )
+        return facts
+    facts = parse_source_packets(tool_outcome.legacy_output(outcome))
+    if facts.unsafe:
+        raise EvidenceUnavailable(
+            "the source packet report was malformed or cut short"
+        )
+    return facts
 
 
 def _outcome_failure_markers(outcome) -> Tuple[bool, bool]:
@@ -4161,6 +4597,10 @@ class DayCleanup:
         # beside its Fixed Copy, a Clip's recorded span) is never paid for twice.
         self._measured_units: Dict[str, object] = {}
         self._declared_spans: Dict[str, Optional[float]] = {}
+        # Valid exact source-time facts for stable Original Clip files in this
+        # run. The key is the file's absolute name plus size and modification
+        # time, so a changed file is never answered from stale facts.
+        self._source_timings: Dict[tuple, object] = {}
         # What this run knows about each day file it built: the Day Box it was
         # written in, whether a counted picture really changed shape to fill it,
         # and whether the picture was the one copied untouched. The Picture line
@@ -7279,6 +7719,71 @@ class DayCleanup:
         self._declared_spans[key] = span
         return span
 
+    @staticmethod
+    def _stable_file_key(path: str) -> tuple:
+        """Return the stable identity a valid source-time cache is keyed by."""
+        absolute = os.path.abspath(path).casefold()
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return (absolute, None, None)
+        return (absolute, stat.st_size, stat.st_mtime_ns)
+
+    def _source_timing(self, path: str):
+        """Return one healthy Original Clip's exact source-time facts.
+
+        Valid facts are reused within this run only for the same stable file
+        identity, so the proof before promotion and after promotion asks the
+        same question once. A missing or failed measurement is never cached; it
+        becomes an unusable answer that D7 reports as unverified source time.
+        Tool start failures, errors, malformed evidence and timeouts are caught
+        here and never escape as a run-ending exception.
+        """
+        from . import cleanup_checks
+
+        key = self._stable_file_key(path)
+        cached = self._source_timings.get(key)
+        if cached is not None:
+            return cached
+        try:
+            header_outcome = self._run(
+                build_source_header_command(self._tool_path, path)
+            )
+            header_status = outcome_return_code(header_outcome)
+            if header_status != 0:
+                timing = cleanup_checks.SourceTiming(
+                    problem=(
+                        "the source header probe failed "
+                        f"(status {header_status})"
+                    )
+                )
+            else:
+                header = source_header_from_outcome(header_outcome)
+                packet_outcome = self._run(
+                    build_source_packets_command(self._tool_path, path)
+                )
+                packet_status = outcome_return_code(packet_outcome)
+                if packet_status != 0:
+                    timing = cleanup_checks.SourceTiming(
+                        problem=(
+                            "the picture packet probe failed "
+                            f"(status {packet_status})"
+                        )
+                    )
+                else:
+                    packets = source_packets_from_outcome(packet_outcome)
+                    timing = cleanup_checks.build_source_timing(header, packets)
+        except Exception as error:  # tool gone, failed, timeout or bad evidence
+            timing = cleanup_checks.SourceTiming(
+                problem=(
+                    "the source timing could not be measured "
+                    f"({_one_line(str(error))})"
+                )
+            )
+        if timing.usable:
+            self._source_timings[key] = timing
+        return timing
+
     def _cut_and_admit(
         self,
         person_name: str,
@@ -8267,9 +8772,17 @@ class DayCleanup:
         )
         # The day's own accounting is read once for this person, because both the
         # build and the proof at the top judge the same file against it. A copied
-        # picture keeps its own timeline, so the time the day keeps is the length
-        # the sound was just cut at, not a count over 30.
-        accounting = self._day_accounting(healed, kept_seconds=picture_seconds)
+        # picture keeps its native source timing; a rebuilt one keeps its count
+        # over 30.
+        if copied_picture:
+            accounting_kept = picture_seconds
+        else:
+            accounting_kept = Fraction(
+                facts.picture_count, int(clip_normalizer.TARGET_FRAME_RATE)
+            )
+        accounting = self._day_accounting(
+            healed, kept_seconds=accounting_kept, copied_single=copied_picture
+        )
 
         def build() -> Optional[Failure]:
             """Write the day's file once, under its temporary name, and check it."""
@@ -8525,6 +9038,12 @@ class DayCleanup:
             kept_seconds=accounting.kept_seconds if accounting else 0.0,
             missing_seconds=accounting.missing_seconds if accounting else 0.0,
             dead_tail_seconds=accounting.dead_tail_seconds if accounting else 0.0,
+            sound_only_seconds=(
+                accounting.sound_only_seconds if accounting else 0.0
+            ),
+            source_time_problem=(
+                accounting.source_time_problem if accounting else ""
+            ),
             read_name=measured.read_name,
             final_name=measured.day_name,
             readable=measured.readable,
@@ -8612,6 +9131,15 @@ class DayCleanup:
                 detail=verdict.reason,
                 names_expected=True,
             )
+        if getattr(measured, "source_time_problem", ""):
+            return Failure(
+                plain=(
+                    "the day file's source time could not be verified, so it is not "
+                    "a complete copy of the day"
+                ),
+                detail=verdict.reason,
+                names_expected=True,
+            )
         return Failure(
             plain=(
                 "the day file's own numbers do not add up, so it is not a "
@@ -8629,74 +9157,129 @@ class DayCleanup:
                 f"'{os.path.basename(path)}' passed with a note - {verdict.note}."
             )
 
+    @staticmethod
+    def _is_healthy_contributor(clip: HealedClip) -> bool:
+        """True for a healthy, untouched Clip that contributes units to the day."""
+        return (
+            not clip.empty
+            and not clip.lost
+            and not clip.cut
+            and not clip.rebuilt
+            and not clip.picture_built
+            and bool(clip.units)
+        )
+
     def _day_accounting(
-        self, healed: HealedPerson, kept_seconds: Optional[float] = None
+        self,
+        healed: HealedPerson,
+        kept_seconds: Optional[float] = None,
+        copied_single: bool = False,
     ) -> Optional[object]:
         """Return the day's own numbers, or ``None`` when they cannot be known.
 
         D7 asks one question: what the day keeps, plus what is missing, plus the
-        ends where the recorder stopped, is the day's recorded span, to within
-        one picture frame for each Clip. All three sides are facts this step
-        already holds or can read:
+        recorded sound-only extension intentionally left out, plus the ends where
+        the recorder stopped, is the day's recorded span, to within one picture
+        frame for each Clip.
 
         * what the day keeps is the picture length the day file will have. A
           copy-joined day passes the exact sum of its copies' measured picture
-          lengths, so *kept_seconds* carries it; a single-Clip day whose picture
-          is copied keeps that picture's own timeline, and *kept_seconds* carries
-          that instead;
-        * what is missing is each cut Clip's own missing time — the declared
-          recording no admitted piece holds;
-        * where the recorder stopped is the declared recording of a healthy Clip
-          that runs past its own picture timeline: nothing after that moment was
-          ever written, so it is carried, never counted as missing.
+          lengths; a single-Clip day whose picture was re-encoded uses its picture
+          count over 30; a copied single-Clip day keeps the native picture time
+          measured from the source presentation intervals;
+        * what is missing is each cut or rebuilt Clip's own missing time — the
+          declared recording no admitted piece holds;
+        * for each healthy untouched Clip, its own container declaration and
+          picture presentation intervals are measured independently. Recorded
+          sound continuing after the last picture is the sound-only extension
+          intentionally excluded; a declared interval after both the last picture
+          and the last sound is the independent recorder-stop tail. A healthy
+          Clip whose declaration or presentation timing is missing or
+          contradictory makes the day's source time unverified, which D7 reports
+          without promoting or recycling the build.
 
         An Empty Clip is skipped whole: it holds nothing that was ever recorded,
         so it is in no unit, it is no Missing Time, and it is no place the
         recorder stopped. Its own header's claim is never read, because a Clip
         that recorded nothing cannot owe anything.
 
-        ``None`` means the question cannot be answered honestly, and then it is
-        not asked: a Clip that ended lost has no readable length at all (a LOST
-        mark adds a count, never seconds), and a Clip whose own header declares
-        no length is never guessed at.
+        A genuinely LOST Clip still leaves the aggregate unknown (``None``) as
+        before, but the loop never returns early: every other healthy contributor
+        is still checked, so one LOST Clip cannot hide another Clip's missing
+        timing proof.
         """
         from . import cleanup_checks
 
-        recorded = 0.0
-        dead_tail = 0.0
-        missing = 0.0
+        recorded = Fraction(0)
+        dead_tail = Fraction(0)
+        missing = Fraction(0)
+        sound_only = Fraction(0)
+        kept_override: Optional[Fraction] = None
+        source_problems: List[str] = []
+        unavailable = False
+
         for clip in healed.clips:
             if clip.empty:
                 continue
             if clip.lost or not clip.units:
-                return None
+                unavailable = True
+                continue
             origin = clip.units[0].original
+            if self._is_healthy_contributor(clip):
+                timing = self._source_timing(origin)
+                if not timing.usable:
+                    source_problems.append(f"'{clip.relative}': {timing.problem}")
+                    continue
+                recorded += timing.declared
+                sound_only += timing.sound_only
+                dead_tail += timing.dead_tail
+                if copied_single:
+                    kept_override = timing.picture_span
+                continue
             declared = self._attempt(
                 f"asking '{clip.relative}' how long it recorded",
                 lambda origin=origin: self._declared_span(origin),
                 None,
             )
             if declared is None or declared <= 0.0:
-                return None
-            recorded += declared
-            if clip.cut or clip.rebuilt:
-                missing += max(0.0, clip.missing_seconds)
+                unavailable = True
                 continue
-            timeline = max((unit.facts.seconds for unit in clip.units), default=0.0)
-            if declared > timeline:
-                dead_tail += declared - timeline
-        if recorded <= 0.0:
-            return None
-        if kept_seconds is None:
-            kept_seconds = (
-                sum(unit.facts.picture_count for unit in healed.units)
-                / cleanup_checks.FRAME_RATE
+            recorded += Fraction(str(declared))
+            if clip.cut or clip.rebuilt:
+                missing += Fraction(str(max(0.0, clip.missing_seconds)))
+                continue
+            unavailable = True
+
+        if source_problems:
+            return cleanup_checks.DayAccounting(
+                recorded_seconds=0.0,
+                kept_seconds=float(kept_seconds or 0.0),
+                missing_seconds=float(missing),
+                dead_tail_seconds=float(dead_tail),
+                sound_only_seconds=float(sound_only),
+                source_time_problem="; ".join(source_problems),
             )
+        if unavailable:
+            return None
+        if recorded <= 0:
+            return None
+        if kept_override is not None:
+            kept_value = kept_override
+        elif kept_seconds is None:
+            kept_value = Fraction(
+                sum(unit.facts.picture_count for unit in healed.units),
+                int(cleanup_checks.FRAME_RATE),
+            )
+        elif isinstance(kept_seconds, Fraction):
+            kept_value = kept_seconds
+        else:
+            kept_value = Fraction(kept_seconds)
         return cleanup_checks.DayAccounting(
             recorded_seconds=recorded,
-            kept_seconds=kept_seconds,
+            kept_seconds=kept_value,
             missing_seconds=missing,
             dead_tail_seconds=dead_tail,
+            sound_only_seconds=sound_only,
         )
 
 
@@ -9350,7 +9933,10 @@ class DayCleanup:
         """
         from . import cleanup_checks
 
-        kept_seconds = sum(measure.picture_seconds for measure in copies)
+        kept_seconds = sum(
+            (Fraction(measure.pictures, int(cleanup_checks.FRAME_RATE)) for measure in copies),
+            Fraction(0),
+        )
         accounting = self._day_accounting(healed, kept_seconds=kept_seconds)
         try:
             measured = cleanup_checks.measure_day_file(
@@ -9367,6 +9953,12 @@ class DayCleanup:
                 missing_seconds=accounting.missing_seconds if accounting else 0.0,
                 dead_tail_seconds=(
                     accounting.dead_tail_seconds if accounting else 0.0
+                ),
+                sound_only_seconds=(
+                    accounting.sound_only_seconds if accounting else 0.0
+                ),
+                source_time_problem=(
+                    accounting.source_time_problem if accounting else ""
                 ),
                 final_name=output_path,
                 merged=True,

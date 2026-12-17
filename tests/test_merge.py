@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,10 @@ class FakeRecordingTool:
         # The picture size each Clip answers. An unrecorded Clip is wide, which is
         # what every Clip was written as before a shape was read.
         self.shapes = {}
+        # Optional exact source-timing knobs: start_time, duration,
+        # picture_start_time, video_time_base, audio (None or (start, duration)),
+        # audio_start_time, audio_duration, packets=[(start, duration), ...].
+        self.source_timings = {}
 
     def shape(self, tool_path, path):
         """Answer the picture's size the way one written frame would."""
@@ -135,6 +140,12 @@ class FakeRecordingTool:
     def __call__(self, command):
         command = list(command)
         self.commands.append(command)
+
+        if "-show_entries" in command:
+            entries = command[command.index("-show_entries") + 1]
+            if "packet=" in entries:
+                return self._source_packets_answer(command)
+            return self._source_header_answer(command)
 
         if "-progress" in command:
             return self._decode(command)
@@ -204,6 +215,104 @@ class FakeRecordingTool:
             f"{stream}"
             f"frame={frames}\nout_time_us={int(seconds * 1_000_000)}\nprogress=end\n",
         )
+
+    @staticmethod
+    def _source_seconds(value):
+        if isinstance(value, Fraction):
+            return value
+        return Fraction(str(value))
+
+    @classmethod
+    def _source_time_base(cls, knob):
+        value = knob.get("video_time_base", (1, 1_000_000))
+        if isinstance(value, str):
+            numerator, denominator = value.split("/")
+            return Fraction(int(numerator), int(denominator))
+        return Fraction(value[0], value[1])
+
+    def _source_header_answer(self, command):
+        source = command[-1]
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return test_seam.LegacyCommandOutcome(
+                1, f"{source}: No such file or directory\n"
+            )
+        media_seconds = self._source_seconds(facts[1])
+        knob = self._lookup(self.source_timings, source) or {}
+        start = self._source_seconds(knob.get("start_time", 0))
+        declared = self._source_seconds(knob.get("duration", media_seconds))
+        time_base = self._source_time_base(knob)
+        video_start = self._source_seconds(knob.get("video_start_time", start))
+        video_duration = self._source_seconds(
+            knob.get("video_duration", media_seconds)
+        )
+
+        def stamp(seconds):
+            return f"{float(seconds):.6f}"
+
+        lines = [
+            "stream|index=0|codec_type=video|time_base=%d/%d|start_pts=%d|"
+            "start_time=%s|duration_ts=%d|duration=%s"
+            % (
+                time_base.numerator,
+                time_base.denominator,
+                int(video_start / time_base),
+                stamp(video_start),
+                int(video_duration / time_base),
+                stamp(video_duration),
+            )
+        ]
+        if "audio" in knob:
+            audio = knob["audio"]
+        else:
+            audio = (
+                self._source_seconds(knob.get("audio_start_time", start)),
+                self._source_seconds(knob.get("audio_duration", media_seconds)),
+            )
+        if audio is not None:
+            audio_start = self._source_seconds(audio[0])
+            audio_duration = self._source_seconds(audio[1])
+            audio_base = Fraction(1, 1_000_000)
+            lines.append(
+                "stream|index=1|codec_type=audio|time_base=1/1000000|"
+                "start_pts=%d|start_time=%s|duration_ts=%d|duration=%s"
+                % (
+                    int(audio_start / audio_base),
+                    stamp(audio_start),
+                    int(audio_duration / audio_base),
+                    stamp(audio_duration),
+                )
+            )
+        lines.append(
+            "format|start_time=%s|duration=%s" % (stamp(start), stamp(declared))
+        )
+        return test_seam.LegacyCommandOutcome(0, "\n".join(lines) + "\n")
+
+    def _source_packets_answer(self, command):
+        source = command[-1]
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return test_seam.LegacyCommandOutcome(
+                1, f"{source}: No such file or directory\n"
+            )
+        knob = self._lookup(self.source_timings, source) or {}
+        time_base = self._source_time_base(knob)
+        if "packets" in knob:
+            intervals = [
+                (self._source_seconds(pts), self._source_seconds(duration))
+                for pts, duration in knob["packets"]
+            ]
+        else:
+            start = self._source_seconds(
+                knob.get("picture_start_time", knob.get("start_time", 0))
+            )
+            intervals = [(start, self._source_seconds(facts[1]))]
+        lines = []
+        for pts, duration in intervals:
+            pts_ticks = int(pts / time_base)
+            duration_ticks = int(duration / time_base)
+            lines.append(f"packet|pts={pts_ticks}|duration={duration_ticks}\n")
+        return test_seam.LegacyCommandOutcome(0, "".join(lines))
 
     @staticmethod
     def _asks_for_the_header(command):

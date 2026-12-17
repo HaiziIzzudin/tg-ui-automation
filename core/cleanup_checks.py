@@ -67,6 +67,7 @@ what failed, so a step can log it and carry on.
 """
 
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import cleanup_engine
@@ -338,11 +339,16 @@ class DayMeasurement:
     because each of them may add one final sound frame to the file's length.
 
     ``recorded_seconds`` is the day's own recorded span: what its Originals'
-    decodes say they held, whether or not the day file contains all of it.
-    ``kept_seconds``, ``missing_seconds`` and ``dead_tail_seconds`` are the day's
-    own accounting: what it keeps, what was dropped, and the ends where the
-    recorder stopped. A dead tail is never Missing Time — nothing after that
-    moment ever existed — so it is carried, not dropped.
+    declarations say they held, whether or not the day file contains all of it.
+    ``kept_seconds``, ``missing_seconds``, ``sound_only_seconds`` and
+    ``dead_tail_seconds`` are the day's own four accounting terms: what it keeps,
+    what healing dropped, the recorded sound-only extension the day-file policy
+    intentionally leaves out, and the ends where the recorder stopped. A dead
+    tail is never Missing Time — nothing after that moment ever existed — so it
+    is carried, not dropped.
+
+    ``source_time_problem`` is non-empty when a healthy contributing Clip could
+    not have its source time verified; D7 then fails with that explanation.
 
     ``read_name`` is the name the file was read under, and ``readable`` says
     whether that read produced a picture at all.
@@ -374,6 +380,8 @@ class DayMeasurement:
     day_box: Optional["clip_normalizer.PictureShape"] = None
     frame: Optional["clip_normalizer.PictureShape"] = None
     codec: str = ""
+    sound_only_seconds: float = 0.0
+    source_time_problem: str = ""
 
     @property
     def picture_seconds(self) -> float:
@@ -394,6 +402,186 @@ class PieceVerdict:
     passed: bool = True
 
 
+# How much disagreement between exact source facts is treated as material. The
+# facts themselves are exact Fractions; this only ignores representation dust
+# well below the microsecond precision a probe can print.
+SOURCE_TIME_SLOP = Fraction(1, 1_000_000)
+
+
+@dataclass(frozen=True)
+class SourceTiming:
+    """Exact source-time facts for one healthy original Clip.
+
+    ``declared`` is the container's declared recording span; ``picture_start``
+    and ``picture_end`` are the first picture start and the last presented
+    picture's end (its display timestamp plus its own duration) on the same
+    source clock. ``sound_only`` is the recorded sound continuing after the last
+    picture within the declared span, which the day-file sound policy leaves out;
+    ``dead_tail`` is the declared interval after both the last picture and the
+    last sound, which is where the recorder stopped. Both are kept apart from the
+    pictures the day keeps and from healing's Missing Time.
+
+    ``usable`` is False when the declaration or presentation timing is missing or
+    contradictory; ``problem`` then says why in plain words.
+    """
+
+    usable: bool = False
+    problem: str = ""
+    declared: Optional[Fraction] = None
+    container_start: Optional[Fraction] = None
+    container_end: Optional[Fraction] = None
+    picture_start: Optional[Fraction] = None
+    picture_end: Optional[Fraction] = None
+    picture_total: Optional[Fraction] = None
+    picture_count: int = 0
+    video_start: Optional[Fraction] = None
+    video_duration: Optional[Fraction] = None
+    sound_start: Optional[Fraction] = None
+    sound_end: Optional[Fraction] = None
+    sound_only: Fraction = Fraction(0)
+    dead_tail: Fraction = Fraction(0)
+
+    @property
+    def picture_span(self) -> Fraction:
+        """Return the native picture interval from first start to last end."""
+        if self.picture_start is None or self.picture_end is None:
+            return Fraction(0)
+        return self.picture_end - self.picture_start
+
+    @property
+    def declared_seconds(self) -> float:
+        return float(self.declared or 0)
+
+    @property
+    def picture_seconds(self) -> float:
+        return float(self.picture_span)
+
+    @property
+    def sound_only_seconds(self) -> float:
+        return float(self.sound_only)
+
+    @property
+    def dead_tail_seconds(self) -> float:
+        return float(self.dead_tail)
+
+
+def build_source_timing(header, packets) -> SourceTiming:
+    """Build exact source-time terms from ffprobe header and packet facts.
+
+    The whole calculation uses Fractions on the common source clock. Material
+    contradictions (a gap or overlap between picture intervals, or intervals
+    that cannot be put on the declared container's clock) make the timing
+    unusable rather than turning a missing fact into measured zero.
+    """
+    if getattr(header, "unsafe", False) or getattr(header, "truncated", False) or getattr(header, "malformed", False):
+        return SourceTiming(problem="the source header report was incomplete or malformed")
+    if not getattr(header, "format_seen", False):
+        return SourceTiming(problem="the container declaration was missing")
+    container_start = getattr(header, "container_start", None)
+    if container_start is None:
+        return SourceTiming(problem="the container origin was missing")
+    declared = getattr(header, "container_duration", None)
+    if declared is None or declared <= 0:
+        return SourceTiming(problem="the declared recording span was missing or not positive")
+    if not getattr(header, "video_seen", False):
+        return SourceTiming(problem="the picture stream timing was missing")
+    time_base = getattr(header, "video_time_base", None)
+    if time_base is None or time_base <= 0:
+        return SourceTiming(problem="the picture stream time base was missing or invalid")
+    if (
+        getattr(packets, "unsafe", False)
+        or getattr(packets, "truncated", False)
+        or getattr(packets, "malformed", False)
+    ):
+        return SourceTiming(problem="the picture presentation timing was incomplete or malformed")
+    if (
+        not getattr(packets, "seen", False)
+        or getattr(packets, "count", 0) <= 0
+        or getattr(packets, "min_start_ticks", None) is None
+        or getattr(packets, "max_end_ticks", None) is None
+        or getattr(packets, "total_duration_ticks", None) is None
+    ):
+        return SourceTiming(problem="the picture presentation timing held no pictures")
+
+    picture_start = Fraction(packets.min_start_ticks) * time_base
+    picture_end = Fraction(packets.max_end_ticks) * time_base
+    picture_total = Fraction(packets.total_duration_ticks) * time_base
+    gap = Fraction(getattr(packets, "gap_ticks", 0)) * time_base
+    overlap = Fraction(getattr(packets, "overlap_ticks", 0)) * time_base
+    if gap > SOURCE_TIME_SLOP:
+        return SourceTiming(
+            problem="the picture intervals have an unexplained gap between them"
+        )
+    if overlap > SOURCE_TIME_SLOP:
+        return SourceTiming(
+            problem="the picture intervals overlap each other without explanation"
+        )
+
+    container_end = container_start + declared
+    if (
+        picture_end < container_start - SOURCE_TIME_SLOP
+        or picture_start > container_end + SOURCE_TIME_SLOP
+    ):
+        return SourceTiming(
+            problem="the picture timing does not line up with the container's declared span"
+        )
+
+    sound_start: Optional[Fraction] = None
+    sound_end: Optional[Fraction] = None
+    sound_only = Fraction(0)
+    dead_tail = Fraction(0)
+    if getattr(header, "audio_seen", False):
+        audio_start = getattr(header, "audio_start", None)
+        audio_duration = getattr(header, "audio_duration", None)
+        if audio_start is None or audio_duration is None or audio_duration < 0:
+            return SourceTiming(
+                problem="the sound stream timing was missing or invalid"
+            )
+        sound_start = audio_start
+        sound_end = audio_start + audio_duration
+        if (
+            sound_end < container_start - SOURCE_TIME_SLOP
+            or sound_start > container_end + SOURCE_TIME_SLOP
+        ):
+            return SourceTiming(
+                problem="the sound timing does not line up with the container's declared span"
+            )
+        if sound_end > picture_end and sound_start < container_end:
+            low = max(picture_end, sound_start, container_start)
+            high = min(sound_end, container_end)
+            if high > low:
+                sound_only = high - low
+        after_media = max(picture_end, sound_end)
+    else:
+        after_media = picture_end
+
+    if picture_end < container_end:
+        tail_start = max(after_media, container_start)
+        if container_end > tail_start:
+            dead_tail = container_end - tail_start
+    if sound_only <= SOURCE_TIME_SLOP:
+        sound_only = Fraction(0)
+    if dead_tail <= SOURCE_TIME_SLOP:
+        dead_tail = Fraction(0)
+
+    return SourceTiming(
+        usable=True,
+        declared=declared,
+        container_start=container_start,
+        container_end=container_end,
+        picture_start=picture_start,
+        picture_end=picture_end,
+        picture_total=picture_total,
+        picture_count=int(getattr(packets, "count", 0)),
+        video_start=getattr(header, "video_start", None),
+        video_duration=getattr(header, "video_duration", None),
+        sound_start=sound_start,
+        sound_end=sound_end,
+        sound_only=sound_only,
+        dead_tail=dead_tail,
+    )
+
+
 # ---------------------------------------------------------------------------
 # The bands
 # ---------------------------------------------------------------------------
@@ -406,6 +594,18 @@ def _milliseconds(seconds: float) -> str:
 def _picture_tolerance(retimed: bool) -> int:
     """Return the picture band for a picture that was, or was not, re-timed."""
     return RETIMED_PICTURE_TOLERANCE if retimed else PICTURE_TOLERANCE
+
+
+def _as_exact(value) -> Fraction:
+    """Return *value* as an exact Fraction, preserving an existing Fraction."""
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, int):
+        return Fraction(value)
+    try:
+        return Fraction(value)
+    except (TypeError, ValueError, OverflowError):
+        return Fraction(str(value))
 
 
 def judge_sound_end(
@@ -841,9 +1041,11 @@ def check_day_file(
       recorded span. The floor is half by default, and it is not wivable; a
       caller that has decided to build a thin day passes a lower one, because the
       day is then reported for what it holds rather than refused.
-    * **D7** its own numbers add up — what it keeps, plus what is missing, plus the
-      ends where the recorder stopped, equals the day's recorded span, to within
-      one picture frame for each Clip.
+    * **D7** its own numbers add up — what it keeps, plus what is missing, plus
+      the sound-only extension intentionally excluded, plus the ends where the
+      recorder stopped, equals the day's recorded span, to within one picture
+      frame for each Clip. When a healthy contributor's source time could not be
+      verified, D7 refuses the day and says so.
 
     Its length is never compared with the total length of the Clips, and no number
     here is a length multiplied by a frame rate.
@@ -920,22 +1122,39 @@ def check_day_file(
                 f"half of it"
             )
 
-    accounted = (
-        measurement.kept_seconds
-        + measurement.missing_seconds
-        + measurement.dead_tail_seconds
-    )
-    accounting_gap = accounted - measurement.recorded_seconds
-    allowance = PICTURE_FRAME_SECONDS * len(measurement.pieces)
-    if abs(accounting_gap) > allowance:
+    if measurement.source_time_problem:
         failures.append("D7")
         reasons.append(
-            f"it keeps {measurement.kept_seconds:.2f} seconds, "
-            f"{measurement.missing_seconds:.2f} are missing and "
-            f"{measurement.dead_tail_seconds:.2f} are where the recorder "
-            f"stopped, which is {accounted:.2f} seconds against the day's "
-            f"{measurement.recorded_seconds:.2f}"
+            "the source time could not be verified: "
+            f"{measurement.source_time_problem}"
         )
+    else:
+        kept_exact = _as_exact(measurement.kept_seconds)
+        missing_exact = _as_exact(measurement.missing_seconds)
+        dead_tail_exact = _as_exact(measurement.dead_tail_seconds)
+        sound_only_exact = _as_exact(measurement.sound_only_seconds)
+        recorded_exact = _as_exact(measurement.recorded_seconds)
+        accounted = kept_exact + missing_exact + dead_tail_exact + sound_only_exact
+        accounting_gap = accounted - recorded_exact
+        allowance = Fraction(1, int(FRAME_RATE)) * len(measurement.pieces)
+        if abs(accounting_gap) > allowance:
+            failures.append("D7")
+            sentence = (
+                f"it keeps {measurement.kept_seconds:.2f} seconds, "
+                f"{measurement.missing_seconds:.2f} are missing and "
+                f"{measurement.dead_tail_seconds:.2f} are where the recorder "
+                f"stopped"
+            )
+            if sound_only_exact:
+                sentence += (
+                    f"; {measurement.sound_only_seconds:.2f} are sound-only and "
+                    f"left out of the day file"
+                )
+            sentence += (
+                f", which is {accounted:.2f} seconds against the day's "
+                f"{measurement.recorded_seconds:.2f}"
+            )
+            reasons.append(sentence)
 
     if measurement.picture_end_seconds > 0:
         # A merged day's pictures were written through the day's conversion, so
@@ -1096,26 +1315,38 @@ def missing_time_seconds(dropped: Sequence[DroppedPiece]) -> float:
 class DayAccounting:
     """The day's own numbers, in the one way they have to add up.
 
-    ``kept`` is the picture time the day file really holds (its count over 30),
-    ``missing`` is the recorded span of every dropped piece, and ``dead_tail`` is
-    the stretch where the recorder stopped. The three must equal the day's
-    recorded span, to within one picture frame for each Clip — which is what
-    :func:`check_day_file` enforces as D7.
+    ``kept`` is the picture time the day file really holds (its count over 30 on
+    the merged path, or its native picture time when copied), ``missing`` is the
+    recorded span of every dropped piece, ``sound_only`` is the recorded
+    sound-only extension intentionally left out of the day file, and ``dead_tail``
+    is the stretch where the recorder stopped. The four terms must equal the
+    day's recorded span, to within one picture frame for each Clip — which is
+    what :func:`check_day_file` enforces as D7.
+
+    ``source_time_problem`` is non-empty when a healthy contributor's source time
+    could not be verified; D7 then refuses the day with that explanation.
     """
 
     recorded_seconds: float
     kept_seconds: float
     missing_seconds: float
     dead_tail_seconds: float
+    sound_only_seconds: float = 0.0
+    source_time_problem: str = ""
 
     @property
     def accounted_seconds(self) -> float:
-        """Return everything the day can explain: kept, missing and the dead tail."""
-        return self.kept_seconds + self.missing_seconds + self.dead_tail_seconds
+        """Return everything the day can explain: kept, missing, sound-only and tail."""
+        return (
+            self.kept_seconds
+            + self.missing_seconds
+            + self.dead_tail_seconds
+            + self.sound_only_seconds
+        )
 
     @property
     def unaccounted_seconds(self) -> float:
-        """Return what none of the three explain, as a positive figure."""
+        """Return what none of the four terms explain, as a positive figure."""
         return self.recorded_seconds - self.accounted_seconds
 
 
@@ -1124,24 +1355,26 @@ def day_accounting(
     dropped: Sequence[DroppedPiece],
     recorded_seconds: float,
     dead_tail_seconds: float = 0.0,
+    sound_only_seconds: float = 0.0,
 ) -> DayAccounting:
     """Return what a day keeps, what it lost, and where the recorder stopped.
 
     The one arithmetic that makes "a salvaged piece shorter than the damage it
     replaced is a success" measurable rather than a slogan: Missing Time is the
-    recorded span of the pieces the day does not hold, a dead tail is the moment
-    the recorder stopped, and the three together are the day's recorded span.
+    recorded span of the pieces the day does not hold, a sound-only extension is
+    recorded sound the day-file policy intentionally leaves out, a dead tail is
+    the moment the recorder stopped, and the four together are the day's recorded
+    span.
 
     ``kept_pictures`` is the day file's picture count, so the kept time is its
     length by definition (a count over 30), never a length read from a decode.
-    ``dead_tail_seconds`` is a fact only the caller possesses: it is what the
-    Originals' decodes say was never recorded at all.
     """
     return DayAccounting(
         recorded_seconds=recorded_seconds,
         kept_seconds=kept_pictures / FRAME_RATE,
         missing_seconds=missing_time_seconds(dropped),
         dead_tail_seconds=dead_tail_seconds,
+        sound_only_seconds=sound_only_seconds,
     )
 
 
@@ -1475,6 +1708,8 @@ def measure_day_file(
     kept_seconds: float,
     missing_seconds: float = 0.0,
     dead_tail_seconds: float = 0.0,
+    sound_only_seconds: float = 0.0,
+    source_time_problem: str = "",
     final_name: str = "",
     merged: bool = True,
     day_box: Optional["clip_normalizer.PictureShape"] = None,
@@ -1514,6 +1749,8 @@ def measure_day_file(
             kept_seconds=kept_seconds,
             missing_seconds=missing_seconds,
             dead_tail_seconds=dead_tail_seconds,
+            sound_only_seconds=sound_only_seconds,
+            source_time_problem=source_time_problem,
             read_name=path,
             final_name=final_name or path,
             readable=False,
@@ -1542,6 +1779,8 @@ def measure_day_file(
         kept_seconds=kept_seconds,
         missing_seconds=missing_seconds,
         dead_tail_seconds=dead_tail_seconds,
+        sound_only_seconds=sound_only_seconds,
+        source_time_problem=source_time_problem,
         read_name=path,
         final_name=final_name or path,
         readable=True,

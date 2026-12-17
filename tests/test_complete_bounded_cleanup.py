@@ -945,7 +945,7 @@ def test_production_defaults_never_invoke_full_text_capture_on_error_paths(
     noisy_text = "fatal: " + "q" * 200_000
 
     def noisy_write_failure(command):
-        is_write = (
+        is_write = "-show_entries" in command or (
             "-progress" not in command
             and bool(command)
             and command[-1] != "-"

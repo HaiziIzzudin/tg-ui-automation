@@ -963,7 +963,12 @@ def _scripted_final_proof_tool(tool, final_path, *, unavailable=False):
 
     def scripted(command):
         outcome = tool(command)
-        if not fired["done"] and "-progress" not in command and outcome.return_code == 0:
+        if (
+            not fired["done"]
+            and "-progress" not in command
+            and "-show_entries" not in command
+            and outcome.return_code == 0
+        ):
             if command and command[-1] != "-":
                 tool.media[final] = (250, 10.0)
                 tool.converted[final] = 250
