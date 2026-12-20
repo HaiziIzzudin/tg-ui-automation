@@ -435,6 +435,72 @@ def test_bounded_source_reducers_are_fixed_size_and_stream_split_records():
         cleanup_engine.source_header_from_outcome(interrupted)
 
 
+def test_out_of_order_presentation_intervals_tile_cleanly_through_the_builder():
+    header = _header(0, 10, audio=(0, 10))
+    packets = cleanup_engine.parse_source_packets(
+        "packet|pts=5000|duration=5000|flags=___\n"
+        "packet|pts=0|duration=5000|flags=___\n"
+    )
+    timing = cleanup_checks.build_source_timing(
+        header, packets, _audio_packets([(0, 10)])
+    )
+    assert timing.usable
+    assert timing.picture_start == 0
+    assert timing.picture_end == 10
+    assert timing.picture_span == 10
+    assert timing.picture_count == 2
+
+
+def test_edit_list_discarded_packets_are_not_presented_picture_coverage():
+    header = _header(0, 10, audio=(0, 10))
+    packets = cleanup_engine.parse_source_packets(
+        "packet|pts=-2000|duration=2000|flags=KD_\n"
+        "packet|pts=-1000|duration=1000|flags=_D_\n"
+        "packet|pts=0|duration=5000|flags=___\n"
+        "packet|pts=5000|duration=5000|flags=___\n"
+    )
+    timing = cleanup_checks.build_source_timing(
+        header, packets, _audio_packets([(0, 10)])
+    )
+    assert timing.usable
+    assert timing.picture_start == 0
+    assert timing.picture_end == 10
+    assert timing.picture_span == 10
+    assert timing.picture_count == 2
+    assert packets.count == 2
+
+
+def test_edit_list_discarded_sound_packets_are_not_presented_sound_coverage():
+    header = _header(0, 10, audio=(0, 10))
+    audio = cleanup_engine.parse_source_packets(
+        "packet|pts=-1000|duration=1000|flags=KD_\n"
+        "packet|pts=0|duration=10000|flags=___\n"
+    )
+    timing = cleanup_checks.build_source_timing(
+        header, _packets([(0, 10)]), audio
+    )
+    assert timing.usable
+    assert timing.sound_start == 0
+    assert timing.sound_end == 10
+    assert timing.sound_only == 0
+    assert timing.dead_tail == 0
+    assert audio.count == 1
+
+
+def test_discarded_packets_do_not_hide_a_real_gap_within_presented_pictures():
+    header = _header(0, 10, audio=(0, 10))
+    packets = cleanup_engine.parse_source_packets(
+        "packet|pts=-2000|duration=2000|flags=_D_\n"
+        "packet|pts=0|duration=4000|flags=___\n"
+        "packet|pts=5000|duration=5000|flags=___\n"
+    )
+    timing = cleanup_checks.build_source_timing(
+        header, packets, _audio_packets([(0, 10)])
+    )
+    assert not timing.usable
+    assert "gap" in timing.problem
+
+
 @pytest.fixture
 def day_folder(tmp_path):
     folder = tmp_path / DAY_FOLDER_NAME
@@ -590,6 +656,86 @@ def test_declaration_shorter_than_coverage_still_fails_d7_normally(
     assert "the day file's own numbers do not add up" in reason
     assert "against the day's 8.50" in reason
     assert not list(day_folder.glob("Alif_2026*.mp4"))
+
+
+def test_edit_list_discarded_packets_pass_through_normal_cleanup(
+    day_folder, tool, bin_folder, clock
+):
+    person = day_folder / "Alif"
+    person.mkdir()
+    source = write_clip(
+        person,
+        "Alif_260105_231500.mp4",
+        tool,
+        frames=300,
+        seconds=10.0,
+    )
+    tool.source_timings[str(source)] = {
+        "duration": 10,
+        "video_time_base": (1, 1000),
+        "packets": [(0, 10)],
+        "audio": (0, 10),
+    }
+    original = tool.__call__
+
+    def with_discarded_packet(command):
+        outcome = original(command)
+        if (
+            "-show_entries" in command
+            and command[command.index("-show_entries") + 1].startswith("packet=")
+            and "-select_streams" in command
+            and command[command.index("-select_streams") + 1] == "v:0"
+            and command[-1] == str(source)
+        ):
+            return test_seam.LegacyCommandOutcome(
+                0,
+                "packet|pts=-1000|duration=1000|flags=KD_\n"
+                + outcome.output,
+            )
+        return outcome
+
+    result = make_engine(
+        day_folder, tool, bin_folder, clock, runner=with_discarded_packet
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+    assert source.is_file() is False
+
+
+def test_refused_source_gap_names_the_original_and_leaves_it_intact(
+    day_folder, tool, bin_folder, clock
+):
+    person = day_folder / "Alif"
+    person.mkdir()
+    source = write_clip(
+        person,
+        "Alif_260105_231500.mp4",
+        tool,
+        frames=300,
+        seconds=10.0,
+    )
+    tool.source_timings[str(source)] = {
+        "duration": 10,
+        "packets": [(0, 4), (5, 5)],
+        "audio": (0, 10),
+    }
+    before = source.read_bytes()
+
+    result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert source.is_file()
+    assert source.read_bytes() == before
+    assert not list(day_folder.glob("Alif_2026*.mp4"))
+    assert not list(bin_folder.iterdir())
+    unfinished = result.summary.unfinished[0]
+    assert source.name in unfinished
+    assert "source time could not be verified" in unfinished
+    notes = note_lines(day_folder)
+    assert not any(
+        line.startswith(("LOST", "EMPTY")) for line in notes
+    )
 
 
 def test_material_source_discrepancy_fails_d7_without_promotion(
@@ -962,3 +1108,74 @@ def test_real_ffprobe_source_timing_reads_a_generated_clip(tmp_path):
     assert abs(timing.picture_seconds - 2.0) < 0.05
     assert timing.sound_only < Fraction(1, 10)
     assert timing.dead_tail < Fraction(1, 10)
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_real_ffprobe_ignores_edit_list_discarded_packets_and_b_frame_order(tmp_path):
+    source = tmp_path / "source.mp4"
+    trimmed = tmp_path / "trimmed.mp4"
+    subprocess.run(
+        [
+            shutil.which("ffmpeg"),
+            "-v", "error", "-y",
+            "-f", "lavfi",
+            "-i", "testsrc=size=160x90:rate=30:duration=2",
+            "-f", "lavfi",
+            "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v", "libx264", "-bf", "2", "-preset", "ultrafast",
+            "-c:a", "aac", "-shortest",
+            str(source),
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    subprocess.run(
+        [
+            shutil.which("ffmpeg"),
+            "-v", "error", "-y",
+            "-ss", "0.5", "-i", str(source),
+            "-c", "copy",
+            str(trimmed),
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    header_command = cleanup_engine.build_source_header_command(
+        shutil.which("ffmpeg"), str(trimmed)
+    )
+    packet_command = cleanup_engine.build_source_packets_command(
+        shutil.which("ffmpeg"), str(trimmed)
+    )
+    audio_command = cleanup_engine.build_source_audio_packets_command(
+        shutil.which("ffmpeg"), str(trimmed)
+    )
+    header = cleanup_engine.source_header_from_outcome(
+        bounded_capture.run_bounded_command(
+            header_command, reducer=cleanup_engine.reducer_for_command(header_command)
+        )
+    )
+    packets = cleanup_engine.source_packets_from_outcome(
+        bounded_capture.run_bounded_command(
+            packet_command, reducer=cleanup_engine.reducer_for_command(packet_command)
+        )
+    )
+    audio_packets = cleanup_engine.source_packets_from_outcome(
+        bounded_capture.run_bounded_command(
+            audio_command, reducer=cleanup_engine.reducer_for_command(audio_command)
+        )
+    )
+    timing = cleanup_checks.build_source_timing(header, packets, audio_packets)
+
+    assert not packets.non_tiling
+    assert packets.min_start_ticks >= 0
+    assert timing.usable
+    assert timing.picture_start == 0
+    assert timing.picture_span > 0
+    assert timing.picture_span <= timing.declared
+    assert timing.sound_only == 0
+    assert timing.dead_tail == 0

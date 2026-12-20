@@ -557,6 +557,62 @@ class TestAFixedCopy:
         assert result.failed == "F3"
         assert "10.20" in result.reason
 
+    def _retimed_copy(self, original_pictures, copy_pictures):
+        original = unit(
+            pictures=original_pictures,
+            recording_seconds=original_pictures / 30,
+            retimed=True,
+        )
+        copy = unit(
+            pictures=copy_pictures,
+            recording_seconds=copy_pictures / 30,
+            retimed=True,
+        )
+        return cleanup_checks.CopyMeasurement(
+            copy=copy,
+            original=original,
+            day_name="copy.mp4",
+            read_name="copy.mp4",
+            picture_copied=False,
+        )
+
+    def test_a_re_timed_copy_three_pictures_long_passes_at_the_boundary(self):
+        # 176 source pictures versus 179 copy pictures is exactly three pictures,
+        # 0.1 seconds on the 30-a-second grid, and the boundary is inclusive.
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 179))
+
+        assert result.passed, result.reason
+        assert result.failures == ()
+
+    def test_a_re_timed_copy_three_pictures_short_passes_at_the_boundary(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 173))
+
+        assert result.passed, result.reason
+        assert result.failures == ()
+
+    def test_a_re_timed_copy_four_pictures_long_fails_f2_and_f3(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 180))
+
+        assert not result.passed
+        assert result.failures == ("F2", "F3")
+
+    def test_a_re_timed_copy_four_pictures_short_fails_f2_and_f3(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 172))
+
+        assert not result.passed
+        assert result.failures == ("F2", "F3")
+
+    def test_a_re_timed_copy_at_the_boundary_passes_for_a_short_clip_too(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(30, 33))
+
+        assert result.passed, result.reason
+
+    def test_a_re_timed_copy_four_pictures_over_a_short_clip_fails_f2_and_f3(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(30, 34))
+
+        assert not result.passed
+        assert result.failures == ("F2", "F3")
+
     def test_a_copy_read_under_another_name_fails(self):
         result = cleanup_checks.check_fixed_copy(
             self.copy(read_name=".daycleanup-tmp-Alif_20260105_230000.mp4")

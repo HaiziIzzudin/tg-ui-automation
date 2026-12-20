@@ -139,6 +139,12 @@ COUNT_BASIS_NATIVE = "native"
 # The picture-time band (U3 / F3 / S4), in seconds.
 PICTURE_TIME_TOLERANCE_SECONDS = 0.1
 
+# The same band in pictures, for two durations that are both on the day's
+# 30-a-second grid: 0.1 seconds is exactly three pictures, so comparing whole
+# pictures makes the inclusive boundary exact instead of a floating-point
+# subtraction of two divided counts that can land just past 0.1.
+PICTURE_TIME_TOLERANCE_PICTURES = 3
+
 # A day file may run past its pictures' length by one sound frame for each group
 # joined, and by no more.
 SOUND_FRAMES_PER_GROUP = 1
@@ -976,7 +982,9 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
     * **F2** within 2 pictures — 3 when the picture was re-timed — of the
       Original's count through the same conversion, when the picture was encoded
       again. The conversion itself rounds, so that is where the allowance sits.
-    * **F3** its picture time is within 0.1 seconds of the Original's.
+    * **F3** its picture time is within 0.1 seconds of the Original's: compared
+      as whole pictures on the 30-a-second grid when the picture was encoded
+      again, and as native presentation time when the picture was copied.
     * **F4** its sound ends with its pictures: within one sound frame after them,
       or one picture frame before them when the picture was encoded again (a
       re-timed picture may round one frame past the sound's cut).
@@ -1043,12 +1051,21 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
     # copied keeps its own timeline, and one that was encoded again was laid on
     # the day's grid, so its time is its count over 30.
     if measurement.encoded_again:
-        copy_time = measurement.copy.picture_seconds
-        original_time = measurement.original.picture_seconds
+        copy_pictures = measurement.copy.pictures
+        original_pictures = measurement.original.pictures
+        copy_time = copy_pictures / FRAME_RATE
+        original_time = original_pictures / FRAME_RATE
+        picture_time_too_far = (
+            abs(copy_pictures - original_pictures)
+            > PICTURE_TIME_TOLERANCE_PICTURES
+        )
     else:
         copy_time = measurement.copy.recording_seconds
         original_time = measurement.original.recording_seconds
-    if abs(copy_time - original_time) > PICTURE_TIME_TOLERANCE_SECONDS:
+        picture_time_too_far = (
+            abs(copy_time - original_time) > PICTURE_TIME_TOLERANCE_SECONDS
+        )
+    if picture_time_too_far:
         failures.append("F3")
         reasons.append(
             f"the copy's picture runs {copy_time:.2f} seconds where the "
