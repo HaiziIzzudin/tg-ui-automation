@@ -1,0 +1,180 @@
+"""Preview filing proposals for a legacy participant recording archive.
+
+This entry point is deliberately thin: argument parsing, the folder prompt and
+exit codes only. The concrete plan is built once, and the one summary renderer
+prints it. This first slice is read-only even when work is pending.
+"""
+
+import argparse
+import sys
+
+from core.legacy_plan import DEFAULT_GAP_MINUTES, build_plan
+from core.legacy_preview import render_summary
+from core.legacy_scan import (
+    InvalidInputError,
+    ScanError,
+    scan_archive,
+    validate_source_folder,
+)
+
+EXIT_OK = 0
+EXIT_PROBLEM = 1
+EXIT_BAD_INPUT = 2
+
+PROMPT_TEXT = "Folder path: "
+NOTHING_MOVED_LINE = "Preview only: nothing was moved."
+CANCELLED_LINE = "Cancelled: nothing was moved."
+
+
+def _positive_minutes(text: str) -> int:
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            "must be a positive whole number of minutes"
+        )
+    if value <= 0:
+        raise argparse.ArgumentTypeError(
+            "must be a positive whole number of minutes"
+        )
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sort_legacy_participant_recordings.py",
+        description=(
+            "Read-only preview of legacy participant Clips filed by appearance day."
+        ),
+    )
+    parser.add_argument(
+        "source",
+        nargs="?",
+        default=None,
+        help="archive folder; prompts for one when omitted interactively",
+    )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="print the summary and exit without asking to move",
+    )
+    parser.add_argument(
+        "--gap-minutes",
+        type=_positive_minutes,
+        default=DEFAULT_GAP_MINUTES,
+        help=f"new appearance after more than this many minutes (default {DEFAULT_GAP_MINUTES})",
+    )
+    return parser
+
+
+def _stream_is_tty(stream) -> bool:
+    try:
+        return bool(stream.isatty())
+    except Exception:
+        return False
+
+
+def _strip_prompt_quotes(text: str) -> str:
+    stripped = text.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        return stripped[1:-1]
+    return stripped
+
+
+def _resolve_source(args, stdin, stdout, stderr, interactive: bool):
+    if args.source is not None:
+        return args.source, None
+    if not interactive:
+        stderr.write(
+            "A folder path is required when running noninteractively.\n"
+        )
+        return None, EXIT_BAD_INPUT
+    stdout.write(PROMPT_TEXT)
+    try:
+        stdout.flush()
+    except Exception:
+        pass
+    try:
+        line = stdin.readline()
+    except KeyboardInterrupt:
+        stdout.write("\n" + CANCELLED_LINE + "\n")
+        return None, EXIT_OK
+    stdout.write("\n")
+    if line == "":
+        stdout.write(CANCELLED_LINE + "\n")
+        return None, EXIT_OK
+    path_text = _strip_prompt_quotes(line)
+    if not path_text:
+        stdout.write(CANCELLED_LINE + "\n")
+        return None, EXIT_OK
+    return path_text, None
+
+
+def main(
+    argv=None,
+    stdin=None,
+    stdout=None,
+    stderr=None,
+    interactive=None,
+):
+    stdin = sys.stdin if stdin is None else stdin
+    stdout = sys.stdout if stdout is None else stdout
+    stderr = sys.stderr if stderr is None else stderr
+    if interactive is None:
+        interactive = _stream_is_tty(stdin) and _stream_is_tty(stdout)
+
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else EXIT_BAD_INPUT
+
+    raw_source, early_code = _resolve_source(
+        args, stdin, stdout, stderr, interactive
+    )
+    if early_code is not None:
+        return early_code
+
+    try:
+        source_root, source_observation = validate_source_folder(raw_source)
+    except InvalidInputError as exc:
+        stderr.write(f"Invalid input: {exc}\n")
+        return EXIT_BAD_INPUT
+
+    try:
+        scan = scan_archive(source_root, source_observation)
+    except ScanError as exc:
+        stderr.write(f"Could not plan from an incomplete scan: {exc}\n")
+        return EXIT_PROBLEM
+
+    try:
+        plan = build_plan(
+            source_root=source_root,
+            output_root=source_root,
+            gap_minutes=args.gap_minutes,
+            candidates=scan.candidates,
+            exclusions=scan.exclusions,
+            source_root_observation=scan.source_root_observation,
+            output_root_observation=source_observation,
+        )
+    except ValueError as exc:
+        stderr.write(f"Invalid input: {exc}\n")
+        return EXIT_BAD_INPUT
+
+    stdout.write(render_summary(plan) + "\n")
+    stdout.write(NOTHING_MOVED_LINE + "\n")
+
+    if plan.blockers:
+        return EXIT_PROBLEM
+    if args.preview:
+        return EXIT_OK
+    # Ordinary invocation in this first read-only slice: never prompts or
+    # writes. Pending work reports exit 1 as an unapproved noninteractive run.
+    if plan.clips:
+        return EXIT_PROBLEM
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
