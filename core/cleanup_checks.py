@@ -1618,6 +1618,8 @@ def measure_file(
         if shape_reader is not None:
             try:
                 frame = shape_reader(tool_path, path)
+            except cleanup_engine.ClipUnreadable:
+                raise
             except Exception as error:
                 logger.debug(f"The shape of '{path}' could not be read: {error}")
                 frame = None

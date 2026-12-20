@@ -18,7 +18,13 @@ from .termux_reports import (
     ReadinessReport,
     RunReport,
 )
-from .termux_storage import FolderAdmission, default_folder_admission
+from .termux_storage import (
+    STABILITY_SECONDS,
+    FolderAdmission,
+    StagedInputGuard,
+    default_folder_admission,
+)
+from .termux_repair import DisabledIndexRepair
 
 CHECK_SWITCH = "--check-cleanup"
 CHECK_SWITCH_SHORT = "--check"
@@ -103,6 +109,7 @@ def check_cleanup(
     *,
     admission: Optional[FolderAdmission] = None,
     tools: Optional[ToolRunner] = None,
+    repair=None,
 ) -> ReadinessReport:
     admission = (
         admission
@@ -110,6 +117,7 @@ def check_cleanup(
         else default_folder_admission(settings)
     )
     tools = tools if tools is not None else default_tool_runner()
+    repair = repair if repair is not None else DisabledIndexRepair()
     lines = []
     problem = ""
     lease = None
@@ -165,14 +173,151 @@ def check_cleanup(
                     or "the media tools are not ready (see the lines above); "
                     "nothing was changed"
                 )
+        try:
+            repair_readiness = repair.check_readiness()
+        except Exception as error:
+            lines.append(f"Repair capability: not ready. The check failed: {error}")
+            problem = problem or (
+                "the repair capability could not be checked (see the line above); "
+                "nothing was changed"
+            )
+        else:
+            lines.extend(repair_readiness.lines)
+            if not repair_readiness.ready:
+                problem = problem or (
+                    repair_readiness.problem
+                    or "the repair capability is not ready (see the lines above); "
+                    "nothing was changed"
+                )
     finally:
         release_problem = _release_lease(lease)
         if release_problem is not None:
             lines.append(f"Folder lock: {release_problem}")
             problem = release_problem
 
+    if folder is not None:
+        lines.append(
+            "Readiness scope: checked this machine's media tools and the "
+            "folder's own storage operations; no recording or note was opened "
+            "and no particular day is promised to fit or heal."
+        )
     ready = not problem
     return ReadinessReport(ready=ready, lines=tuple(lines), problem=problem)
+
+
+def _run_report_from_result(result, extra_lines=()) -> RunReport:
+    lines = list(extra_lines)
+    lines.extend(result.messages)
+    summary = result.summary
+    if summary is not None:
+        lines.append("Day summary")
+        lines.extend(f"  {line}" for line in summary.report_lines())
+    return RunReport(
+        exit_code=result.exit_code,
+        lines=tuple(lines),
+        ending=result.ending_line(),
+    )
+
+
+def _stopped_report(message: str, extra_lines=()) -> RunReport:
+    return RunReport(
+        exit_code=EXIT_STOPPED,
+        lines=tuple(extra_lines) + (message,),
+        ending="Day unfinished: the cleanup did not run.",
+    )
+
+
+MOVE_TO_RECOVERY_NOT_READY = (
+    "Cleanup not started: moving Originals to private recovery is not "
+    "available on this Android build yet. Nothing was changed. Set "
+    "CLEANUP_ORIGINALS to keep in the cleanup settings to finish this day "
+    "while keeping every Original in place."
+)
+
+
+def _run_admitted(
+    folder: str,
+    settings,
+    tools,
+    lease,
+    *,
+    repair=None,
+    input_guard=None,
+    disposition=None,
+    os_adapter=None,
+    sleep=None,
+    clock=None,
+) -> RunReport:
+    if getattr(settings, "originals", "move-to-recovery") != "keep":
+        return _stopped_report(MOVE_TO_RECOVERY_NOT_READY)
+    try:
+        readiness = tools.prove_ready(settings, lease=lease)
+    except Exception as error:
+        return _stopped_report(
+            f"Cleanup not started: the media tools could not be checked: {error}"
+        )
+    if not readiness.ready:
+        reason = readiness.problem or "the media tools are not ready."
+        return _stopped_report(
+            f"Cleanup not started: {reason}",
+            extra_lines=tuple(getattr(readiness, "lines", ()) or ()),
+        )
+    toolchain = getattr(readiness, "toolchain", None)
+    if toolchain is None:
+        return _stopped_report(
+            "Cleanup not started: the media tools did not report a usable "
+            "toolchain, so nothing was run."
+        )
+    guard = input_guard
+    if guard is None:
+        guard = StagedInputGuard(
+            folder,
+            os_adapter=os_adapter,
+            sleep=sleep,
+            wait_seconds=STABILITY_SECONDS,
+        )
+    try:
+        from . import termux_day
+
+        engine = termux_day.build_day_cleanup(
+            folder,
+            settings,
+            toolchain,
+            tools,
+            lease,
+            input_guard=guard,
+            os_adapter=os_adapter,
+            repair=repair,
+            disposition=disposition,
+            sleep=sleep,
+            clock=clock,
+        )
+    except Exception as error:
+        return _stopped_report(
+            f"Cleanup not started: the media tools could not be prepared: {error}"
+        )
+    try:
+        day_result = engine.run()
+    except KeyboardInterrupt:
+        cancel = getattr(tools, "cancel", None)
+        if callable(cancel):
+            cancel()
+        return _stopped_report(
+            "The cleanup was interrupted; the owned tools were stopped and "
+            "nothing unverified was kept."
+        )
+    except Exception as error:
+        return _stopped_report(
+            f"Cleanup stopped on a machine fault: {error}. Nothing "
+            "unverified was promoted; rerun once the cause is fixed."
+        )
+    extra_lines = ()
+    if getattr(settings, "originals", "move-to-recovery") == "keep":
+        extra_lines = (
+            "Originals mode: keep. Originals and Person Folders stay in place "
+            "on purpose.",
+        )
+    return _run_report_from_result(day_result, extra_lines=extra_lines)
 
 
 def run_cleanup(
@@ -181,6 +326,12 @@ def run_cleanup(
     *,
     admission: Optional[FolderAdmission] = None,
     tools: Optional[ToolRunner] = None,
+    repair=None,
+    input_guard=None,
+    disposition=None,
+    os_adapter=None,
+    sleep=None,
+    clock=None,
 ) -> RunReport:
     admission = (
         admission
@@ -188,6 +339,7 @@ def run_cleanup(
         else default_folder_admission(settings)
     )
     tools = tools if tools is not None else default_tool_runner()
+    repair = repair if repair is not None else DisabledIndexRepair()
     try:
         result = admission.admit(folder, for_run=True)
     except Exception as error:
@@ -205,41 +357,39 @@ def run_cleanup(
             ending="Day unfinished: the cleanup did not run.",
         )
     lease = result.lease
+    report = None
+    release_problem = None
     try:
-        try:
-            readiness = tools.prove_ready(settings, lease=lease)
-        except Exception as error:
-            report = RunReport(
-                exit_code=EXIT_STOPPED,
-                lines=(f"Cleanup not started: the media tools could not be checked: {error}",),
-                ending="Day unfinished: the cleanup did not run.",
-            )
-        else:
-            if not readiness.ready:
-                reason = readiness.problem or "the media tools are not ready."
-                report = RunReport(
-                    exit_code=EXIT_STOPPED,
-                    lines=(f"Cleanup not started: {reason}",),
-                    ending="Day unfinished: the cleanup did not run.",
-                )
-            else:
-                # The shared engine wiring belongs to the run slice. Until it
-                # lands, fail closed rather than start partial work.
-                report = RunReport(
-                    exit_code=EXIT_STOPPED,
-                    lines=(
-                        "Cleanup not started: running the full cleanup is not "
-                        "available on Android yet.",
-                    ),
-                    ending="Day unfinished: the cleanup did not run.",
-                )
+        report = _run_admitted(
+            result.folder or folder,
+            settings,
+            tools,
+            lease,
+            repair=repair,
+            input_guard=input_guard,
+            disposition=disposition,
+            os_adapter=os_adapter,
+            sleep=sleep,
+            clock=clock,
+        )
+    except KeyboardInterrupt:
+        cancel = getattr(tools, "cancel", None)
+        if callable(cancel):
+            cancel()
+        report = _stopped_report(
+            "The cleanup was interrupted; the owned tools were stopped and "
+            "nothing unverified was kept."
+        )
     finally:
         release_problem = _release_lease(lease)
     if release_problem is not None:
+        base = report or _stopped_report(
+            "Day unfinished: the cleanup did not run."
+        )
         return RunReport(
             exit_code=EXIT_STOPPED,
-            lines=report.lines + (f"Folder lock: {release_problem}",),
-            ending="Day unfinished: the cleanup did not run.",
+            lines=base.lines + (f"Folder lock: {release_problem}",),
+            ending=base.ending,
         )
     return report
 

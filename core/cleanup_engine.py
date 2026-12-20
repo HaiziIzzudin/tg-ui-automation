@@ -185,6 +185,13 @@ TEMP_PREFIX = ".daycleanup-tmp-"
 # The scratch file the write check creates and removes. It carries the temp
 # prefix so a crash during the check cannot leave an unrecognisable file.
 WRITE_PROBE_NAME = TEMP_PREFIX + "write-check.txt"
+# The one existing SKIPPED detail that means "kept on purpose" under the
+# Android keep-Originals mode.  It is not a new note kind; the summary and the
+# handled-path rules recognise this exact sentence so a rerun stays complete.
+KEPT_INTENTIONALLY_DETAIL = (
+    "kept on purpose: the cleanup is set to keep Originals and Person Folders "
+    "in place"
+)
 
 # Moving the finished day file up to the top can meet a file that another
 # program holds open for a moment - a virus scanner reading the new file, a
@@ -2032,6 +2039,14 @@ class PictureRescueFailed(Exception):
     """
 
 
+class StagedInputChanged(Exception):
+    """The Android staged input changed before a verdict or a commitment."""
+
+
+class RepairUnavailable(Exception):
+    """A repair capability an answer would need is not available on Android."""
+
+
 class ClipUnreadable(Exception):
     """Raised when a probe a verdict depends on could not be answered at all.
 
@@ -3348,6 +3363,13 @@ class DayNote:
     def __init__(self, path: str, records: Sequence[NoteRecord] = ()) -> None:
         self._path = path
         self._records: List[NoteRecord] = list(records)
+        self._sync_file = None
+        self._sync_dir = None
+
+    def configure_durability(self, sync_file=None, sync_dir=None) -> None:
+        """Attach the Android file and folder sync hooks for durable notes."""
+        self._sync_file = sync_file
+        self._sync_dir = sync_dir
 
     @property
     def path(self) -> str:
@@ -3381,6 +3403,10 @@ class DayNote:
     def count(self, kind: str) -> int:
         """Return how many records of *kind* the note holds, across all runs."""
         return sum(1 for record in self._records if record.kind == kind)
+
+    def all_records(self) -> Tuple[NoteRecord, ...]:
+        """Return every record in the note, in order."""
+        return tuple(self._records)
 
     def records(self, kind: str) -> Tuple[NoteRecord, ...]:
         """Return every record of *kind*, in the order the note holds them.
@@ -3492,7 +3518,12 @@ class DayNote:
         with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
             for record in records:
                 handle.write(record.line() + "\n")
+            handle.flush()
+            if self._sync_file is not None:
+                self._sync_file(temporary)
         os.replace(temporary, self._path)
+        if self._sync_dir is not None:
+            self._sync_dir(os.path.dirname(self._path))
         self._records = list(records)
 
     def _append_lines(self, lines: Sequence[str]) -> None:
@@ -3501,6 +3532,8 @@ class DayNote:
                 handle.write(line + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if self._sync_dir is not None:
+            self._sync_dir(os.path.dirname(self._path))
 
 
 # ---------------------------------------------------------------------------
@@ -4230,6 +4263,7 @@ class DaySummary:
     action: str = ""
     machine_fault: bool = False
     pictures: Tuple["PictureReport", ...] = ()
+    kept: Tuple[str, ...] = ()
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -4300,6 +4334,10 @@ class DaySummary:
             lines.append(picture.line())
             for warning in picture.warnings():
                 lines.append(f"{'':16}{warning}")
+        if self.kept:
+            lines.append(f"Kept on purpose: {len(self.kept)}")
+            for item in self.kept:
+                lines.append(f"  {item} was left in place on purpose")
         lines.append(f"screen Clips left untouched: {self.screen_clips}")
         lines.append(f"{DAY_FILES_AT_TOP_LABEL}{self.promoted}")
         for item in self.left_behind:
@@ -4446,6 +4484,50 @@ class WaitOutcome:
 # The engine
 # ---------------------------------------------------------------------------
 
+
+@dataclass(frozen=True)
+class PublishContext:
+    """What a disposition extension knows before and after publication."""
+
+    person: str
+    day_folder: str
+    person_folder: str
+    temporary_path: str
+    final_path: str
+    record_kind: str
+    record_detail: str
+    originals: Tuple[str, ...] = ()
+    staged_identity: object = None
+    file_ops: object = None
+    input_guard: object = None
+
+
+@dataclass(frozen=True)
+class DispositionOutcome:
+    """What a disposition extension did after a verified day file was recorded."""
+
+    failure: str = ""
+    machine_fault: bool = False
+    kept_originals: Tuple[str, ...] = ()
+    kept_folder: str = ""
+    messages: Tuple[str, ...] = ()
+
+
+class DayDisposition:
+    """Extension point for moving or keeping Originals after publication.
+
+    The default engine keeps its Windows recycle path and never calls this.
+    The Android keep mode returns an outcome that leaves everything in place.
+    Ticket 06 supplies the receipt-backed recovery implementation here.
+    """
+
+    def before_publish(self, context: PublishContext) -> Optional[str]:
+        return None
+
+    def after_publish(self, context: PublishContext) -> DispositionOutcome:
+        return DispositionOutcome()
+
+
 class DayCleanup:
     """Cleans exactly one Day Folder: one run, one day, no sweeping.
 
@@ -4494,8 +4576,22 @@ class DayCleanup:
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
         leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
         gate=None,
+        media=None,
+        input_guard=None,
+        disposition: Optional[DayDisposition] = None,
+        repair=None,
+        file_ops=None,
+        strict_prior_results: bool = False,
     ) -> None:
         self._gate = gate
+        self._media = media
+        self._input_guard = input_guard
+        self._disposition = disposition
+        self._repair = repair
+        self._file_ops = file_ops
+        self._strict_prior_results = bool(strict_prior_results)
+        self._intentionally_kept: set = set()
+        self._run_messages: List[str] = []
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
@@ -4647,6 +4743,151 @@ class DayCleanup:
         self._space_was_tight = False
 
     # ------------------------------------------------------------------
+    # Platform extension helpers
+    # ------------------------------------------------------------------
+
+    def _build_black_picture_command(self, source, output, seconds, moment, box, encoder):
+        if self._media is not None:
+            return self._media.black_picture_command(
+                source, output, seconds, moment, box
+            )
+        return clip_normalizer.build_black_picture_command(
+            self._tool_path, source, output, seconds, moment, box, encoder=encoder
+        )
+
+    def _build_single_clip_command(self, source, output, moment, *, sound, shape, box):
+        if self._media is not None:
+            return self._media.single_clip_command(
+                source, output, moment, sound=sound, shape=shape, box=box
+            )
+        return clip_normalizer.build_single_clip_command(
+            source, output, moment, self._tool_path, sound=sound, shape=shape, box=box
+        )
+
+    def _build_copy_command(self, source, output, moment, box, *, encoder, sound):
+        if self._media is not None:
+            return self._media.copy_command(
+                source, output, moment, box, sound=sound
+            )
+        return clip_normalizer.build_copy_command(
+            source,
+            output,
+            moment,
+            box,
+            encoder=encoder,
+            tool_path=self._tool_path,
+            sound=sound,
+        )
+
+    def _build_group_join_command(self, list_path, output, moment, paths):
+        if self._media is not None:
+            return self._media.group_join_command(
+                list_path,
+                output,
+                moment,
+                allowed_root=self._day_folder,
+                allowed_paths=paths,
+            )
+        return clip_normalizer.build_group_join_command(
+            list_path, output, moment, self._tool_path
+        )
+
+    def _build_piece_cut_command(self, path, pattern):
+        if self._media is not None:
+            return self._media.piece_cut_command(path, pattern)
+        return clip_normalizer.build_piece_cut_command(self._tool_path, path, pattern)
+
+    def _build_silent_piece_command(self, path, output, seconds):
+        if self._media is not None:
+            return self._media.silent_piece_command(path, output, seconds)
+        return clip_normalizer.build_silent_piece_command(
+            self._tool_path, path, output, seconds
+        )
+
+    def _build_sound_only_command(self, source, output, seconds, moment):
+        if self._media is not None:
+            return self._media.sound_only_command(
+                source, output, seconds, moment
+            )
+        return clip_normalizer.build_sound_only_command(
+            source, output, seconds, moment, tool_path=self._tool_path
+        )
+
+    def _guard_change_sentence(self, changes, action: str) -> str:
+        names = ", ".join(
+            f"{change.path} ({change.detail or change.kind})"
+            for change in list(changes)[:5]
+        )
+        if not names:
+            names = "the folder contents changed"
+        return (
+            f"The staged folder changed before {action}: {names}. Nothing was "
+            "decided about the changed file and the affected work was left "
+            "unfinished; copy a closed Day Folder in again and rerun."
+        )
+
+    def _guard_recheck(self, stage: str) -> Optional[str]:
+        if self._input_guard is None:
+            return None
+        try:
+            if stage == "commit":
+                changes = self._input_guard.recheck_commit()
+            else:
+                changes = self._input_guard.recheck_processing()
+        except Exception as error:
+            return (
+                "The staged folder could not be checked before continuing: "
+                f"{error}. Nothing further was changed."
+            )
+        if changes:
+            return self._guard_change_sentence(changes, stage)
+        return None
+
+    def _guard_commit_or_raise(self) -> None:
+        problem = self._guard_recheck("commit")
+        if problem is not None:
+            raise StagedInputChanged(problem)
+
+    def _sync_file(self, path: str) -> None:
+        if self._file_ops is not None:
+            self._file_ops.sync_file(path)
+
+    def _sync_dir(self, path: str) -> None:
+        if self._file_ops is not None:
+            self._file_ops.sync_dir(path)
+
+    def _identity_of(self, path: str):
+        if self._file_ops is None:
+            return None
+        return self._file_ops.identity(path)
+
+    def _same_identity(self, path: str, identity) -> bool:
+        if identity is None or self._file_ops is None:
+            return False
+        try:
+            return self._file_ops.identity(path) == identity
+        except OSError:
+            return False
+
+    def _move_no_replace(self, source: str, destination: str) -> None:
+        if self._file_ops is not None:
+            self._file_ops.rename_noreplace(source, destination)
+            return
+        problem = move_into_place(source, destination, sleep=self._sleep)
+        if problem is not None:
+            raise OSError(str(problem))
+
+    def _kept_paths(self) -> set:
+        if self._note is None:
+            return set(self._intentionally_kept)
+        kept = {
+            record.path.casefold()
+            for record in self._note.records(NOTE_SKIPPED)
+            if record.path and record.detail == KEPT_INTENTIONALLY_DETAIL
+        }
+        return kept | self._intentionally_kept
+
+    # ------------------------------------------------------------------
     # Is this machine ready?
     # ------------------------------------------------------------------
 
@@ -4685,30 +4926,54 @@ class DayCleanup:
                 "was changed"
             )
 
-        index_capability = self._index_check()
-        lines.append(index_capability.line())
-        if not index_capability.ready:
-            ready = False
-            problem = problem or (
-                "the index rebuild tool is not ready (see the line above); "
-                "nothing was changed"
-            )
-
-        recycle_problem = self._recycle_probe()
-        if recycle_problem is None:
-            lines.append("Recycle helper: ready. Originals go to the recycle bin.")
+        if self._repair is not None:
+            repair_readiness = self._repair.check_readiness()
+            lines.extend(repair_readiness.lines)
+            if not repair_readiness.ready:
+                ready = False
+                problem = problem or (
+                    repair_readiness.problem
+                    or "the index repair capability is not ready (see the line "
+                    "above); nothing was changed"
+                )
         else:
-            ready = False
-            lines.append(f"Recycle helper: {recycle_problem}")
-            problem = problem or (
-                "the recycle helper is missing (see the line above); nothing was "
-                "changed"
-            )
+            index_capability = self._index_check()
+            lines.append(index_capability.line())
+            if not index_capability.ready:
+                ready = False
+                problem = problem or (
+                    "the index rebuild tool is not ready (see the line above); "
+                    "nothing was changed"
+                )
+
+        if self._disposition is None:
+            recycle_problem = self._recycle_probe()
+            if recycle_problem is None:
+                lines.append("Recycle helper: ready. Originals go to the recycle bin.")
+            else:
+                ready = False
+                lines.append(f"Recycle helper: {recycle_problem}")
+                problem = problem or (
+                    "the recycle helper is missing (see the line above); nothing "
+                    "was changed"
+                )
+        else:
+            descriptor = getattr(self._disposition, "readiness_line", None)
+            if callable(descriptor):
+                lines.append(descriptor())
+            elif isinstance(descriptor, str) and descriptor:
+                lines.append(descriptor)
 
         if self._day_folder is None:
             lines.append(
                 "Write access: not checked, because no Day Folder was given. "
                 "Pass the Day Folder as well to check writing."
+            )
+        elif self._file_ops is not None:
+            lines.append(
+                "Write access: ready. The folder admission already created, "
+                "synced, moved and removed its own test files without touching "
+                "any recording or note."
             )
         else:
             write_problem = self._probe_write(self._day_folder)
@@ -4911,6 +5176,7 @@ class DayCleanup:
         # A run starts with no opinion about the drive; only this run's own
         # findings put the reminder in its report.
         self._space_was_tight = False
+        self._run_messages = []
         # A run walks each Person Folder once and takes each Clip through the
         # ladder once; both guards start empty on every run.
         self._people_visited = set()
@@ -4964,6 +5230,20 @@ class DayCleanup:
                 messages=(str(error),),
                 reason="the day note cannot be read safely",
             )
+        if self._file_ops is not None:
+            note.configure_durability(self._file_ops.sync_file, self._file_ops.sync_dir)
+            try:
+                self._validate_android_note_paths(note)
+            except Exception as error:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    messages=(
+                        "The day note holds a path that is not safe inside the "
+                        f"Day Folder, so nothing was changed: {error}",
+                    ),
+                    reason="the day note holds an unsafe relative path",
+                )
         self._note = note
         # How much the note held when this run arrived. A run that changes
         # nothing must leave the folder exactly as it was, which includes not
@@ -4980,6 +5260,16 @@ class DayCleanup:
                 reason="the Day Folder could not be read",
             )
 
+        if self._strict_prior_results:
+            prior_note_problem = self._strict_prior_note_problem(layout)
+            if prior_note_problem is not None:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    messages=(prior_note_problem,),
+                    reason="an earlier result in the day note is ambiguous",
+                )
+
         # A finished day with nothing new in it is answered before any size read,
         # so asking a finished folder for its summary costs no waiting. A second
         # batch of Clips for a person whose day file is already at the top counts
@@ -4994,7 +5284,32 @@ class DayCleanup:
                 messages=("This day was already complete; nothing was changed.",),
             )
 
-        growth = self._scan_growth(layout)
+        if self._input_guard is not None:
+            try:
+                stability = self._input_guard.wait_for_stability()
+            except Exception as error:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    messages=(
+                        "The staged folder could not be checked for changes: "
+                        f"{error}. Nothing was changed.",
+                    ),
+                    reason="the staged folder could not be checked for changes",
+                )
+            if not stability.stable:
+                sentence = self._guard_change_sentence(
+                    stability.changes, "starting the work"
+                )
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    messages=(sentence,),
+                    reason="the staged folder changed while it was being checked",
+                )
+            growth = GrowthScan()
+        else:
+            growth = self._scan_growth(layout)
         if growth.blocking:
             listing = ", ".join(self._relative(path) for path in growth.blocking)
             return self._stopped(
@@ -5014,7 +5329,13 @@ class DayCleanup:
         # Sweeping first is safe — these files are this program's own scratch,
         # never a record — and the one-hour age rule still protects a second run
         # that is working right now.
-        self._sweep_leftovers()
+        if self._file_ops is None:
+            self._sweep_leftovers()
+        else:
+            logger.debug(
+                "Leftover scratch sweep is skipped on Android; only proved "
+                "owned scratch may be removed."
+            )
 
         # The whole day is weighed before anything is written, so a day that
         # does not fit is refused outright rather than cleaned person by person.
@@ -5064,6 +5385,29 @@ class DayCleanup:
             pending_paths = [
                 path for path in clip_paths if not self._is_handled(path)
             ]
+            person_has_work = bool(pending_paths)
+            if not person_has_work and not self._is_handled_folder_activity(layout, person):
+                person_has_work = False
+            if self._input_guard is not None and (
+                pending_paths
+                or self._named_day_file_for(person) is not None
+                or self._unrecorded_day_file_for(person) is not None
+                or self._legacy_day_file_for(person) is not None
+                or self._stale_handled_originals(person)
+            ):
+                guard_problem = self._guard_recheck("processing")
+                if guard_problem is not None:
+                    left.append(
+                        PersonResult.failed(
+                            person, guard_problem, machine_fault=True
+                        )
+                    )
+                    continue
+            if self._strict_prior_results:
+                prior_problem = self._strict_prior_problem(person, pending_paths)
+                if prior_problem is not None:
+                    left.append(PersonResult.failed(person, prior_problem))
+                    continue
             if not pending_paths:
                 promoted = self._named_day_file_for(person)
                 legacy = self._legacy_day_file_for(person)
@@ -5252,7 +5596,75 @@ class DayCleanup:
                 detail=self._wall_clock().isoformat(timespec="seconds"),
             )
         )
-        return DayResult(exit_code=EXIT_COMPLETE, summary=summary)
+        return DayResult(
+            exit_code=EXIT_COMPLETE,
+            summary=summary,
+            messages=tuple(self._run_messages),
+        )
+
+    def _validate_android_note_paths(self, note: DayNote) -> None:
+        from . import termux_storage
+
+        for record in note.all_records():
+            if not record.path:
+                continue
+            termux_storage.validate_relative_note_path(record.path)
+
+    def _is_handled_folder_activity(self, layout: DayLayout, person: str) -> bool:
+        return bool(
+            self._named_day_file_for(person) is not None
+            or self._legacy_day_file_for(person) is not None
+            or self._stale_handled_originals(person)
+        )
+
+    def _strict_prior_note_problem(self, layout: DayLayout) -> Optional[str]:
+        """Fail closed when a done mark names a finished file that is missing."""
+        if self._note is None:
+            return None
+        for kind in (NOTE_FIXED, NOTE_MERGED):
+            for record in self._note.records(kind):
+                path = record.path or ""
+                if not path or "/" in path or "\\" in path:
+                    continue
+                if not is_clip_file_name(path):
+                    continue
+                full = os.path.join(self._day_folder, path)
+                if not os.path.isfile(full):
+                    return (
+                        f"the day note records the finished file '{path}', but "
+                        "it is not at the top of the Day Folder any more. Until "
+                        "receipts can check what happened safely, nothing is "
+                        "rebuilt or replaced; restore or move the missing file "
+                        "before rerunning"
+                    )
+        return None
+
+    def _strict_prior_problem(
+        self, person: str, pending_paths: Sequence[str]
+    ) -> Optional[str]:
+        """Fail closed on an ambiguous earlier result until receipts land."""
+        unrecorded = self._unrecorded_day_file_for(person)
+        if unrecorded is not None:
+            return (
+                f"the folder already holds '{os.path.basename(unrecorded)}', "
+                "which no day note names. Until receipts can be checked safely "
+                "it is left untouched, with every Original in place, so nothing "
+                "is replaced by mistake; this is unfinished work to resolve "
+                "before rerunning"
+            )
+        if pending_paths and self._named_day_file_for(person) is not None:
+            return (
+                "this person's finished file is already recorded and Originals "
+                "still remain beside it. Until recovery receipts can reconcile "
+                "them safely, nothing is moved or rebuilt; the finished file "
+                "and every Original stay exactly as they are"
+            )
+        if self._legacy_day_file_for(person) is not None:
+            return (
+                "an older finished day file sits inside a Person Folder. Until "
+                "receipts can check it safely, it is left exactly as found"
+            )
+        return None
 
     # ------------------------------------------------------------------
     # The per-person step
@@ -5433,6 +5845,14 @@ class DayCleanup:
 
         pending = [path for path in clip_paths if not self._is_handled(path)]
 
+        if pending and self._input_guard is not None:
+            guard_problem = self._guard_recheck("processing")
+            if guard_problem is not None:
+                self._note_attempts(person_name, pending)
+                return PersonResult.failed(
+                    person_name, guard_problem, machine_fault=True
+                )
+
         if not pending:
             logger.info(f"{person_name}: every Clip is already in the day note.")
             return PersonResult(
@@ -5562,6 +5982,16 @@ class DayCleanup:
                 f"nothing was marked."
             )
             return silent
+        except StagedInputChanged as error:
+            self._note_attempts(person_name, pending)
+            reason = str(error)
+            logger.error(f"{person_name}: {reason}")
+            return PersonResult.failed(person_name, reason, machine_fault=True)
+        except RepairUnavailable as error:
+            self._note_attempts(person_name, pending)
+            reason = str(error)
+            logger.error(f"{person_name}: {reason}")
+            return PersonResult.failed(person_name, reason, machine_fault=True)
         except LadderExhausted as error:
             # The guard stopped a ladder that would otherwise keep going. That is
             # a fault in this program, not a verdict on the Clips: everything is
@@ -5611,6 +6041,8 @@ class DayCleanup:
         # P6 is asked last, once the ladder's own scratch is gone, so "the folder
         # holds nothing" is a fact about the folder as a human will find it.
         if promoted is not None:
+            if self._disposition is not None:
+                return PersonResult(person=person_name)
             return self._dispose_person_folder(promoted)
         return PersonResult(person=person_name)
 
@@ -6470,36 +6902,23 @@ class DayCleanup:
         silenced: Sequence[str] = (),
         built_pictures: bool = True,
     ) -> Union[PromotedDay, PersonResult]:
-        """P2 to P5: move the proved file to the top, prove it again, record it, recycle.
-
-        The file arriving here has already passed every check of 2.6 under its
-        temporary name inside the Person Folder (P1). Three things happen in a
-        fixed order, and each one can stop the day with every Original still
-        whole:
-
-        * **P2 — promote.** The name is looked at once more, because a file can
-          appear while the day is being built, and then the file is *moved* — not
-          copied — to the top under its real name. A record is never overwritten.
-        * **P3 — prove it at its new home.** The same check that just passed is
-          asked again of the file where it now sits. The move is a move, so this
-          carries no allowance: the same picture count and the same length are
-          required. A file that fails goes back inside the folder under its
-          temporary name, where the next run sweeps it as its own scratch.
-        * **P4 and P5 — record it, then recycle the Originals.** The day-file
-          record is written only after the proof, and it names the top-level file,
-          so it is a done mark. Each Original then goes to the Windows recycle bin
-          on its own, each real success recorded, each failure named as still on
-          disk.
-
-        The folder itself is not touched here: P6 runs after the ladder's own
-        scratch is cleared, so it can honestly ask what is left inside.
-        """
+        """P2 to P5: move the proved file to the top, prove it again, record it, dispose."""
         folder = os.path.dirname(temporary_path)
+        originals = tuple(healed.originals) + self._empty_originals_for(person_name)
+        context = PublishContext(
+            person=person_name,
+            day_folder=self._day_folder,
+            person_folder=folder,
+            temporary_path=temporary_path,
+            final_path=final_path,
+            record_kind=record_kind,
+            record_detail=record_detail,
+            originals=originals,
+            file_ops=self._file_ops,
+            input_guard=self._input_guard,
+        )
 
         if os.path.lexists(final_path):
-            # P2's second look: the name appeared between P0 and now. The move is
-            # abandoned, and the built file stays under its temporary name inside
-            # the folder, where the next run sweeps it as its own scratch.
             return self._promotion_failed(
                 person_name,
                 DAY_FILE_APPEARED_SAID.format(
@@ -6508,45 +6927,133 @@ class DayCleanup:
                 self._relative(final_path),
             )
 
-        problem = move_into_place(
-            temporary_path, final_path, sleep=self._sleep
-        )
-        if problem is not None:
-            return self._promotion_failed(
-                person_name,
-                DAY_FILE_NOT_MOVED_SAID.format(
-                    person=person_name, reason=_one_line(str(problem))
-                ),
-                self._relative(temporary_path),
+        if self._input_guard is not None:
+            guard_problem = self._guard_recheck("commit")
+            if guard_problem is not None:
+                self._remove_quietly(temporary_path)
+                return PersonResult.failed(
+                    person_name, guard_problem, machine_fault=True
+                )
+
+        identity_before = None
+        if self._file_ops is not None:
+            identity_before = self._file_ops.identity(temporary_path)
+            context = PublishContext(
+                person=context.person,
+                day_folder=context.day_folder,
+                person_folder=context.person_folder,
+                temporary_path=context.temporary_path,
+                final_path=context.final_path,
+                record_kind=context.record_kind,
+                record_detail=context.record_detail,
+                originals=context.originals,
+                staged_identity=identity_before,
+                file_ops=self._file_ops,
+                input_guard=self._input_guard,
             )
+
+        if self._disposition is not None:
+            prepare_problem = self._disposition.before_publish(context)
+            if prepare_problem:
+                return PersonResult.failed(
+                    person_name, prepare_problem, machine_fault=True
+                )
+
+        if self._file_ops is not None:
+            try:
+                self._move_no_replace(temporary_path, final_path)
+                if self._input_guard is not None:
+                    self._input_guard.commit_move(temporary_path, final_path)
+            except FileExistsError:
+                return self._promotion_failed(
+                    person_name,
+                    DAY_FILE_APPEARED_SAID.format(
+                        person=person_name, name=os.path.basename(final_path)
+                    ),
+                    self._relative(final_path),
+                )
+            except OSError as error:
+                return self._promotion_failed(
+                    person_name,
+                    DAY_FILE_NOT_MOVED_SAID.format(
+                        person=person_name, reason=_one_line(str(error))
+                    ),
+                    self._relative(temporary_path),
+                )
+            except BaseException:
+                if identity_before is not None:
+                    self._rollback_publication(
+                        final_path, temporary_path, identity_before
+                    )
+                raise
+        else:
+            problem = move_into_place(
+                temporary_path, final_path, sleep=self._sleep
+            )
+            if problem is not None:
+                return self._promotion_failed(
+                    person_name,
+                    DAY_FILE_NOT_MOVED_SAID.format(
+                        person=person_name, reason=_one_line(str(problem))
+                    ),
+                    self._relative(temporary_path),
+                )
 
         try:
-            problem = prove(final_path)
-        except ClipUnreadable as error:
-            problem = str(error)
-        if problem is not None:
-            # P3 failed. The file goes back inside the folder under the temporary
-            # name it was built with, so no footage exists only in a doubtful file
-            # at the top.
             try:
-                os.replace(final_path, temporary_path)
-            except OSError as error:
-                logger.error(
-                    f"{person_name}: the doubtful day file could not be put back "
-                    f"inside her folder ({_one_line(str(error))}); it stays at the "
-                    f"top and is named in the day note."
+                problem = prove(final_path)
+            except ClipUnreadable as error:
+                problem = str(error)
+            if problem is not None:
+                rollback = self._rollback_publication(
+                    final_path, temporary_path, identity_before
                 )
-            return self._promotion_failed(
-                person_name,
-                DAY_FILE_NOT_PROVED_SAID.format(
-                    person=person_name, reason=problem
-                ),
-                self._relative(temporary_path),
-            )
+                note_path = (
+                    self._relative(final_path)
+                    if rollback is not None and self._file_ops is not None
+                    else self._relative(temporary_path)
+                )
+                return self._promotion_failed(
+                    person_name,
+                    DAY_FILE_NOT_PROVED_SAID.format(
+                        person=person_name, reason=problem
+                    ),
+                    note_path,
+                )
 
-        # P4: the record. It names the file at the top, with no folder in front of
-        # it, and it is written once — a done mark a later run reads instead of
-        # building, promoting or recycling this person again.
+            try:
+                self._sync_file(final_path)
+                self._sync_dir(folder)
+                self._sync_dir(self._day_folder)
+            except OSError as error:
+                self._rollback_publication(
+                    final_path, temporary_path, identity_before
+                )
+                return self._promotion_failed(
+                    person_name,
+                    f"the finished file of {person_name} could not be made durable "
+                    f"({_one_line(str(error))}), so it was not recorded and every "
+                    "Original stays where it lies",
+                    self._relative(final_path),
+                )
+
+            if self._input_guard is not None:
+                guard_problem = self._guard_recheck("commit")
+                if guard_problem is not None:
+                    self._rollback_publication(
+                        final_path, temporary_path, identity_before
+                    )
+                    return PersonResult.failed(
+                        person_name, guard_problem, machine_fault=True
+                    )
+        except BaseException:
+            # A cancellation or unexpected fault before the done mark is
+            # committed: park this run's verified result back in owned scratch
+            # when it is still ours and the scratch name is free.
+            self._rollback_publication(final_path, temporary_path, identity_before)
+            raise
+
+        # P4: the done mark.
         self._note_healing(healed)
         self._note.append(
             NoteRecord(
@@ -6556,9 +7063,6 @@ class DayCleanup:
         for original in silenced:
             self._note_silence_fill(original)
         if built_pictures:
-            # A rescued Clip says once that the day file carries a black picture
-            # in its place. It is not a done mark, so it is `append_once` and a
-            # later run may still work on the Clip.
             for clip in healed.clips:
                 if clip.picture_built:
                     self._note.append_once(
@@ -6570,13 +7074,12 @@ class DayCleanup:
                     )
         self._say_the_day_is_written(person_name, healed)
 
-        # P5: the Originals, one by one. Each real success is recorded as it goes
-        # and each failure is named as still on disk, because a count that says
-        # "nothing was recycled" when some were would be a lie no hand run can
-        # undo. An Empty Clip's Original goes with them: it is the only copy of
-        # nothing, and the Person Folder has to be able to end empty. Those are
-        # read from the note, not from this run's survey, so a Clip an earlier run
-        # named Empty in a day that never passed is still disposed of here.
+        if self._disposition is not None:
+            return self._finish_disposition(
+                person_name, healed, context, final_path, folder
+            )
+
+        # P5: the Windows recycle bin and folder disposal, unchanged.
         self._recycle_and_record(
             healed.originals + self._empty_originals_for(person_name)
         )
@@ -6588,6 +7091,117 @@ class DayCleanup:
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
         )
+
+    def _rollback_publication(
+        self, final_path: str, temporary_path: str, identity
+    ) -> Optional[str]:
+        """Move a failed or uncommitted result back only when it is ours."""
+        if self._file_ops is None:
+            try:
+                os.replace(final_path, temporary_path)
+                return None
+            except OSError as error:
+                logger.error(
+                    f"The doubtful day file could not be put back inside her "
+                    f"folder ({_one_line(str(error))}); it stays at the top and "
+                    f"is named in the day note."
+                )
+                return _one_line(str(error))
+        if not self._same_identity(final_path, identity):
+            logger.error(
+                "The failed day file is no longer this run's own result, so it "
+                "was left where it is."
+            )
+            return "the failed file was no longer this run's own result"
+        if self._file_ops.path_exists(temporary_path):
+            logger.error(
+                "The temporary name is occupied, so the failed day file was left "
+                "where it is."
+            )
+            return "the temporary name was occupied"
+        try:
+            self._file_ops.rename_noreplace(final_path, temporary_path)
+            self._sync_dir(os.path.dirname(final_path))
+            self._sync_dir(os.path.dirname(temporary_path))
+            if self._input_guard is not None:
+                self._input_guard.commit_move(final_path, temporary_path)
+        except OSError as error:
+            logger.error(
+                "The failed day file could not be moved back safely: "
+                + _one_line(str(error))
+            )
+            return _one_line(str(error))
+        return None
+
+    def _finish_disposition(
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        context: PublishContext,
+        final_path: str,
+        folder: str,
+    ) -> Union[PromotedDay, PersonResult]:
+        """Run the Android disposition extension after the done mark is synced."""
+        if self._input_guard is not None:
+            guard_problem = self._guard_recheck("commit")
+            if guard_problem is not None:
+                return PersonResult.failed(
+                    person_name, guard_problem, machine_fault=True
+                )
+        outcome = self._disposition.after_publish(context)
+        if outcome.failure:
+            return PersonResult.failed(
+                person_name,
+                outcome.failure,
+                machine_fault=outcome.machine_fault,
+            )
+        for path in outcome.kept_originals:
+            self._record_kept_intentionally(path)
+        if outcome.kept_folder:
+            self._record_kept_intentionally(outcome.kept_folder)
+        for message in outcome.messages:
+            logger.info(message)
+            self._run_messages.append(message)
+        kept_any = bool(outcome.kept_originals or outcome.kept_folder)
+        if kept_any:
+            detail = (
+                "Originals and the Person Folder were kept in place on purpose "
+                "because the cleanup is set to keep them"
+            )
+        else:
+            detail = self._top_of_day_folder_sentence(
+                PromotedDay(
+                    person=person_name,
+                    person_folder=folder,
+                    day_file=final_path,
+                    missing_seconds=healed.missing_seconds,
+                )
+            )
+        self._note.append_once(
+            NoteRecord(
+                NOTE_PROMOTED,
+                path=self._relative(final_path),
+                detail=detail,
+            )
+        )
+        return PromotedDay(
+            person=person_name,
+            person_folder=folder,
+            day_file=final_path,
+            missing_seconds=healed.missing_seconds,
+        )
+
+    def _record_kept_intentionally(self, path: str) -> None:
+        relative = self._relative(path)
+        self._intentionally_kept.add(relative.casefold())
+        if self._note is not None:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=relative,
+                    detail=KEPT_INTENTIONALLY_DETAIL,
+                )
+            )
 
     def _say_the_day_is_written(
         self, person_name: str, healed: HealedPerson
@@ -7395,14 +8009,13 @@ class DayCleanup:
         try:
             encoder = self._choose_encoder()
             outcome = self._watch(
-                clip_normalizer.build_black_picture_command(
-                    self._tool_path,
+                self._build_black_picture_command(
                     path,
                     built_path,
                     seconds,
                     clip_moment(name),
                     box,
-                    encoder=encoder,
+                    encoder,
                 ),
                 discard=(built_path,),
             )
@@ -7987,9 +8600,7 @@ class DayCleanup:
             self._remove_quietly(stale)
         try:
             outcome = self._watch(
-                clip_normalizer.build_piece_cut_command(
-                    self._tool_path, path, pattern
-                )
+                self._build_piece_cut_command(path, pattern)
             )
         except tool_watchdog.ToolWentSilent:
             # A stopped cut is not a result: any piece it left goes now, so the
@@ -8135,8 +8746,7 @@ class DayCleanup:
             base = base[len(TEMP_PREFIX):]
         built_path = os.path.join(folder, f"{TEMP_PREFIX}silent-{base}")
         outcome = self._watch(
-            clip_normalizer.build_silent_piece_command(
-                self._tool_path,
+            self._build_silent_piece_command(
                 piece_path,
                 built_path,
                 numbers.recording_seconds,
@@ -8286,6 +8896,14 @@ class DayCleanup:
         # Family B: it opens, so it has an index. The rot is what the cut is for.
         if readable_seconds is not None:
             return None
+
+        if self._repair is not None and not self._repair.can_rebuild():
+            raise RepairUnavailable(
+                f"'{relative}' will not open and could still need index repair, "
+                "but index repair is disabled on this Android setup. The Clip "
+                "and its Original were left untouched and no verdict was "
+                "recorded; enable a proved index repair tool and rerun"
+            )
 
         steps = self._steps_for(path)
         steps.enter(RUNG_INDEX_REBUILD)
@@ -8580,6 +9198,7 @@ class DayCleanup:
         """
         if self._note is None:
             return
+        self._guard_commit_or_raise()
         detail = EMPTY_CLIP_NOTE if kind == NOTE_EMPTY else LOST_REASON
         self._note.append_once(NoteRecord(kind, path=relative, detail=detail))
 
@@ -8623,6 +9242,8 @@ class DayCleanup:
             relative = self._relative(path)
             if relative.casefold() in handled:
                 continue
+            if relative.casefold() in self._kept_paths():
+                continue
             self._note.append_once(
                 NoteRecord(
                     NOTE_ATTEMPT, path=relative, detail=ATTEMPT_REASON
@@ -8658,6 +9279,8 @@ class DayCleanup:
             IndexRebuildToolGone,
             LadderExhausted,
             ClipUnreadable,
+            StagedInputChanged,
+            RepairUnavailable,
             tool_watchdog.ToolWentSilent,
         ):
             raise
@@ -8711,12 +9334,11 @@ class DayCleanup:
                     f"{TEMP_PREFIX}sound-{index:02d}-{os.path.basename(temporary_path)}",
                 )
                 outcome = self._watch(
-                    clip_normalizer.build_sound_only_command(
+                    self._build_sound_only_command(
                         unit.original,
                         copy_path,
                         unit.facts.picture_length,
                         creation_moment,
-                        tool_path=self._tool_path,
                     ),
                     discard=(copy_path,),
                 )
@@ -8882,11 +9504,10 @@ class DayCleanup:
         )
         picture_seconds = sound_facts.picture_seconds
 
-        command = clip_normalizer.build_single_clip_command(
+        command = self._build_single_clip_command(
             unit.path,
             temporary_path,
             clip_moment(clip),
-            self._tool_path,
             sound=sound_facts,
             shape=facts.shape,
             box=day_box,
@@ -9774,13 +10395,12 @@ class DayCleanup:
             copy_path = os.path.join(
                 folder, f"{TEMP_PREFIX}copy-{index:02d}-{base}"
             )
-            command = clip_normalizer.build_copy_command(
+            command = self._build_copy_command(
                 unit.path,
                 copy_path,
                 creation_moment,
                 day_box,
                 encoder=encoder,
-                tool_path=self._tool_path,
                 sound=unit.facts.sound_facts(),
             )
 
@@ -9955,8 +10575,8 @@ class DayCleanup:
                 handle.write(f"file '{path.replace(os.sep, '/')}'\n")
         scratch.append(list_path)
 
-        command = clip_normalizer.build_group_join_command(
-            list_path, output_path, creation_moment, self._tool_path
+        command = self._build_group_join_command(
+            list_path, output_path, creation_moment, paths
         )
         outcome = self._watch(command, discard=(output_path,))
         if not outcome_succeeded(outcome) or not self._has_content(output_path):
@@ -10537,7 +11157,19 @@ class DayCleanup:
         """
         note = self._note
         skips = list(self._skip_details(note))
-        skipped = note.count(NOTE_SKIPPED) if note else 0
+        kept = self._kept_summary(note)
+        kept_keys = {path.casefold() for path in kept}
+        skipped = 0
+        if note:
+            skipped = sum(
+                1
+                for record in note.records(NOTE_SKIPPED)
+                if not (
+                    record.path
+                    and record.path.casefold() in kept_keys
+                    and record.detail == KEPT_INTENTIONALLY_DETAIL
+                )
+            )
         healed_reports, left_out, settled, pictures = self._day_reports(note, layout)
 
         return DaySummary(
@@ -10571,6 +11203,16 @@ class DayCleanup:
             action="" if complete else action,
             machine_fault=bool(machine_fault) and not complete,
             pictures=pictures,
+            kept=kept,
+        )
+
+    def _kept_summary(self, note: Optional[DayNote]) -> Tuple[str, ...]:
+        if note is None:
+            return ()
+        return tuple(
+            record.path
+            for record in note.records(NOTE_SKIPPED)
+            if record.path and record.detail == KEPT_INTENTIONALLY_DETAIL
         )
 
     def _day_reports(
@@ -10771,6 +11413,8 @@ class DayCleanup:
             return []
         details: List[str] = []
         for record in note.records(NOTE_SKIPPED):
+            if record.detail == KEPT_INTENTIONALLY_DETAIL:
+                continue
             if record.path:
                 details.append(f"{record.path} ({record.detail})")
             elif record.detail:
@@ -10818,6 +11462,8 @@ class DayCleanup:
                 continue
             relative = self._relative(path)
             if relative.casefold() in handled:
+                continue
+            if relative.casefold() in self._kept_paths():
                 continue
             reason = reasons.get(
                 relative.casefold(), "not finished by this run, so it was left as it was"
@@ -10967,7 +11613,10 @@ class DayCleanup:
 
     def _is_handled(self, path: str) -> bool:
         """Return True when the note already names this file."""
-        return self._relative(path).casefold() in self._note.handled_paths()
+        relative = self._relative(path).casefold()
+        if relative in self._note.handled_paths():
+            return True
+        return self._disposition is not None and relative in self._kept_paths()
 
     def _relative(self, path: str) -> str:
         """Return *path* relative to the Day Folder, with forward slashes."""

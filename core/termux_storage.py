@@ -994,6 +994,11 @@ class TermuxLease:
         self.assert_held()
         return self._lock.fileno()
 
+    def child_fds(self) -> Tuple[int, ...]:
+        """Return the lock descriptor owned children inherit while they run."""
+        self.assert_held()
+        return (self._lock.fileno(),)
+
     def release(self) -> None:
         if self._released:
             return
