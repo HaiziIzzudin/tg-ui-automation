@@ -6,16 +6,22 @@ prints it. This first slice is read-only even when work is pending.
 """
 
 import argparse
+import datetime
+import os
 import sys
 import time
 
 from core.legacy_apply import (
+    BLOCKED_LINE,
     CANCELLED_LINE,
+    NO_WORK_LINE,
+    NONINTERACTIVE_LINE,
     NOTHING_MOVED_LINE,
     apply_plan,
     ask_for_approval,
 )
-from core.legacy_plan import DEFAULT_GAP_MINUTES, build_plan
+from core.legacy_destination_checks import build_checked_plan
+from core.legacy_plan import DEFAULT_GAP_MINUTES
 from core.legacy_preview import render_summary
 from core.legacy_scan import (
     InvalidInputError,
@@ -43,6 +49,12 @@ def _positive_minutes(text: str) -> int:
     if value <= 0:
         raise argparse.ArgumentTypeError(
             "must be a positive whole number of minutes"
+        )
+    try:
+        datetime.timedelta(minutes=value)
+    except OverflowError:
+        raise argparse.ArgumentTypeError(
+            "that number of minutes is too large; choose a smaller gap"
         )
     return value
 
@@ -111,25 +123,31 @@ def _resolve_source(args, stdin, stdout, stderr, interactive: bool):
             "A folder path is required when running noninteractively.\n"
         )
         return None, EXIT_BAD_INPUT
-    stdout.write(PROMPT_TEXT)
-    try:
-        stdout.flush()
-    except Exception:
-        pass
-    try:
-        line = stdin.readline()
-    except KeyboardInterrupt:
-        stdout.write("\n" + CANCELLED_LINE + "\n")
-        return None, EXIT_OK
-    stdout.write("\n")
-    if line == "":
-        stdout.write(CANCELLED_LINE + "\n")
-        return None, EXIT_OK
-    path_text = _strip_prompt_quotes(line)
-    if not path_text:
-        stdout.write(CANCELLED_LINE + "\n")
-        return None, EXIT_OK
-    return path_text, None
+    while True:
+        stdout.write(PROMPT_TEXT)
+        try:
+            stdout.flush()
+        except Exception:
+            pass
+        try:
+            line = stdin.readline()
+        except KeyboardInterrupt:
+            stdout.write("\n" + CANCELLED_LINE + "\n")
+            return None, EXIT_OK
+        stdout.write("\n")
+        if line == "":
+            stdout.write(CANCELLED_LINE + "\n")
+            return None, EXIT_OK
+        path_text = _strip_prompt_quotes(line)
+        if not path_text:
+            stdout.write(CANCELLED_LINE + "\n")
+            return None, EXIT_OK
+        if os.path.isdir(path_text):
+            return path_text, None
+        stdout.write(
+            "That folder does not exist or is not a folder. "
+            "Enter an existing folder path, or press Enter to cancel.\n"
+        )
 
 
 def _mode_option_error(args):
@@ -210,7 +228,7 @@ def main(
 
     source_observed_at = clock()
     try:
-        plan = build_plan(
+        plan = build_checked_plan(
             source_root=source_root,
             output_root=output_root,
             gap_minutes=args.gap_minutes,
@@ -228,16 +246,16 @@ def main(
     stdout.write(render_summary(plan, show_files=args.show_files) + "\n")
 
     if plan.blockers:
-        stdout.write(NOTHING_MOVED_LINE + "\n")
+        stdout.write(BLOCKED_LINE + "\n")
         return EXIT_PROBLEM
     if args.preview:
         stdout.write(NOTHING_MOVED_LINE + "\n")
         return EXIT_OK
     if not plan.clips:
-        stdout.write(NOTHING_MOVED_LINE + "\n")
+        stdout.write(NO_WORK_LINE + "\n")
         return EXIT_OK
     if not interactive:
-        stdout.write(NOTHING_MOVED_LINE + "\n")
+        stdout.write(NONINTERACTIVE_LINE + "\n")
         return EXIT_PROBLEM
 
     if not ask_for_approval(plan, stdin, stdout):

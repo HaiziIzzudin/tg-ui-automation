@@ -403,6 +403,8 @@ def test_source_metadata_change_after_preview_invalidates_approval(tmp_path):
     assert code == 1, out + err
     assert lock.acquired and lock.released
     assert "changed" in out
+    assert "source file details" in out
+    assert "metadata (identity" not in out
     assert "fresh preview" in out
     assert str(source) in out
     assert "Moved: 0 clip(s). Pending: 1 clip(s)." in out
@@ -510,6 +512,8 @@ def test_raced_target_after_final_check_is_refused_atomically(tmp_path):
     )
     assert code == 1, out + err
     assert "occupied" in out
+    assert "atomic rename refused" not in out
+    assert "was not overwritten" in out
     assert "Moved: 0 clip(s). Pending: 1 clip(s)." in out
     assert str(archive / "Alice_240601_120000.mp4") in out
     assert (archive / "Alice_240601_120000.mp4").exists()
@@ -728,6 +732,28 @@ def test_person_folder_mode_applies_to_explicit_output_root_and_keeps_unicode(
     assert expected.exists()
     assert (other / "Bob_240601_120000.mp4").exists()
     assert (person / f"{name}_240601_120000.mp4").exists() is False
+
+
+def test_output_root_spelling_change_after_revalidation_stops_before_move(tmp_path):
+    archive = tmp_path / "archive"
+    _empty(archive, "Alice_240601_120000.mp4")
+    moved_name = tmp_path / "archive_moved"
+
+    def respell(clip):
+        archive.rename(moved_name)
+        moved_name.rename(tmp_path / "ARCHIVE")
+
+    code, out, err = _run(
+        [str(archive)],
+        stdin_text="MOVE\n",
+        before_move=respell,
+    )
+    assert code == 1, out + err
+    assert "spelled" in out.lower()
+    assert "fresh preview" in out
+    assert "Moved: 0 clip(s). Pending: 1 clip(s)." in out
+    assert not (tmp_path / "ARCHIVE" / "Recordings-20240601").exists()
+    assert (tmp_path / "ARCHIVE" / "Alice_240601_120000.mp4").exists()
 
 
 def test_apply_stops_when_destination_folder_appears_not_created_by_sorter(

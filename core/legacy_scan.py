@@ -10,11 +10,23 @@ import stat
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+from core.legacy_fs import (
+    DIRECTORY,
+    LINK,
+    REGULAR,
+    InvalidInputError,
+    directory_observation,
+    entry_kind,
+    file_observation,
+    is_reparse,
+    matching_names,
+    reject_path_text,
+    windows_key,
+)
 from core.legacy_plan import (
     ClipCandidate,
     DirectoryObservation,
     Exclusion,
-    FileObservation,
     is_reserved_day_folder_name,
     parse_legacy_name,
 )
@@ -25,16 +37,21 @@ REASON_LINKED_ENTRY = "linked entry skipped"
 REASON_NESTED_FOLDER = "nested folder not scanned"
 REASON_NOT_REGULAR = "not a regular file"
 
-_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-_FORBIDDEN_PATH_CHARS = set('<>"|?*')
-_LINK = "link"
-_DIRECTORY = "directory"
-_REGULAR_FILE = "regular"
-_OTHER = "other"
-
-
-class InvalidInputError(Exception):
-    """The supplied path or argument cannot be accepted as input."""
+__all__ = [
+    "InvalidInputError",
+    "REASON_LINKED_ENTRY",
+    "REASON_NESTED_FOLDER",
+    "REASON_NOT_LEGACY_NAME",
+    "REASON_NOT_REGULAR",
+    "REASON_USERNAME_MISMATCH",
+    "ScanError",
+    "ScanResult",
+    "scan_archive",
+    "scan_person_folder",
+    "validate_output_folder",
+    "validate_person_mode",
+    "validate_source_folder",
+]
 
 
 class ScanError(Exception):
@@ -48,97 +65,18 @@ class ScanResult:
     source_root_observation: DirectoryObservation
 
 
-def _is_reparse(st: os.stat_result) -> bool:
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attributes = getattr(st, "st_file_attributes", 0)
-    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
-
-
 def _entry_kind(path: str) -> str:
     try:
         st = os.lstat(path)
     except OSError as exc:
         raise ScanError(f"could not read entry type for {path}: {exc}") from exc
-    if _is_reparse(st):
-        return _LINK
-    if stat.S_ISDIR(st.st_mode):
-        return _DIRECTORY
-    if stat.S_ISREG(st.st_mode):
-        return _REGULAR_FILE
-    return _OTHER
-
-
-def _file_observation(st: os.stat_result) -> FileObservation:
-    return FileObservation(
-        size=st.st_size,
-        mtime_ns=st.st_mtime_ns,
-        device=st.st_dev,
-        inode=st.st_ino,
-        file_type="regular",
-    )
-
-
-def _directory_observation(path: str, st: os.stat_result) -> DirectoryObservation:
-    return DirectoryObservation(
-        path=path,
-        device=st.st_dev,
-        inode=st.st_ino,
-    )
-
-
-def _reject_path_text(raw_path: str) -> str:
-    if not isinstance(raw_path, str):
-        raise InvalidInputError("a folder path is required")
-    text = raw_path
-    if not text.strip():
-        raise InvalidInputError("the folder path is empty")
-    if text != text.strip():
-        raise InvalidInputError(
-            "the folder path has surrounding whitespace, which is ambiguous"
-        )
-    if "\x00" in text or any(ord(ch) < 32 for ch in text):
-        raise InvalidInputError("the folder path contains control characters")
-    if text.startswith("\\\\") or text.startswith("//"):
-        raise InvalidInputError(
-            "use an ordinary drive or relative folder path, not a device or network path"
-        )
-    if any(ch in _FORBIDDEN_PATH_CHARS for ch in text):
-        raise InvalidInputError("the folder path contains characters Windows forbids")
-
-    if ":" in text:
-        drive_prefix = (
-            len(text) >= 2
-            and text[1] == ":"
-            and text[0].isascii()
-            and text[0].isalpha()
-        )
-        if not drive_prefix:
-            raise InvalidInputError("the folder path contains an ambiguous colon")
-        if len(text) == 2 or text[2] not in "\\/":
-            raise InvalidInputError("drive-relative paths are ambiguous; write C:\\...")
-        if ":" in text[2:]:
-            raise InvalidInputError("the folder path contains an ambiguous colon")
-        remainder = text[2:]
-    else:
-        remainder = text
-
-    for part in remainder.replace("/", "\\").split("\\"):
-        if not part:
-            continue
-        if part in (".", ".."):
-            continue
-        if part.endswith(" ") or part.endswith("."):
-            raise InvalidInputError(
-                "a folder name ends with a space or dot, which Windows treats ambiguously"
-            )
-    return text
+    return entry_kind(st)
 
 
 def _validate_existing_folder(
     raw_path: str, label: str
 ) -> Tuple[str, os.stat_result]:
-    text = _reject_path_text(raw_path)
+    text = reject_path_text(raw_path)
     absolute = os.path.abspath(text)
     drive, tail = os.path.splitdrive(absolute)
     parts = [part for part in tail.replace("/", "\\").split("\\") if part]
@@ -149,7 +87,7 @@ def _validate_existing_folder(
     except OSError as exc:
         raise InvalidInputError(f"the {label} path is not reachable: {exc}") from exc
     if root_stat is not None:
-        if _is_reparse(root_stat):
+        if is_reparse(root_stat):
             raise InvalidInputError(
                 f"the {label} path goes through a link or junction"
             )
@@ -158,12 +96,33 @@ def _validate_existing_folder(
 
     final_stat = root_stat
     for index, part in enumerate(parts):
+        parent = current
         current = os.path.join(current, part) if current else part
+        try:
+            with os.scandir(parent) as iterator:
+                names = tuple(entry.name for entry in iterator)
+        except OSError as exc:
+            raise InvalidInputError(
+                f"the {label} path is not reachable: {exc}"
+            ) from exc
+        if part not in names:
+            matches = matching_names(names, part)
+            if matches:
+                raise InvalidInputError(
+                    f"the {label} path is spelled "
+                    + ", ".join(repr(item) for item in matches)
+                    + f", not {part!r}: {current}"
+                )
         try:
             st = os.lstat(current)
         except OSError as exc:
             raise InvalidInputError(f"{label} not found: {absolute}") from exc
-        if _is_reparse(st):
+        if part not in names:
+            raise InvalidInputError(
+                f"the {label} path is reached only through a different "
+                f"spelling or short name: {current}"
+            )
+        if is_reparse(st):
             raise InvalidInputError(
                 f"the {label} path goes through a link or junction"
             )
@@ -198,18 +157,18 @@ def validate_source_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
     immediate child.
     """
     absolute, final_stat = _validate_existing_folder(raw_path, "folder")
-    return absolute, _directory_observation(absolute, final_stat)
+    return absolute, directory_observation(absolute, final_stat)
 
 
 def validate_output_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
     """Validate an explicitly supplied output root for single-person mode."""
     absolute, final_stat = _validate_existing_folder(raw_path, "output folder")
-    return absolute, _directory_observation(absolute, final_stat)
+    return absolute, directory_observation(absolute, final_stat)
 
 
 def _is_same_or_inside(path: str, folder: str) -> bool:
-    path_key = os.path.abspath(path).rstrip("\\/").casefold()
-    folder_key = os.path.abspath(folder).rstrip("\\/").casefold()
+    path_key = windows_key(os.path.abspath(path).rstrip("\\/"))
+    folder_key = windows_key(os.path.abspath(folder).rstrip("\\/"))
     if path_key == folder_key:
         return True
     return path_key.startswith(folder_key + os.sep)
@@ -228,6 +187,21 @@ def validate_person_mode(
     return person_root, person_observation, output_root, output_observation
 
 
+def _actual_folder_name(folder_path: str) -> str:
+    normalized = os.path.normpath(folder_path)
+    parent = os.path.dirname(normalized)
+    base = os.path.basename(normalized)
+    if not parent or not base:
+        return base
+    names = tuple(entry.name for entry in _list_entries(parent))
+    if base in names:
+        return base
+    matches = matching_names(names, base)
+    if matches:
+        return matches[0]
+    return base
+
+
 def scan_person_folder(
     source_root: str,
     source_root_observation: DirectoryObservation,
@@ -235,18 +209,18 @@ def scan_person_folder(
 ) -> ScanResult:
     """Scan only immediate regular files inside one legacy person folder."""
     if folder_name is None:
-        folder_name = os.path.basename(os.path.normpath(source_root))
+        folder_name = _actual_folder_name(source_root)
     candidates: List[ClipCandidate] = []
     exclusions: List[Exclusion] = []
 
     for entry in _list_entries(source_root):
         path = os.path.join(source_root, entry.name)
         kind = _entry_kind(path)
-        if kind == _LINK:
+        if kind == LINK:
             exclusions.append(Exclusion(path=path, reason=REASON_LINKED_ENTRY))
-        elif kind == _DIRECTORY:
+        elif kind == DIRECTORY:
             continue
-        elif kind == _REGULAR_FILE:
+        elif kind == REGULAR:
             _consider_file(
                 entry.name,
                 path,
@@ -258,7 +232,7 @@ def scan_person_folder(
         else:
             exclusions.append(Exclusion(path=path, reason=REASON_NOT_REGULAR))
 
-    exclusions.sort(key=lambda item: (item.path.casefold(), item.path))
+    exclusions.sort(key=lambda item: (windows_key(item.path), item.path))
     candidates.sort(key=lambda item: (item.start, item.relative_path))
     return ScanResult(
         candidates=tuple(candidates),
@@ -278,15 +252,15 @@ def scan_archive(
     for entry in _list_entries(source_root):
         path = os.path.join(source_root, entry.name)
         kind = _entry_kind(path)
-        if kind == _LINK:
+        if kind == LINK:
             exclusions.append(Exclusion(path=path, reason=REASON_LINKED_ENTRY))
-        elif kind == _DIRECTORY:
+        elif kind == DIRECTORY:
             if is_reserved_day_folder_name(entry.name):
                 continue
             _scan_child_folder(
                 source_root, entry.name, path, candidates, exclusions
             )
-        elif kind == _REGULAR_FILE:
+        elif kind == REGULAR:
             _consider_file(
                 entry.name,
                 path,
@@ -298,7 +272,7 @@ def scan_archive(
         else:
             exclusions.append(Exclusion(path=path, reason=REASON_NOT_REGULAR))
 
-    exclusions.sort(key=lambda item: (item.path.casefold(), item.path))
+    exclusions.sort(key=lambda item: (windows_key(item.path), item.path))
     candidates.sort(key=lambda item: (item.start, item.relative_path))
     return ScanResult(
         candidates=tuple(candidates),
@@ -325,11 +299,11 @@ def _scan_child_folder(
     for entry in _list_entries(folder_path):
         path = os.path.join(folder_path, entry.name)
         kind = _entry_kind(path)
-        if kind == _LINK:
+        if kind == LINK:
             exclusions.append(Exclusion(path=path, reason=REASON_LINKED_ENTRY))
-        elif kind == _DIRECTORY:
+        elif kind == DIRECTORY:
             exclusions.append(Exclusion(path=path, reason=REASON_NESTED_FOLDER))
-        elif kind == _REGULAR_FILE:
+        elif kind == REGULAR:
             relative = os.path.join(folder_name, entry.name)
             _consider_file(
                 entry.name,
@@ -363,7 +337,7 @@ def _consider_file(
     try:
         st = os.lstat(path)
     except OSError as exc:
-        raise ScanError(f"could not read entry metadata for {path}: {exc}") from exc
+        raise ScanError(f"could not read file details for {path}: {exc}") from exc
     candidates.append(
         ClipCandidate(
             source_path=path,
@@ -371,6 +345,6 @@ def _consider_file(
             username=reading.username,
             filename=filename,
             start=reading.start,
-            observation=_file_observation(st),
+            observation=file_observation(st),
         )
     )

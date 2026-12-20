@@ -9,22 +9,26 @@ import ctypes
 import os
 import stat
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from core import day_folders
 from core.legacy_destination_checks import (
     DestinationProbe,
-    _file_observation,
-    _is_reparse,
-    _windows_key,
     inspect_destinations,
 )
+from core.legacy_fs import (
+    file_observation,
+    is_reparse,
+    matching_names,
+    path_spelling_matches,
+    windows_key,
+)
 from core.legacy_plan import (
-    DAY_FOLDER_PREFIX,
     DirectoryObservation,
     FileObservation,
     LegacyPlan,
+    destination_layout,
 )
 from core.legacy_preview import safe_display as _safe_display
 from core.legacy_scan import (
@@ -42,6 +46,11 @@ OFFLINE_WARNING = (
 APPROVAL_DECISION = "MOVE"
 CANCELLED_LINE = "Cancelled: nothing was moved."
 NOTHING_MOVED_LINE = "Preview only: nothing was moved."
+BLOCKED_LINE = "Blocked: nothing was moved."
+NO_WORK_LINE = "Nothing to move: nothing was moved."
+NONINTERACTIVE_LINE = (
+    "Nothing was moved. Run again in an interactive terminal to approve moving."
+)
 
 
 def move_prompt(count: int) -> str:
@@ -98,8 +107,6 @@ class WindowsMoveLock:
                 "the shared move lock is only available on Windows"
             )
         try:
-            from ctypes import wintypes
-
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CreateMutexW.argtypes = [
                 ctypes.c_void_p,
@@ -152,8 +159,6 @@ class WindowsSameVolumeRenamer:
 
     def __init__(self):
         if os.name == "nt":
-            from ctypes import wintypes
-
             self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             self._kernel32.MoveFileExW.argtypes = [
                 wintypes.LPCWSTR,
@@ -204,11 +209,22 @@ class MoveResult:
 
 
 class _Stop(Exception):
-    def __init__(self, path: str, reason: str, stale: bool = False):
+    def __init__(self, path: str, reason: str):
         super().__init__(reason)
         self.path = path
         self.reason = reason
-        self.stale = stale
+
+
+def _failed_result(
+    moved: int, total: int, path: Optional[str], reason: str
+) -> MoveResult:
+    return MoveResult(
+        exit_code=1,
+        moved=moved,
+        pending=total - moved,
+        first_problem_path=path,
+        reason=reason,
+    )
 
 
 def _same_directory_identity(
@@ -226,23 +242,7 @@ def _same_directory_identity(
 
 def _path_spelling_matches(path: str, probe: DestinationProbe) -> Tuple[bool, str]:
     """Check that every component of *path* exists with its exact spelling."""
-    absolute = os.path.abspath(path)
-    drive, tail = os.path.splitdrive(absolute)
-    parts = [part for part in tail.replace("/", "\\").split("\\") if part]
-    current = drive + "\\" if drive else os.sep
-    for part in parts:
-        try:
-            names = probe.scandir_names(current)
-        except OSError as exc:
-            return False, f"could not list folder {current}: {exc}"
-        if part not in names:
-            return (
-                False,
-                "folder spelling changed or is reached only through a "
-                f"different spelling: {os.path.join(current, part)}",
-            )
-        current = os.path.join(current, part)
-    return True, ""
+    return path_spelling_matches(path, probe.scandir_names)
 
 
 def _directory_state(path: str, probe: DestinationProbe):
@@ -252,7 +252,7 @@ def _directory_state(path: str, probe: DestinationProbe):
         return "missing", None, None, None
     except OSError as exc:
         return "error", None, None, exc
-    if _is_reparse(st):
+    if is_reparse(st):
         return "blocked", None, None, "link or junction"
     if not stat.S_ISDIR(st.st_mode):
         return "blocked", None, None, "not an ordinary folder"
@@ -269,9 +269,8 @@ def _directory_spelling_ok(
         names = probe.scandir_names(parent_path)
     except OSError as exc:
         return False, f"could not check destination folder: {exc}"
-    key = _windows_key(name)
-    matches = [entry for entry in names if _windows_key(entry) == key]
-    if matches == [name]:
+    matches = matching_names(names, name)
+    if matches == (name,):
         return True, ""
     if matches:
         return (
@@ -297,8 +296,7 @@ def revalidate_plan(
     if plan.source_observed_at is None:
         raise _Stop(
             plan.source_root,
-            "the source metadata observation time is missing; run a fresh preview",
-            stale=True,
+            "the source file details were not recorded; run a fresh preview",
         )
     elapsed = clock() - plan.source_observed_at
     if elapsed < REQUIRED_SOURCE_OBSERVATION_GAP_SECONDS:
@@ -307,7 +305,7 @@ def revalidate_plan(
     for root in (plan.source_root, plan.output_root):
         ok, why = _path_spelling_matches(root, probe)
         if not ok:
-            raise _Stop(root, why + "; run a fresh preview", stale=True)
+            raise _Stop(root, why + "; run a fresh preview")
 
     report = inspect_destinations(plan, probe=probe)
     if report.blockers:
@@ -316,39 +314,34 @@ def revalidate_plan(
             first.path,
             f"destination check no longer passes: {first.reason}; "
             "run a fresh preview",
-            stale=True,
         )
     if not _same_directory_identity(
         report.source_root_observation, plan.source_root_observation
     ):
         raise _Stop(
             plan.source_root,
-            "the input folder identity changed since the preview; "
-            "run a fresh preview",
-            stale=True,
+            "the input folder changed: it is not the same folder as in the "
+            "preview; run a fresh preview",
         )
     if not _same_directory_identity(
         report.output_root_observation, plan.output_root_observation
     ):
         raise _Stop(
             plan.output_root,
-            "the output folder identity changed since the preview; "
-            "run a fresh preview",
-            stale=True,
+            "the output folder changed: it is not the same folder as in the "
+            "preview; run a fresh preview",
         )
     if report.source_volume != plan.source_volume:
         raise _Stop(
             plan.source_root,
             "the input folder volume changed since the preview; "
             "run a fresh preview",
-            stale=True,
         )
     if report.output_volume != plan.output_volume:
         raise _Stop(
             plan.output_root,
             "the output folder volume changed since the preview; "
             "run a fresh preview",
-            stale=True,
         )
 
     # Destination path spelling, directory identities, volume and vacancy.
@@ -361,19 +354,16 @@ def revalidate_plan(
     if len(report.observations) != len(plan.destination_observations):
         raise _Stop(
             plan.output_root,
-            "the destination inventory changed since the preview; "
+            "the list of planned destinations changed since the preview; "
             "run a fresh preview",
-            stale=True,
         )
     for clip in plan.clips:
-        day_name = day_folders.day_folder_name(
-            DAY_FOLDER_PREFIX, clip.planned_date
-        )
-        expected_day = os.path.join(plan.output_root, day_name)
-        expected_person = day_folders.person_folder_path(
-            expected_day, clip.username
-        )
-        expected_destination = os.path.join(expected_person, clip.filename)
+        expected_destination = destination_layout(
+            plan.output_root,
+            clip.username,
+            clip.planned_date,
+            clip.filename,
+        ).destination_path
         if (
             clip.destination_path != expected_destination
             or expected_destination not in reviewed_by_destination
@@ -383,7 +373,6 @@ def revalidate_plan(
                 expected_destination,
                 "planned destination path spelling changed since the preview; "
                 "run a fresh preview",
-                stale=True,
             )
         reviewed = reviewed_by_destination[expected_destination]
         fresh = fresh_by_destination[expected_destination]
@@ -397,16 +386,14 @@ def revalidate_plan(
                 expected_destination,
                 "destination path spelling changed since the preview; "
                 "run a fresh preview",
-                stale=True,
             )
         if not _same_directory_identity(
             reviewed.day_folder_observation, fresh.day_folder_observation
         ):
             raise _Stop(
                 reviewed.day_folder_path,
-                "destination Day Folder identity changed since the preview; "
-                "run a fresh preview",
-                stale=True,
+                "destination Day Folder changed: it is not the same folder as "
+                "in the preview; run a fresh preview",
             )
         if not _same_directory_identity(
             reviewed.person_folder_observation,
@@ -414,9 +401,8 @@ def revalidate_plan(
         ):
             raise _Stop(
                 reviewed.person_folder_path,
-                "destination person folder identity changed since the preview; "
-                "run a fresh preview",
-                stale=True,
+                "destination person folder changed: it is not the same folder "
+                "as in the preview; run a fresh preview",
             )
         if (
             reviewed.existing_ancestor_path != fresh.existing_ancestor_path
@@ -429,20 +415,18 @@ def revalidate_plan(
         ):
             raise _Stop(
                 expected_destination,
-                "destination folder identity or volume changed since the "
-                "preview; run a fresh preview",
-                stale=True,
+                "destination folder changed: it is not the same folder or "
+                "drive as in the preview; run a fresh preview",
             )
         if fresh.target_exists or fresh.target_observation is not None:
             raise _Stop(
                 expected_destination,
                 "destination became occupied since the preview; "
                 "run a fresh preview",
-                stale=True,
             )
 
     # Re-scan the source with the same mode and compare accepted inventory and
-    # ordinary metadata.
+    # ordinary file details.
     try:
         if plan.single_person:
             folder_name = os.path.basename(os.path.normpath(plan.source_root))
@@ -459,7 +443,6 @@ def revalidate_plan(
         raise _Stop(
             plan.source_root,
             f"could not re-read the source folder: {exc}; run a fresh preview",
-            stale=True,
         ) from exc
 
     expected = {}
@@ -480,21 +463,28 @@ def revalidate_plan(
             candidate.start,
             candidate.observation,
         )
-    for path in sorted(set(actual) - set(expected), key=lambda item: (item.casefold(), item)):
+    for path in sorted(
+        set(actual) - set(expected),
+        key=lambda item: (windows_key(item), item),
+    ):
         raise _Stop(
             path,
             "a new eligible Clip appeared in the source since the preview; "
             "run a fresh preview",
-            stale=True,
         )
-    for path in sorted(set(expected) - set(actual), key=lambda item: (item.casefold(), item)):
+    for path in sorted(
+        set(expected) - set(actual),
+        key=lambda item: (windows_key(item), item),
+    ):
         raise _Stop(
             path,
             "a reviewed source Clip is missing or no longer eligible; "
             "run a fresh preview",
-            stale=True,
         )
-    for path in sorted(set(expected) & set(actual), key=lambda item: (item.casefold(), item)):
+    for path in sorted(
+        set(expected) & set(actual),
+        key=lambda item: (windows_key(item), item),
+    ):
         expected_relative, expected_user, expected_name, expected_start, expected_obs = expected[path]
         actual_relative, actual_user, actual_name, actual_start, actual_obs = actual[path]
         if (
@@ -505,16 +495,15 @@ def revalidate_plan(
         ):
             raise _Stop(
                 path,
-                "source inventory or path spelling changed since the preview; "
+                "source file list or path spelling changed since the preview; "
                 "run a fresh preview",
-                stale=True,
             )
         if expected_obs != actual_obs:
             raise _Stop(
                 path,
-                "source metadata (identity, type, size or last-write time) "
-                "changed since the preview; run a fresh preview",
-                stale=True,
+                "source file details (which file it is, its type, its size "
+                "or when it last changed) changed since the preview; run a "
+                "fresh preview",
             )
 
 
@@ -525,26 +514,24 @@ def _source_check(clip, probe: DestinationProbe) -> Tuple[FileObservation, objec
         raise _Stop(
             clip.source_path,
             "source Clip disappeared before its move",
-            stale=True,
         )
     except OSError as exc:
         raise _Stop(
             clip.source_path,
             f"could not check source Clip before its move: {exc}",
         )
-    if _is_reparse(st):
+    if is_reparse(st):
         raise _Stop(
             clip.source_path,
             "source Clip is now a link or junction; it is not moved",
-            stale=True,
         )
-    observation = _file_observation(st)
+    observation = file_observation(st)
     if clip.observation is None or observation != clip.observation:
         raise _Stop(
             clip.source_path,
-            "source Clip metadata (identity, type, size or last-write time) "
-            "changed before its move; run a fresh preview",
-            stale=True,
+            "source Clip file details (which file it is, its type, its size "
+            "or when it last changed) changed before its move; run a fresh "
+            "preview",
         )
     parent = os.path.dirname(clip.source_path)
     try:
@@ -554,15 +541,11 @@ def _source_check(clip, probe: DestinationProbe) -> Tuple[FileObservation, objec
             clip.source_path,
             f"could not check source folder before its move: {exc}",
         )
-    if names.count(clip.filename) != 1 or any(
-        _windows_key(name) == _windows_key(clip.filename)
-        and name != clip.filename
-        for name in names
-    ):
+    matches = matching_names(names, clip.filename)
+    if matches != (clip.filename,):
         raise _Stop(
             clip.source_path,
             "source path spelling changed before its move; run a fresh preview",
-            stale=True,
         )
     return observation, st
 
@@ -583,7 +566,6 @@ def _ensure_directory(
                 path,
                 "destination folder disappeared since the preview; "
                 "run a fresh preview",
-                stale=True,
             )
         try:
             os.mkdir(path)
@@ -592,7 +574,6 @@ def _ensure_directory(
                 path,
                 "a new destination folder appeared and was not created by "
                 "this run; run a fresh preview",
-                stale=True,
             )
         except OSError as exc:
             raise _Stop(path, f"could not create destination folder: {exc}")
@@ -604,25 +585,23 @@ def _ensure_directory(
             )
         ok, why = _directory_spelling_ok(parent_path, name, probe)
         if not ok:
-            raise _Stop(path, why, stale=True)
+            raise _Stop(path, why)
         created[key] = observation
         return observation, st
     if state != "present":
         raise _Stop(
             path,
             f"destination folder is not usable: {problem}",
-            stale=True,
         )
     ok, why = _directory_spelling_ok(parent_path, name, probe)
     if not ok:
-        raise _Stop(path, why, stale=True)
+        raise _Stop(path, why)
     if reviewed_observation is not None:
         if not _same_directory_identity(reviewed_observation, observation):
             raise _Stop(
                 path,
-                "destination folder identity changed since the preview; "
-                "run a fresh preview",
-                stale=True,
+                "destination folder changed: it is not the same folder as in "
+                "the preview; run a fresh preview",
             )
         return observation, st
     if key not in created or not _same_directory_identity(
@@ -632,7 +611,6 @@ def _ensure_directory(
             path,
             "a new destination folder appeared and was not created by this "
             "run; run a fresh preview",
-            stale=True,
         )
     return observation, st
 
@@ -647,8 +625,7 @@ def _check_target_vacant(
             destination_path,
             f"could not check destination folder before moving: {exc}",
         )
-    key = _windows_key(filename)
-    matches = [name for name in names if _windows_key(name) == key]
+    matches = matching_names(names, filename)
     try:
         existing = probe.lstat(destination_path)
         lookup_exists = True
@@ -666,12 +643,10 @@ def _check_target_vacant(
                 destination_path,
                 f"destination is now occupied by an entry spelled "
                 f"{matches[0]!r}; nothing will be overwritten",
-                stale=True,
             )
         raise _Stop(
             destination_path,
             "destination is now occupied; nothing will be overwritten",
-            stale=True,
         )
 
 
@@ -709,7 +684,6 @@ def _check_volume(
             clip.destination_path,
             "source or destination volume changed since the preview; "
             "run a fresh preview",
-            stale=True,
         )
     if not local:
         raise _Stop(
@@ -727,7 +701,7 @@ def _observe_quietly(path: str, probe: DestinationProbe):
     except OSError:
         return "error"
     try:
-        return _file_observation(st)
+        return file_observation(st)
     except Exception:
         return "error"
 
@@ -759,8 +733,8 @@ def _classify_interrupted_rename(
         )
     return (
         "uncertain",
-        "the interrupted rename could not be confirmed through path and "
-        "file identity metadata; its result is uncertain",
+        "the interrupted rename could not be confirmed by its path and file "
+        "details; its result is uncertain",
     )
 
 
@@ -771,8 +745,7 @@ def _plain_rename_error(exc: OSError, destination_path: str) -> str:
         return (
             "destination is occupied ("
             + _safe_display(destination_path)
-            + "); the atomic rename refused to overwrite and the Clip is "
-            "still pending"
+            + "); the Clip was not overwritten and is still pending"
         )
     if isinstance(exc, PermissionError) or winerror == 5 or errno_value == 13:
         return (
@@ -788,7 +761,7 @@ def move_order(plan: LegacyPlan) -> Tuple:
     ordered = []
     usernames = sorted(
         {clip.username for clip in plan.clips},
-        key=lambda name: (name.casefold(), name),
+        key=lambda name: (windows_key(name), name),
     )
     for username in usernames:
         clips = [clip for clip in plan.clips if clip.username == username]
@@ -824,32 +797,19 @@ def apply_plan(
             elif hasattr(lock, "__enter__"):
                 lock.__enter__()
         except MoveLockUnavailable as exc:
-            return MoveResult(
-                exit_code=1,
-                moved=0,
-                pending=total,
-                first_problem_path=plan.source_root,
-                reason=str(exc),
-            )
+            return _failed_result(0, total, plan.source_root, str(exc))
         except Exception as exc:
-            return MoveResult(
-                exit_code=1,
-                moved=0,
-                pending=total,
-                first_problem_path=plan.source_root,
-                reason=f"could not acquire the shared move lock: {exc}",
+            return _failed_result(
+                0,
+                total,
+                plan.source_root,
+                f"could not acquire the shared move lock: {exc}",
             )
 
         try:
             revalidate_plan(plan, clock=clock, sleep=sleep, probe=probe)
         except _Stop as stop:
-            return MoveResult(
-                exit_code=1,
-                moved=0,
-                pending=total,
-                first_problem_path=stop.path,
-                reason=stop.reason,
-            )
+            return _failed_result(0, total, stop.path, stop.reason)
 
         destination_by_path = {
             item.destination_path: item
@@ -867,7 +827,14 @@ def apply_plan(
                     raise _Stop(
                         clip.destination_path,
                         "destination observation is missing; run a fresh preview",
-                        stale=True,
+                    )
+                output_spelling_ok, output_spelling_why = (
+                    _path_spelling_matches(plan.output_root, probe)
+                )
+                if not output_spelling_ok:
+                    raise _Stop(
+                        plan.output_root,
+                        output_spelling_why + "; run a fresh preview",
                     )
                 try:
                     output_state, output_obs, output_st, output_problem = (
@@ -883,24 +850,23 @@ def apply_plan(
                 ):
                     raise _Stop(
                         plan.output_root,
-                        "output folder identity changed during the run",
-                        stale=True,
+                        "output folder changed: it is not the same folder as "
+                        "at the start of the run",
                     )
-                day_name = day_folders.day_folder_name(
-                    DAY_FOLDER_PREFIX, clip.planned_date
+                layout = destination_layout(
+                    plan.output_root,
+                    clip.username,
+                    clip.planned_date,
+                    clip.filename,
                 )
-                expected_day = os.path.join(plan.output_root, day_name)
-                person_path = day_folders.person_folder_path(
-                    expected_day, clip.username
-                )
-                expected_destination = os.path.join(
-                    person_path, clip.filename
-                )
+                day_name = layout.day_name
+                expected_day = layout.day_folder_path
+                person_path = layout.person_folder_path
+                expected_destination = layout.destination_path
                 if clip.destination_path != expected_destination:
                     raise _Stop(
                         expected_destination,
                         "destination path spelling changed during the run",
-                        stale=True,
                     )
                 _ensure_directory(
                     plan.output_root,
@@ -942,12 +908,8 @@ def apply_plan(
                     )
                     if outcome == "moved":
                         moved += 1
-                    return MoveResult(
-                        exit_code=1,
-                        moved=moved,
-                        pending=total - moved,
-                        first_problem_path=clip.source_path,
-                        reason=why,
+                    return _failed_result(
+                        moved, total, clip.source_path, why
                     )
                 except OSError as exc:
                     outcome, why = _classify_interrupted_rename(
@@ -955,52 +917,40 @@ def apply_plan(
                     )
                     if outcome == "moved":
                         moved += 1
-                        return MoveResult(
-                            exit_code=1,
-                            moved=moved,
-                            pending=total - moved,
-                            first_problem_path=clip.source_path,
-                            reason=(
-                                "the rename reported an error but metadata "
-                                "shows the Clip arrived: "
+                        return _failed_result(
+                            moved,
+                            total,
+                            clip.source_path,
+                            (
+                                "the rename reported an error but the file "
+                                "details show the Clip arrived: "
                                 + _plain_rename_error(
                                     exc, clip.destination_path
                                 )
                             ),
                         )
-                    return MoveResult(
-                        exit_code=1,
-                        moved=moved,
-                        pending=total - moved,
-                        first_problem_path=clip.source_path,
-                        reason=_plain_rename_error(
-                            exc, clip.destination_path
-                        ),
+                    return _failed_result(
+                        moved,
+                        total,
+                        clip.source_path,
+                        _plain_rename_error(exc, clip.destination_path),
                     )
                 moved += 1
             except _Stop as stop:
-                return MoveResult(
-                    exit_code=1,
-                    moved=moved,
-                    pending=total - moved,
-                    first_problem_path=stop.path,
-                    reason=stop.reason,
-                )
+                return _failed_result(moved, total, stop.path, stop.reason)
             except KeyboardInterrupt:
-                return MoveResult(
-                    exit_code=1,
-                    moved=moved,
-                    pending=total - moved,
-                    first_problem_path=clip.source_path,
-                    reason="interrupted before the rename started",
+                return _failed_result(
+                    moved,
+                    total,
+                    clip.source_path,
+                    "interrupted before the rename started",
                 )
             except OSError as exc:
-                return MoveResult(
-                    exit_code=1,
-                    moved=moved,
-                    pending=total - moved,
-                    first_problem_path=clip.source_path,
-                    reason=f"could not prepare or check the move: {exc}",
+                return _failed_result(
+                    moved,
+                    total,
+                    clip.source_path,
+                    f"could not prepare or check the move: {exc}",
                 )
         return MoveResult(
             exit_code=0,
@@ -1009,12 +959,11 @@ def apply_plan(
             succeeded=True,
         )
     except KeyboardInterrupt:
-        return MoveResult(
-            exit_code=1,
-            moved=moved,
-            pending=total - moved,
-            first_problem_path=plan.source_root,
-            reason="interrupted before the batch finished",
+        return _failed_result(
+            moved,
+            total,
+            plan.source_root,
+            "interrupted before the batch finished",
         )
     finally:
         if lock is not None and hasattr(lock, "release"):

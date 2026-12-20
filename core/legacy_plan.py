@@ -8,7 +8,7 @@ read-only preview and (later) by approved apply.
 import datetime
 import os
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from core import day_folders
@@ -205,6 +205,37 @@ class LegacyPlan:
     single_person: bool = False
 
 
+@dataclass(frozen=True)
+class DestinationLayout:
+    """One planned Clip's destination folders and full path."""
+
+    day_name: str
+    day_folder_path: str
+    person_folder_path: str
+    destination_path: str
+
+
+def destination_layout(
+    output_root: str,
+    username: str,
+    planned_date: datetime.date,
+    filename: str,
+) -> DestinationLayout:
+    """The one owner of Recordings-YYYYMMDD/day/person/file layout."""
+    day_name = day_folders.day_folder_name(DAY_FOLDER_PREFIX, planned_date)
+    day_folder = day_folders.day_folder_path(
+        output_root, DAY_FOLDER_PREFIX, planned_date
+    )
+    person_folder = day_folders.person_folder_path(day_folder, username)
+    destination = os.path.join(person_folder, filename)
+    return DestinationLayout(
+        day_name=day_name,
+        day_folder_path=day_folder,
+        person_folder_path=person_folder,
+        destination_path=destination,
+    )
+
+
 def group_appearances(
     candidates: Sequence[ClipCandidate],
     output_root: str,
@@ -219,7 +250,10 @@ def group_appearances(
     """
     if isinstance(gap_minutes, bool) or not isinstance(gap_minutes, int) or gap_minutes <= 0:
         raise ValueError("gap minutes must be a positive whole number")
-    cutoff = datetime.timedelta(minutes=gap_minutes)
+    try:
+        cutoff = datetime.timedelta(minutes=gap_minutes)
+    except OverflowError as exc:
+        raise ValueError("gap minutes is too large") from exc
 
     by_username: dict[str, List[ClipCandidate]] = {}
     for candidate in candidates:
@@ -247,13 +281,11 @@ def group_appearances(
 
         for run in runs:
             assigned_date = run[0].start.date()
-            day_folder = day_folders.day_folder_path(
-                output_root, DAY_FOLDER_PREFIX, assigned_date
-            )
-            person_folder = day_folders.person_folder_path(day_folder, username)
             clips: List[LegacyClip] = []
             for candidate in run:
-                destination = os.path.join(person_folder, candidate.filename)
+                destination = destination_layout(
+                    output_root, username, assigned_date, candidate.filename
+                ).destination_path
                 clips.append(
                     LegacyClip(
                         source_path=candidate.source_path,
@@ -286,19 +318,18 @@ def build_plan(
     exclusions: Iterable[Exclusion] = (),
     source_root_observation: Optional[DirectoryObservation] = None,
     output_root_observation: Optional[DirectoryObservation] = None,
-    destination_probe=None,
     source_observed_at: Optional[float] = None,
     single_person: bool = False,
 ) -> LegacyPlan:
-    """Build the full plan once, including destination blockers from the seam."""
+    """Build the pure plan: grouping, exclusions and observations only.
+
+    Destination checks and observations are attached by the separate
+    destination-check seam, which returns the same plan object updated.
+    """
     clips, appearances = group_appearances(
         tuple(candidates), output_root, gap_minutes
     )
-    if source_observed_at is None:
-        import time
-
-        source_observed_at = time.monotonic()
-    plan = LegacyPlan(
+    return LegacyPlan(
         source_root=source_root,
         output_root=output_root,
         gap_minutes=gap_minutes,
@@ -310,23 +341,6 @@ def build_plan(
         output_root_observation=output_root_observation,
         source_observed_at=source_observed_at,
         single_person=single_person,
-    )
-    # Destination checks live in their own seam; they only observe, never write.
-    from core.legacy_destination_checks import inspect_destinations
-
-    report = inspect_destinations(plan, probe=destination_probe)
-    return replace(
-        plan,
-        blockers=report.blockers,
-        source_root_observation=(
-            report.source_root_observation or plan.source_root_observation
-        ),
-        output_root_observation=(
-            report.output_root_observation or plan.output_root_observation
-        ),
-        source_volume=report.source_volume,
-        output_volume=report.output_volume,
-        destination_observations=report.observations,
     )
 
 

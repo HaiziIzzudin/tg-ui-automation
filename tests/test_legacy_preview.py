@@ -233,9 +233,106 @@ def test_special_path_forms_are_rejected(tmp_path):
         "\\\\.\\" + str(tmp_path),
         "\\\\server\\share\\Old",
         str(tmp_path) + ":stream",
+        "\\Old Recordings",
+        "\\foo",
     ):
         code, _, err = _run(["--preview", bad], interactive=False)
         assert code == 2
+
+
+def test_wrong_case_supplied_source_root_or_component_exits_2_without_plan(tmp_path):
+    archive = tmp_path / "Archive"
+    _empty(archive / "Sub", "Alice_240601_120000.mp4")
+    wrong_root = str(tmp_path / "archive")
+    wrong_component = str(tmp_path / "Archive" / "sub")
+    for bad in (wrong_root, wrong_component):
+        code, out, err = _run(["--preview", bad], interactive=False)
+        assert code == 2, bad
+        assert "spelled" in err
+        assert "Legacy participant recording filing plan" not in out
+
+
+def test_relative_source_path_still_works(tmp_path, monkeypatch):
+    archive = tmp_path / "Archive"
+    _empty(archive, "Alice_240601_120000.mp4")
+    monkeypatch.chdir(tmp_path)
+    code, out, err = _run(["--preview", "Archive"], interactive=False)
+    assert code == 0, err
+    assert "Alice" in out
+
+
+def test_prompt_reprompts_after_missing_path_until_existing(tmp_path):
+    archive = tmp_path / "Archive"
+    _empty(archive, "Alice_240601_120000.mp4")
+    missing = tmp_path / "missing"
+    code, out, err = _run(
+        ["--preview"],
+        stdin_text=f"{missing}\n\"{archive}\"\n",
+        interactive=True,
+    )
+    assert code == 0, err
+    assert out.count("Folder path:") == 2
+    assert str(missing) not in out
+    assert "Alice" in out
+    assert "nothing was moved" in out.lower()
+
+
+def test_prompt_reprompts_after_missing_path_and_empty_cancels(tmp_path):
+    _empty(tmp_path, "Alice_240601_120000.mp4")
+    before = _snapshot(tmp_path)
+    code, out, err = _run(
+        ["--preview"],
+        stdin_text=f"{tmp_path / 'missing'}\n\n",
+        interactive=True,
+    )
+    assert code == 0, err
+    assert out.count("Folder path:") == 2
+    assert "nothing was moved" in out.lower()
+    assert "Legacy participant recording filing plan" not in out
+    assert _snapshot(tmp_path) == before
+
+
+def test_huge_gap_minutes_executes_nothing_and_prints_plain_error(tmp_path):
+    _empty(tmp_path, "Alice_240601_120000.mp4")
+    script = Path(__file__).resolve().parent.parent / "sort_legacy_participant_recordings.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--preview",
+            str(tmp_path),
+            "--gap-minutes",
+            "999999999999999999999999",
+        ],
+        input="",
+        text=True,
+        capture_output=True,
+        cwd=str(Path(__file__).resolve().parent.parent),
+    )
+    assert result.returncode == 2
+    assert "too large" in result.stderr.lower()
+    assert "Traceback" not in result.stderr
+    assert "Legacy participant recording filing plan" not in result.stdout
+
+
+def test_blocked_plan_and_ordinary_noninteractive_do_not_say_preview_only(tmp_path):
+    archive = tmp_path / "archive"
+    _empty(
+        archive,
+        "Alice_240601_120000.mp4",
+        "Recordings-20240601/Alice/Alice_240601_120000.mp4",
+    )
+    code, out, _ = _run(["--preview", str(archive)], interactive=False)
+    assert code == 1
+    assert "Blocked: nothing was moved." in out
+    assert "Preview only" not in out
+
+    pending = tmp_path / "pending"
+    _empty(pending, "Alice_240601_120000.mp4")
+    code, out, _ = _run([str(pending)], interactive=False)
+    assert code == 1
+    assert "Nothing was moved." in out
+    assert "Preview only" not in out
 
 
 def test_ordinary_noninteractive_pending_exits_1_and_same_summary(tmp_path):
@@ -244,8 +341,11 @@ def test_ordinary_noninteractive_pending_exits_1_and_same_summary(tmp_path):
     code_preview, out_preview, _ = _run(["--preview", str(tmp_path)], interactive=False)
     assert code_preview == 0
     assert code_ordinary == 1
-    assert out_ordinary == out_preview
+    assert out_ordinary.splitlines()[:-1] == out_preview.splitlines()[:-1]
     assert "nothing was moved" in out_preview.lower()
+    assert out_preview.rstrip().endswith("Preview only: nothing was moved.")
+    assert "Preview only" not in out_ordinary
+    assert "nothing was moved" in out_ordinary.lower()
 
 
 def test_ordinary_no_work_exits_0(tmp_path):

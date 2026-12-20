@@ -6,21 +6,32 @@ moved or deleted. The returned blockers feed the one summary renderer; the
 observations live on the plan so later approval can recheck the same plan.
 """
 
+import ctypes
 import os
 import stat
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import Dict, Iterable, List, Optional, Tuple
 
-from core import day_folders
+from core.legacy_fs import (
+    InvalidInputError,
+    directory_observation,
+    entry_kind,
+    file_observation,
+    is_reparse,
+    matching_names,
+    path_spelling_matches,
+    reject_path_text,
+    windows_key,
+)
 from core.legacy_plan import (
     Blocker,
     DestinationTargetObservation,
     DirectoryObservation,
     FileObservation,
     LegacyPlan,
-    DAY_FOLDER_PREFIX,
+    build_plan,
+    destination_layout,
 )
-from core.legacy_scan import InvalidInputError, _reject_path_text
 
 _FORBIDDEN_COMPONENT_CHARS = set('<>:"/\\|?*')
 _RESERVED_NAMES = {
@@ -38,21 +49,6 @@ for _digit in "123456789¹²³":
 _LOCAL_DRIVE_TYPES = {2, 3, 6}  # removable, fixed, ramdisk - not remote or optical
 
 
-def _is_reparse(st) -> bool:
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attributes = getattr(st, "st_file_attributes", 0)
-    return bool(
-        attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    )
-
-
-def _windows_key(name: str) -> str:
-    """Conservative Windows comparison key: case-insensitive, never merged."""
-
-    return name.casefold()
-
-
 def _component_problem(component: str) -> Optional[str]:
     if not component or component in (".", ".."):
         return "is not a usable Windows name"
@@ -62,30 +58,10 @@ def _component_problem(component: str) -> Optional[str]:
         return "contains a character Windows forbids"
     if component.endswith(" ") or component.endswith("."):
         return "ends with a space or dot, which Windows treats ambiguously"
-    stem = component.split(".", 1)[0].rstrip(" ").casefold()
+    stem = windows_key(component.split(".", 1)[0].rstrip(" "))
     if stem in _RESERVED_NAMES:
         return "is a reserved Windows device name"
     return None
-
-
-def _entry_kind(st) -> str:
-    if _is_reparse(st):
-        return "link"
-    if stat.S_ISDIR(st.st_mode):
-        return "directory"
-    if stat.S_ISREG(st.st_mode):
-        return "regular"
-    return "other"
-
-
-def _file_observation(st) -> FileObservation:
-    return FileObservation(
-        size=st.st_size,
-        mtime_ns=st.st_mtime_ns,
-        device=st.st_dev,
-        inode=st.st_ino,
-        file_type=_entry_kind(st),
-    )
 
 
 def _drive_is_local(path: str) -> bool:
@@ -95,8 +71,6 @@ def _drive_is_local(path: str) -> bool:
     if not drive:
         return False
     try:
-        import ctypes
-
         root = drive + "\\"
         drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
     except Exception:
@@ -180,14 +154,13 @@ class _Context:
         except OSError as exc:
             self.add(display_path, f"could not check destination folder: {exc}")
             return _DirCheck(status="blocked")
-        key = _windows_key(component)
-        matches = [name for name in names if _windows_key(name) == key]
+        matches = matching_names(names, component)
         if len(matches) > 1:
             listed = ", ".join(sorted(matches))
             self.add(
                 display_path,
-                "more than one existing entry matches this name "
-                f"(Windows-equivalent conflict): {listed}",
+                "more than one existing entry has this name when letter case "
+                f"is ignored: {listed}",
             )
             return _DirCheck(status="blocked")
         if matches:
@@ -206,7 +179,7 @@ class _Context:
                     display_path, f"could not check destination folder: {exc}"
                 )
                 return _DirCheck(status="blocked")
-            if _is_reparse(st):
+            if is_reparse(st):
                 self.add(
                     display_path,
                     "existing entry is a link or junction; links are not followed",
@@ -217,11 +190,7 @@ class _Context:
                     display_path, "existing entry is not an ordinary folder"
                 )
                 return _DirCheck(status="blocked")
-            observation = DirectoryObservation(
-                path=display_path,
-                device=st.st_dev,
-                inode=st.st_ino,
-            )
+            observation = directory_observation(display_path, st)
             return _DirCheck(
                 status="present", observation=observation, st=st
             )
@@ -233,11 +202,11 @@ class _Context:
             self.add(display_path, f"could not check destination folder: {exc}")
             return _DirCheck(status="blocked")
         # Actual Windows lookup found something even though the parent listing
-        # showed no matching name: an 8.3 short-name or other alias.
+        # showed no matching name: an 8.3 short name or other hidden name.
         self.add(
             display_path,
             "existing entry is reached only through a different spelling or "
-            "Windows alias; it is not reused",
+            "short name; it is not reused",
         )
         return _DirCheck(status="blocked")
 
@@ -252,9 +221,13 @@ def _inspect_root(
     """
 
     try:
-        text = _reject_path_text(raw_path)
+        text = reject_path_text(raw_path)
     except InvalidInputError as exc:
         ctx.add(raw_path, str(exc))
+        return None, None, None, None
+    spelling_ok, spelling_why = path_spelling_matches(text, ctx.names)
+    if not spelling_ok:
+        ctx.add(raw_path, f"{label} folder path: {spelling_why}")
         return None, None, None, None
     absolute = os.path.abspath(text)
     drive, tail = os.path.splitdrive(absolute)
@@ -265,7 +238,7 @@ def _inspect_root(
     except OSError as exc:
         ctx.add(raw_path, f"could not check {label} folder: {exc}")
         return None, None, None, None
-    if _is_reparse(st):
+    if is_reparse(st):
         ctx.add(raw_path, f"{label} folder path goes through a link or junction")
         return None, None, None, None
     if not stat.S_ISDIR(st.st_mode):
@@ -282,7 +255,7 @@ def _inspect_root(
         except OSError as exc:
             ctx.add(raw_path, f"could not check {label} folder: {exc}")
             return None, None, None, None
-        if _is_reparse(st):
+        if is_reparse(st):
             ctx.add(
                 raw_path,
                 f"{label} folder path goes through a link or junction at {current}",
@@ -294,9 +267,7 @@ def _inspect_root(
                 f"{label} folder path entry is not an ordinary folder: {current}",
             )
             return None, None, None, None
-    observation = DirectoryObservation(
-        path=absolute, device=st.st_dev, inode=st.st_ino
-    )
+    observation = directory_observation(absolute, st)
     return observation, st, absolute, raw_path
 
 
@@ -304,11 +275,13 @@ def _unique_sorted(blockers: List[Blocker]) -> Tuple[Blocker, ...]:
     seen = set()
     unique: List[Blocker] = []
     for blocker in blockers:
-        key = (blocker.path.casefold(), blocker.reason)
+        key = (windows_key(blocker.path), blocker.reason)
         if key not in seen:
             seen.add(key)
             unique.append(blocker)
-    unique.sort(key=lambda item: (item.path.casefold(), item.path, item.reason))
+    unique.sort(
+        key=lambda item: (windows_key(item.path), item.path, item.reason)
+    )
     return tuple(unique)
 
 
@@ -365,7 +338,7 @@ def inspect_destinations(
     unique_usernames = sorted({clip.username for clip in plan.clips})
     names_by_key: Dict[str, List[str]] = {}
     for username in unique_usernames:
-        names_by_key.setdefault(_windows_key(username), []).append(username)
+        names_by_key.setdefault(windows_key(username), []).append(username)
     equivalent_names: Dict[str, List[str]] = {}
     for group in names_by_key.values():
         if len(group) > 1:
@@ -377,14 +350,16 @@ def inspect_destinations(
     expected_by_clip: List[Tuple[object, str, str, str, str, bool]] = []
     destinations_by_key: Dict[str, List[Tuple[str, object]]] = {}
     for clip in plan.clips:
-        day_name = day_folders.day_folder_name(
-            DAY_FOLDER_PREFIX, clip.planned_date
+        layout = destination_layout(
+            plan.output_root,
+            clip.username,
+            clip.planned_date,
+            clip.filename,
         )
-        day_display = os.path.join(plan.output_root, day_name)
-        person_display = day_folders.person_folder_path(
-            day_display, clip.username
-        )
-        expected_destination = os.path.join(person_display, clip.filename)
+        day_name = layout.day_name
+        day_display = layout.day_folder_path
+        person_display = layout.person_folder_path
+        expected_destination = layout.destination_path
 
         components_ok = True
         day_problem = _component_problem(day_name)
@@ -418,12 +393,12 @@ def inspect_destinations(
             )
             ctx.add(
                 person_display,
-                f"username '{clip.username}' is Windows-equivalent to another "
-                f"planned username: {others}; Windows-equivalent usernames "
-                "are not merged",
+                f"username '{clip.username}' differs only by letter case from "
+                f"another planned username: {others}; names that differ only "
+                "by case are not merged",
             )
 
-        key = _windows_key(os.path.normpath(expected_destination))
+        key = windows_key(os.path.normpath(expected_destination))
         destinations_by_key.setdefault(key, []).append(
             (expected_destination, clip)
         )
@@ -499,10 +474,6 @@ def inspect_destinations(
                 ancestor_display = person_display
                 ancestor_obs = person_obs
                 ancestor_st = person_st
-            elif person_check.status == "missing":
-                ancestor_display = day_display
-                ancestor_obs = day_obs
-                ancestor_st = day_check.st
             else:
                 ancestor_display = day_display
                 ancestor_obs = day_obs
@@ -559,10 +530,7 @@ def inspect_destinations(
                 )
                 names = None
             if names is not None:
-                key = _windows_key(clip.filename)
-                matches = [
-                    name for name in names if _windows_key(name) == key
-                ]
+                matches = list(matching_names(names, clip.filename))
                 destination_st = None
                 lookup_exists = False
                 lookup_failed = False
@@ -587,7 +555,7 @@ def inspect_destinations(
                         except OSError:
                             destination_st = None
                     if destination_st is not None:
-                        target_observation = _file_observation(destination_st)
+                        target_observation = file_observation(destination_st)
                     if matches and lookup_exists:
                         if matches[0] != clip.filename:
                             reason = (
@@ -602,8 +570,7 @@ def inspect_destinations(
                     elif lookup_exists and not matches:
                         reason = (
                             "destination already occupied by an existing entry "
-                            "reached through a different spelling or Windows "
-                            "alias"
+                            "reached through a different spelling or short name"
                         )
                     else:
                         reason = (
@@ -637,9 +604,42 @@ def inspect_destinations(
     )
 
 
-def check_destination_plan(
-    plan: LegacyPlan, probe: Optional[DestinationProbe] = None
-) -> Tuple[Blocker, ...]:
-    """Return every destination problem for *plan*, read-only."""
-
-    return inspect_destinations(plan, probe=probe).blockers
+def build_checked_plan(
+    *,
+    source_root: str,
+    output_root: str,
+    gap_minutes: int,
+    candidates: Iterable[object],
+    exclusions: Iterable[object] = (),
+    source_root_observation: Optional[DirectoryObservation] = None,
+    output_root_observation: Optional[DirectoryObservation] = None,
+    destination_probe: Optional[DestinationProbe] = None,
+    source_observed_at: Optional[float] = None,
+    single_person: bool = False,
+) -> LegacyPlan:
+    """Build the pure plan, then attach read-only destination checks to it."""
+    plan = build_plan(
+        source_root=source_root,
+        output_root=output_root,
+        gap_minutes=gap_minutes,
+        candidates=candidates,
+        exclusions=exclusions,
+        source_root_observation=source_root_observation,
+        output_root_observation=output_root_observation,
+        source_observed_at=source_observed_at,
+        single_person=single_person,
+    )
+    report = inspect_destinations(plan, probe=destination_probe)
+    return replace(
+        plan,
+        blockers=report.blockers,
+        source_root_observation=(
+            report.source_root_observation or plan.source_root_observation
+        ),
+        output_root_observation=(
+            report.output_root_observation or plan.output_root_observation
+        ),
+        source_volume=report.source_volume,
+        output_volume=report.output_volume,
+        destination_observations=report.observations,
+    )

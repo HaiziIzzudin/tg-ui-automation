@@ -201,7 +201,7 @@ def test_plan_destination_uses_literal_recordings_prefix_and_original_filename()
 
 
 def test_group_appearances_rejects_invalid_gap_override():
-    for bad in (0, -1, "60", 1.5, True):
+    for bad in (0, -1, "60", 1.5, True, 10**30):
         try:
             group_appearances([], "C:\\Out", bad)
         except ValueError:

@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 
 import sort_legacy_participant_recordings as sorter
-from core.legacy_destination_checks import DestinationProbe, check_destination_plan
+from core.legacy_destination_checks import (
+    DestinationProbe,
+    build_checked_plan,
+    inspect_destinations,
+)
 from core.legacy_plan import (
     ClipCandidate,
     DirectoryObservation,
@@ -47,7 +51,7 @@ def _run(argv, stdin_text="", interactive=False):
 def _plan_from(source: Path, output: Path, **kwargs):
     source_root, source_obs = validate_source_folder(str(source))
     scan = scan_archive(source_root, source_obs)
-    return build_plan(
+    return build_checked_plan(
         source_root=source_root,
         output_root=str(output),
         gap_minutes=360,
@@ -158,7 +162,8 @@ def test_two_planned_usernames_differing_only_by_case_are_blocked_even_on_differ
     assert code == 1
     assert "Blocked" in out
     assert "Alice" in out and "alice" in out
-    assert "Windows-equivalent" in out or "case" in out
+    assert "case" in out
+    assert "Windows-equivalent" not in out
     person_one = archive / "Recordings-20240101" / "Alice"
     person_two = archive / "Recordings-20240102" / "alice"
     assert str(person_one) in out
@@ -266,7 +271,7 @@ def test_forbidden_characters_in_planned_components_block(tmp_path, bad_char):
             start=datetime.datetime(2024, 1, 1, 12, 0, 0),
         )
     ]
-    plan = build_plan(
+    plan = build_checked_plan(
         source_root=str(tmp_path),
         output_root=str(tmp_path),
         gap_minutes=360,
@@ -288,7 +293,7 @@ def test_trailing_dot_in_planned_username_blocks(tmp_path):
             start=datetime.datetime(2024, 1, 1, 12, 0, 0),
         )
     ]
-    plan = build_plan(
+    plan = build_checked_plan(
         source_root=str(tmp_path),
         output_root=str(tmp_path),
         gap_minutes=360,
@@ -351,7 +356,7 @@ def test_special_output_root_text_is_blocked(tmp_path):
         appearances=appearances,
         exclusions=(),
     )
-    blockers = check_destination_plan(plan)
+    blockers = inspect_destinations(plan).blockers
     assert blockers
     assert any("device or network path" in b.reason for b in blockers)
 
@@ -454,8 +459,31 @@ def test_windows_alias_lookup_is_blocked_with_stand_in_probe(tmp_path):
     plan = _plan_from(archive, archive, destination_probe=probe)
     assert plan.blockers
     text = "\n".join(f"{b.path}: {b.reason}" for b in plan.blockers)
-    assert "alias" in text or "different spelling" in text
+    assert "different spelling" in text
+    assert "Windows alias" not in text
     assert str(day / "ALIC~1") in text
+
+
+def test_wrong_case_supplied_roots_are_blocked_by_destination_checks(tmp_path):
+    archive = tmp_path / "archive"
+    _empty(archive, "Alice_240101_120000.mp4")
+    candidate = ClipCandidate(
+        source_path=str(archive / "Alice_240101_120000.mp4"),
+        relative_path="Alice_240101_120000.mp4",
+        username="Alice",
+        filename="Alice_240101_120000.mp4",
+        start=datetime.datetime(2024, 1, 1, 12, 0, 0),
+    )
+    wrong_root = str(tmp_path / "ARCHIVE")
+    plan = build_checked_plan(
+        source_root=wrong_root,
+        output_root=wrong_root,
+        gap_minutes=360,
+        candidates=[candidate],
+    )
+    assert plan.blockers
+    text = "\n".join(f"{b.path}: {b.reason}" for b in plan.blockers)
+    assert "spelled" in text
 
 
 def test_plan_exposes_source_metadata_and_directory_identities(tmp_path):

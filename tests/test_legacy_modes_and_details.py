@@ -93,6 +93,25 @@ def test_person_folder_requires_exact_on_disk_folder_name_case(tmp_path):
     assert "username does not match folder: 1" in text
 
 
+def test_wrong_case_typed_person_folder_or_output_root_exits_2_not_mass_excludes(
+    tmp_path,
+):
+    folder = tmp_path / "archive" / "Alice"
+    _empty(folder, "Alice_240601_120000.mp4")
+    out = tmp_path / "Out"
+    out.mkdir()
+    wrong_person = str(tmp_path / "archive" / "alice")
+    wrong_output = str(tmp_path / "out")
+    for args in (
+        ["--preview", "--person-folder", wrong_person, "--output-root", str(out)],
+        ["--preview", "--person-folder", str(folder), "--output-root", wrong_output],
+    ):
+        code, text, err = _run(args, interactive=False)
+        assert code == 2, args
+        assert "spelled" in err
+        assert "Legacy participant recording filing plan" not in text
+
+
 def test_person_folder_preserves_unicode_name_and_destination(tmp_path):
     name = "Ana_Maria_🎥_日本 語"
     person = tmp_path / "archive" / name
@@ -406,12 +425,16 @@ def test_special_path_forms_rejected_for_both_person_and_output_roots(tmp_path):
         "\\\\.\\" + str(person),
         "\\\\server\\share\\Alice",
         str(person) + ":stream",
+        "\\Old Recordings",
+        "\\Alice",
     ]
     bad_output_forms = [
         "\\\\?\\" + str(out),
         "\\\\.\\" + str(out),
         "\\\\server\\share\\Out",
         str(out) + ":stream",
+        "\\Old Recordings",
+        "\\Out",
     ]
     for bad in bad_person_forms:
         code, _, err = _run(
