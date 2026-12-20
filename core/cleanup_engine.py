@@ -4498,6 +4498,8 @@ class PublishContext:
     record_detail: str
     originals: Tuple[str, ...] = ()
     staged_identity: object = None
+    file_ops: object = None
+    input_guard: object = None
 
 
 @dataclass(frozen=True)
@@ -6912,6 +6914,8 @@ class DayCleanup:
             record_kind=record_kind,
             record_detail=record_detail,
             originals=originals,
+            file_ops=self._file_ops,
+            input_guard=self._input_guard,
         )
 
         if os.path.lexists(final_path):
@@ -6931,6 +6935,23 @@ class DayCleanup:
                     person_name, guard_problem, machine_fault=True
                 )
 
+        identity_before = None
+        if self._file_ops is not None:
+            identity_before = self._file_ops.identity(temporary_path)
+            context = PublishContext(
+                person=context.person,
+                day_folder=context.day_folder,
+                person_folder=context.person_folder,
+                temporary_path=context.temporary_path,
+                final_path=context.final_path,
+                record_kind=context.record_kind,
+                record_detail=context.record_detail,
+                originals=context.originals,
+                staged_identity=identity_before,
+                file_ops=self._file_ops,
+                input_guard=self._input_guard,
+            )
+
         if self._disposition is not None:
             prepare_problem = self._disposition.before_publish(context)
             if prepare_problem:
@@ -6938,21 +6959,8 @@ class DayCleanup:
                     person_name, prepare_problem, machine_fault=True
                 )
 
-        identity_before = None
         if self._file_ops is not None:
             try:
-                identity_before = self._file_ops.identity(temporary_path)
-                context = PublishContext(
-                    person=context.person,
-                    day_folder=context.day_folder,
-                    person_folder=context.person_folder,
-                    temporary_path=context.temporary_path,
-                    final_path=context.final_path,
-                    record_kind=context.record_kind,
-                    record_detail=context.record_detail,
-                    originals=context.originals,
-                    staged_identity=identity_before,
-                )
                 self._move_no_replace(temporary_path, final_path)
                 if self._input_guard is not None:
                     self._input_guard.commit_move(temporary_path, final_path)
@@ -6972,6 +6980,12 @@ class DayCleanup:
                     ),
                     self._relative(temporary_path),
                 )
+            except BaseException:
+                if identity_before is not None:
+                    self._rollback_publication(
+                        final_path, temporary_path, identity_before
+                    )
+                raise
         else:
             problem = move_into_place(
                 temporary_path, final_path, sleep=self._sleep
@@ -6995,9 +7009,9 @@ class DayCleanup:
                     final_path, temporary_path, identity_before
                 )
                 note_path = (
-                    self._relative(temporary_path)
-                    if rollback is None
-                    else self._relative(final_path)
+                    self._relative(final_path)
+                    if rollback is not None and self._file_ops is not None
+                    else self._relative(temporary_path)
                 )
                 return self._promotion_failed(
                     person_name,
@@ -7087,6 +7101,11 @@ class DayCleanup:
                 os.replace(final_path, temporary_path)
                 return None
             except OSError as error:
+                logger.error(
+                    f"The doubtful day file could not be put back inside her "
+                    f"folder ({_one_line(str(error))}); it stays at the top and "
+                    f"is named in the day note."
+                )
                 return _one_line(str(error))
         if not self._same_identity(final_path, identity):
             logger.error(
