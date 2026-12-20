@@ -990,6 +990,8 @@ class TestThePicturelessDayFileSwitch:
             written = command[-1]
             if (
                 outcome.return_code == 0
+                and "-y" in command
+                and "-show_entries" not in command
                 and written in tool.media
                 and tool.media[written][0] == 0
             ):

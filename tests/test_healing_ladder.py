@@ -199,21 +199,22 @@ class TestAHealthyClipCostsNothing:
     def test_a_healthy_day_costs_the_same_measurements_plus_the_one_at_the_top(
         self, day_folder, tool, bin_folder, clock
     ):
-        # The health read is the Clip's own three decodes, plus the peak read that
-        # asks whether its sound holds anything at all. What follows is the close,
-        # the day's own header read for its accounting, and the two proofs of the
-        # copy: the Fixed Copy check before the move and the same check at the top,
-        # each reading the copy's picture, its conversion and its sound. One more
-        # header read answers the Picture line with the frame and codec the day
-        # file itself reports. The Original is never measured twice: the health
-        # read's numbers answer for it.
+        # The health read is the Clip's own three decodes, its presentation-offset
+        # header read, plus the peak read that asks whether its sound holds
+        # anything at all. What follows is the close, the day's own header read
+        # for its accounting, and the two proofs of the copy: the Fixed Copy check
+        # before the move and the same check at the top, each reading the copy's
+        # picture, its conversion, its sound and its presentation offsets. One
+        # more header read answers the Picture line with the frame and codec the
+        # day file itself reports. The Original is never measured twice: the
+        # health read's numbers answer for it.
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool)
 
         make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert len(tool.commands) == 15
+        assert len(tool.commands) == 18
 
 
 # ---------------------------------------------------------------------------

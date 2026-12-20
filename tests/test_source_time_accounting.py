@@ -779,7 +779,14 @@ def test_unavailable_source_timing_is_not_healed_or_promoted(
     )
 
     def bad_probe(command, problem=problem):
-        if "-show_entries" not in command:
+        entries = (
+            command[command.index("-show_entries") + 1]
+            if "-show_entries" in command
+            else ""
+        )
+        # Fail the packet proof that source-time verification needs; the header
+        # read is also the presentation-clock probe, so leave it answering.
+        if "packet=" not in entries:
             return tool(command)
         if problem == "failed":
             return test_seam.LegacyCommandOutcome(1, "probe failed")

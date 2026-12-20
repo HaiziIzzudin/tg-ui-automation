@@ -49,7 +49,7 @@ REBUILT_LINE = "REBUILT"
 # the cleanup's temporary prefix and the day file's own shape.
 def is_a_day_build(command):
     """True for a command that writes the day's file under its temporary name."""
-    if not command or "-progress" in command:
+    if not command or "-progress" in command or "-show_entries" in command:
         return False
     name = os.path.basename(command[-1])
     if not name.startswith(TEMP_PREFIX):

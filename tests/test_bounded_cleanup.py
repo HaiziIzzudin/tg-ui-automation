@@ -336,7 +336,9 @@ def test_measure_file_default_uses_bounded_capture_and_rejects_incomplete_feed(m
     )
     measured = cleanup_checks.measure_file("ffmpeg", "a.mp4")
     assert measured.pictures == 300
-    assert len(seen) == 3
+    # Two picture decodes, the sound decode, and the header read that puts
+    # their ends on one presentation clock.
+    assert len(seen) == 4
 
     def broken_spawn(command):
         return FakeProcess(

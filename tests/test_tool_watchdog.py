@@ -261,6 +261,30 @@ def test_a_command_that_already_asks_for_progress_is_left_alone():
     assert seen[0].count("-progress") == 1
 
 
+def test_the_progress_flag_owner_knows_ffprobe_has_no_progress_report():
+    # The flag decision belongs to the command builder module, not the watchdog.
+    command = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "a.mp4"]
+    assert clip_normalizer.with_progress_report(command) == command
+    assert "-progress" in clip_normalizer.with_progress_report(
+        ["ffmpeg", "-i", "a.mp4", "b.mp4"]
+    )
+
+    process = FakeProcess(["stream|codec_type=video\n"])
+    seen = []
+
+    def spawn(prepared):
+        seen.append(list(prepared))
+        return process
+
+    tool_watchdog.run_watched_command(
+        ["ffprobe", "-v", "error", "a.mp4"],
+        spawn=spawn,
+        line_source=lambda spawned: spawned.read_event,
+        clock=lambda: process.clock.now,
+    )
+    assert "-progress" not in seen[0]
+
+
 # ---------------------------------------------------------------------------
 # The engine's use of the watch: a stopped run is a machine fault
 # ---------------------------------------------------------------------------
@@ -290,6 +314,17 @@ class ReadOnlyTool:
     def __call__(self, command):
         command = list(command)
         self.commands.append(command)
+        if "-show_entries" in command:
+            return test_seam.LegacyCommandOutcome(
+                0,
+                "stream|index=0|codec_type=video|time_base=1/1000000|"
+                "start_pts=0|start_time=0.000000|duration_ts=10000000|"
+                "duration=10.000000\n"
+                "stream|index=1|codec_type=audio|time_base=1/1000000|"
+                "start_pts=0|start_time=0.000000|duration_ts=10000000|"
+                "duration=10.000000\n"
+                "format|start_time=0.000000|duration=10.000000\n",
+            )
         if "-vn" in command:
             return test_seam.LegacyCommandOutcome(0, "out_time_us=10000000\n")
         if "-vf" in command:

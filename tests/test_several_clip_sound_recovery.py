@@ -459,10 +459,64 @@ def test_a_failed_second_copy_labels_the_earlier_verified_copies(
     assert _no_day_marks(day_folder) == []
     unfinished = result.summary.unfinished[0]
     # The first copy's 176 pictures were really verified; the failed second
-    # Clip's own count is shown separately.
+    # Clip's own count is shown separately with its counting basis.
     assert "pictures in previously verified copies: 176" in unfinished
     assert "no earlier Fixed Copy passed" not in unfinished
-    assert "the failed Clip's own picture count is 100" in unfinished
+    assert "the failed Clip's own picture count is 100 (basis converted" in unfinished
+
+
+def test_an_unproved_count_basis_is_unavailable_and_writes_the_copy_once(
+    tmp_path, clock, caplog
+):
+    from core import test_seam
+
+    tool = FakeRecordingTool()
+    day_folder, person, first, second = _two_clip_day(tmp_path, tool)
+    before = snapshot(day_folder)
+    real = tool.__call__
+    copy_writes = []
+
+    def conversion_unavailable(command):
+        if "-progress" in command and "-vf" in command and "-i" in command:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) == first.name:
+                return test_seam.LegacyCommandOutcome(
+                    1, "the conversion could not run\n"
+                )
+        outcome = real(command)
+        if (
+            outcome.return_code == 0
+            and "-filter_complex" in command
+            and "-i" in command
+            and os.path.basename(command[command.index("-i") + 1]) == first.name
+        ):
+            copy_writes.append(list(command))
+        return outcome
+
+    caplog.set_level("INFO", logger="core.cleanup_engine")
+    result = make_engine(
+        day_folder, tool, None, clock, runner=conversion_unavailable,
+        index_check=ready_index_check,
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    # An unavailable count reference is not retried unchanged: one copy write
+    # only, matching the single-Clip route.
+    assert len(copy_writes) == 1
+    assert first.read_bytes() == b"clip bytes"
+    assert second.read_bytes() == b"clip bytes"
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert set(snapshot(day_folder)) - set(before) == {DAY_NOTE_NAME}
+    assert _no_day_marks(day_folder) == []
+    unfinished = result.summary.unfinished[0]
+    assert "unavailable" in unfinished
+    assert "Fixed Copy check" in unfinished
+    assert "no conversion count reference" in unfinished
+    assert "no sound rewrite or unchanged retry was attempted" in unfinished
+    assert (
+        "the failed Clip's own picture count is 176 "
+        "(basis native; conversion count unavailable)" in unfinished
+    )
 
 
 def test_a_rewrite_keeps_the_trim_of_sound_past_the_verified_picture_end(
