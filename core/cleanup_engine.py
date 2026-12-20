@@ -2080,13 +2080,18 @@ class LadderExhausted(Exception):
 
 
 class PictureRescueFailed(Exception):
-    """Raised when the black picture a rescued Clip needs could not be built.
+    """Raised when the black picture a rescued Clip needs cannot be delivered.
 
-    That is a machine fault, not a verdict on the Clip: the sound was proved
-    real, and the tool refused to write the picture that stands beside it. The
-    person's day stops with everything exactly as it was found, no Clip spends
-    one of its attempts, and a later run may try the rescue again.
+    ``kind`` separates a failed write from a written Built Picture that was
+    refused by its own check or whose proof was unavailable. The sound was
+    proved real, so in every case the person's day stops with the Original
+    exactly as it was found, no Clip spends one of its attempts, and the
+    report says which thing happened.
     """
+
+    def __init__(self, message: str, *, kind: str = "refused"):
+        super().__init__(message)
+        self.kind = kind
 
 
 class StagedInputChanged(Exception):
@@ -4929,13 +4934,21 @@ class DayCleanup:
     # Platform extension helpers
     # ------------------------------------------------------------------
 
-    def _build_black_picture_command(self, source, output, seconds, moment, box, encoder):
+    def _build_black_picture_command(
+        self, source, output, seconds, moment, box, encoder, sound_seconds=None
+    ):
         if self._media is not None:
+            if sound_seconds is None:
+                return self._media.black_picture_command(
+                    source, output, seconds, moment, box
+                )
             return self._media.black_picture_command(
-                source, output, seconds, moment, box
+                source, output, seconds, moment, box,
+                sound_seconds=sound_seconds,
             )
         return clip_normalizer.build_black_picture_command(
-            self._tool_path, source, output, seconds, moment, box, encoder=encoder
+            self._tool_path, source, output, seconds, moment, box,
+            encoder=encoder, sound_seconds=sound_seconds,
         )
 
     def _build_single_clip_command(self, source, output, moment, *, sound, shape, box):
@@ -6449,19 +6462,40 @@ class DayCleanup:
             logger.error(f"{person_name}: {reason}. {error}.")
             return PersonResult.failed(person_name, reason)
         except PictureRescueFailed as error:
-            # The sound was proved real and the tool refused to write the picture
-            # that stands beside it. That is a machine fault, not a verdict on the
-            # Clip: the day stops with everything exactly as it was found, and no
-            # Clip spends one of its attempts.
+            # The sound was proved real and the Built Picture could not be
+            # delivered. A failed write is a machine fault that a retry may fix;
+            # a written picture refused by its check, or one whose proof was
+            # unavailable, is reported as that refusal without promising a retry
+            # will help. In every case the day stops with everything exactly as it
+            # was found and no Clip spends one of its attempts.
             spends_attempts = False
-            reason = (
-                f"the black picture a rescued Clip needs could not be built, so "
-                f"{person_name}'s day was left unfinished and everything is where "
-                f"it was"
-            )
-            logger.error(f"{person_name}: {reason}. {error}.")
+            kind = getattr(error, "kind", "refused")
+            if kind == "write":
+                reason = (
+                    "the black picture a rescued Clip needs could not be written, "
+                    f"so {person_name}'s day was left unfinished and everything is "
+                    f"where it was: {error}"
+                )
+                machine_fault = True
+            elif kind == "unavailable":
+                reason = (
+                    "the black picture a rescued Clip needs was written, but its "
+                    "proof was unavailable, so "
+                    f"{person_name}'s day was left unfinished and everything is "
+                    f"where it was: {error}"
+                )
+                machine_fault = False
+            else:
+                reason = (
+                    "the black picture a rescued Clip needs was written but "
+                    "refused its own check, so "
+                    f"{person_name}'s day was left unfinished and everything is "
+                    f"where it was: {error}"
+                )
+                machine_fault = False
+            logger.error(f"{person_name}: {reason}.")
             return PersonResult.failed(
-                person_name, reason, machine_fault=True
+                person_name, reason, machine_fault=machine_fault
             )
         except ClipUnreadable as error:
             # A question a verdict depends on was never answered: the tool could
@@ -8925,47 +8959,147 @@ class DayCleanup:
         self._register_owned_scratch(built_path)
         try:
             encoder = self._choose_encoder()
-            outcome = self._watch(
-                self._build_black_picture_command(
-                    path,
-                    built_path,
-                    seconds,
-                    clip_moment(name),
-                    box,
-                    encoder,
-                ),
-                discard=(built_path,),
-            )
         except (clip_normalizer.NoEncoderAvailable, OSError) as error:
             raise PictureRescueFailed(
-                f"the black picture of '{relative}' could not be built: "
-                f"{_one_line(str(error))}"
+                f"the black picture of '{relative}' could not be written: "
+                f"{_one_line(str(error))}",
+                kind="write",
             ) from error
-        if not outcome_succeeded(outcome) or not self._has_content(built_path):
+
+        def write(sound_seconds: Optional[float] = None) -> Optional[Failure]:
+            """Write the Built Picture, retargeting only its sound if asked."""
+            try:
+                outcome = self._watch(
+                    self._build_black_picture_command(
+                        path,
+                        built_path,
+                        seconds,
+                        clip_moment(name),
+                        box,
+                        encoder,
+                        sound_seconds=sound_seconds,
+                    ),
+                    discard=(built_path,),
+                )
+            except OSError as error:
+                self._remove_quietly(built_path)
+                return Failure(plain=_one_line(str(error)))
+            if not outcome_succeeded(outcome) or not self._has_content(built_path):
+                self._remove_quietly(built_path)
+                return Failure(
+                    plain=_one_line(outcome_diagnostic(outcome))
+                )
+            return None
+
+        def inspect_written():
+            """Read the Built Picture from scratch and judge it as a unit."""
+            verdict = cleanup_checks.measure_twice(
+                lambda: cleanup_checks.measure_file(
+                    self._tool_path,
+                    built_path,
+                    self._watch,
+                    shape_reader=self._read_shape,
+                    sound_reader=self._sound_reader,
+                ),
+                cleanup_checks.check_unit,
+            )
+            if verdict.passed and verdict.measurement is not None:
+                return None, verdict.verdict, verdict.measurement
+            unavailable = bool(
+                getattr(verdict.measurement, "clock_problem", "")
+                and verdict.failed == "U4"
+            )
+            problem = ProofProblem(
+                sentence=(
+                    f"the black picture of '{relative}' did not pass its own "
+                    f"check ({verdict.failed}: {verdict.reason})"
+                ),
+                stage="Built Picture check",
+                verdict=verdict.verdict,
+                measurement=verdict.measurement,
+                unavailable=unavailable,
+            )
+            return problem, verdict.verdict, verdict.measurement
+
+        budget = RewriteBudget()
+        repaired = False
+        measured = None
+        while True:
+            write_problem = write()
+            if write_problem is not None:
+                raise PictureRescueFailed(
+                    f"the black picture of '{relative}' could not be written: "
+                    f"{write_problem.plain}",
+                    kind="write",
+                )
+            if built_path not in scratch:
+                scratch.append(built_path)
+            checked, verdict, current = inspect_written()
+            if checked is None:
+                measured = current
+                break
+            decision = cleanup_checks.sound_rewrite_decision(
+                verdict, stage="Built Picture check"
+            )
+            if decision.unavailable:
+                self._remove_quietly(built_path)
+                raise PictureRescueFailed(
+                    f"{checked.sentence}; the proof was unavailable at the Built "
+                    f"Picture check, so no targeted rewrite was attempted",
+                    kind="unavailable",
+                )
+            if decision.rewrite_allowed:
+                wrote = [False]
+
+                def write_replacement(target: float) -> Optional[Failure]:
+                    problem = write(sound_seconds=target)
+                    wrote[0] = problem is None
+                    return problem
+
+                def inspect_replacement() -> Optional[Failure]:
+                    nonlocal measured
+                    replacement, _replacement_verdict, replacement_numbers = (
+                        inspect_written()
+                    )
+                    if replacement is None:
+                        measured = replacement_numbers
+                        return None
+                    return self._after_targeted_rewrite_failure(replacement)
+
+                rewrote, rewrite_problem = self._one_targeted_rewrite(
+                    person_name,
+                    built_path,
+                    decision,
+                    budget,
+                    write=write_replacement,
+                    inspect=inspect_replacement,
+                )
+                if rewrite_problem is not None:
+                    self._remove_quietly(built_path)
+                    if not wrote[0]:
+                        raise PictureRescueFailed(
+                            f"the black picture of '{relative}' was written, but "
+                            f"its one targeted rewrite could not be written: "
+                            f"{rewrite_problem.plain}",
+                            kind="write",
+                        )
+                    raise PictureRescueFailed(
+                        f"the black picture of '{relative}' was written but "
+                        f"refused its own check after one targeted rewrite: "
+                        f"{rewrite_problem.plain}",
+                        kind="refused",
+                    )
+                repaired = rewrote
+                break
+            # No proved sound-end target: the written picture is refused as it
+            # stands and nothing is guessed or rewritten.
             self._remove_quietly(built_path)
             raise PictureRescueFailed(
-                f"the black picture of '{relative}' was not written: "
-                f"{_one_line(outcome_diagnostic(outcome))}"
+                f"{checked.sentence}; no targeted rewrite was possible "
+                f"({decision.reason})",
+                kind="refused",
             )
 
-        scratch.append(built_path)
-        verdict = cleanup_checks.measure_twice(
-            lambda: cleanup_checks.measure_file(
-                self._tool_path,
-                built_path,
-                self._watch,
-                shape_reader=self._read_shape,
-                sound_reader=self._sound_reader,
-            ),
-            cleanup_checks.check_unit,
-        )
-        if not verdict.passed or verdict.measurement is None:
-            raise PictureRescueFailed(
-                f"the black picture of '{relative}' did not pass its own check "
-                f"({verdict.failed}: {verdict.reason})"
-            )
-
-        measured = verdict.measurement
         self._remember_unit(built_path, measured)
         unit = PreparedClip(
             path=built_path,
@@ -8973,6 +9107,15 @@ class DayCleanup:
             facts=self._facts_from_measurement(built_path, measured),
             origin=path,
         )
+        if repaired:
+            message = (
+                f"{person_name}: the Built Picture under "
+                f"'{os.path.basename(path)}' was written but refused its own "
+                f"check; its sound was rewritten once to the proved picture end "
+                f"and the replacement passed every check."
+            )
+            logger.info(message)
+            self._run_messages.append(message)
         logger.info(
             f'{person_name}: a black picture of {spoken_seconds(seconds)} was '
             f'built under "{os.path.basename(path)}"\'s real sound, in the day\'s '

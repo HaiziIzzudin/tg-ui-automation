@@ -32,6 +32,7 @@ hand, so the stamp is never left to a carry-over.
 
 import datetime
 import logging
+import math
 import os
 import struct
 import subprocess
@@ -743,15 +744,37 @@ def silent_sound_input(sound: SoundFacts) -> List[str]:
     ]
 
 
+def whole_frame_ceiling(picture_seconds: float) -> int:
+    """Return the smallest whole day-rate picture count covering *picture_seconds*.
+
+    A rescued sound that ends between two Day Box frames needs the picture to
+    cover the whole real sound, never round down and cut its tail. Rounding the
+    product first removes floating-point dust so an exact frame stays exact.
+    """
+    frames = int(math.ceil(round(picture_seconds * TARGET_FRAME_RATE, 6)))
+    return max(1, frames)
+
+
+def black_picture_pad_chain(target_seconds: float) -> str:
+    """Return the sound chain that only pads a rescued sound with silence.
+
+    It deliberately carries no ``atrim``: real rescued sound is never cut to
+    make a check pass. The rounding tail is the only added material, so
+    ``apad=whole_dur`` fills from the measured real end to the whole-frame end.
+    """
+    return f"{AUDIO_NORMALIZER},apad=whole_dur={target_seconds:.6f}"
+
+
 def black_picture_input(picture_seconds: float, box: PictureShape) -> List[str]:
     """Return the synthetic input a black picture is built from.
 
     The box's own size, the day's rate, and a length on the day's own grid, so
-    the picture this source yields is exactly the count the day will hold. It is
-    the picture side's mirror of :func:`silent_sound_input`: a placeholder built
-    at the length of the material it stands beside, never a stretch of it.
+    the picture this source yields is exactly the count the day will hold. The
+    count is rounded up so the picture covers the whole real sound; it is the
+    picture side's mirror of :func:`silent_sound_input`: a placeholder built at
+    the length of the material it stands beside, never a cut of it.
     """
-    frames = max(1, int(round(picture_seconds * TARGET_FRAME_RATE)))
+    frames = whole_frame_ceiling(picture_seconds)
     length = frames / TARGET_FRAME_RATE
     return [
         "-f", "lavfi",
@@ -1218,6 +1241,7 @@ def build_black_picture_command(
     box: PictureShape,
     encoder: Optional[Encoder] = None,
     runner=None,
+    sound_seconds: Optional[float] = None,
 ) -> List[str]:
     """Return the command that builds a black picture under a Clip's real sound.
 
@@ -1228,17 +1252,20 @@ def build_black_picture_command(
     picture stands in for the picture.
 
     The black picture is built in *box* (the day's own box, fixed after the
-    survey), at the day's rate, and at the length of the kept sound rounded onto
-    the day's picture grid, so the sound is padded or cut to that same length. It
-    matches the box exactly, so the day's fitting mode is invisible on it. The
-    result is an ordinary unit: the caller checks it, and its copy joins the day
-    like any other.
+    survey), at the day's rate, and at the smallest whole-frame length that
+    covers the kept sound, so real rescued sound is never cut. The sound chain
+    only pads the added rounding tail with silence. *sound_seconds*, when given,
+    retargets that pad to a proved picture end for a single targeted rewrite
+    while the picture length stays the same. The picture matches the box
+    exactly, so the day's fitting mode is invisible on it. The result is an
+    ordinary unit: the caller checks it, and its copy joins the day like any
+    other.
     """
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
-    frames = max(1, int(round(picture_seconds * TARGET_FRAME_RATE)))
+    frames = whole_frame_ceiling(picture_seconds)
     length = frames / TARGET_FRAME_RATE
-    sound = SoundFacts(picture_seconds=length, has_usable_sound=True)
+    target = length if sound_seconds is None else float(sound_seconds)
     return [
         tool_path,
         "-hide_banner",
@@ -1248,7 +1275,7 @@ def build_black_picture_command(
         *black_picture_input(picture_seconds, box),
         "-i", source_path,
         "-filter_complex",
-        f"[0:v]{picture_chain(box)}[v];[1:a]{sound_chain(sound)}[a]",
+        f"[0:v]{picture_chain(box)}[v];[1:a]{black_picture_pad_chain(target)}[a]",
         "-map", "[v]",
         "-map", "[a]",
         *chosen.video_arguments(),

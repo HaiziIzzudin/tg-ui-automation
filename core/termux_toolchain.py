@@ -1017,7 +1017,8 @@ class AndroidMedia:
         )
 
     def black_picture_command(
-        self, source_path, output_path, picture_seconds, creation_time, box
+        self, source_path, output_path, picture_seconds, creation_time, box,
+        sound_seconds=None,
     ):
         validate_local_mp4(source_path)
         return clip_normalizer.build_black_picture_command(
@@ -1028,6 +1029,7 @@ class AndroidMedia:
             creation_time,
             box,
             encoder=self.pinned_encoder(),
+            sound_seconds=sound_seconds,
         )
 
     def capability_command(self, output_path):
