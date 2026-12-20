@@ -40,6 +40,30 @@ def day_folder_path(
     return os.path.join(save_folder, day_folder_name(folder_prefix, recording_day))
 
 
+def recording_day_from_folder_name(folder_name: str):
+    """Return the Recording Day a Day Folder's name carries, or ``None``.
+
+    The name is the prefix, one dash, and eight digits, or the eight digits
+    alone when there is no prefix. The date must be a real calendar date: a
+    folder called ``Clips-20241301`` is not a Day Folder, and guessing a nearby
+    day would be worse than refusing.
+    """
+    text = (folder_name or "").strip()
+    date_text_length = len(datetime.date(2000, 1, 1).strftime(
+        DAY_FOLDER_DATE_FORMAT
+    ))
+    if len(text) < date_text_length or not text[-date_text_length:].isdigit():
+        return None
+    if len(text) > date_text_length and text[-date_text_length - 1] != "-":
+        return None
+    try:
+        return datetime.datetime.strptime(
+            text[-date_text_length:], DAY_FOLDER_DATE_FORMAT
+        ).date()
+    except ValueError:
+        return None
+
+
 def person_folder_path(day_folder: str, clean_name: str) -> str:
     """Return one Listed Person's folder, directly inside *day_folder*.
 

@@ -1,3 +1,15 @@
+import sys
+
+if sys.platform != "win32":
+    _REFUSAL = (
+        "This command only runs on Windows. On Termux, only manual Daily "
+        "Cleanup is supported."
+    )
+    if __name__ == "__main__":
+        print(_REFUSAL, file=sys.stderr)
+        raise SystemExit(1)
+    raise ImportError(_REFUSAL)
+
 import os
 import re
 import sys
