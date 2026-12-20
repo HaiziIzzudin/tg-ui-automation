@@ -238,7 +238,7 @@ class TestDeadlines:
 
         feeder = threading.Thread(target=feed, daemon=True)
         feeder.start()
-        result = runner.run(["ffmpeg", "-i", "in.mp4"], watch_progress=True)
+        result = runner.run(["ffmpeg", "-f", "lavfi", "-i", "color=c=black:s=16x16", "-f", "null", "-"], watch_progress=True)
         feeder.join(timeout=1.0)
         assert result.problem == ""
         assert result.return_code == 0
@@ -266,7 +266,7 @@ class TestDeadlines:
         feeder = threading.Thread(target=feed, daemon=True)
         feeder.start()
         started = time.monotonic()
-        result = runner.run(["ffmpeg", "-i", "in.mp4"], watch_progress=True)
+        result = runner.run(["ffmpeg", "-f", "lavfi", "-i", "color=c=black:s=16x16", "-f", "null", "-"], watch_progress=True)
         elapsed = time.monotonic() - started
         feeder.join(timeout=1.0)
         assert "did not finish in time" in result.problem
@@ -547,7 +547,7 @@ class TestOwnedStop:
 
         canceller = threading.Thread(target=cancel_soon, daemon=True)
         canceller.start()
-        result = runner.run(["ffmpeg", "-i", "in.mp4"])
+        result = runner.run(["ffmpeg", "-f", "lavfi", "-i", "color=c=black:s=16x16", "-f", "null", "-"])
         canceller.join(timeout=1.0)
         assert "interrupted" in result.problem
         kinds = [call[0] for call in control.calls]

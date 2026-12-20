@@ -18,10 +18,6 @@ SETTINGS_FOLDER = os.path.join(".config", "tg-ui-automation")
 SETTINGS_FILE_NAME = "cleanup.json"
 DEFAULT_STAGING_NAME = "tg-ui-automation-staging"
 
-ORIGINALS_MOVE = "move-to-recovery"
-ORIGINALS_KEEP = "keep"
-ORIGINALS_CHOICES = (ORIGINALS_MOVE, ORIGINALS_KEEP)
-
 _CHOICE_FIELDS = {
     "CLEANUP_EMPTY_CLIPS": (
         "empty_clips",
@@ -50,8 +46,8 @@ _CHOICE_FIELDS = {
     ),
     "CLEANUP_ORIGINALS": (
         "originals",
-        ORIGINALS_MOVE,
-        ORIGINALS_CHOICES,
+        config.ORIGINALS_MOVE,
+        config.ORIGINALS_CHOICES,
     ),
 }
 
@@ -214,7 +210,7 @@ def parse_cleanup_settings(data: Any, *, home: Optional[str] = None) -> CleanupS
     """Validate one decoded JSON object into settings, or raise SettingsError."""
     if not isinstance(data, dict):
         raise SettingsError(
-            "The cleanup settings file must hold one JSON object of setting "
+            "The cleanup settings file must hold one settings object of setting "
             "names and values."
         )
     unknown = sorted(str(key) for key in data if key not in KNOWN_KEYS)
@@ -236,8 +232,9 @@ def parse_cleanup_settings(data: Any, *, home: Optional[str] = None) -> CleanupS
     )
     if stop >= warn:
         raise SettingsError(
-            "The cleanup setting STREAMS_DISK_STOP_GB must be lower than "
-            "STREAMS_DISK_WARN_GB. Lower the stop level or raise the warn level."
+            "The disk stop setting STREAMS_DISK_STOP_GB must be lower than the "
+            "disk warning setting STREAMS_DISK_WARN_GB. Lower the stop level "
+            "or raise the warning level."
         )
     return CleanupSettings(
         log_level=_log_level_setting(data),
@@ -263,7 +260,7 @@ def load_cleanup_settings(
     if not os.path.isfile(settings_path):
         raise SettingsError(
             f"The cleanup settings path '{settings_path}' is not a file. "
-            "Give a folder that does not exist or one regular cleanup.json file."
+            "Give a folder that does not exist or one regular settings file."
         )
     try:
         with open(settings_path, "r", encoding="utf-8") as handle:
@@ -276,6 +273,6 @@ def load_cleanup_settings(
         data = json.loads(text) if text.strip() else {}
     except json.JSONDecodeError as error:
         raise SettingsError(
-            f"The cleanup settings file '{settings_path}' is not valid JSON: {error}"
+            f"The cleanup settings file '{settings_path}' is not written as valid settings text: {error}"
         ) from error
     return parse_cleanup_settings(data, home=base_home)

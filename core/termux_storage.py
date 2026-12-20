@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
 from typing import runtime_checkable
 
+from . import config
 from . import day_folders
 
 RESERVED_RECOVERY_NAME = ".cleanup-recovery"
@@ -319,6 +320,23 @@ class LocalStorageOS:
 
     def close_fd(self, fd: int) -> None:
         os.close(fd)
+
+    def sync_file(self, path: str) -> None:
+        """Flush one file's written bytes to the filesystem."""
+        flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(path, flags)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def is_executable(self, path: str) -> bool:
+        """True when *path* may be executed by this platform's rules."""
+        if os.name == "posix":
+            return os.access(path, os.X_OK)
+        return True
 
     def sync_dir(self, path: str) -> None:
         if os.name == "nt":
@@ -1237,7 +1255,7 @@ def probe_folder_storage(
                 "no recordings or notes were changed."
             )
 
-            if getattr(settings, "originals", "move-to-recovery") == "move-to-recovery":
+            if getattr(settings, "originals", config.ORIGINALS_MOVE) == config.ORIGINALS_MOVE:
                 recovery_root, created_root = ensure_recovery_root(
                     lease.staging_root, os_adapter=seam
                 )
@@ -1705,10 +1723,31 @@ def sweep_abandoned_scratch(
         try:
             path = resolve_note_path(day, normalized, os_adapter=seam)
         except (UnsafeNotePath, OSError) as exc:
+            candidate = os.path.join(day, *normalized.split("/"))
+            if not os.path.lexists(candidate):
+                try:
+                    ledger.forget(relative)
+                except OSError as forget_error:
+                    left_behind.append(
+                        (
+                            relative,
+                            "the old ledger entry could not be cleared: "
+                            f"{forget_error}",
+                        )
+                    )
+                continue
             refused.append((relative, str(exc)))
             continue
         try:
             info = seam.lstat(path)
+        except FileNotFoundError:
+            try:
+                ledger.forget(relative)
+            except OSError as exc:
+                left_behind.append(
+                    (relative, f"the old ledger entry could not be cleared: {exc}")
+                )
+            continue
         except OSError as exc:
             refused.append((relative, f"the recorded scratch could not be read: {exc}"))
             continue

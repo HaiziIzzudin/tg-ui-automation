@@ -9,6 +9,7 @@ import argparse
 import os
 from typing import Optional, Sequence
 
+from . import config
 from . import day_folders
 from .termux_media import ToolRunner, default_tool_runner
 from .termux_reports import (
@@ -52,8 +53,9 @@ def build_parser() -> argparse.ArgumentParser:
         "day_folder",
         nargs="?",
         help=(
-            "one finished Day Folder to clean, named YYYYMMDD or ending in "
-            "-YYYYMMDD, for example $HOME/tg-ui-automation-staging/Recordings-20260105"
+            "one finished Day Folder to clean, for example "
+            "$HOME/tg-ui-automation-staging/Recordings-20260105; the folder "
+            "name carries the recording day's date"
         ),
     )
     parser.add_argument(
@@ -320,10 +322,10 @@ def _run_admitted(
             "unverified was promoted; rerun once the cause is fixed."
         )
     extra_lines = ()
-    if getattr(settings, "originals", "move-to-recovery") == "keep":
+    if getattr(settings, "originals", config.ORIGINALS_MOVE) == config.ORIGINALS_KEEP:
         extra_lines = (
-            "Originals mode: keep. Originals and Person Folders stay in place "
-            "on purpose.",
+            "Originals: stay in place on purpose. Originals and Person Folders "
+            "are kept.",
         )
     return _run_report_from_result(day_result, extra_lines=extra_lines)
 

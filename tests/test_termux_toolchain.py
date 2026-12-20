@@ -99,6 +99,15 @@ class TestToolResolution:
         assert "FFprobe" in " ".join(resolution.lines)
         assert "ffprobe" in " ".join(resolution.lines).casefold()
 
+    def test_missing_tool_prose_does_not_name_a_setting_key(self):
+        resolution = termux_toolchain.resolve_toolchain(
+            "ffmpeg-missing", runner=ScriptedRunner(), which=lambda _name: None
+        )
+        assert resolution.ready is False
+        text = " ".join(resolution.lines)
+        assert "STREAMS_FFMPEG_PATH" not in text
+        assert "media tool setting" in text
+
     def test_version_mismatch_is_reported(self, tmp_path):
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()

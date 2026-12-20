@@ -255,6 +255,12 @@ class OwnedToolRunner:
                 output="",
                 problem=TOOL_LAUNCH_FAILED_PROBLEM,
             )
+        from .termux_toolchain import validate_media_command
+
+        validate_media_command(
+            command_list,
+            allowed_concat_root=getattr(lease, "folder", None),
+        )
         if self._cancel_event.is_set():
             return ToolResult(
                 return_code=-1, output="", problem=TOOL_CANCELLED_PROBLEM

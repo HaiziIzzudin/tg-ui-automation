@@ -32,6 +32,14 @@ class TestPlatformSelection:
         assert platform_entry.select_platform() == platform_entry.UNSUPPORTED
 
 
+    def test_manual_entry_uses_the_one_platform_owner(self):
+        source = (ROOT / "daily_cleanup.py").read_text(encoding="utf-8")
+        assert "from core import platform_entry" in source
+        assert "def select_profile" not in source
+        assert "UNSUPPORTED_MANUAL_REASON =" not in source
+        assert "PLATFORM_WINDOWS =" not in source
+
+
 class TestRefusalMessage:
     def test_message_names_windows_and_only_manual_cleanup(self):
         assert platform_entry.UNSUPPORTED_LAUNCHER_REASON == (

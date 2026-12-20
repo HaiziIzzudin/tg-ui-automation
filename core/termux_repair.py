@@ -19,6 +19,7 @@ from . import bounded_capture
 from . import cleanup_engine
 from . import clip_normalizer
 from . import index_rebuild
+from . import termux_storage
 
 
 @dataclass(frozen=True)
@@ -93,7 +94,7 @@ def _default_native_check(path: str) -> bool:
     try:
         if not os.path.isfile(path):
             return False
-        if os.name == "posix" and not os.access(path, os.X_OK):
+        if not termux_storage.LocalStorageOS().is_executable(path):
             return False
         with open(path, "rb") as handle:
             magic = handle.read(4)
@@ -106,23 +107,13 @@ def _captured_outcome(tools, command, *, lease, deadline_seconds):
     """Run one command through an Android tool runner as a bounded outcome."""
     command = list(command)
     reducer = cleanup_engine.reducer_for_command(command)
-    try:
-        result = tools.run(
-            command,
-            lease=lease,
-            deadline_seconds=deadline_seconds,
-            watch_progress=False,
-            reducer=reducer,
-        )
-    except TypeError as error:
-        if "reducer" not in str(error):
-            raise
-        result = tools.run(
-            command,
-            lease=lease,
-            deadline_seconds=deadline_seconds,
-            watch_progress=False,
-        )
+    result = tools.run(
+        command,
+        lease=lease,
+        deadline_seconds=deadline_seconds,
+        watch_progress=False,
+        reducer=reducer,
+    )
     diagnostic = str(getattr(result, "output", "") or "")
     problem = str(getattr(result, "problem", "") or "")
     if problem:

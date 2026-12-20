@@ -19,13 +19,14 @@ from typing import Callable, Optional, Sequence, Tuple
 
 from . import cleanup_engine
 from . import clip_normalizer
+from .termux_process import Deadlines
 
 
-class InvalidMediaInput(ValueError):
+class InvalidMediaInput(cleanup_engine.MachineToolFault, ValueError):
     """A media input is not a local MP4 or a verified generated concat list."""
 
 
-class MediaToolFault(cleanup_engine.ClipUnreadable):
+class MediaToolFault(cleanup_engine.MachineToolFault):
     """The media tool could not be started, timed out, or gave no usable answer."""
 
 
@@ -75,11 +76,20 @@ def _result_problem(result) -> str:
     return str(getattr(result, "problem", "") or "")
 
 
-def _tool_command_result(runner, command: Sequence[str], *, lease=None, watch_progress=False):
+def _tool_command_result(
+    runner,
+    command: Sequence[str],
+    *,
+    lease=None,
+    watch_progress=False,
+    deadline_seconds=None,
+):
+    validate_media_command(command)
     try:
         return runner.run(
             list(command),
             lease=lease,
+            deadline_seconds=deadline_seconds,
             watch_progress=watch_progress,
         )
     except cleanup_engine.ClipUnreadable:
@@ -174,7 +184,8 @@ def resolve_toolchain(
             ready=False,
             lines=(
                 f"Media tools: not ready. FFmpeg was not found ('{ffmpeg_setting}'). "
-                "Install FFmpeg or set STREAMS_FFMPEG_PATH to its executable.",
+                "Install FFmpeg, or point the cleanup's media tool setting at "
+                "its executable.",
             ),
             problem=(
                 f"FFmpeg was not found ('{ffmpeg_setting}'); nothing was changed"
@@ -188,7 +199,7 @@ def resolve_toolchain(
                 "native executable.",
             ),
             problem=(
-                f"FFmpeg at '{ffmpeg_path}' is not a used native executable; "
+                f"FFmpeg at '{ffmpeg_path}' is not a usable native executable; "
                 "nothing was changed"
             ),
         )
@@ -481,7 +492,10 @@ def validate_media_command(
             raise InvalidMediaInput("the media command has an input with no path")
         input_path = args[index + 1]
         input_format = None
-        for back in range(index - 1, max(-1, index - 5), -1):
+        previous_input = index - 1
+        while previous_input >= 0 and args[previous_input] != "-i":
+            previous_input -= 1
+        for back in range(index - 1, previous_input, -1):
             if args[back] == "-f" and back + 1 < index:
                 input_format = args[back + 1]
                 break
@@ -522,7 +536,7 @@ def prove_pinned_encoder(ffmpeg_path: str, runner, *, lease=None) -> clip_normal
         )
     if _result_code(result) != 0:
         raise clip_normalizer.NoEncoderAvailable(
-            "the pinned software H.264 encoder (libx264) failed its trial: "
+            "the software picture encoder failed its trial: "
             + _result_output(result).strip()
         )
     return PINNED_ENCODER
@@ -773,6 +787,7 @@ def probe_audio(
         runner,
         build_strict_audio_command(ffmpeg_path, path),
         lease=lease,
+        deadline_seconds=Deadlines().long_job_seconds,
     )
     if _result_problem(decoded):
         raise MediaToolFault(
@@ -871,6 +886,7 @@ def measure_clip(
         runner,
         cleanup_engine.build_decoded_facts_command(ffmpeg_path, path),
         lease=lease,
+        deadline_seconds=Deadlines().long_job_seconds,
     )
     if _result_problem(picture):
         raise MediaToolFault(
@@ -884,6 +900,7 @@ def measure_clip(
         runner,
         cleanup_engine.build_converted_count_command(ffmpeg_path, path),
         lease=lease,
+        deadline_seconds=Deadlines().long_job_seconds,
     )
     if _result_problem(converted):
         raise MediaToolFault(
@@ -1135,11 +1152,11 @@ def _validate_proof_header(data: dict, expected_moment: datetime.datetime) -> Op
     if video is None or audio is None:
         return "the generated output is missing its picture or sound stream"
     if video.get("codec_name") != "h264":
-        return f"the generated picture codec is not H.264 ({video.get('codec_name')})"
+        return f"the generated picture is not H.264 ({video.get('codec_name')})"
     if str(video.get("profile", "")).casefold() != "high":
-        return f"the generated picture profile is not High ({video.get('profile')})"
+        return f"the generated picture is not in the expected High profile ({video.get('profile')})"
     if video.get("pix_fmt") != clip_normalizer.TARGET_PIXEL_FORMAT:
-        return f"the generated picture pixel format is not yuv420p ({video.get('pix_fmt')})"
+        return f"the generated picture is not in the expected pixel format ({video.get('pix_fmt')})"
     if (
         video.get("width") != clip_normalizer.TARGET_WIDTH
         or video.get("height") != clip_normalizer.TARGET_HEIGHT
@@ -1149,7 +1166,7 @@ def _validate_proof_header(data: dict, expected_moment: datetime.datetime) -> Op
             f"({video.get('width')}x{video.get('height')})"
         )
     if str(video.get("r_frame_rate")) != f"{clip_normalizer.TARGET_FRAME_RATE}/1":
-        return f"the generated picture rate is not 30 fps ({video.get('r_frame_rate')})"
+        return f"the generated picture is not at the expected frame rate ({video.get('r_frame_rate')})"
     if audio.get("codec_name") != "aac":
         return f"the generated sound codec is not AAC ({audio.get('codec_name')})"
     if str(audio.get("sample_rate")) != str(clip_normalizer.TARGET_AUDIO_SAMPLE_RATE):

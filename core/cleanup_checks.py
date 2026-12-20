@@ -1701,6 +1701,8 @@ def measure_salvaged_piece(
             silence_declared=silence_declared,
             sound_reader=sound_reader,
         )
+    except cleanup_engine.MachineToolFault:
+        raise
     except cleanup_engine.ClipUnreadable:
         return None
     if unit is None:
@@ -1754,6 +1756,8 @@ def measure_fixed_copy(
             shape_reader=shape_reader,
             sound_reader=sound_reader,
         )
+    except cleanup_engine.MachineToolFault:
+        raise
     except cleanup_engine.ClipUnreadable:
         copy_unit = None
     if original is None:
@@ -1765,6 +1769,8 @@ def measure_fixed_copy(
                 shape_reader=shape_reader,
                 sound_reader=sound_reader,
             )
+        except cleanup_engine.MachineToolFault:
+            raise
         except cleanup_engine.ClipUnreadable:
             return None
     else:
@@ -1842,6 +1848,8 @@ def measure_day_file(
             shape_reader=shape_reader,
             sound_reader=sound_reader,
         )
+    except cleanup_engine.MachineToolFault:
+        raise
     except cleanup_engine.ClipUnreadable:
         unit = None
     if unit is None or unit.pictures <= 0:

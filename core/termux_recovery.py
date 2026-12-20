@@ -24,14 +24,13 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import cleanup_engine
+from . import config
 from . import termux_storage
 
 RECEIPT_NAME = "receipt.json"
 RECEIPT_VERSION = 1
 EMPTY_FOLDER_DIR = "empty-folders"
 EMPTY_CLIP_SHORT = "empty-clip"
-ORIGINALS_MOVE = "move-to-recovery"
-ORIGINALS_KEEP = "keep"
 
 
 class ReceiptError(ValueError):
@@ -562,15 +561,15 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         day_folder: str,
         staging_root: str,
         *,
-        originals_mode: str = ORIGINALS_MOVE,
+        originals_mode: str = config.ORIGINALS_MOVE,
         leftover_originals: str = cleanup_engine.LEFTOVER_ORIGINALS_FINISH,
         os_adapter: Optional[termux_storage.LocalStorageOS] = None,
     ):
         self.day_folder = os.path.abspath(os.path.normpath(str(day_folder)))
         self.staging_root = os.path.abspath(os.path.normpath(str(staging_root)))
         self.originals_mode = (
-            ORIGINALS_KEEP if str(originals_mode).strip().lower() == ORIGINALS_KEEP
-            else ORIGINALS_MOVE
+            config.ORIGINALS_KEEP if str(originals_mode).strip().lower() == config.ORIGINALS_KEEP
+            else config.ORIGINALS_MOVE
         )
         self.leftover_originals = (
             cleanup_engine.LEFTOVER_ORIGINALS_REPORT
@@ -585,7 +584,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
     # -- before publication -------------------------------------------------
 
     def before_publish(self, context) -> Optional[str]:
-        if self.originals_mode == ORIGINALS_KEEP:
+        if self.originals_mode == config.ORIGINALS_KEEP:
             return None
         try:
             token = uuid.uuid4().hex[:16]
@@ -696,7 +695,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
     # -- after publication --------------------------------------------------
 
     def after_publish(self, context):
-        if self.originals_mode == ORIGINALS_KEEP:
+        if self.originals_mode == config.ORIGINALS_KEEP:
             originals = tuple(context.originals)
             message = (
                 f"{context.person}: Originals and the Person Folder were kept in "
@@ -768,7 +767,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
 
     def _moves_allowed(self) -> bool:
         return (
-            self.originals_mode == ORIGINALS_MOVE
+            self.originals_mode == config.ORIGINALS_MOVE
             and self.leftover_originals == cleanup_engine.LEFTOVER_ORIGINALS_FINISH
         )
 
@@ -783,7 +782,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                 "the top of the day folder; eligible Originals were moved to "
                 f"private recovery at '{token_dir}'."
             )
-        if self.originals_mode == ORIGINALS_KEEP:
+        if self.originals_mode == config.ORIGINALS_KEEP:
             return (
                 f"{person}: the day file '{name}' passed every check and is at "
                 "the top of the day folder; Originals and the Person Folder were "

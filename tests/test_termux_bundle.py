@@ -28,6 +28,7 @@ EXPECTED_CORE = {
     "core/index_rebuild.py",
     "core/logging_setup.py",
     "core/paths.py",
+    "core/platform_entry.py",
     "core/streams_config.py",
     "core/termux_day.py",
     "core/termux_entry.py",

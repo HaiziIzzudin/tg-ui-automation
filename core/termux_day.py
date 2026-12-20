@@ -13,6 +13,8 @@ from typing import Optional
 from . import bounded_capture
 from . import cleanup_engine
 from . import clip_normalizer
+from . import config
+from .termux_process import Deadlines
 from .termux_repair import repair_for_settings
 
 
@@ -23,6 +25,11 @@ class TermuxFileOps:
         from .termux_storage import LocalStorageOS
 
         self._os = os_adapter or LocalStorageOS()
+
+    @property
+    def adapter(self):
+        """Return the storage adapter this boundary delegates to."""
+        return self._os
 
     def identity(self, path: str):
         return self._os.entry_identity(path)
@@ -37,60 +44,53 @@ class TermuxFileOps:
         self._os.sync_dir(path)
 
     def sync_file(self, path: str) -> None:
-        flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
-        fd = os.open(path, flags)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        self._os.sync_file(path)
 
 
 class TermuxEngineRunner:
     """Run one engine command through the owned runner and return its outcome."""
 
-    def __init__(self, tools, lease, *, long_deadline_seconds: float = 600.0):
+    def __init__(self, tools, lease, *, long_deadline_seconds: Optional[float] = None):
         self._tools = tools
         self._lease = lease
-        self._long_deadline = long_deadline_seconds
+        self._long_deadline = (
+            Deadlines().long_job_seconds
+            if long_deadline_seconds is None
+            else float(long_deadline_seconds)
+        )
 
-    def _deadline(self, command) -> Optional[float]:
-        text = [str(part) for part in command]
-        if any(part in text for part in ("-show_entries",)):
-            return self._long_deadline
-        if text and os.path.basename(text[0]).casefold().startswith("ffprobe"):
-            return self._long_deadline
-        return None
+    def _deadline(self, command) -> float:
+        # Every command the engine sends here without the progress watchdog
+        # reads a real recording (decode, frame count, tolerant read, header or
+        # packet probe). None of them is the short synthetic proof job, so all
+        # get the long bounded job deadline instead of the short-probe limit.
+        return self._long_deadline
 
     def __call__(self, command, *, watch_progress: bool = False):
+        from .termux_toolchain import validate_media_command
+
+        validate_media_command(
+            command,
+            allowed_concat_root=getattr(self._lease, "folder", None),
+        )
         reducer = cleanup_engine.reducer_for_command(command)
         deadline = None if watch_progress else self._deadline(command)
         dump = getattr(self._tools, "dump", None)
         if dump is not None:
             dump(command)
-        try:
-            result = self._tools.run(
-                command,
-                lease=self._lease,
-                deadline_seconds=deadline,
-                watch_progress=watch_progress,
-                reducer=reducer,
-            )
-        except TypeError as error:
-            if "reducer" not in str(error):
-                raise
-            result = self._tools.run(
-                command,
-                lease=self._lease,
-                deadline_seconds=deadline,
-                watch_progress=watch_progress,
-            )
-        diagnostic = result.output or ""
-        if result.problem:
-            diagnostic = (
-                f"{result.problem}: {diagnostic}" if diagnostic else result.problem
-            )
+        result = self._tools.run(
+            command,
+            lease=self._lease,
+            deadline_seconds=deadline,
+            watch_progress=watch_progress,
+            reducer=reducer,
+        )
+        problem = str(getattr(result, "problem", "") or "")
+        if problem:
+            diagnostic = str(getattr(result, "output", "") or "")
+            reason = f"{problem}: {diagnostic}" if diagnostic else problem
+            raise cleanup_engine.MachineToolFault(reason)
+        diagnostic = str(getattr(result, "output", "") or "")
         return bounded_capture.CapturedOutcome(
             return_code=int(result.return_code),
             feed_complete=bool(getattr(result, "feed_complete", True)),
@@ -104,10 +104,36 @@ class TermuxEngineRunner:
         )
 
 
+class _OwnedScratch:
+    """Ledger and safe sweep for scratch owned by one Android day run."""
+
+    def __init__(self, ledger, lease, os_adapter=None):
+        self._ledger = ledger
+        self._lease = lease
+        self._os = os_adapter
+
+    def register(self, relative_path, run_token, *, now):
+        self._ledger.register(relative_path, run_token, now=now)
+
+    def forget(self, relative_path):
+        self._ledger.forget(relative_path)
+
+    def sweep(self, day_folder, current_run_token):
+        from . import termux_storage
+
+        return termux_storage.sweep_abandoned_scratch(
+            day_folder,
+            lease=self._lease,
+            ledger=self._ledger,
+            current_run_token=current_run_token,
+            os_adapter=self._os,
+        )
+
+
 class KeepOriginalsDisposition(cleanup_engine.DayDisposition):
     """Explicit Android keep mode: verify the day, leave everything else in place."""
 
-    originals_mode = "keep"
+    originals_mode = config.ORIGINALS_KEEP
     readiness_line = (
         "Originals: will stay in place on purpose because the cleanup is set "
         "to keep them."
@@ -150,6 +176,17 @@ def build_day_cleanup(
     media = AndroidMedia(toolchain, tools, lease=lease)
     file_ops = TermuxFileOps(os_adapter)
     runner = TermuxEngineRunner(tools, lease)
+    owned_scratch = None
+    home = getattr(lease, "home", None)
+    identity = getattr(lease, "identity_key", None)
+    if home and identity:
+        from . import termux_storage
+
+        ledger = termux_storage.ScratchLedger(
+            termux_storage.scratch_ledger_dir_for(home),
+            day_identity=identity,
+        )
+        owned_scratch = _OwnedScratch(ledger, lease, file_ops.adapter)
     if repair is None:
         repair = repair_for_settings(
             settings,
@@ -163,13 +200,13 @@ def build_day_cleanup(
         disposition = RecoveryDisposition(
             folder,
             getattr(lease, "staging_root", settings.staging_root),
-            originals_mode=getattr(settings, "originals", "move-to-recovery"),
+            originals_mode=getattr(settings, "originals", config.ORIGINALS_MOVE),
             leftover_originals=getattr(
                 settings,
                 "leftover_originals",
                 cleanup_engine.LEFTOVER_ORIGINALS_FINISH,
             ),
-            os_adapter=file_ops._os,
+            os_adapter=file_ops.adapter,
         )
     capability = clip_normalizer.ToolCapability(
         ready=True,
@@ -205,7 +242,9 @@ def build_day_cleanup(
         file_ops=file_ops,
         strict_prior_results=True,
         staging_root=getattr(lease, "staging_root", settings.staging_root),
-        free_space_bytes=file_ops._os.disk_free,
+        free_space_bytes=file_ops.adapter.disk_free,
+        scratch_ledger=owned_scratch,
+        scratch_sweeper=(owned_scratch.sweep if owned_scratch is not None else None),
     )
     if sleep is not None:
         kwargs["sleep"] = sleep

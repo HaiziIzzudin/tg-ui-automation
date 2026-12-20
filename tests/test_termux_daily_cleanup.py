@@ -102,6 +102,7 @@ class TestAndroidImportAndHelp:
         assert "--check-cleanup" in printed
         assert "$HOME/tg-ui-automation/daily_cleanup.py" in printed
         assert "tg-ui-automation-staging" in printed
+        assert "YYYYMMDD" not in printed
         assert "D:\\Recordings" not in printed
 
     def test_direct_script_help_runs_with_no_third_party_packages(

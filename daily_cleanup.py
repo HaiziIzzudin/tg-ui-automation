@@ -33,26 +33,9 @@ import os
 import sys
 from typing import Optional, Sequence
 
-PLATFORM_WINDOWS = "windows"
-PLATFORM_ANDROID = "android"
-PLATFORM_UNSUPPORTED = "unsupported"
+from core import platform_entry
 
-UNSUPPORTED_MANUAL_REASON = (
-    "This command only runs on Windows or Android Termux."
-)
-
-
-def select_profile(platform_value=None) -> str:
-    """Select the launch profile from the native platform identifier."""
-    value = sys.platform if platform_value is None else platform_value
-    if value == "win32":
-        return PLATFORM_WINDOWS
-    if value == "android":
-        return PLATFORM_ANDROID
-    return PLATFORM_UNSUPPORTED
-
-
-PROFILE = select_profile()
+PROFILE = platform_entry.select_platform()
 
 # The check switch, named after the automator's own ``--check-obs``: a switch
 # that asks one question and changes nothing. ``--check`` is kept as a short
@@ -63,7 +46,7 @@ CHECK_SWITCH_SHORT = "--check"
 logger = logging.getLogger(__name__)
 
 
-if PROFILE == PLATFORM_WINDOWS:
+if PROFILE == platform_entry.WINDOWS:
     from dotenv import load_dotenv
 
     from core import config
@@ -288,7 +271,7 @@ if PROFILE == PLATFORM_WINDOWS:
         return run_hand_run(day_folder)
 
 
-elif PROFILE == PLATFORM_ANDROID:
+elif PROFILE == platform_entry.ANDROID:
     # Standard library only at module import time. Settings, reports, and
     # handlers are loaded inside these functions so import, help, and syntax
     # errors work with no settings file and no media tools installed.
@@ -362,19 +345,19 @@ elif PROFILE == PLATFORM_ANDROID:
 
 else:
     def main(argv: Optional[Sequence[str]] = None) -> int:
-        print(UNSUPPORTED_MANUAL_REASON, file=sys.stderr)
+        print(platform_entry.UNSUPPORTED_MANUAL_REASON, file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    if PROFILE == PLATFORM_WINDOWS:
+    if PROFILE == platform_entry.WINDOWS:
         from core import cleanup_gate
 
         cleanup_gate.install_stop_signal()
         load_dotenv()
         sys.exit(main())
-    elif PROFILE == PLATFORM_ANDROID:
+    elif PROFILE == platform_entry.ANDROID:
         sys.exit(main())
     else:
-        print(UNSUPPORTED_MANUAL_REASON, file=sys.stderr)
+        print(platform_entry.UNSUPPORTED_MANUAL_REASON, file=sys.stderr)
         sys.exit(1)
