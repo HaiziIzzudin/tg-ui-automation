@@ -104,7 +104,11 @@ def check_cleanup(
     admission: Optional[FolderAdmission] = None,
     tools: Optional[ToolRunner] = None,
 ) -> ReadinessReport:
-    admission = admission if admission is not None else default_folder_admission()
+    admission = (
+        admission
+        if admission is not None
+        else default_folder_admission(settings)
+    )
     tools = tools if tools is not None else default_tool_runner()
     lines = []
     problem = ""
@@ -130,6 +134,7 @@ def check_cleanup(
                     "the folder was not admitted for checking."
                 )
                 lines.append(f"Folder storage: not ready. {reason}")
+                lines.extend(getattr(result, "lines", ()) or ())
                 problem = problem or (
                     "the folder could not be admitted (see the line above); "
                     "nothing was changed"
@@ -140,6 +145,7 @@ def check_cleanup(
                     f"Folder storage: ready. '{result.folder or folder}' passed "
                     "the folder checks."
                 )
+                lines.extend(getattr(result, "lines", ()) or ())
 
     try:
         try:
@@ -176,7 +182,11 @@ def run_cleanup(
     admission: Optional[FolderAdmission] = None,
     tools: Optional[ToolRunner] = None,
 ) -> RunReport:
-    admission = admission if admission is not None else default_folder_admission()
+    admission = (
+        admission
+        if admission is not None
+        else default_folder_admission(settings)
+    )
     tools = tools if tools is not None else default_tool_runner()
     try:
         result = admission.admit(folder, for_run=True)
@@ -188,9 +198,10 @@ def run_cleanup(
         )
     if not result.admitted:
         reason = result.reason or "the folder was not admitted."
+        detail_lines = tuple(getattr(result, "lines", ()) or ())
         return RunReport(
             exit_code=EXIT_STOPPED,
-            lines=(f"Cleanup not started: {reason}",),
+            lines=(f"Cleanup not started: {reason}",) + detail_lines,
             ending="Day unfinished: the cleanup did not run.",
         )
     lease = result.lease
