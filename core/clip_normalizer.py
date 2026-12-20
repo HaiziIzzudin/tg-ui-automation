@@ -1449,6 +1449,7 @@ def probe_recording_tool(
     tool_path: str = DEFAULT_VIDEO_TOOL,
     work_dir: Optional[str] = None,
     runner=None,
+    encoder: Optional[Encoder] = None,
 ) -> ToolCapability:
     """Ask the recording tool to identify itself and to do a real short encode.
 
@@ -1522,15 +1523,18 @@ def probe_recording_tool(
         if runner is None
         else runner
     )
-    try:
-        chosen = choose_encoder(tool_path, run)
-    except NoEncoderAvailable as error:
-        return ToolCapability(
-            ready=False,
-            identity=identity,
-            encoder=None,
-            reason=f"{error} The recording tool is '{tool_path}'.",
-        )
+    if encoder is not None:
+        chosen = encoder
+    else:
+        try:
+            chosen = choose_encoder(tool_path, run)
+        except NoEncoderAvailable as error:
+            return ToolCapability(
+                ready=False,
+                identity=identity,
+                encoder=None,
+                reason=f"{error} The recording tool is '{tool_path}'.",
+            )
 
     folder = work_dir or tempfile.mkdtemp(prefix="clip-normalizer-check-")
     makes_its_own_folder = work_dir is None

@@ -4474,6 +4474,8 @@ class DayCleanup:
         watch_runner: Optional[Callable] = None,
         watchdog_seconds: float = tool_watchdog.WATCHDOG_WINDOW_SECONDS,
         shape_reader: Optional[Callable[[str, str], Optional[object]]] = None,
+        sound_reader: Optional[Callable[[str, str], object]] = None,
+        encoder_chooser: Optional[Callable[[], "clip_normalizer.Encoder"]] = None,
         capability_probe: Optional[Callable] = None,
         recycle: Optional[Callable[[str], None]] = None,
         recycle_probe: Optional[Callable[[], Optional[str]]] = None,
@@ -4520,8 +4522,10 @@ class DayCleanup:
         # reader is its own injection. Tests replace it, so no test starts a tool
         # for its own bytes; the default is the real measurement.
         self._read_shape = shape_reader or clip_normalizer.read_picture_shape
+        self._sound_reader = sound_reader
+        self._encoder_chooser = encoder_chooser
         self._capability_probe = capability_probe or (
-            lambda: clip_normalizer.probe_recording_tool(tool_path, runner=runner)
+            lambda: self._probe_capability(runner)
         )
         # The index-rebuild program proves itself by rebuilding the shipped test
         # pair, so the answer is a real short job and never a version number. It
@@ -4726,6 +4730,35 @@ class DayCleanup:
     # ------------------------------------------------------------------
     # The watched tool run
     # ------------------------------------------------------------------
+
+    def _probe_capability(self, runner):
+        """Prove the recording tool, using the pinned encoder when one is set."""
+        if self._encoder_chooser is None:
+            return clip_normalizer.probe_recording_tool(
+                self._tool_path, runner=runner
+            )
+        try:
+            encoder = self._encoder_chooser()
+        except clip_normalizer.NoEncoderAvailable as error:
+            return clip_normalizer.ToolCapability(
+                ready=False,
+                identity="",
+                encoder=None,
+                reason=str(error),
+            )
+        return clip_normalizer.probe_recording_tool(
+            self._tool_path, runner=runner, encoder=encoder
+        )
+
+    def _choose_encoder(self) -> "clip_normalizer.Encoder":
+        """Return the one encoder rung this run uses.
+
+        The default keeps the Windows ladder (H.265 first).  An Android run
+        supplies a chooser that pins software H.264 with no fallback rung.
+        """
+        if self._encoder_chooser is not None:
+            return self._encoder_chooser()
+        return clip_normalizer.choose_encoder(self._tool_path, self._run)
 
     def _run_watched(self, command: Sequence[str]):
         """Run one long tool job with its progress lines watched."""
@@ -7360,7 +7393,7 @@ class DayCleanup:
         )
         self._remove_quietly(built_path)
         try:
-            encoder = clip_normalizer.choose_encoder(self._tool_path, self._run)
+            encoder = self._choose_encoder()
             outcome = self._watch(
                 clip_normalizer.build_black_picture_command(
                     self._tool_path,
@@ -7388,7 +7421,11 @@ class DayCleanup:
         scratch.append(built_path)
         verdict = cleanup_checks.measure_twice(
             lambda: cleanup_checks.measure_file(
-                self._tool_path, built_path, self._watch
+                self._tool_path,
+                built_path,
+                self._watch,
+                shape_reader=self._read_shape,
+                sound_reader=self._sound_reader,
             ),
             cleanup_checks.check_unit,
         )
@@ -7456,7 +7493,11 @@ class DayCleanup:
         measured = self._attempt(
             f"reading '{self._relative(path)}' to see whether it is whole",
             lambda: cleanup_checks.measure_file(
-                self._tool_path, path, watched
+                self._tool_path,
+                path,
+                watched,
+                shape_reader=self._read_shape,
+                sound_reader=self._sound_reader,
             ),
             None,
         )
@@ -7636,6 +7677,8 @@ class DayCleanup:
 
     def _sound_reading(self, path: str) -> Optional[SoundReading]:
         """Return what *path*'s sound-only decode proves, or ``None`` on a fault."""
+        if self._sound_reader is not None:
+            return self._sound_reader(self._tool_path, path)
         outcome = self._attempt(
             f"reading '{self._relative(path)}' to hear whether it holds anything",
             lambda: self._watch_run(build_sound_facts_command(self._tool_path, path)),
@@ -7705,7 +7748,11 @@ class DayCleanup:
         measured = self._attempt(
             f"reading '{self._relative(path)}' before judging the copy",
             lambda: cleanup_checks.measure_file(
-                self._tool_path, path, self._watch
+                self._tool_path,
+                path,
+                self._watch,
+                shape_reader=self._read_shape,
+                sound_reader=self._sound_reader,
             ),
             None,
         )
@@ -8035,7 +8082,11 @@ class DayCleanup:
         from . import cleanup_checks
 
         measured = cleanup_checks.measure_file(
-            self._tool_path, piece_path, self._watch
+            self._tool_path,
+            piece_path,
+            self._watch,
+            shape_reader=self._read_shape,
+            sound_reader=self._sound_reader,
         )
         if measured is None:
             return None
@@ -8126,7 +8177,11 @@ class DayCleanup:
         from . import cleanup_checks
 
         measured = cleanup_checks.measure_file(
-            self._tool_path, piece_path, self._watch
+            self._tool_path,
+            piece_path,
+            self._watch,
+            shape_reader=self._read_shape,
+            sound_reader=self._sound_reader,
         )
         if measured is not None:
             facts = self._facts_from_measurement(piece_path, measured)
@@ -8270,7 +8325,11 @@ class DayCleanup:
             measured = self._attempt(
                 f"verifying the rebuilt index of '{relative}'",
                 lambda: cleanup_checks.measure_file(
-                    self._tool_path, output, self._watch
+                    self._tool_path,
+                    output,
+                    self._watch,
+                    shape_reader=self._read_shape,
+                    sound_reader=self._sound_reader,
                 ),
                 None,
             )
@@ -8999,6 +9058,7 @@ class DayCleanup:
                 original=self._measured_unit(source_path),
                 day_box=box,
                 shape_reader=self._read_shape,
+                sound_reader=self._sound_reader,
             )
         except ClipUnreadable as error:
             return f"the copy's own proof was unavailable: {error}"
@@ -9418,8 +9478,15 @@ class DayCleanup:
             return None
 
         converted = self._converted_frame_count(path)
-        outcome = self._run(build_sound_facts_command(self._tool_path, path))
-        reading = sound_reading_from_outcome(outcome)
+        if self._sound_reader is not None:
+            reading = self._sound_reading(path)
+            if reading is None:
+                raise ClipUnreadable(
+                    f"'{self._relative(path)}' could not be decoded for its sound"
+                )
+        else:
+            outcome = self._run(build_sound_facts_command(self._tool_path, path))
+            reading = sound_reading_from_outcome(outcome)
         shape = self._read_shape(self._tool_path, path)
 
         # The three shapes the sound decode can prove are decided here once, so
@@ -9524,9 +9591,7 @@ class DayCleanup:
         try:
             build_error: Optional[Failure] = None
             try:
-                encoder = clip_normalizer.choose_encoder(
-                    self._tool_path, self._run
-                )
+                encoder = self._choose_encoder()
                 self._write_copies(
                     person_name,
                     units,
@@ -9791,6 +9856,7 @@ class DayCleanup:
             original=self._measured_unit(unit.path),
             day_box=day_box,
             shape_reader=self._read_shape,
+            sound_reader=self._sound_reader,
         )
         verdict = (
             cleanup_checks.check_fixed_copy(measured)
@@ -10032,6 +10098,8 @@ class DayCleanup:
                     accounting.source_time_problem if accounting else ""
                 ),
                 final_name=output_path,
+                shape_reader=self._read_shape,
+                sound_reader=self._sound_reader,
                 merged=True,
                 day_box=healed.box,
             )

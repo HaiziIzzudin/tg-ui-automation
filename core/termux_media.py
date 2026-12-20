@@ -26,6 +26,7 @@ class ToolReadiness:
     ready: bool
     lines: Tuple[str, ...]
     problem: str = ""
+    toolchain: Any = None
 
 
 @dataclass(frozen=True)
@@ -166,10 +167,18 @@ class OwnedToolRunner:
         self._cancel_event.set()
 
     def prove_ready(self, settings, *, lease: Optional[FolderLease] = None) -> ToolReadiness:
+        from . import termux_toolchain
+
+        proven = termux_toolchain.prove_readiness(
+            settings.ffmpeg_path,
+            runner=self,
+            lease=lease,
+        )
         return ToolReadiness(
-            ready=False,
-            lines=(UNAVAILABLE_TOOL_LINE,),
-            problem=UNAVAILABLE_TOOL_PROBLEM,
+            ready=proven.ready,
+            lines=proven.lines,
+            problem=proven.problem,
+            toolchain=proven.toolchain,
         )
 
     def _stop(self, process, stream, worker) -> None:
@@ -366,7 +375,7 @@ class UnavailableToolRunner:
 
 
 def default_tool_runner() -> ToolRunner:
-    return UnavailableToolRunner()
+    return OwnedToolRunner()
 
 
 def owned_tool_runner() -> ToolRunner:
