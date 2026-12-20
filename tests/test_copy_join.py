@@ -815,3 +815,88 @@ def test_a_one_clip_day_keeps_its_picture_copied_and_only_its_sound_treated(
     ]
     assert len(closing) == 1
     assert (day_folder / "Alif_20260105_230000.mp4").is_file()
+
+
+def _override_first_copy(tool, source_name, copy_pictures):
+    """Make the first Clip's written copy report *copy_pictures* pictures."""
+    real = tool.__call__
+
+    def run(command):
+        outcome = real(command)
+        if "-filter_complex" in command and outcome.return_code == 0:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) == source_name:
+                target = command[-1]
+                seconds = copy_pictures / 30
+                tool.media[target] = (copy_pictures, seconds)
+                tool.converted[target] = copy_pictures
+                tool.sound_ends[target] = seconds
+        return outcome
+
+    return run
+
+
+def test_a_re_timed_copy_at_the_three_picture_boundary_finishes_the_day(
+    day_folder, person, tool, bin_box, clock
+):
+    # The first Clip's own span is 179 pictures long even though its converted
+    # count is 176; the copy lays down the full 179, exactly three pictures over
+    # the converted count and inside the inclusive re-timed boundary.
+    first = write_clip(
+        person, "Alif_260105_230000.mp4", tool, frames=176,
+        seconds=179 / 30, converted=176,
+    )
+    second = write_clip(
+        person, "Alif_260105_233000.mp4", tool, frames=176,
+        seconds=176 / 30, converted=176,
+    )
+
+    result = make_engine(
+        day_folder,
+        tool,
+        bin_box,
+        clock,
+        runner=_override_first_copy(tool, first.name, 179),
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    day_file = day_folder / "Alif_20260105_230000.mp4"
+    assert day_file.is_file()
+    count, seconds = tool._lookup(tool.media, str(day_file))
+    assert count == 179 + 176
+    assert seconds == pytest.approx((179 + 176) / 30)
+    recycled = [os.path.basename(path) for path in bin_box.recycled]
+    assert first.name in recycled
+    assert second.name in recycled
+
+
+def test_a_re_timed_copy_beyond_the_boundary_keeps_the_original_and_reports_refusal(
+    day_folder, person, tool, bin_box, clock
+):
+    first = write_clip(
+        person, "Alif_260105_230000.mp4", tool, frames=176,
+        seconds=179 / 30, converted=176,
+    )
+    second = write_clip(
+        person, "Alif_260105_233000.mp4", tool, frames=176,
+        seconds=176 / 30, converted=176,
+    )
+
+    result = make_engine(
+        day_folder,
+        tool,
+        bin_box,
+        clock,
+        runner=_override_first_copy(tool, first.name, 180),
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert first.read_bytes() == b"clip bytes"
+    assert second.read_bytes() == b"clip bytes"
+    assert bin_box.recycled == []
+    note = "\n".join(note_lines(day_folder))
+    assert "failed its check" in note
+    assert "180 pictures" in note
+    assert "176" in note
+    assert any("failed its check" in line for line in result.summary.unfinished)
