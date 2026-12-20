@@ -610,7 +610,8 @@ def build_source_timing(
                 )
             if (
                 picture_end <= container_end + SOURCE_TIME_SLOP
-                and sound_end > container_end + SOURCE_TIME_SLOP
+                and sound_end
+                > container_end + SOUND_FRAME_SECONDS + SOURCE_TIME_SLOP
             ):
                 return SourceTiming(
                     problem=(

@@ -9306,7 +9306,10 @@ class DayCleanup:
                         )
                     else:
                         timing = cleanup_checks.build_source_timing(
-                            header, packets, audio_packets
+                            header,
+                            packets,
+                            audio_packets,
+                            allow_missing_declaration=self._android_policy(),
                         )
         except Exception as error:  # tool gone, failed, timeout or bad evidence
             logger.warning(
