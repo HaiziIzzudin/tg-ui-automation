@@ -1369,12 +1369,45 @@ class DecodedFacts:
         return not self.has_usable_sound and not self.sound_decode_failed
 
     @property
+    def converted_count_proved(self) -> bool:
+        """True when the conversion count was really measured for this Clip.
+
+        ``converted_frames is None`` means the conversion could not be read and
+        ``picture_count`` falls back to the Clip's own count. That fallback is a
+        different counting basis: a re-timed Fixed Copy or its sound target may
+        not be admitted against it as if it were the conversion reference.
+        """
+        return self.converted_frames is not None
+
+    @property
+    def count_basis(self) -> str:
+        """Return ``converted`` when proved, else ``native`` (the fallback)."""
+        from . import cleanup_checks
+
+        if self.converted_count_proved:
+            return cleanup_checks.COUNT_BASIS_CONVERTED
+        return cleanup_checks.COUNT_BASIS_NATIVE
+
+    @property
+    def native_pictures(self) -> int:
+        """Return the Clip's own decoded picture count (its native basis)."""
+        return self.frame_count
+
+    @property
+    def converted_pictures(self) -> Optional[int]:
+        """Return the measured conversion count, or ``None`` when unproved."""
+        return self.converted_frames
+
+    @property
     def picture_count(self) -> int:
         """Return the pictures this Clip contributes to a re-encoded day.
 
         This is the count through the day's own conversion, which is the only
         number that may be added to a day's claim: it is what the day file will
-        really hold once the conversion has written it.
+        really hold once the conversion has written it. When the conversion
+        could not be measured the Clip's own count stands in for display and
+        reports; ``converted_count_proved`` stays False so a check that needs
+        the proved reference can refuse instead of trusting this fallback.
         """
         if self.converted_frames is None:
             return self.frame_count
@@ -9661,7 +9694,9 @@ class DayCleanup:
         return DecodedFacts(
             frame_count=own if own is not None else measured.pictures,
             seconds=measured.recording_seconds,
-            converted_frames=measured.pictures,
+            # A fallback native count never becomes a converted-frame fact:
+            # downstream checks must see the basis is unproved.
+            converted_frames=measured.converted_pictures,
             has_usable_sound=(
                 measured.sound != cleanup_checks.SOUND_BROKEN
                 and measured.sound != cleanup_checks.SOUND_ABSENT
@@ -10564,6 +10599,8 @@ class DayCleanup:
                 f"has {original.pictures}"
             )
         if row == "F2":
+            if not copy.picture_count_proved or not original.picture_count_proved:
+                return verdict.reason
             return (
                 f"the fixed copy has {copy.pictures} pictures where the Original "
                 f"becomes {original.pictures} at 30 frames a second"
@@ -11336,7 +11373,10 @@ class DayCleanup:
                 "be checked"
             )
             return (
-                Failure(plain=f"the copy of '{name}' failed its check: {plain}"),
+                Failure(
+                    plain=f"the copy of '{name}' failed its check: {plain}",
+                    names_expected=verdict is not None,
+                ),
                 None,
             )
         return None, measured.copy

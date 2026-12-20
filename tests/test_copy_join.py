@@ -15,6 +15,8 @@ measured 12.0 ms early, inside the same band.
 import datetime
 import os
 import re
+import shutil
+import subprocess
 import sys
 from fractions import Fraction
 from pathlib import Path
@@ -815,6 +817,193 @@ def test_a_one_clip_day_keeps_its_picture_copied_and_only_its_sound_treated(
     ]
     assert len(closing) == 1
     assert (day_folder / "Alif_20260105_230000.mp4").is_file()
+
+
+# ---------------------------------------------------------------------------
+# The picture-count reference for retimed copies (ticket 04)
+# ---------------------------------------------------------------------------
+
+def test_a_retimed_copy_is_refused_when_the_original_count_basis_is_unproved(
+    day_folder, person, tool, bin_box, clock
+):
+    first = write_clip(person, "Alif_260105_230000.mp4", tool)
+    second = write_clip(person, "Alif_260105_233000.mp4", tool)
+    original_bytes = first.read_bytes(), second.read_bytes()
+    real = tool.__call__
+
+    def fail_the_conversion(command):
+        if "-vf" in command and "-progress" in command:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) == "Alif_260105_230000.mp4":
+                return test_seam.LegacyCommandOutcome(
+                    1, "the conversion could not run\n"
+                )
+        return real(command)
+
+    result = make_engine(
+        day_folder, tool, bin_box, clock, runner=fail_the_conversion
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert (first.read_bytes(), second.read_bytes()) == original_bytes
+    assert bin_box.recycled == []
+    assert "no conversion count reference" in result.summary.unfinished[0]
+    assert "own 300-picture count stood in" in result.summary.unfinished[0]
+    assert [
+        line for line in note_lines(day_folder)
+        if line.startswith(("FIXED", "MERGED", "RECYCLED", "LOST", "EMPTY"))
+    ] == []
+
+
+def test_a_copy_with_four_extra_pictures_is_refused_with_its_disagreement(
+    day_folder, person, tool, bin_box, clock
+):
+    first = write_clip(person, "Alif_260105_230000.mp4", tool)
+    second = write_clip(person, "Alif_260105_233000.mp4", tool)
+    original_bytes = first.read_bytes(), second.read_bytes()
+    real = tool.__call__
+
+    def add_four_pictures_to_the_first_copy(command):
+        outcome = real(command)
+        if "-filter_complex" in command and outcome.return_code == 0:
+            source = command[command.index("-i") + 1]
+            if os.path.basename(source) == "Alif_260105_230000.mp4":
+                tool.media[command[-1]] = (304, 304 / 30)
+                tool.converted[command[-1]] = 304
+        return outcome
+
+    result = make_engine(
+        day_folder,
+        tool,
+        bin_box,
+        clock,
+        runner=add_four_pictures_to_the_first_copy,
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert (first.read_bytes(), second.read_bytes()) == original_bytes
+    assert bin_box.recycled == []
+    assert "304" in result.summary.unfinished[0]
+    assert "300" in result.summary.unfinished[0]
+    assert "failed its check" in result.summary.unfinished[0]
+    assert [
+        line for line in note_lines(day_folder)
+        if line.startswith(("FIXED", "MERGED", "RECYCLED", "LOST", "EMPTY"))
+    ] == []
+
+
+def _make_generated_clip(path, frames, rate, color, sound_seconds=None):
+    """Write a picture-exact generated Clip and optionally a longer sound."""
+    if sound_seconds is None:
+        sound_seconds = frames / rate
+    picture_only = str(path) + ".picture.mp4"
+    made = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi",
+            "-i", f"color=c={color}:s=160x120:r={rate}:d={frames / rate + 1}",
+            "-frames:v", str(frames), "-an",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            picture_only,
+        ],
+        capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if made.returncode != 0:
+        return False
+    completed = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-i", picture_only,
+            "-f", "lavfi", "-i",
+            f"sine=frequency=440:sample_rate=48000:duration={sound_seconds}",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac",
+            str(path),
+        ],
+        capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    os.remove(picture_only)
+    return completed.returncode == 0
+
+
+def _format_duration(path):
+    completed = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True, text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return float(completed.stdout.strip())
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="no recording tool on this machine",
+)
+def test_a_generated_several_clip_day_uses_known_picture_timings_not_header_length(
+    tmp_path,
+):
+    """176 real pictures with a 6 s container (180/30) build a day of 176 + 100.
+
+    The first Clip's longer sound makes its header declare six seconds, which
+    times 30 would claim 180 pictures. Its independently generated picture
+    timings are exactly 176. Cleanup must use the measured conversion reference
+    and finish with the exact 276 pictures, not 280.
+    """
+    day_folder = tmp_path / DAY_FOLDER_NAME
+    day_folder.mkdir()
+    person = day_folder / "Alif"
+    person.mkdir()
+    first = person / "Alif_260105_230000.mp4"
+    second = person / "Alif_260105_230200.mp4"
+    clip_normalizer.reset_encoder_cache()
+    if not _make_generated_clip(first, 176, 30, "red", sound_seconds=6.0):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+    if not _make_generated_clip(second, 100, 30, "blue"):
+        pytest.skip("the recording tool could not write a synthetic Clip")
+
+    # The header would say 180 pictures (6 s x 30); the independently generated
+    # timings and the conversion both say 176.
+    assert _format_duration(first) == pytest.approx(6.0, abs=0.01)
+    assert round(_format_duration(first) * 30) == 180
+    first_facts = cleanup_engine.decoded_facts_from_outcome(
+        cleanup_engine.run_bounded_cleanup_command(
+            cleanup_engine.build_converted_count_command("ffmpeg", str(first))
+        )
+    )
+    assert first_facts.frame_count == 176
+
+    bin_box = FakeBin(tmp_path / "recycle-bin")
+    result = cleanup_engine.DayCleanup(
+        str(day_folder),
+        index_check=ready_index_check,
+        recycle=bin_box,
+        recycle_probe=lambda: None,
+        growth_check_seconds=0.1,
+        wait_poll_seconds=0.1,
+        disk_warn_bytes=1024 ** 2,
+        disk_stop_bytes=1024,
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = day_folder / "Alif_20260105_230000.mp4"
+    assert final.is_file()
+    assert not person.exists()
+    decoded = cleanup_engine.decoded_facts_from_outcome(
+        cleanup_engine.run_bounded_cleanup_command(
+            cleanup_engine.build_decoded_facts_command("ffmpeg", str(final))
+        )
+    )
+    assert decoded.frame_count == 176 + 100
+    assert f"{(176 + 100) / 30:.1f} seconds" in "\n".join(note_lines(day_folder))
 
 
 def _override_first_copy(tool, source_name, copy_pictures):
