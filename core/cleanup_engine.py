@@ -192,6 +192,11 @@ KEPT_INTENTIONALLY_DETAIL = (
     "kept on purpose: the cleanup is set to keep Originals and Person Folders "
     "in place"
 )
+ADOPTED_ORIGINALS_KEPT_DETAIL = (
+    "left in place because adopting the untracked day file does not prove "
+    "which physical Clips built it"
+)
+_KEPT_DETAILS = (KEPT_INTENTIONALLY_DETAIL, ADOPTED_ORIGINALS_KEPT_DETAIL)
 
 # Moving the finished day file up to the top can meet a file that another
 # program holds open for a moment - a virus scanner reading the new file, a
@@ -3383,12 +3388,24 @@ class DayNote:
             return cls(path)
 
         records: List[NoteRecord] = []
-        with open(path, "r", encoding="utf-8", newline="") as handle:
-            for line in handle:
-                record = NoteRecord.parse(line)
-                if record is not None:
-                    records.append(record)
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+                for line in handle:
+                    record = NoteRecord.parse(line)
+                    if record is not None:
+                        records.append(record)
+        except NoteError:
+            raise
+        except (OSError, UnicodeError) as error:
+            raise NoteError(
+                f"The day note could not be read as text: {error}. It was left "
+                "exactly as it is so no progress is lost."
+            ) from error
         return cls(path, records)
+
+    def replace_records(self, records: Sequence[NoteRecord]) -> None:
+        """Adopt an in-memory reading of the note without rewriting the file."""
+        self._records = list(records)
 
     @property
     def complete(self) -> bool:
@@ -3416,11 +3433,15 @@ class DayNote:
         """
         return tuple(record for record in self._records if record.kind == kind)
 
+    @staticmethod
+    def _path_key(path: str) -> str:
+        return path.replace("\\", "/").casefold()
+
     def has(self, record: NoteRecord) -> bool:
         """Return True when this exact record is already in the note."""
         return any(
             existing.kind == record.kind
-            and existing.path == record.path
+            and self._path_key(existing.path) == self._path_key(record.path)
             and existing.detail == record.detail
             for existing in self._records
         )
@@ -3433,7 +3454,7 @@ class DayNote:
         is free to handle that person later.
         """
         return {
-            record.path.casefold()
+            self._path_key(record.path)
             for record in self._records
             if record.kind in _DONE_KINDS and record.path
         }
@@ -3480,11 +3501,11 @@ class DayNote:
         """
         updated: List[NoteRecord] = []
         changed = False
-        wanted = old_path.casefold()
+        wanted = self._path_key(old_path)
         for record in self._records:
             if (
                 record.kind in (NOTE_FIXED, NOTE_MERGED)
-                and record.path.casefold() == wanted
+                and self._path_key(record.path) == wanted
                 and record.path != new_path
             ):
                 updated.append(
@@ -4611,6 +4632,7 @@ class DayCleanup:
         repair=None,
         file_ops=None,
         strict_prior_results: bool = False,
+        staging_root: Optional[str] = None,
     ) -> None:
         self._gate = gate
         self._media = media
@@ -4619,6 +4641,8 @@ class DayCleanup:
         self._repair = repair
         self._file_ops = file_ops
         self._strict_prior_results = bool(strict_prior_results)
+        self._staging_root = staging_root
+        self._android_park_problem = ""
         self._intentionally_kept: set = set()
         self._run_messages: List[str] = []
         self._guard_waited = False
@@ -4915,7 +4939,7 @@ class DayCleanup:
         kept = {
             record.path.casefold()
             for record in self._note.records(NOTE_SKIPPED)
-            if record.path and record.detail == KEPT_INTENTIONALLY_DETAIL
+            if record.path and record.detail in _KEPT_DETAILS
         }
         return kept | self._intentionally_kept
 
@@ -5508,9 +5532,17 @@ class DayCleanup:
                         return self._stopped_at_gate(layout, left)
                     self._gate_person_started(person)
                     try:
-                        self._finish_stale_handled_originals(person, promoted)
+                        finished = self._finish_stale_handled_originals(
+                            person, promoted
+                        )
                     finally:
                         self._gate_person_ended(person)
+                    if not finished.handled:
+                        left.append(finished)
+                        logger.error(
+                            f"{person}: the day was left unfinished; the run "
+                            f"carries on with the next person. {finished.reason}"
+                        )
                 else:
                     logger.info(f"{person}: every Clip is already in the day note.")
                 continue
@@ -5526,9 +5558,17 @@ class DayCleanup:
                     return self._stopped_at_gate(layout, left)
                 self._gate_person_started(person)
                 try:
-                    self._finish_leftover_originals(person, promoted, pending_paths)
+                    finished = self._finish_leftover_originals(
+                        person, promoted, pending_paths
+                    )
                 finally:
                     self._gate_person_ended(person)
+                if not finished.handled:
+                    left.append(finished)
+                    logger.error(
+                        f"{person}: the day was left unfinished; the run "
+                        f"carries on with the next person. {finished.reason}"
+                    )
                 continue
 
             logger.info(
@@ -5680,10 +5720,77 @@ class DayCleanup:
     def _validate_android_note_paths(self, note: DayNote) -> None:
         from . import termux_storage
 
+        normalized: List[NoteRecord] = []
+        done_by_path: Dict[str, str] = {}
+        top_done_by_person: Dict[str, str] = {}
+        complete_count = 0
+        changed = False
         for record in note.all_records():
-            if not record.path:
+            if record.kind == NOTE_COMPLETE:
+                complete_count += 1
+                if complete_count > 1:
+                    raise ValueError(
+                        "the day note has more than one completion line, so it "
+                        "cannot say which run finished the day"
+                    )
+            if record.kind in (NOTE_SUMMARY, NOTE_COMPLETE):
+                normalized.append(record)
                 continue
-            termux_storage.validate_relative_note_path(record.path)
+            if not record.path:
+                raise ValueError(
+                    f"the {record.kind} line in the day note has no file name"
+                )
+            clean = termux_storage.validate_relative_note_path(record.path)
+            if clean != record.path:
+                changed = True
+                normalized.append(
+                    NoteRecord(kind=record.kind, path=clean, detail=record.detail)
+                )
+            else:
+                normalized.append(record)
+            if record.kind in (NOTE_FIXED, NOTE_MERGED):
+                key = clean.casefold()
+                if key in done_by_path:
+                    raise ValueError(
+                        f"the day note has more than one finished-day record for "
+                        f"'{clean}', so it is ambiguous which one is the day file"
+                    )
+                done_by_path[key] = record.kind
+                if "/" not in clean:
+                    parsed = parse_clip_name(clean)
+                    if parsed is not None and parsed.person:
+                        person_key = parsed.person.casefold()
+                        previous = top_done_by_person.get(person_key)
+                        if previous is not None and previous != key:
+                            raise ValueError(
+                                f"the day note names two finished day files for "
+                                f"'{parsed.person}', so it is ambiguous which one "
+                                "is the verified result"
+                            )
+                        top_done_by_person[person_key] = key
+        if changed:
+            note.replace_records(normalized)
+
+    def _android_policy(self) -> bool:
+        return self._file_ops is not None
+
+    def _android_os(self):
+        adapter = getattr(self._file_ops, "_os", None)
+        if adapter is not None:
+            return adapter
+        from . import termux_storage
+
+        return termux_storage.LocalStorageOS()
+
+    def _android_staging_root(self) -> Optional[str]:
+        if self._staging_root:
+            return str(self._staging_root)
+        root = getattr(self._disposition, "staging_root", None)
+        return str(root) if root else None
+
+    def _android_keep_originals(self) -> bool:
+        mode = getattr(self._disposition, "originals_mode", None)
+        return str(mode).strip().lower() == "keep"
 
     def _is_handled_folder_activity(self, layout: DayLayout, person: str) -> bool:
         return bool(
@@ -5781,6 +5888,8 @@ class DayCleanup:
     ) -> Optional[str]:
         """Fail closed on an ambiguous earlier result until receipts land."""
         if person.casefold() in self._recovery_handled:
+            return None
+        if self._android_policy():
             return None
         unrecorded = self._unrecorded_day_file_for(person)
         if unrecorded is not None:
@@ -6365,10 +6474,15 @@ class DayCleanup:
         if self.stray_day_file == STRAY_DAY_FILE_PARK:
             if self._park_stray_day_file(person_name, intruder):
                 return None
+            reason = (
+                self._android_park_problem
+                if self._android_policy() and self._android_park_problem
+                else "it could not be moved aside as scratch"
+            )
             return self._block_stray_day_file(
                 person_name,
                 intruder,
-                "it could not be moved aside as scratch",
+                reason,
             )
         return self._adopt_stray_day_file(person_name, intruder, pending)
 
@@ -6403,6 +6517,10 @@ class DayCleanup:
         ``report-only`` is the other answer of the setting and skips the proof
         altogether: the day is reported as finished, and nothing is touched.
         """
+        if self._android_policy():
+            return self._finish_leftover_originals_android(
+                person_name, day_file, pending
+            )
         if not pending or self.leftover_originals == LEFTOVER_ORIGINALS_REPORT:
             self._say_already_at_the_top(person_name, day_file, pending)
             return PersonResult(person=person_name)
@@ -6463,6 +6581,46 @@ class DayCleanup:
             day_file=day_file,
         )
         return self._dispose_person_folder(promoted)
+
+    def _finish_leftover_originals_android(
+        self, person_name: str, day_file: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Android leftovers: only a receipt can prove which Original to move.
+
+        An imported Windows note or a same-name file never establishes that the
+        file present now is the physical Original the note meant.  The ordinary
+        receipt reconciliation has already handled every proved receipt-backed
+        move before this point, so what remains here is unproved.
+        """
+        if not pending:
+            self._say_already_at_the_top(person_name, day_file)
+            return PersonResult(person=person_name)
+        if self.leftover_originals == LEFTOVER_ORIGINALS_REPORT:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            return PersonResult(person=person_name)
+        if self._android_keep_originals():
+            for path in pending:
+                self._record_kept_intentionally(path)
+            folder = day_folders.person_folder_path(self._day_folder, person_name)
+            if os.path.isdir(folder):
+                self._record_kept_intentionally(folder)
+            message = (
+                f"{person_name}: the Originals left in her folder and the Person "
+                "Folder were kept in place on purpose because the cleanup is set "
+                "to keep them."
+            )
+            logger.info(message)
+            self._run_messages.append(message)
+            return PersonResult(person=person_name)
+        name = os.path.basename(day_file)
+        reason = (
+            f"the note records '{name}' as finished, but the "
+            f"{len(pending)} file(s) still in her folder have no private "
+            "recovery record proving they are the same physical Originals, so "
+            "they were left in place and nothing was replaced; rerun after "
+            "resolving them"
+        )
+        return self._promotion_failed(person_name, reason, self._relative(day_file))
 
     def _stale_handled_originals(self, person_name: str) -> List[str]:
         """Return Clip files still in her folder that the note already handled.
@@ -6590,6 +6748,10 @@ class DayCleanup:
         target = os.path.join(self._day_folder, os.path.basename(source_path))
         relative_source = self._relative(source_path)
         name = os.path.basename(target)
+        if self._android_policy():
+            return self._recover_legacy_day_file_android(
+                person_name, legacy, target, relative_source, name
+            )
         if os.path.lexists(target):
             return self._promotion_failed(
                 person_name,
@@ -6618,6 +6780,262 @@ class DayCleanup:
             day_file=target,
         )
         return self._dispose_person_folder(promoted)
+
+    def _recover_legacy_day_file_android(
+        self,
+        person_name: str,
+        legacy,
+        target: str,
+        relative_source: str,
+        name: str,
+    ) -> PersonResult:
+        """Relocate one unique old in-folder day file only after proof at its new name."""
+        record, source_path = legacy
+        existing = self._legacy_day_files_in_folder(person_name)
+        if len(existing) > 1:
+            return self._promotion_failed(
+                person_name,
+                "more than one older finished day file sits inside her folder, "
+                "so it is ambiguous which one is the day; every file was left "
+                "exactly as found",
+                relative_source,
+            )
+        if os.path.lexists(target):
+            return self._promotion_failed(
+                person_name,
+                LEGACY_DAY_FILE_TARGET_TAKEN_SAID.format(name=name),
+                relative_source,
+            )
+        source_problem = self._prove_legacy_day_file(record, source_path, name)
+        if source_problem is not None:
+            return self._promotion_failed(
+                person_name,
+                f"the older day file inside her folder could not be verified "
+                f"under its intended name ({source_problem}), so it was left "
+                "where it lies and nothing was replaced",
+                relative_source,
+            )
+        identity = self._identity_of(source_path)
+        blocked = self._before_recovery_change(
+            "relocating the older finished day file"
+        )
+        if blocked:
+            return PersonResult.failed(person_name, blocked, machine_fault=True)
+        try:
+            self._move_no_replace(source_path, target)
+            if self._input_guard is not None:
+                self._input_guard.commit_move(source_path, target)
+        except OSError as error:
+            return self._promotion_failed(
+                person_name,
+                LEGACY_DAY_FILE_NOT_MOVED_SAID.format(
+                    reason=_one_line(str(error))
+                ),
+                relative_source,
+            )
+        try:
+            self._sync_file(target)
+            self._sync_dir(os.path.dirname(source_path))
+            self._sync_dir(self._day_folder)
+        except OSError as error:
+            rollback = self._rollback_android_relocation(
+                target, source_path, identity
+            )
+            return self._promotion_failed(
+                person_name,
+                f"the relocated day file could not be made durable "
+                f"({_one_line(str(error))})"
+                + (
+                    "; it was put back where it was"
+                    if rollback is None
+                    else f"; it could not be put back ({rollback})"
+                ),
+                relative_source,
+            )
+        target_problem = self._prove_legacy_day_file(record, target, name)
+        if target_problem is not None:
+            rollback = self._rollback_android_relocation(
+                target, source_path, identity
+            )
+            return self._promotion_failed(
+                person_name,
+                f"the older day file did not pass verification at its new name "
+                f"({target_problem})"
+                + (
+                    "; it was put back where it was"
+                    if rollback is None
+                    else f"; it could not be put back ({rollback})"
+                ),
+                self._relative(target) if rollback is not None else relative_source,
+            )
+        if self._note is not None:
+            try:
+                self._note.relocate_finished_day(
+                    relative_source, self._relative(target)
+                )
+            except Exception as error:
+                rollback = self._rollback_android_relocation(
+                    target, source_path, identity
+                )
+                return self._promotion_failed(
+                    person_name,
+                    f"the day note could not point at the relocated day file "
+                    f"({_one_line(str(error))})"
+                    + (
+                        "; the file was put back where it was"
+                        if rollback is None
+                        else f"; the file could not be put back ({rollback})"
+                    ),
+                    relative_source,
+                )
+        logger.info(
+            LEGACY_DAY_FILE_MOVED_SAID.format(person=person_name, name=name)
+            + " It was verified under that new name before the note was updated."
+        )
+        folder = os.path.dirname(source_path)
+        folder_sentence = "her folder was left in place"
+        if os.path.isdir(folder):
+            try:
+                with os.scandir(folder) as entries:
+                    remaining = list(entries)
+            except OSError as error:
+                remaining = None
+                logger.warning(
+                    f"{person_name}: her folder could not be checked for other "
+                    f"contents ({_one_line(str(error))}); it was left in place."
+                )
+            if remaining is not None and remaining:
+                folder_sentence = (
+                    "her folder still holds other contents, so it was left in place"
+                )
+            elif remaining is not None:
+                staging = self._android_staging_root()
+                if staging:
+                    from . import termux_imported
+
+                    try:
+                        destination = termux_imported.move_empty_folder_to_private_recovery(
+                            staging,
+                            folder,
+                            person_name,
+                            os_adapter=self._android_os(),
+                        )
+                        if self._input_guard is not None:
+                            try:
+                                self._input_guard.commit_move(folder, destination)
+                            except Exception:
+                                pass
+                    except Exception as error:
+                        actual = getattr(error, "destination", "")
+                        where = (
+                            f"it is in private recovery at '{actual}'"
+                            if actual
+                            else f"it is still at '{folder}'"
+                        )
+                        reason = (
+                            f"the empty Person Folder '{person_name}' could not be "
+                            f"moved to private recovery ({_one_line(str(error))}); "
+                            f"{where}"
+                        )
+                        return self._promotion_failed(
+                            person_name, reason, self._relative(target)
+                        )
+                    folder_sentence = (
+                        f"her empty folder moved to private recovery at "
+                        f"'{destination}'"
+                    )
+                else:
+                    folder_sentence = (
+                        "her empty folder was left in place because no private "
+                        "recovery location was available"
+                    )
+        sentence = (
+            f"{person_name}: the finished day file '{name}' is at the top of the "
+            f"day folder after verification, and {folder_sentence}."
+        )
+        logger.info(sentence)
+        if self._note is not None:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_PROMOTED,
+                    path=self._relative(target),
+                    detail=sentence,
+                )
+            )
+        return PersonResult(person=person_name)
+
+    def _prove_legacy_day_file(
+        self, record: NoteRecord, path: str, expected_name: str
+    ) -> Optional[str]:
+        """Verify an imported old day file as readable and whole under one name."""
+        from . import cleanup_checks
+
+        if os.path.basename(path).casefold() != expected_name.casefold():
+            return f'its name is not the intended "{expected_name}"'
+        merged = record.kind == NOTE_MERGED
+        groups = 1
+        if merged:
+            match = re.search(r"from\s+(\d+)\s+Clips?", record.detail or "")
+            if match:
+                try:
+                    groups = self._groups_joined(int(match.group(1)))
+                except Exception:
+                    groups = 1
+        try:
+            first = cleanup_checks.measure_day_file(
+                self._tool_path,
+                path,
+                self._watch,
+                pieces=(),
+                groups_joined=groups,
+                recorded_seconds=0.0,
+                kept_seconds=0.0,
+                final_name=path,
+                merged=merged,
+                shape_reader=self._read_shape,
+                sound_reader=self._sound_reader,
+            )
+            if not first.readable or first.pictures <= 0:
+                return "it could not be read as a picture file"
+            measured = cleanup_checks.measure_day_file(
+                self._tool_path,
+                path,
+                self._watch,
+                pieces=(
+                    cleanup_checks.PieceVerdict(pictures=first.pictures),
+                ),
+                groups_joined=groups,
+                recorded_seconds=0.0,
+                kept_seconds=0.0,
+                final_name=path,
+                merged=merged,
+                shape_reader=self._read_shape,
+                sound_reader=self._sound_reader,
+            )
+        except ClipUnreadable as error:
+            return str(error)
+        verdict = cleanup_checks.check_day_file(measured, coverage_floor=0.0)
+        if not verdict.passed:
+            return verdict.reason
+        return None
+
+    def _rollback_android_relocation(
+        self, moved_path: str, original_path: str, identity
+    ) -> Optional[str]:
+        """Put a relocated file back without replacing anything."""
+        if not self._same_identity(moved_path, identity):
+            return "the moved file is no longer this run's own result"
+        if self._file_ops.path_exists(original_path):
+            return "the original name is occupied"
+        try:
+            self._file_ops.rename_noreplace(moved_path, original_path)
+            self._sync_dir(os.path.dirname(moved_path))
+            self._sync_dir(os.path.dirname(original_path))
+            if self._input_guard is not None:
+                self._input_guard.commit_move(moved_path, original_path)
+        except Exception as error:
+            return _one_line(str(error))
+        return None
 
     def _recycle_legacy_day_files(self, person_name: str) -> None:
         """Recycle older finished day files left in her folder beside the day.
@@ -6710,6 +7128,30 @@ class DayCleanup:
         self, person_name: str, day_file: str
     ) -> PersonResult:
         """Clear a finished person's stale leftovers and dispose of the folder."""
+        if self._android_policy():
+            legacy_files = self._legacy_day_files_in_folder(person_name)
+            if legacy_files:
+                relative = self._relative(legacy_files[0])
+                return self._promotion_failed(
+                    person_name,
+                    f"the older day file '{relative}' is still inside her folder "
+                    f"beside the recorded day file '{os.path.basename(day_file)}'; "
+                    "both were left exactly as found and nothing was replaced",
+                    relative,
+                )
+            stale = self._stale_handled_originals(person_name)
+            if stale:
+                relative = self._relative(stale[0])
+                return self._promotion_failed(
+                    person_name,
+                    f"the note says '{relative}' was handled, but it is present "
+                    "again and there is no private recovery record proving it is "
+                    "the same physical file; it was left in place and nothing "
+                    "was replaced",
+                    relative,
+                )
+            self._say_already_at_the_top(person_name, day_file)
+            return PersonResult(person=person_name)
         self._recycle_stale_handled_originals(person_name)
         promoted = PromotedDay(
             person=person_name,
@@ -6795,6 +7237,26 @@ class DayCleanup:
             return self._block_stray_day_file(person_name, stray, proof.reason)
 
         self._note_stray_day(person_name, expectation, stray)
+        if self._android_policy():
+            message = (
+                f"{person_name}: the untracked day file "
+                f"\"{os.path.basename(stray)}\" matches her Clips by name, "
+                "picture count, length and sound, so it was adopted as her day; "
+                "the Originals stay in place because that match does not prove "
+                "which physical Clips built it."
+            )
+            logger.info(message)
+            self._run_messages.append(message)
+            for path in pending:
+                self._record_kept_intentionally(
+                    path, ADOPTED_ORIGINALS_KEPT_DETAIL
+                )
+            folder = os.path.dirname(pending[0])
+            if os.path.isdir(folder):
+                self._record_kept_intentionally(
+                    folder, ADOPTED_ORIGINALS_KEPT_DETAIL
+                )
+            return PersonResult(person=person_name)
         self._recycle_and_record(
             tuple(pending) + self._empty_originals_for(person_name)
         )
@@ -6976,6 +7438,8 @@ class DayCleanup:
         it would have been. ``False`` means the rename was refused and the person
         must be left as found.
         """
+        if self._android_policy():
+            return self._park_stray_day_file_android(person_name, stray)
         parked = os.path.join(
             self._day_folder, TEMP_PREFIX + os.path.basename(stray)
         )
@@ -6992,6 +7456,66 @@ class DayCleanup:
                 person=person_name, name=os.path.basename(stray)
             )
         )
+        return True
+
+    def _park_stray_day_file_android(self, person_name: str, stray: str) -> bool:
+        """Move an untracked result into private recovery without replacement."""
+        self._android_park_problem = ""
+        name = os.path.basename(stray)
+        staging = self._android_staging_root()
+        if not staging:
+            self._android_park_problem = (
+                "no private recovery location is available for it"
+            )
+            logger.error(
+                f'{person_name}: the file "{name}" could not be moved to private '
+                "recovery because no private recovery location is available."
+            )
+            return False
+        from . import termux_imported
+
+        blocked = self._before_recovery_change("moving the untracked Day File")
+        if blocked:
+            self._android_park_problem = blocked
+            return False
+        try:
+            destination = termux_imported.move_file_to_private_recovery(
+                staging,
+                stray,
+                name,
+                os_adapter=self._android_os(),
+            )
+        except Exception as error:
+            actual = getattr(error, "destination", "")
+            if actual:
+                detail = (
+                    f"it moved to private recovery at '{actual}' but the move "
+                    f"could not be confirmed ({_one_line(str(error))})"
+                )
+            else:
+                detail = (
+                    "it could not be moved to private recovery "
+                    f"({_one_line(str(error))})"
+                )
+            self._android_park_problem = detail
+            logger.error(
+                f'{person_name}: the file "{name}" at the top of the day folder '
+                f"was left where it is: {detail}."
+            )
+            return False
+        if self._input_guard is not None:
+            try:
+                self._input_guard.commit_move(stray, destination)
+            except Exception:
+                pass
+        message = (
+            f'{person_name}: the file "{name}" at the top of the day folder is '
+            "not in the day note, so it was moved to private recovery at "
+            f"'{destination}' without replacement and her day is built again "
+            "from her Clips."
+        )
+        logger.info(message)
+        self._run_messages.append(message)
         return True
 
     def _block_stray_day_file(
@@ -7351,7 +7875,9 @@ class DayCleanup:
             missing_seconds=healed.missing_seconds,
         )
 
-    def _record_kept_intentionally(self, path: str) -> None:
+    def _record_kept_intentionally(
+        self, path: str, detail: str = KEPT_INTENTIONALLY_DETAIL
+    ) -> None:
         relative = self._relative(path)
         self._intentionally_kept.add(relative.casefold())
         if self._note is not None:
@@ -7359,7 +7885,7 @@ class DayCleanup:
                 NoteRecord(
                     NOTE_SKIPPED,
                     path=relative,
-                    detail=KEPT_INTENTIONALLY_DETAIL,
+                    detail=detail,
                 )
             )
 
@@ -11346,7 +11872,7 @@ class DayCleanup:
                 if not (
                     record.path
                     and record.path.casefold() in kept_keys
-                    and record.detail == KEPT_INTENTIONALLY_DETAIL
+                    and record.detail in _KEPT_DETAILS
                 )
             )
         healed_reports, left_out, settled, pictures = self._day_reports(note, layout)
@@ -11391,7 +11917,7 @@ class DayCleanup:
         return tuple(
             record.path
             for record in note.records(NOTE_SKIPPED)
-            if record.path and record.detail == KEPT_INTENTIONALLY_DETAIL
+            if record.path and record.detail in _KEPT_DETAILS
         )
 
     def _day_reports(
@@ -11592,7 +12118,7 @@ class DayCleanup:
             return []
         details: List[str] = []
         for record in note.records(NOTE_SKIPPED):
-            if record.detail == KEPT_INTENTIONALLY_DETAIL:
+            if record.detail in _KEPT_DETAILS:
                 continue
             if record.path:
                 details.append(f"{record.path} ({record.detail})")
