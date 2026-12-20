@@ -1198,6 +1198,18 @@ class FakeTool:
 
     def __call__(self, command):
         self.commands.append(list(command))
+        if "-show_entries" in command:
+            seconds = self.pictures[1]
+            return test_seam.LegacyCommandOutcome(
+                0,
+                "stream|index=0|codec_type=video|time_base=1/1000000|"
+                "start_pts=0|start_time=0.000000|"
+                f"duration_ts={int(seconds * 1_000_000)}|duration={seconds:.6f}\n"
+                "stream|index=1|codec_type=audio|time_base=1/1000000|"
+                "start_pts=0|start_time=0.000000|"
+                f"duration_ts={int(seconds * 1_000_000)}|duration={seconds:.6f}\n"
+                f"format|start_time=0.000000|duration={seconds:.6f}\n",
+            )
         if "-vn" in command:
             return_code, microseconds = self.sound
             if microseconds is None:
@@ -1246,13 +1258,15 @@ class TestMeasuringAFile:
 
         cleanup_checks.measure_file("ffmpeg", "a.mp4", tool)
 
-        # The picture's own count, its count through the conversion, and the
-        # sound alone: three processes, because one report must never answer for
-        # another stream.
-        assert len(tool.commands) == 3
-        sound_command = tool.commands[-1]
+        # The picture's own count, its count through the conversion, the sound
+        # alone, and the header read that puts both ends on one presentation
+        # clock: four processes, because one report must never answer for
+        # another stream or for the presentation offset.
+        assert len(tool.commands) == 4
+        sound_command = tool.commands[2]
         assert "-vn" in sound_command
         assert "0:a:0?" in sound_command
+        assert "-show_entries" in tool.commands[3]
         for command in tool.commands[:2]:
             assert "0:v:0" in command
             assert "-vn" not in command
@@ -1521,7 +1535,7 @@ class TestMeasuringTheOtherFiles:
     def test_an_original_already_measured_is_not_measured_again(self):
         # The health read always holds the Original's numbers, so the copy check
         # takes them rather than asking the tool about the same Clip a second
-        # time: three processes for the copy, and none for the Original.
+        # time: four processes for the copy, and none for the Original.
         tool = FakeTool(pictures=(300, 10.0), converted=300, sound=(0, 10_000_000))
         original = cleanup_checks.measure_file("ffmpeg", "original.mp4", tool)
         tool.commands.clear()
@@ -1536,7 +1550,7 @@ class TestMeasuringTheOtherFiles:
         )
 
         assert measured.original is original
-        assert len(tool.commands) == 3
+        assert len(tool.commands) == 4
 
     def test_a_day_file_is_counted_through_the_days_conversion(self):
         # The day is compared with the sum of its copies' converted counts, so it

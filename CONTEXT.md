@@ -273,7 +273,7 @@ A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: a
 _Avoid_: Raw file, source file
 
 **Fixed Copy**:
-The temporary, properly closed file the Daily Cleanup writes under a temporary name and verifies before it takes the day file's real name. It is the cleanup's own scratch, hard-deleted or renamed away once it passes, and never the only copy of anything. Compared with its Original's count measured the same way the copy was made.
+The temporary, properly closed file the Daily Cleanup writes under a temporary name and verifies before it takes the day file's real name. It is the cleanup's own scratch, hard-deleted or renamed away once it passes, and never the only copy of anything. Compared with its Original's count measured the same way the copy was made: a copied picture is checked on its exact native count, while a re-timed picture is admitted only against a proved converted count (the count through the day's 30-a-second conversion) and a sound target proved on that same converted picture end; when either converted count is unavailable the proof is unavailable, never guessed from the native fallback.
 _Avoid_: Working file, temp clip
 
 **Unit**:

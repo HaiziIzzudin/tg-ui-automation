@@ -486,15 +486,20 @@ def has_content(path: str) -> bool:
 
 
 def with_progress_report(command: Sequence[str]) -> List[str]:
-    """Return *command* asking the tool for its progress report, once.
+    """Return *command* asking the tool for its progress report, when it has one.
 
     The report is the heartbeat the watchdog listens to, so a watched run needs
-    it. This module builds every tool command, so the two flags are owned here
-    and nowhere else: the watcher asks for the helper rather than knowing a flag.
-    A command whose builder already asked for its own report is left exactly as
-    it is.
+    it. This module builds every tool command, so the flags and the question of
+    which executable accepts them are owned here and nowhere else: the watcher
+    asks for the helper rather than knowing either. The probe tool has no
+    progress report and refuses the options, so it is returned unchanged. A
+    command whose builder already asked for its own report is left exactly as it
+    is.
     """
-    if "-progress" in command:
+    if not command or "-progress" in command:
+        return list(command)
+    executable = os.path.basename(str(command[0])).lower()
+    if executable.startswith("ffprobe"):
         return list(command)
     return [command[0], "-nostats", "-progress", "pipe:1", *list(command[1:])]
 

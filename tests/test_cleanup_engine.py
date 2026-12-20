@@ -1813,14 +1813,15 @@ class TestSingleClipDay:
         output = closing[-1]
         assert os.path.basename(output).startswith(TEMP_PREFIX)
         # The check reads the Original's picture, its count through the day's own
-        # conversion and its sound once (three commands), then the Fixed Copy
-        # twice: once under its temporary name before the move and once at the top
-        # under the day file's real name. Each of those reads the copy's picture,
-        # its conversion and its sound, because the day's own sound rule is judged
-        # on the file itself. Three source-time probes answer the day's accounting,
-        # one peak read answers "does this Clip's sound hold anything at all?", and
-        # one header read of the finished day file answers the Picture line.
-        assert len(tool.commands) == 15
+        # conversion, its sound once, and its presentation offsets once (four
+        # commands), then the Fixed Copy twice: once under its temporary name
+        # before the move and once at the top under the day file's real name. Each
+        # of those reads the copy's picture, its conversion, its sound and its
+        # presentation offsets, because the day's own sound rule is judged on the
+        # file itself. Three source-time probes answer the day's accounting, one
+        # peak read answers "does this Clip's sound hold anything at all?", and one
+        # header read of the finished day file answers the Picture line.
+        assert len(tool.commands) == 18
 
     def test_a_fixed_copy_that_loses_frames_keeps_the_original(
         self, day_folder, tool, bin_folder, clock

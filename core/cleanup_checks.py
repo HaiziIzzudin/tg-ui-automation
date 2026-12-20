@@ -136,14 +136,26 @@ RETIMED_PICTURE_TOLERANCE = 3
 COUNT_BASIS_CONVERTED = "converted"
 COUNT_BASIS_NATIVE = "native"
 
+# The check rows a sound-end refusal may name, and the rows a targeted sound
+# rewrite is allowed to answer.
+ROW_F2 = "F2"
+ROW_F4 = "F4"
+ROW_D4 = "D4"
+ROW_U4 = "U4"
+SOUND_END_ROWS = (ROW_F4, ROW_D4, ROW_U4)
+
 # The picture-time band (U3 / F3 / S4), in seconds.
 PICTURE_TIME_TOLERANCE_SECONDS = 0.1
 
 # The same band in pictures, for two durations that are both on the day's
-# 30-a-second grid: 0.1 seconds is exactly three pictures, so comparing whole
-# pictures makes the inclusive boundary exact instead of a floating-point
-# subtraction of two divided counts that can land just past 0.1.
-PICTURE_TIME_TOLERANCE_PICTURES = 3
+# 30-a-second grid. It is derived from the one seconds figure so the two can
+# never drift apart: 0.1 seconds at 30 frames a second is exactly three
+# pictures, and comparing whole pictures makes the inclusive boundary exact
+# instead of a floating-point subtraction of two divided counts that can land
+# just past 0.1.
+PICTURE_TIME_TOLERANCE_PICTURES = int(
+    round(PICTURE_TIME_TOLERANCE_SECONDS * FRAME_RATE)
+)
 
 # A day file may run past its pictures' length by one sound frame for each group
 # joined, and by no more.
@@ -212,8 +224,41 @@ class CheckResult:
 # The measured numbers
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True, kw_only=True)
+class PresentationFields:
+    """Where each stream starts on a file's own presentation clock.
+
+    A decode reports each stream's end relative to that stream's own start, so
+    an MP4 edit-list offset or AAC priming offset has to be added back before
+    picture and sound ends are compared. ``clock_problem`` is non-empty only
+    when the presentation clock was needed and could not be read.
+    """
+
+    picture_start_seconds: float = 0.0
+    sound_start_seconds: float = 0.0
+    clock_problem: str = ""
+
+    @property
+    def _picture_stream_seconds(self) -> float:
+        raise NotImplementedError
+
+    @property
+    def _sound_stream_seconds(self) -> float:
+        raise NotImplementedError
+
+    @property
+    def picture_end_on_clock(self) -> float:
+        """Return where the picture ends on the file's presentation clock."""
+        return self._picture_stream_seconds + self.picture_start_seconds
+
+    @property
+    def sound_end_on_clock(self) -> float:
+        """Return where the sound ends on the file's presentation clock."""
+        return self._sound_stream_seconds + self.sound_start_seconds
+
+
 @dataclass(frozen=True)
-class UnitMeasurement:
+class UnitMeasurement(PresentationFields):
     """What one Clip's own decodes reported: its pictures, its time, its sound.
 
     ``pictures`` is the count through the day's own 30-a-second conversion — the
@@ -258,16 +303,6 @@ class UnitMeasurement:
     # Which count ``pictures`` really is: the proved conversion count, or the
     # file's own count standing in when the conversion could not be read.
     count_basis: str = COUNT_BASIS_CONVERTED
-    # Where each stream starts on the file's own presentation clock. A decode's
-    # progress end is relative to its own stream, so an edit-list offset or
-    # AAC priming offset has to be added back before picture and sound ends are
-    # compared. Both default to zero for measurements built by hand.
-    picture_start_seconds: float = 0.0
-    sound_start_seconds: float = 0.0
-    # Non-empty only when the presentation clock was needed and could not be
-    # read. The sound-end checks then report an unavailable proof, never a
-    # refusal invented from a one-stream reading.
-    clock_problem: str = ""
 
     @property
     def picture_count_proved(self) -> bool:
@@ -295,14 +330,12 @@ class UnitMeasurement:
         return self.pictures / FRAME_RATE
 
     @property
-    def picture_end_on_clock(self) -> float:
-        """Return where the picture ends on the file's presentation clock."""
-        return self.recording_seconds + self.picture_start_seconds
+    def _picture_stream_seconds(self) -> float:
+        return self.recording_seconds
 
     @property
-    def sound_end_on_clock(self) -> float:
-        """Return where the sound ends on the file's presentation clock."""
-        return self.sound_seconds + self.sound_start_seconds
+    def _sound_stream_seconds(self) -> float:
+        return self.sound_seconds
 
 
 @dataclass(frozen=True)
@@ -344,7 +377,7 @@ class CopyMeasurement:
 
 
 @dataclass(frozen=True)
-class PieceMeasurement:
+class PieceMeasurement(PresentationFields):
     """What one salvaged piece's own decodes reported.
 
     A piece cut out of a damaged Clip must be a clean recording in its own right,
@@ -364,9 +397,6 @@ class PieceMeasurement:
     sound: str = SOUND_KEPT
     silence_declared: bool = False
     decode_failures: int = 0
-    picture_start_seconds: float = 0.0
-    sound_start_seconds: float = 0.0
-    clock_problem: str = ""
 
     @property
     def picture_seconds(self) -> float:
@@ -374,18 +404,16 @@ class PieceMeasurement:
         return self.pictures / FRAME_RATE
 
     @property
-    def picture_end_on_clock(self) -> float:
-        """Return where the piece's picture ends on its presentation clock."""
-        return self.recording_seconds + self.picture_start_seconds
+    def _picture_stream_seconds(self) -> float:
+        return self.recording_seconds
 
     @property
-    def sound_end_on_clock(self) -> float:
-        """Return where the piece's sound ends on its presentation clock."""
-        return self.sound_seconds + self.sound_start_seconds
+    def _sound_stream_seconds(self) -> float:
+        return self.sound_seconds
 
 
 @dataclass(frozen=True)
-class DayMeasurement:
+class DayMeasurement(PresentationFields):
     """What the finished day file's own decodes reported, and how it was built.
 
     ``file_seconds`` is the file's own measured length: where a decode says its
@@ -447,12 +475,9 @@ class DayMeasurement:
     codec: str = ""
     sound_only_seconds: float = 0.0
     source_time_problem: str = ""
-    # What the file's own sound was measured as, and where each stream starts on
-    # its presentation clock. Defaults keep hand-built measurements at zero.
+    # What the file's own sound was measured as; presentation offsets come from
+    # the shared PresentationFields base.
     sound: str = SOUND_KEPT
-    picture_start_seconds: float = 0.0
-    sound_start_seconds: float = 0.0
-    clock_problem: str = ""
 
     @property
     def picture_seconds(self) -> float:
@@ -460,18 +485,14 @@ class DayMeasurement:
         return self.pictures / FRAME_RATE
 
     @property
-    def sound_end_on_clock(self) -> float:
-        """Return where the sounded day file ends on its presentation clock."""
-        return self.file_seconds + self.sound_start_seconds
+    def _picture_stream_seconds(self) -> float:
+        if self.merged:
+            return self.picture_seconds
+        return self.picture_end_seconds
 
     @property
-    def picture_end_on_clock(self) -> float:
-        """Return where the day file's pictures end on its presentation clock."""
-        if self.merged:
-            length = self.picture_seconds
-        else:
-            length = self.picture_end_seconds
-        return length + self.picture_start_seconds
+    def _sound_stream_seconds(self) -> float:
+        return self.file_seconds
 
 
 @dataclass(frozen=True)
@@ -1431,6 +1452,62 @@ class SoundRewriteDecision:
     reason: str = ""
 
 
+def _retimed_copy_target_problem(
+    source, original, stage: str
+) -> Optional[SoundRewriteDecision]:
+    """Return why a re-timed copy has no trustworthy sound target, or ``None``.
+
+    The copy is laid on the day's 30-a-second grid, so its sound target may only
+    be corrected against a picture coverage that the Original's own native and
+    converted counts explain, and a copy picture end that really matches that
+    proved count.
+    """
+    if original is None:
+        return SoundRewriteDecision(
+            stage=stage,
+            unavailable=True,
+            reason="the Original's measurement was missing",
+        )
+    if not getattr(source, "picture_count_proved", False) or not getattr(
+        original, "picture_count_proved", False
+    ):
+        return SoundRewriteDecision(
+            stage=stage,
+            unavailable=True,
+            reason=(
+                "the picture count through the day's conversion was "
+                "unavailable for the copy or its Original"
+            ),
+        )
+    intended = original.pictures
+    native = original.native_pictures
+    low, high = min(intended, native), max(intended, native)
+    if not (low <= source.pictures <= high):
+        return SoundRewriteDecision(
+            stage=stage,
+            reason=(
+                f"the copy's {source.pictures} pictures are not explained by "
+                f"the Original's {intended} converted and {native} native "
+                f"pictures"
+            ),
+        )
+    expected_end = source.pictures / FRAME_RATE
+    measured_seconds = getattr(source, "recording_seconds", None)
+    if (
+        measured_seconds is None
+        or abs(measured_seconds - expected_end) > PICTURE_FRAME_SECONDS
+    ):
+        return SoundRewriteDecision(
+            stage=stage,
+            unavailable=True,
+            reason=(
+                f"the copy's picture end ({measured_seconds}) does not match "
+                f"its proved {source.pictures}-picture count"
+            ),
+        )
+    return None
+
+
 def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
     """Return the one measured sound correction for a failed check, if any."""
     if verdict is None:
@@ -1441,7 +1518,7 @@ def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
         )
     row = getattr(verdict, "failed", "")
     measurement = getattr(verdict, "measurement", None)
-    if row not in ("F4", "D4", "U4"):
+    if row not in SOUND_END_ROWS:
         return SoundRewriteDecision(
             stage=stage,
             reason=f"the failing row {row or 'unknown'} is not a sound-end mismatch",
@@ -1452,7 +1529,7 @@ def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
             unavailable=True,
             reason="the check could not measure the file",
         )
-    if row == "F4":
+    if row == ROW_F4:
         source = getattr(measurement, "copy", None)
         if source is None:
             return SoundRewriteDecision(
@@ -1478,59 +1555,13 @@ def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
                 "cannot correct"
             ),
         )
-    if row == "F4" and getattr(source, "retimed", False):
-        # A re-timed copy is laid on the day's 30-a-second grid, so its sound
-        # target may only be corrected against a picture coverage that the
-        # Original's own native and converted counts explain, and a copy
-        # picture end that really matches that proved count.
-        original = getattr(measurement, "original", None)
-        if original is None:
-            return SoundRewriteDecision(
-                stage=stage,
-                unavailable=True,
-                reason="the Original's measurement was missing",
-            )
-        if not getattr(source, "picture_count_proved", False) or not getattr(
-            original, "picture_count_proved", False
-        ):
-            return SoundRewriteDecision(
-                stage=stage,
-                unavailable=True,
-                reason=(
-                    "the picture count through the day's conversion was "
-                    "unavailable for the copy or its Original"
-                ),
-            )
-        intended = original.pictures
-        native = original.native_pictures
-        low, high = min(intended, native), max(intended, native)
-        if not (low <= source.pictures <= high):
-            return SoundRewriteDecision(
-                stage=stage,
-                reason=(
-                    f"the copy's {source.pictures} pictures are not explained by "
-                    f"the Original's {intended} converted and {native} native "
-                    f"pictures"
-                ),
-            )
-        expected_end = source.pictures / FRAME_RATE
-        measured_seconds = getattr(source, "recording_seconds", None)
-        if (
-            measured_seconds is None
-            or abs(measured_seconds - expected_end) > PICTURE_FRAME_SECONDS
-        ):
-            return SoundRewriteDecision(
-                stage=stage,
-                unavailable=True,
-                reason=(
-                    f"the copy's picture end ({measured_seconds}) does not match "
-                    f"its proved {source.pictures}-picture count"
-                ),
-            )
-    if row in ("F4", "U4"):
-        target = getattr(source, "picture_end_on_clock", None)
-    else:
-        target = getattr(measurement, "picture_end_on_clock", None)
+    if row == ROW_F4 and getattr(source, "retimed", False):
+        refusal = _retimed_copy_target_problem(
+            source, getattr(measurement, "original", None), stage
+        )
+        if refusal is not None:
+            return refusal
+    target = getattr(source, "picture_end_on_clock", None)
     if target is None or target <= 0.0:
         return SoundRewriteDecision(
             stage=stage,
@@ -1862,10 +1893,14 @@ def read_presentation_offsets(
                 f"({str(error).splitlines()[0] if str(error) else type(error).__name__})"
             ),
         )
+    if getattr(header, "unsafe", False) or getattr(header, "truncated", False) or getattr(
+        header, "malformed", False
+    ):
+        return PresentationOffsets(
+            available=False,
+            problem="the file's presentation timing report was incomplete or malformed",
+        )
     if not header.format_seen and not header.video_seen and not header.audio_seen:
-        # An older fake or a tool report carrying none of the timing records:
-        # the caller may still compare a late end with zero offsets, but an
-        # early refusal is refused as unavailable rather than guessed.
         return PresentationOffsets(
             available=False,
             reported=False,
@@ -2000,28 +2035,25 @@ def measure_file(
     else:
         shape, sound_seconds = SOUND_KEPT, reading.seconds
 
-    # When the two raw decoded ends differ, put them on the file's own
-    # presentation clock before any check compares them: an MP4 edit-list
-    # offset or AAC priming offset can make equal presented ends decode 12 ms
-    # apart. A healthy file whose ends already agree keeps its original command
-    # count. A legacy report with no timing records still refuses an early end
-    # as unavailable proof rather than guessing zero; a late end inside the
-    # accepted band keeps zero offsets so older fakes read as they always did.
+    # Always put the two decoded ends on the file's own presentation clock before
+    # any check compares them: an MP4 edit-list offset or AAC priming offset can
+    # make equal raw ends present 12 ms apart, or make an apparently equal raw
+    # pair disagree once the offsets are applied. The probe is therefore
+    # unconditional for a kept sound, not triggered only when the raw ends
+    # differ. If it fails, for an early or late raw end or an equal pair alike,
+    # zero offsets are never trusted to admit the result: the checks report
+    # unavailable proof where a missing offset could hide a real gap.
     picture_start_seconds = 0.0
     sound_start_seconds = 0.0
     clock_problem = ""
-    if (
-        read_presentation_clock
-        and shape == SOUND_KEPT
-        and abs(sound_seconds - own.seconds) > 1e-9
-    ):
+    if read_presentation_clock and shape == SOUND_KEPT:
         offsets = read_presentation_offsets(
             tool_path, path, run, sound_present=True
         )
         if offsets.available:
             picture_start_seconds = offsets.picture_start_seconds
             sound_start_seconds = offsets.sound_start_seconds
-        elif sound_seconds < own.seconds:
+        else:
             clock_problem = offsets.problem
 
     return UnitMeasurement(

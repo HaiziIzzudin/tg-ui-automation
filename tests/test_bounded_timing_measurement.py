@@ -935,10 +935,14 @@ def test_failed_source_timing_respects_existing_retry_limits_and_never_recycles(
         "source time could not be verified" in line
         for line in result.summary.unfinished
     )
-    for kind in ("header", "packets"):
-        for clip in (first, second):
-            count = probe_counts.get((clip.name, kind), 0)
-            assert 1 <= count <= cleanup_engine.MAX_DAY_BUILDS
+    for clip in (first, second):
+        # The packet proof is attempted at most once per day build. The header
+        # read is also the presentation-clock probe made once by the health read,
+        # so it may run one more time than the build attempts.
+        packets = probe_counts.get((clip.name, "packets"), 0)
+        headers = probe_counts.get((clip.name, "header"), 0)
+        assert 1 <= packets <= cleanup_engine.MAX_DAY_BUILDS
+        assert 1 <= headers <= cleanup_engine.MAX_DAY_BUILDS + 1
     joins = [
         command
         for command in tool.commands

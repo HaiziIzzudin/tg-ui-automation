@@ -3283,33 +3283,31 @@ MAX_DAY_BUILDS = 2
 # file could never contain it and a later run could never heal it.
 MAX_COPY_ATTEMPTS = 2
 
-# At most one measured correction for one failed scratch artifact in its
-# existing route. It replaces the unchanged retry for a proved sound-end
-# mismatch: it never restarts the healing ladder and never sweeps encoders.
-MAX_TARGETED_REWRITES = 1
+# The stage names carried in a proof problem and its report.
+STAGE_FIXED_COPY = "Fixed Copy check"
+STAGE_SINGLE_FILE = "single-file day check"
+STAGE_BUILT_PICTURE = "Built Picture check"
 
 
 @dataclass
-class RewriteBudget:
-    """The one targeted rewrite a failed scratch artifact is allowed.
+class ScratchAttemptOutcome:
+    """What one scratch-artifact attempt loop decided.
 
-    Every route constructs one of these for the failed scratch file it is
-    about to replace (one single-Clip temporary day file, one unit copy, one
-    Built Picture). ``claim`` is the only way to spend it, so a route cannot
-    loop into a second rewrite or an encoder sweep.
+    ``stop`` is one of ``passed``, ``rewritten``, ``unavailable``,
+    ``no_target``, ``rewrite_failed``, ``write_failed`` or
+    ``second_failure``. The caller turns it into its route's own report while
+    the loop keeps the write, check, shared one-rewrite and unchanged-retry
+    order in one place.
     """
 
-    remaining: int = MAX_TARGETED_REWRITES
-
-    @property
-    def available(self) -> bool:
-        return self.remaining > 0
-
-    def claim(self) -> bool:
-        if self.remaining <= 0:
-            return False
-        self.remaining -= 1
-        return True
+    stop: str
+    measured: object = None
+    checked: object = None
+    decision: object = None
+    write_problem: Optional["Failure"] = None
+    rewrite_problem: Optional["Failure"] = None
+    write_failed: bool = False
+    used_unchanged_retry: bool = False
 
 
 @dataclass(frozen=True)
@@ -4041,9 +4039,12 @@ class CopyBatch:
     survivors: List["PreparedClip"] = field(default_factory=list)
     failure: Optional["Failure"] = None
     # How many copies needed the one measured sound rewrite, and the failed
-    # Clip's own picture count when a copy gave the day up.
+    # Clip's own picture count with its counting basis when a copy gave the day
+    # up.
     repaired: int = 0
     failed_picture_count: Optional[int] = None
+    failed_picture_basis: str = ""
+    failed_picture_native: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -7991,7 +7992,6 @@ class DayCleanup:
             )
         )
         self._forget_owned_scratch(temporary_path)
-        self._remove_stale_day_scratch(folder, final_path)
         for original in silenced:
             self._note_silence_fill(original)
         if built_pictures:
@@ -8023,35 +8023,6 @@ class DayCleanup:
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
         )
-
-    def _remove_stale_day_scratch(self, folder: str, final_path: str) -> None:
-        """Remove this day file's old scratch after its success is recorded.
-
-        A previous run that failed its final-name proof put its scratch back in
-        the Person Folder under a temporary name ending in the day file's own
-        name. Once this run has proved and recorded the real file, that old
-        scratch is history, not another run's work; leaving it would keep the
-        Person Folder from the recycle bin and report a stale refusal. Other
-        temporary files are left to the age-based sweep.
-        """
-        if self._file_ops is not None or not os.path.isdir(folder):
-            return
-        base = os.path.basename(final_path)
-        try:
-            names = os.listdir(folder)
-        except OSError:
-            return
-        for name in names:
-            if not (name.startswith(TEMP_PREFIX) and name.endswith(base)):
-                continue
-            leftover = os.path.join(folder, name)
-            if not os.path.isfile(leftover):
-                continue
-            self._remove_quietly(leftover)
-            logger.info(
-                f"Removed the leftover temporary file "
-                f"'{self._relative(leftover)}'."
-            )
 
     def _rollback_publication(
         self, final_path: str, temporary_path: str, identity
@@ -8995,34 +8966,21 @@ class DayCleanup:
             encoder = self._choose_encoder()
         except (clip_normalizer.NoEncoderAvailable, OSError) as error:
             raise PictureRescueFailed(
-                f"the black picture of '{relative}' could not be written: "
+                f"the Built Picture of '{relative}' could not be written: "
                 f"{_one_line(str(error))}",
                 kind="write",
             ) from error
 
-        def write(sound_seconds: Optional[float] = None) -> Optional[Failure]:
-            """Write the Built Picture, retargeting only its sound if asked."""
+        def write(command_to_run) -> Optional[Failure]:
+            """Write the Built Picture with the command it was given."""
             try:
-                outcome = self._watch(
-                    self._build_black_picture_command(
-                        path,
-                        built_path,
-                        seconds,
-                        clip_moment(name),
-                        box,
-                        encoder,
-                        sound_seconds=sound_seconds,
-                    ),
-                    discard=(built_path,),
-                )
+                outcome = self._watch(command_to_run, discard=(built_path,))
             except OSError as error:
                 self._remove_quietly(built_path)
                 return Failure(plain=_one_line(str(error)))
             if not outcome_succeeded(outcome) or not self._has_content(built_path):
                 self._remove_quietly(built_path)
-                return Failure(
-                    plain=_one_line(outcome_diagnostic(outcome))
-                )
+                return Failure(plain=_one_line(outcome_diagnostic(outcome)))
             return None
 
         def inspect_written():
@@ -9038,118 +8996,102 @@ class DayCleanup:
                 cleanup_checks.check_unit,
             )
             if verdict.passed and verdict.measurement is not None:
-                return None, verdict.verdict, verdict.measurement
+                return None, verdict.measurement
             unavailable = bool(
                 getattr(verdict.measurement, "clock_problem", "")
-                and verdict.failed == "U4"
+                and verdict.failed == cleanup_checks.ROW_U4
             )
             problem = ProofProblem(
                 sentence=(
-                    f"the black picture of '{relative}' did not pass its own "
+                    f"the Built Picture of '{relative}' did not pass its own "
                     f"check ({verdict.failed}: {verdict.reason})"
                 ),
-                stage="Built Picture check",
+                stage=STAGE_BUILT_PICTURE,
                 verdict=verdict.verdict,
                 measurement=verdict.measurement,
                 unavailable=unavailable,
                 detail=self._check_diagnostic(
                     verdict.verdict,
-                    "Built Picture check",
+                    STAGE_BUILT_PICTURE,
                     verdict.measurement,
                 ),
             )
-            return problem, verdict.verdict, verdict.measurement
+            return problem, verdict.measurement
 
-        budget = RewriteBudget()
+        if built_path not in scratch:
+            scratch.append(built_path)
+        outcome = self._run_scratch_attempts(
+            person_name,
+            built_path,
+            build_command=lambda target: self._build_black_picture_command(
+                path,
+                built_path,
+                seconds,
+                clip_moment(name),
+                box,
+                encoder,
+                sound_seconds=target,
+            ),
+            write=write,
+            inspect=inspect_written,
+            discard_failed=lambda: self._remove_quietly(built_path),
+            rewrite_rows=(cleanup_checks.ROW_U4,),
+            allow_unchanged_retry=False,
+            retry_write_failures=False,
+        )
         repaired = False
-        measured = None
-        while True:
-            write_problem = write()
-            if write_problem is not None:
-                raise PictureRescueFailed(
-                    f"the black picture of '{relative}' could not be written: "
-                    f"{write_problem.plain}",
-                    kind="write",
-                )
-            if built_path not in scratch:
-                scratch.append(built_path)
-            checked, verdict, current = inspect_written()
-            if checked is None:
-                measured = current
-                break
-            decision = cleanup_checks.sound_rewrite_decision(
-                verdict, stage="Built Picture check"
+        measured = outcome.measured
+        if outcome.stop == "write_failed":
+            raise PictureRescueFailed(
+                f"the Built Picture of '{relative}' could not be written: "
+                f"{outcome.write_problem.plain}",
+                kind="write",
             )
-            if decision.unavailable:
-                self._remove_quietly(built_path)
+        if outcome.stop == "unavailable":
+            checked = outcome.checked
+            detail = checked.detail or (
+                outcome.decision.reason if outcome.decision is not None else ""
+            )
+            raise PictureRescueFailed(
+                say_plainly(
+                    f"{checked.sentence}; the proof was unavailable at the "
+                    f"{STAGE_BUILT_PICTURE}, so no targeted rewrite was attempted",
+                    detail,
+                ),
+                kind="unavailable",
+            )
+        if outcome.stop == "rewrite_failed":
+            rewrite_problem = outcome.rewrite_problem
+            if outcome.write_failed:
                 raise PictureRescueFailed(
                     say_plainly(
-                        f"{checked.sentence}; the proof was unavailable at the "
-                        f"Built Picture check, so no targeted rewrite was attempted",
-                        checked.detail,
+                        f"the Built Picture of '{relative}' was written, but its "
+                        f"one targeted rewrite could not be written: "
+                        f"{rewrite_problem.plain}",
+                        rewrite_problem.detail,
                     ),
-                    kind="unavailable",
+                    kind="write",
                 )
-            if decision.rewrite_allowed:
-                wrote = [False]
-
-                def write_replacement(target: float) -> Optional[Failure]:
-                    problem = write(sound_seconds=target)
-                    wrote[0] = problem is None
-                    return problem
-
-                def inspect_replacement() -> Optional[Failure]:
-                    nonlocal measured
-                    replacement, _replacement_verdict, replacement_numbers = (
-                        inspect_written()
-                    )
-                    if replacement is None:
-                        measured = replacement_numbers
-                        return None
-                    return self._after_targeted_rewrite_failure(replacement)
-
-                rewrote, rewrite_problem = self._one_targeted_rewrite(
-                    person_name,
-                    built_path,
-                    decision,
-                    budget,
-                    write=write_replacement,
-                    inspect=inspect_replacement,
-                )
-                if rewrite_problem is not None:
-                    self._remove_quietly(built_path)
-                    if not wrote[0]:
-                        raise PictureRescueFailed(
-                            say_plainly(
-                                f"the black picture of '{relative}' was written, "
-                                f"but its one targeted rewrite could not be "
-                                f"written: {rewrite_problem.plain}",
-                                rewrite_problem.detail,
-                            ),
-                            kind="write",
-                        )
-                    raise PictureRescueFailed(
-                        say_plainly(
-                            f"the black picture of '{relative}' was written but "
-                            f"refused its own check after one targeted rewrite: "
-                            f"{rewrite_problem.plain}",
-                            rewrite_problem.detail,
-                        ),
-                        kind="refused",
-                    )
-                repaired = rewrote
-                break
-            # No proved sound-end target: the written picture is refused as it
-            # stands and nothing is guessed or rewritten.
-            self._remove_quietly(built_path)
+            raise PictureRescueFailed(
+                say_plainly(
+                    f"the Built Picture of '{relative}' was written but refused "
+                    f"its own check after one targeted rewrite: "
+                    f"{rewrite_problem.plain}",
+                    rewrite_problem.detail,
+                ),
+                kind="refused",
+            )
+        if outcome.stop == "no_target":
+            checked = outcome.checked
             raise PictureRescueFailed(
                 say_plainly(
                     f"{checked.sentence}; no targeted rewrite was possible "
-                    f"({decision.reason})",
+                    f"({outcome.decision.reason})",
                     checked.detail,
                 ),
                 kind="refused",
             )
+        repaired = outcome.stop == "rewritten"
 
         self._remember_unit(built_path, measured)
         unit = PreparedClip(
@@ -9168,7 +9110,7 @@ class DayCleanup:
             logger.info(message)
             self._run_messages.append(message)
         logger.info(
-            f'{person_name}: a black picture of {spoken_seconds(seconds)} was '
+            f'{person_name}: a Built Picture of {spoken_seconds(seconds)} was '
             f'built under "{os.path.basename(path)}"\'s real sound, in the day\'s '
             f"own box."
         )
@@ -10648,7 +10590,6 @@ class DayCleanup:
                 box=day_box,
             )
 
-        command = build_command()
         # The day's own accounting is read once for this person, because both the
         # build and the proof at the top judge the same file against it. A copied
         # picture keeps its native source timing; a rebuilt one keeps its count
@@ -10689,116 +10630,77 @@ class DayCleanup:
                 self._remove_quietly(temporary_path)
                 raise
 
-        budget = RewriteBudget()
         problem: Optional[Failure] = None
         repaired = False
-        generic_attempts = 0
-        while True:
-            write_problem = write(command)
-            checked: Optional[ProofProblem] = None
-            if write_problem is None:
-                checked = proof()
-                if checked is None:
-                    if generic_attempts:
-                        logger.info(
-                            f"{person_name}: the second build of the day's file "
-                            f"passed every check."
-                        )
-                    break
-                self._remove_quietly(temporary_path)
 
-            # The first scratch artifact failed. A sound-end mismatch is answered
-            # by the shared one-rewrite contract; every other failure keeps the
-            # existing one unchanged retry from the same admitted pieces.
-            plain_so_far = (
-                write_problem.plain if write_problem is not None else checked.sentence
+        def warn_retry(plain_so_far: str) -> None:
+            logger.warning(
+                f"{person_name}: build 1 of 2 of the day's file did not pass "
+                f"({plain_so_far}); it is built once more from the same pieces."
             )
-            if (
-                checked is not None
-                and checked.unavailable
-                and getattr(checked.verdict, "failed", "") not in ("F4", "D4")
-            ):
-                problem = Failure(
-                    plain=(
-                        f"{checked.sentence}; the proof was unavailable at the "
-                        f"{checked.stage}, so no sound rewrite or unchanged retry "
-                        f"was attempted"
-                    ),
-                    detail=checked.detail,
-                )
-                break
-            if checked is not None and getattr(checked.verdict, "failed", "") in (
-                "F4",
-                "D4",
-            ):
-                decision = cleanup_checks.sound_rewrite_decision(
-                    checked.verdict, stage=checked.stage
-                )
-                if decision.unavailable:
-                    problem = Failure(
-                        plain=(
-                            f"{checked.sentence}; the proof was unavailable at the "
-                            f"{checked.stage}, so no sound rewrite was attempted"
-                        ),
-                        detail=checked.detail or decision.reason,
-                    )
-                    break
-                if not decision.rewrite_allowed:
-                    problem = Failure(
-                        plain=(
-                            f"{checked.sentence}; no targeted rewrite was possible "
-                            f"at the {checked.stage} ({decision.reason})"
-                        ),
-                        detail=checked.detail or decision.reason,
-                    )
-                    break
 
-                def inspect_replacement() -> Optional[Failure]:
-                    replacement_proof = proof()
-                    if replacement_proof is None:
-                        return None
-                    return self._after_targeted_rewrite_failure(replacement_proof)
-
-                rewrote, rewrite_problem = self._one_targeted_rewrite(
-                    person_name,
-                    temporary_path,
-                    decision,
-                    budget,
-                    write=lambda target: write(build_command(target)),
-                    inspect=inspect_replacement,
+        attempt = self._run_scratch_attempts(
+            person_name,
+            temporary_path,
+            build_command=build_command,
+            write=write,
+            inspect=lambda: (proof(), None),
+            discard_failed=lambda: self._remove_quietly(temporary_path),
+            rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
+            on_retry=warn_retry,
+        )
+        if attempt.stop == "passed":
+            if attempt.used_unchanged_retry:
+                logger.info(
+                    f"{person_name}: the second build of the day's file passed "
+                    f"every check."
                 )
-                if rewrite_problem is not None:
-                    problem = rewrite_problem
-                    break
-                # The replacement passed its full new read and check.
-                repaired = rewrote
-                if repaired:
-                    message = (
-                        f"{person_name}: the single-Clip day's sound was rewritten "
-                        f"once to the proved picture end after the "
-                        f"{checked.stage} refused it, and the replacement passed "
-                        f"every check."
-                    )
-                    logger.info(message)
-                    self._run_messages.append(message)
-                break
-
-            if generic_attempts == 0:
-                generic_attempts = 1
-                logger.warning(
-                    f"{person_name}: build 1 of 2 of the day's file did not pass "
-                    f"({plain_so_far}); it is built once more from the same "
-                    f"pieces."
+        elif attempt.stop == "rewritten":
+            repaired = True
+            message = (
+                f"{person_name}: the single-Clip day's sound was rewritten "
+                f"once to the proved picture end after the "
+                f"{attempt.checked.stage} refused it, and the replacement passed "
+                f"every check."
+            )
+            logger.info(message)
+            self._run_messages.append(message)
+        elif attempt.stop == "unavailable":
+            checked = attempt.checked
+            if attempt.decision is not None:
+                plain = (
+                    f"{checked.sentence}; the proof was unavailable at the "
+                    f"{checked.stage}, so no sound rewrite was attempted"
                 )
-                command = build_command()
-                continue
+                detail = checked.detail or attempt.decision.reason
+            else:
+                plain = (
+                    f"{checked.sentence}; the proof was unavailable at the "
+                    f"{checked.stage}, so no sound rewrite or unchanged retry "
+                    f"was attempted"
+                )
+                detail = checked.detail
+            problem = Failure(plain=plain, detail=detail)
+        elif attempt.stop == "no_target":
+            checked = attempt.checked
+            decision = attempt.decision
+            problem = Failure(
+                plain=(
+                    f"{checked.sentence}; no targeted rewrite was possible "
+                    f"at the {checked.stage} ({decision.reason})"
+                ),
+                detail=checked.detail or decision.reason,
+            )
+        elif attempt.stop == "rewrite_failed":
+            problem = attempt.rewrite_problem
+        elif attempt.stop == "second_failure":
+            checked = attempt.checked
+            write_problem = attempt.write_problem
             problem = (
                 write_problem
                 if write_problem is not None
                 else Failure(
-                    plain=(
-                        f"{checked.stage} refused it: {checked.sentence}"
-                    ),
+                    plain=f"{checked.stage} refused it: {checked.sentence}",
                     detail=checked.detail,
                 )
             )
@@ -10808,7 +10710,6 @@ class DayCleanup:
                 f"Original stays where it lies and nothing was marked."
                 + (f" ({problem.detail})" if problem.detail else "")
             )
-            break
 
         if problem is not None:
             self._remove_quietly(temporary_path)
@@ -11051,7 +10952,7 @@ class DayCleanup:
                     "the copy's own proof was unavailable at the Fixed Copy "
                     f"check: {error}"
                 ),
-                stage="Fixed Copy check",
+                stage=STAGE_FIXED_COPY,
                 unavailable=True,
             )
         if measured is None:
@@ -11060,7 +10961,7 @@ class DayCleanup:
                     "the copy's own proof was unavailable at the Fixed Copy "
                     "check: the Original could not be decoded before the fix"
                 ),
-                stage="Fixed Copy check",
+                stage=STAGE_FIXED_COPY,
                 unavailable=True,
             )
 
@@ -11068,16 +10969,16 @@ class DayCleanup:
         if not verdict.passed:
             unavailable = bool(
                 getattr(measured.copy, "clock_problem", "")
-                and verdict.failed == "F4"
+                and verdict.failed == cleanup_checks.ROW_F4
             )
             return ProofProblem(
                 sentence=self._copy_problem(verdict),
-                stage="Fixed Copy check",
+                stage=STAGE_FIXED_COPY,
                 verdict=verdict,
                 measurement=measured,
                 unavailable=unavailable,
                 detail=self._check_diagnostic(
-                    verdict, "Fixed Copy check", measured
+                    verdict, STAGE_FIXED_COPY, measured
                 ),
             )
 
@@ -11090,52 +10991,179 @@ class DayCleanup:
             return None
         problem = self._day_problem(day_verdict)
         unavailable = bool(
-            getattr(day, "clock_problem", "") and day_verdict.failed == "D4"
+            getattr(day, "clock_problem", "")
+            and day_verdict.failed == cleanup_checks.ROW_D4
         )
         diagnostic = self._check_diagnostic(
-            day_verdict, "single-file day check", day
+            day_verdict, STAGE_SINGLE_FILE, day
         )
         combined = "; ".join(
             part for part in (problem.detail, diagnostic) if part
         )
         return ProofProblem(
             sentence=say_plainly(problem.plain, problem.detail),
-            stage="single-file day check",
+            stage=STAGE_SINGLE_FILE,
             verdict=day_verdict,
             measurement=day,
             unavailable=unavailable,
             detail=combined,
         )
 
+    def _run_scratch_attempts(
+        self,
+        person_name: str,
+        artifact: str,
+        *,
+        build_command: Callable[[Optional[float]], Sequence[str]],
+        write: Callable[[Sequence[str]], Optional[Failure]],
+        inspect: Callable[[], Tuple[Optional[ProofProblem], object]],
+        discard_failed: Callable[[], None],
+        rewrite_rows: Tuple[str, ...],
+        allow_unchanged_retry: bool = True,
+        retry_write_failures: bool = True,
+        on_retry: Optional[Callable[[str], None]] = None,
+    ) -> ScratchAttemptOutcome:
+        """Write, check, rewrite once or retry unchanged for one scratch file.
+
+        One driver for the single-Clip day file, one unit copy and one Built
+        Picture: a write is checked, a proved sound-end refusal spends the one
+        targeted rewrite and is re-read in full, an unavailable proof or
+        trustless target stops without another write, and any other failure gets
+        the route's unchanged retry when it allows one. The route keeps only its
+        own command, write, read and report wording.
+        """
+        from . import cleanup_checks
+
+        command = build_command(None)
+        retried = False
+        while True:
+            write_problem = write(command)
+            checked = None
+            measured = None
+            if write_problem is None:
+                checked, measured = inspect()
+                if checked is None:
+                    return ScratchAttemptOutcome(
+                        "passed",
+                        measured=measured,
+                        used_unchanged_retry=retried,
+                    )
+                discard_failed()
+
+            if checked is not None:
+                row = getattr(checked.verdict, "failed", "")
+                if checked.unavailable and row not in rewrite_rows:
+                    return ScratchAttemptOutcome(
+                        "unavailable", checked=checked, used_unchanged_retry=retried
+                    )
+                if row in rewrite_rows:
+                    decision = cleanup_checks.sound_rewrite_decision(
+                        checked.verdict, stage=checked.stage
+                    )
+                    if decision.unavailable:
+                        return ScratchAttemptOutcome(
+                            "unavailable",
+                            checked=checked,
+                            decision=decision,
+                            used_unchanged_retry=retried,
+                        )
+                    if not decision.rewrite_allowed:
+                        return ScratchAttemptOutcome(
+                            "no_target",
+                            checked=checked,
+                            decision=decision,
+                            used_unchanged_retry=retried,
+                        )
+                    replacement_payload = None
+
+                    def write_replacement(target: float) -> Optional[Failure]:
+                        return write(build_command(target))
+
+                    def inspect_replacement() -> Optional[Failure]:
+                        nonlocal replacement_payload
+                        replacement, payload = inspect()
+                        if replacement is None:
+                            replacement_payload = payload
+                            return None
+                        discard_failed()
+                        return self._after_targeted_rewrite_failure(replacement)
+
+                    rewrote, rewrite_problem, wrote = self._one_targeted_rewrite(
+                        person_name,
+                        artifact,
+                        decision,
+                        write=write_replacement,
+                        inspect=inspect_replacement,
+                    )
+                    if rewrite_problem is not None:
+                        discard_failed()
+                        return ScratchAttemptOutcome(
+                            "rewrite_failed",
+                            measured=replacement_payload,
+                            checked=checked,
+                            decision=decision,
+                            rewrite_problem=rewrite_problem,
+                            write_failed=not wrote,
+                            used_unchanged_retry=retried,
+                        )
+                    return ScratchAttemptOutcome(
+                        "rewritten" if rewrote else "passed",
+                        measured=replacement_payload,
+                        checked=checked,
+                        decision=decision,
+                        used_unchanged_retry=retried,
+                    )
+
+            may_retry = (
+                allow_unchanged_retry
+                and (write_problem is None or retry_write_failures)
+                and not retried
+            )
+            if may_retry:
+                retried = True
+                plain_so_far = (
+                    write_problem.plain
+                    if write_problem is not None
+                    else checked.sentence
+                )
+                if on_retry is not None:
+                    on_retry(plain_so_far)
+                command = build_command(None)
+                continue
+            stop = (
+                "write_failed"
+                if write_problem is not None and not retry_write_failures
+                else "second_failure"
+            )
+            return ScratchAttemptOutcome(
+                stop,
+                measured=measured,
+                checked=checked,
+                write_problem=write_problem,
+                used_unchanged_retry=retried,
+            )
+
     def _one_targeted_rewrite(
         self,
         person_name: str,
         artifact: str,
         decision,
-        budget: RewriteBudget,
         *,
         write: Callable[[float], Optional[Failure]],
         inspect: Callable[[], Optional[Failure]],
-    ) -> Tuple[bool, Optional[Failure]]:
+    ) -> Tuple[bool, Optional[Failure], bool]:
         """Run the shared one-rewrite contract for one failed scratch artifact.
 
         *decision* is ``cleanup_checks.sound_rewrite_decision(...)``. The rewrite
         is allowed only when it names a measured target on the proved clock.
         ``write`` receives that target, replaces the scratch file, and returns a
         :class:`Failure` only when the tool could not write it. ``inspect`` reads
-        the replacement from scratch and returns its failure, if any. A transient
-        machine fault still travels up as it always did. The caller owns removal
-        of the failed scratch and the plain report of the final outcome.
+        the replacement from scratch and returns its failure, if any. Returns
+        whether a rewrite ran, its failure, and whether the replacement write
+        itself succeeded; the caller owns the route's report.
         """
         if not decision.rewrite_allowed or decision.target_seconds is None:
-            return False, None
-        if not budget.claim():
-            return False, Failure(
-                plain=(
-                    f"the scratch file '{artifact}' already used its one "
-                    "targeted rewrite"
-                )
-            )
+            return False, None, False
         target = decision.target_seconds
         logger.warning(
             f"{person_name}: the {decision.stage} refused '{artifact}' "
@@ -11151,25 +11179,27 @@ class DayCleanup:
                     f"{write_problem.plain}"
                 ),
                 detail=write_problem.detail,
-            )
+            ), False
         inspect_problem = inspect()
-        return True, inspect_problem
+        return True, inspect_problem, True
 
     @staticmethod
     def _after_targeted_rewrite_failure(problem: ProofProblem) -> Failure:
         """Return the plain failure after the one permitted rewrite failed."""
+        from . import cleanup_checks
+
         row = getattr(problem.verdict, "failed", "")
         if problem.unavailable:
             sentence = (
                 f"{problem.sentence}; the proof was still unavailable at the "
                 f"{problem.stage} after one targeted rewrite"
             )
-        elif problem.stage == "Fixed Copy check" and row == "F4":
+        elif problem.stage == STAGE_FIXED_COPY and row == cleanup_checks.ROW_F4:
             sentence = (
                 "the fixed copy's sound does not end with its pictures after one "
                 f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
             )
-        elif problem.stage == "single-file day check" and row == "D4":
+        elif problem.stage == STAGE_SINGLE_FILE and row == cleanup_checks.ROW_D4:
             sentence = (
                 "the day file's sound does not end with its pictures after one "
                 f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
@@ -11200,7 +11230,9 @@ class DayCleanup:
                 f"the fixed copy has {copy.pictures} frames where the Original "
                 f"has {original.pictures}"
             )
-        if row == "F2":
+        from . import cleanup_checks
+
+        if row == cleanup_checks.ROW_F2:
             if not copy.picture_count_proved or not original.picture_count_proved:
                 return verdict.reason
             return (
@@ -11218,7 +11250,7 @@ class DayCleanup:
                 f"the fixed copy is {copy_time:.2f} seconds long where the "
                 f"Original is {original_time:.2f}"
             )
-        if row == "F4":
+        if row == cleanup_checks.ROW_F4:
             if getattr(copy, "clock_problem", ""):
                 return (
                     "the fixed copy's sound-end proof was unavailable at the "
@@ -11333,7 +11365,9 @@ class DayCleanup:
                 ),
                 names_expected=True,
             )
-        if row == "D4":
+        from . import cleanup_checks
+
+        if row == cleanup_checks.ROW_D4:
             if getattr(measured, "clock_problem", ""):
                 return Failure(
                     plain=(
@@ -11761,6 +11795,8 @@ class DayCleanup:
                         measure.pictures for measure in batch.measurements
                     ),
                     failed_picture_count=batch.failed_picture_count,
+                    failed_picture_basis=batch.failed_picture_basis,
+                    failed_picture_native=batch.failed_picture_native,
                 )
 
             if not batch.copies:
@@ -11954,108 +11990,80 @@ class DayCleanup:
                     self._remove_quietly(copy_path)
                     raise
 
-            budget = RewriteBudget()
-            command = build_command()
-            generic_attempts = 0
             problem: Optional[Failure] = None
             measured = None
-            while True:
-                write_problem = write(command)
-                checked = None
-                measured = None
-                if write_problem is None:
-                    checked, measured = inspect()
-                    if checked is None:
-                        break
-                    self._remove_quietly(copy_path)
 
-                if checked is not None:
-                    row = getattr(checked.verdict, "failed", "")
-                    if row == "F4":
-                        # One measured sound correction replaces the unchanged
-                        # retry for a proved sound-end shortfall.
-                        decision = cleanup_checks.sound_rewrite_decision(
-                            checked.verdict, stage="Fixed Copy check"
-                        )
-                        if decision.unavailable:
-                            problem = Failure(
-                                plain=(
-                                    f"{checked.sentence}; the proof was "
-                                    f"unavailable at the Fixed Copy check, so no "
-                                    f"sound rewrite was attempted"
-                                ),
-                                detail=checked.detail or decision.reason,
-                                names_expected=True,
-                            )
-                            break
-                        if not decision.rewrite_allowed:
-                            problem = Failure(
-                                plain=(
-                                    f"{checked.sentence}; no targeted rewrite "
-                                    f"was possible at the Fixed Copy check "
-                                    f"({decision.reason})"
-                                ),
-                                detail=checked.detail or decision.reason,
-                                names_expected=True,
-                            )
-                            break
+            def warn_retry(plain_so_far: str) -> None:
+                logger.warning(
+                    f"{person_name}: the copy of '{relative}' did not pass "
+                    f"({plain_so_far}); it is written once more."
+                )
 
-                        holder = {"measured": None}
-
-                        def inspect_replacement() -> Optional[Failure]:
-                            replacement, replacement_measured = inspect()
-                            if replacement is None:
-                                holder["measured"] = replacement_measured
-                                return None
-                            return self._after_targeted_rewrite_failure(
-                                replacement
-                            )
-
-                        rewrote, rewrite_problem = self._one_targeted_rewrite(
-                            person_name,
-                            copy_path,
-                            decision,
-                            budget,
-                            write=lambda target: write(build_command(target)),
-                            inspect=inspect_replacement,
-                        )
-                        if rewrite_problem is not None:
-                            problem = Failure(
-                                plain=(
-                                    f"the copy of '{name}' failed its check at "
-                                    f"the Fixed Copy check: "
-                                    f"{rewrite_problem.plain}"
-                                ),
-                                detail=rewrite_problem.detail,
-                                names_expected=True,
-                            )
-                            break
-                        # The replacement passed its full new read and check.
-                        measured = holder["measured"]
-                        if rewrote:
-                            batch.repaired += 1
-                            message = (
-                                f"{person_name}: the copy of '{relative}' had "
-                                f"its sound rewritten once to the proved picture "
-                                f"end after the Fixed Copy check refused it, and "
-                                f"the replacement passed every check."
-                            )
-                            logger.info(message)
-                            self._run_messages.append(message)
-                        break
-
-                if generic_attempts == 0:
-                    generic_attempts = 1
-                    plain_so_far = (
-                        write_problem.plain
-                        if write_problem is not None
-                        else checked.sentence
+            attempt = self._run_scratch_attempts(
+                person_name,
+                copy_path,
+                build_command=build_command,
+                write=write,
+                inspect=inspect,
+                discard_failed=lambda: self._remove_quietly(copy_path),
+                rewrite_rows=(cleanup_checks.ROW_F4,),
+                on_retry=warn_retry,
+            )
+            if attempt.stop in ("passed", "rewritten"):
+                measured = attempt.measured
+                if attempt.stop == "rewritten":
+                    batch.repaired += 1
+                    message = (
+                        f"{person_name}: the copy of '{relative}' had its sound "
+                        f"rewritten once to the proved picture end after the "
+                        f"Fixed Copy check refused it, and the replacement "
+                        f"passed every check."
                     )
-                    logger.warning(
-                        f"{person_name}: the copy of '{relative}' did not pass "
-                        f"({plain_so_far}); it is written once more."
+                    logger.info(message)
+                    self._run_messages.append(message)
+            elif attempt.stop == "unavailable":
+                checked = attempt.checked
+                decision = attempt.decision
+                if decision is not None:
+                    plain = (
+                        f"{checked.sentence}; the proof was unavailable at the "
+                        f"Fixed Copy check, so no sound rewrite was attempted"
                     )
-                    continue
+                    detail = checked.detail or decision.reason
+                else:
+                    plain = (
+                        f"{checked.sentence}; the proof was unavailable at the "
+                        f"Fixed Copy check, so no sound rewrite or unchanged "
+                        f"retry was attempted"
+                    )
+                    detail = checked.detail
+                problem = Failure(
+                    plain=plain, detail=detail, names_expected=True
+                )
+            elif attempt.stop == "no_target":
+                checked = attempt.checked
+                decision = attempt.decision
+                problem = Failure(
+                    plain=(
+                        f"{checked.sentence}; no targeted rewrite was possible "
+                        f"at the Fixed Copy check ({decision.reason})"
+                    ),
+                    detail=checked.detail or decision.reason,
+                    names_expected=True,
+                )
+            elif attempt.stop == "rewrite_failed":
+                rewrite_problem = attempt.rewrite_problem
+                problem = Failure(
+                    plain=(
+                        f"the copy of '{name}' failed its check at the Fixed "
+                        f"Copy check: {rewrite_problem.plain}"
+                    ),
+                    detail=rewrite_problem.detail,
+                    names_expected=True,
+                )
+            elif attempt.stop == "second_failure":
+                checked = attempt.checked
+                write_problem = attempt.write_problem
                 if write_problem is not None:
                     problem = write_problem
                 else:
@@ -12066,7 +12074,8 @@ class DayCleanup:
                             getattr(checked.verdict, "measurement", None)
                         ),
                     )
-                break
+            else:
+                problem = attempt.write_problem
 
             if problem is not None:
                 self._remove_quietly(copy_path)
@@ -12074,13 +12083,20 @@ class DayCleanup:
                 # next run's ordinary path can heal it. Dropping it from a
                 # finished day would hide it behind a day file that can never
                 # contain it.
+                attempts_word = (
+                    "failed twice"
+                    if attempt.used_unchanged_retry
+                    else "failed its check"
+                )
                 logger.warning(
-                    f"{person_name}: the copy of '{relative}' failed twice "
+                    f"{person_name}: the copy of '{relative}' {attempts_word} "
                     f"({problem.plain}); the day is left unfinished and the Clip "
                     f"stays exactly where it lies."
                 )
                 batch.failure = problem
                 batch.failed_picture_count = unit.facts.picture_count
+                batch.failed_picture_basis = unit.facts.count_basis
+                batch.failed_picture_native = unit.facts.native_pictures
                 return
             batch.copies.append(copy_path)
             batch.measurements.append(measured)
@@ -12131,11 +12147,11 @@ class DayCleanup:
             )
             unavailable = bool(
                 (
-                    verdict.failed == "F4"
+                    verdict.failed == cleanup_checks.ROW_F4
                     and getattr(measured.copy, "clock_problem", "")
                 )
                 or (
-                    verdict.failed == "F2"
+                    verdict.failed == cleanup_checks.ROW_F2
                     and not (
                         measured.copy.picture_count_proved
                         and measured.original.picture_count_proved
@@ -12143,7 +12159,7 @@ class DayCleanup:
                 )
             )
             detail = self._check_diagnostic(
-                verdict, "Fixed Copy check", measured
+                verdict, STAGE_FIXED_COPY, measured
             )
         else:
             plain = (
@@ -12156,7 +12172,7 @@ class DayCleanup:
         return (
             ProofProblem(
                 sentence=plain,
-                stage="Fixed Copy check",
+                stage=STAGE_FIXED_COPY,
                 verdict=verdict,
                 measurement=measured,
                 unavailable=unavailable,
@@ -12505,6 +12521,8 @@ class DayCleanup:
         *,
         verified_pictures: Optional[int] = None,
         failed_picture_count: Optional[int] = None,
+        failed_picture_basis: str = "",
+        failed_picture_native: Optional[int] = None,
     ) -> PersonResult:
         """Report a day that failed its build and leave every Original as it lies.
 
@@ -12534,10 +12552,18 @@ class DayCleanup:
                 label += " (no earlier Fixed Copy passed)"
             parts.append(label)
             if failed_picture_count is not None:
-                parts.append(
-                    "the failed Clip's own picture count is "
-                    f"{failed_picture_count}"
+                from . import cleanup_checks
+
+                basis = failed_picture_basis or cleanup_checks.COUNT_BASIS_CONVERTED
+                failed = (
+                    f"the failed Clip's own picture count is "
+                    f"{failed_picture_count} (basis {basis}"
                 )
+                if basis == cleanup_checks.COUNT_BASIS_NATIVE:
+                    failed += "; conversion count unavailable"
+                elif failed_picture_native is not None:
+                    failed += f"; native {failed_picture_native}"
+                parts.append(failed + ")")
         elif expected_pictures is not None and not problem.names_expected:
             parts.append(
                 f"the Clips it was built from have {expected_pictures} pictures"

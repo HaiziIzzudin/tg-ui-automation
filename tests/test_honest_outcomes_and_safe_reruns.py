@@ -494,9 +494,10 @@ def test_failed_final_proof_keeps_originals_and_retry_finishes_once(
     assert "complete=no" in summary_payloads(day_folder)[0]
     assert "Alif" in first_printed
 
-    # Retry immediately after the proof now answers honestly: the old scratch
-    # is cleared once this run's result is proved and recorded, and the person
-    # folder is disposed of like any other finished day.
+    # Retry immediately after the proof now answers honestly: this run's result
+    # is proved under the final name, recorded as done, and the Original is
+    # disposed of once. The older failed scratch stays untouched for the
+    # existing age-based sweep (it is never an Original and never recycled).
     state["bad"] = False
     tool.media.pop(str(final), None)
     tool.converted.pop(str(final), None)
@@ -510,7 +511,8 @@ def test_failed_final_proof_keeps_originals_and_retry_finishes_once(
     assert tool._lookup(tool.media, str(final)) == (300, 10.0)
     assert not source.exists()
     assert (bin_folder / ALIF_CLIP).read_bytes() == original_bytes
-    assert not alif.exists()
+    assert alif.is_dir()
+    assert scratch[0].is_file()
     lines = note_lines(day_folder)
     assert len([l for l in lines if l.startswith("FIXED") and ALIF_DAY_FILE in l]) == 1
     assert len([l for l in lines if l.startswith("RECYCLED") and ALIF_CLIP in l]) == 1
@@ -519,7 +521,6 @@ def test_failed_final_proof_keeps_originals_and_retry_finishes_once(
     assert "complete=yes" in payload
     assert "fixed=1" in payload
     assert "recycled=1" in payload
-    assert "skipped=0" in payload
     block = "\n".join(summary_block(day_folder))
     assert "Day complete:   yes" in block
     assert "Unfinished:" not in block

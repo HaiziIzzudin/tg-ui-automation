@@ -138,6 +138,114 @@ def test_unavailable_clock_is_reported_as_missing_proof_in_both_checks():
     assert cleanup_checks.sound_rewrite_decision(day_verdict).unavailable
 
 
+def test_presentation_offsets_are_read_even_when_raw_decode_ends_are_equal(tmp_path):
+    tool = FakeRecordingTool()
+    source = write_clip(
+        tmp_path, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+    )
+    # Raw decoded ends are equal (10.0 s each), but the picture stream starts
+    # 12 ms later on the presentation clock, so the presented sound ends 12 ms
+    # early. The probe must run even though raw ends do not differ.
+    tool.source_timings[str(source)] = {
+        "video_start_time": 0.012,
+        "audio_start_time": 0.0,
+        "audio": (0.0, 10.0),
+        "duration": 10.0,
+        "packets": [(0.012, 10.0)],
+    }
+
+    measured = cleanup_checks.measure_file("ffmpeg", str(source), tool)
+    assert measured is not None
+    assert measured.picture_start_seconds == pytest.approx(0.012)
+    assert measured.sound_start_seconds == pytest.approx(0.0)
+    assert measured.picture_end_on_clock == pytest.approx(10.012)
+    assert measured.sound_end_on_clock == pytest.approx(10.0)
+
+    original = cleanup_checks.UnitMeasurement(
+        pictures=300, recording_seconds=10.0, own_pictures=300, sound_seconds=10.0
+    )
+    copy = cleanup_checks.CopyMeasurement(
+        copy=measured,
+        original=original,
+        day_name=str(source),
+        read_name=str(source),
+        picture_copied=True,
+    )
+    verdict = cleanup_checks.check_fixed_copy(copy)
+    assert verdict.failed == "F4"
+    assert "12.0 ms before" in verdict.reason
+
+    day = cleanup_checks.DayMeasurement(
+        pictures=300,
+        file_seconds=measured.sound_seconds,
+        picture_end_seconds=measured.recording_seconds,
+        pieces=(cleanup_checks.PieceVerdict(pictures=300),),
+        groups_joined=1,
+        final_name=str(source),
+        read_name=str(source),
+        merged=False,
+        picture_start_seconds=measured.picture_start_seconds,
+        sound_start_seconds=measured.sound_start_seconds,
+        clock_problem=measured.clock_problem,
+    )
+    day_verdict = cleanup_checks.check_day_file(day)
+    assert day_verdict.failed == "D4"
+
+
+def test_failed_offset_read_blocks_a_late_raw_sound_end(tmp_path):
+    tool = FakeRecordingTool()
+    source = write_clip(
+        tmp_path, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+    )
+    # The raw sound decode ends 20 ms after the raw picture decode (inside the
+    # late accepted band), and the presentation timing read fails. Zero offsets
+    # must not be trusted to admit that late discrepancy.
+    tool.sound_ends[str(source)] = 10.02
+    real = tool.__call__
+    from core import test_seam
+
+    def no_timing(command):
+        if "-show_entries" in command and str(source) in command:
+            return test_seam.LegacyCommandOutcome(1, "no timing")
+        return real(command)
+
+    measured = cleanup_checks.measure_file("ffmpeg", str(source), no_timing)
+    assert measured is not None
+    assert measured.clock_problem
+
+    original = cleanup_checks.UnitMeasurement(
+        pictures=300, recording_seconds=10.0, own_pictures=300, sound_seconds=10.0
+    )
+    copy = cleanup_checks.CopyMeasurement(
+        copy=measured,
+        original=original,
+        day_name=str(source),
+        read_name=str(source),
+        picture_copied=True,
+    )
+    verdict = cleanup_checks.check_fixed_copy(copy)
+    assert verdict.failed == "F4"
+    assert "could not be compared" in verdict.reason
+    assert cleanup_checks.sound_rewrite_decision(verdict).unavailable
+
+    day = cleanup_checks.DayMeasurement(
+        pictures=300,
+        file_seconds=measured.sound_seconds,
+        picture_end_seconds=measured.recording_seconds,
+        pieces=(cleanup_checks.PieceVerdict(pictures=300),),
+        groups_joined=1,
+        final_name=str(source),
+        read_name=str(source),
+        merged=False,
+        picture_start_seconds=measured.picture_start_seconds,
+        sound_start_seconds=measured.sound_start_seconds,
+        clock_problem=measured.clock_problem,
+    )
+    day_verdict = cleanup_checks.check_day_file(day)
+    assert day_verdict.failed == "D4"
+    assert "could not be compared" in day_verdict.reason
+
+
 def test_sound_rewrite_decision_names_the_proved_picture_end_and_refuses_other_rows():
     early = _copy_measurement(sound_seconds=9.988)
     verdict = cleanup_checks.check_fixed_copy(early)
@@ -157,14 +265,6 @@ def test_sound_rewrite_decision_names_the_proved_picture_end_and_refuses_other_r
     )
     count_verdict = cleanup_checks.check_fixed_copy(wrong_count)
     assert not cleanup_checks.sound_rewrite_decision(count_verdict).rewrite_allowed
-
-
-def test_the_rewrite_budget_allows_exactly_one_targeted_rewrite():
-    budget = cleanup_engine.RewriteBudget()
-    assert budget.available
-    assert budget.claim()
-    assert not budget.available
-    assert not budget.claim()
 
 
 # ---------------------------------------------------------------------------

@@ -21,7 +21,6 @@ feeding one bounded collector/reducer. The control loop only reads a fixed-size
 progress snapshot and a fixed-size terminal result, so a slow gate tick never
 slows draining and no print queue can grow behind the watchdog.
 """
-import os
 import subprocess
 import threading
 import time
@@ -147,20 +146,6 @@ def watch_progress(
         ):
             stop()
             raise ToolWentSilent(output=collector.diagnostic)
-
-
-def _with_progress(command: Sequence[str]) -> list:
-    """Return *command* with the progress report asked for, once.
-
-    The flags themselves belong to :mod:`clip_normalizer`, which builds every
-    tool command; this module only asks for them, so a flag has one owner.
-    The probe tool has no progress report and refuses the options: it is a
-    short read, so the watchdog drains its answer without asking for one.
-    """
-    executable = os.path.basename(str(command[0])).lower() if command else ""
-    if executable.startswith("ffprobe"):
-        return list(command)
-    return clip_normalizer.with_progress_report(command)
 
 
 def _start_process(command: Sequence[str]) -> subprocess.Popen:
@@ -477,7 +462,7 @@ def run_watched_command(
     ``line_source`` is the injected event seam the existing watchdog tests use.
     Production Cleanup passes no line source and always uses the drain worker.
     """
-    prepared = _with_progress(command)
+    prepared = clip_normalizer.with_progress_report(command)
     process = (spawn or _start_process)(prepared)
     if line_source is not None:
         source = line_source(process)
