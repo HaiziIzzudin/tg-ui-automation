@@ -1,5 +1,6 @@
 """Android media toolchain: resolution, proof, local MP4, shape and sound probes."""
 
+import json
 import os
 import shutil
 import stat
@@ -354,17 +355,17 @@ def _corrupt_audio_packet(path):
     probed = subprocess.run(
         [
             "ffprobe", "-v", "error", "-select_streams", "a:0",
-            "-show_entries", "packet=pos,size", "-of", "csv=p=0", str(path),
+            "-show_entries", "packet=pos,size", "-of", "json", str(path),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         check=True,
     )
-    lines = [line.strip() for line in probed.stdout.splitlines() if line.strip()]
-    pos_text, size_text = lines[len(lines) // 2].split(",")
-    pos = int(pos_text)
-    size = int(size_text)
+    packets = json.loads(probed.stdout)["packets"]
+    middle = packets[len(packets) // 2]
+    pos = int(middle["pos"])
+    size = int(middle["size"])
     data = bytearray(Path(path).read_bytes())
     for offset in range(pos, min(len(data), pos + size)):
         data[offset] = 0xFF
