@@ -4035,6 +4035,10 @@ class CopyBatch:
     measurements: List[object] = field(default_factory=list)
     survivors: List["PreparedClip"] = field(default_factory=list)
     failure: Optional["Failure"] = None
+    # How many copies needed the one measured sound rewrite, and the failed
+    # Clip's own picture count when a copy gave the day up.
+    repaired: int = 0
+    failed_picture_count: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -11382,8 +11386,9 @@ class DayCleanup:
         2. **Each copy is checked** as a Fixed Copy against its Clip: its picture
            count through the same 30-a-second conversion with the re-timed band,
            its picture time within the accepted band, its sound ending with its
-           pictures, and readable under its own name. A copy that fails is written
-           once more, and a copy that fails again gives the day up: no day file is
+           pictures, and readable under its own name. A proved early sound on a
+           re-timed copy is corrected once to the verified picture end; any copy
+           that still fails gives the day up: no day file is
            written, no Clip is marked done, and every Original stays exactly where
            it lies, so the next run heals that Clip the ordinary way. Dropping it
            from a finished day would leave it unreachable forever, because that
@@ -11464,16 +11469,20 @@ class DayCleanup:
                 )
 
             if batch.failure is not None:
-                # A copy failed its own check twice. Nothing is dropped and
-                # nothing is marked: the day is given up with every Original
-                # exactly where it lies, which is the one state a later run's
-                # ordinary path can pick the Clip up from.
+                # A copy still failed its own check after its one permitted
+                # correction or retry. Nothing is dropped and nothing is marked:
+                # the day is given up with every Original exactly where it
+                # lies, which is the one state a later run's ordinary path can
+                # pick the Clip up from.
                 return self._fail_merge(
                     person_name,
                     len(originals),
                     final_path,
                     batch.failure,
-                    sum(measure.pictures for measure in batch.measurements),
+                    verified_pictures=sum(
+                        measure.pictures for measure in batch.measurements
+                    ),
+                    failed_picture_count=batch.failed_picture_count,
                 )
 
             if not batch.copies:
@@ -11538,13 +11547,18 @@ class DayCleanup:
             measure.picture_seconds for measure in batch.measurements
         )
         unit_word = self._units_word(batch.survivors)
+        record_detail = (
+            f"from {len(batch.survivors)} {unit_word}, {day_seconds:.1f} seconds"
+        )
+        if batch.repaired:
+            record_detail += ", sound rewritten once to the proved picture end"
         outcome = self._promote_day_file(
             person_name,
             healed,
             temporary_path,
             final_path,
             NOTE_MERGED,
-            f"from {len(batch.survivors)} {unit_word}, {day_seconds:.1f} seconds",
+            record_detail,
             lambda path: self._verify_copy_join(
                 path, healed, batch.measurements, len(groups)
             ),
@@ -11583,19 +11597,22 @@ class DayCleanup:
         day_box,
         batch: "CopyBatch",
     ) -> None:
-        """Write and check one copy per unit, trying a failing copy once more.
+        """Write and check one copy per unit, with at most one sound correction.
 
         Every successful copy is appended to :attr:`CopyBatch.copies` (which the
         caller deletes as scratch), its measured numbers to
         :attr:`CopyBatch.measurements` (which the day's check and accounting are
         built from), and its unit to :attr:`CopyBatch.survivors`.
 
-        A copy that fails is deleted at once and written once more. A copy that
-        fails its check again stops the writing and its cause is left in
-        :attr:`CopyBatch.failure`: the unit's Clip is never touched, and the
-        caller gives the day up, so the next run's ordinary path heals that Clip
-        rather than leaving it behind a finished day file that can never
-        contain it.
+        A sound-end refusal that carries a proved picture endpoint and explained
+        picture coverage spends the shared one-rewrite contract on that scratch
+        copy: it is replaced once, retargeted to that endpoint, and re-read in
+        full. Every other refusal or write failure keeps the older unchanged
+        retry from the same Clip. A copy that still fails stops the writing and
+        its cause is left in :attr:`CopyBatch.failure`: the unit's Clip is never
+        touched, and the caller gives the day up, so the next run's ordinary path
+        heals that Clip rather than leaving it behind a finished day file that
+        can never contain it.
 
         One tool run per unit is deliberate, and it is the whole measured fix: the
         same graph with two or more inputs stalled on every pair of the example
@@ -11615,32 +11632,165 @@ class DayCleanup:
             copy_path = os.path.join(
                 folder, f"{TEMP_PREFIX}copy-{index:02d}-{base}"
             )
-            command = self._build_copy_command(
-                unit.path,
-                copy_path,
-                creation_moment,
-                day_box,
-                encoder=encoder,
-                sound=unit.facts.sound_facts(),
-            )
 
+            def build_command(target_seconds: Optional[float] = None):
+                """Return this copy's command, retargeting only its sound."""
+                chosen = unit.facts.sound_facts()
+                if target_seconds is not None:
+                    chosen = clip_normalizer.SoundFacts(
+                        picture_seconds=target_seconds,
+                        has_usable_sound=unit.facts.has_usable_sound,
+                    )
+                return self._build_copy_command(
+                    unit.path,
+                    copy_path,
+                    creation_moment,
+                    day_box,
+                    encoder=encoder,
+                    sound=chosen,
+                )
+
+            def write(command_to_run) -> Optional[Failure]:
+                """Write one scratch copy and say why it could not be written."""
+                self._register_owned_scratch(copy_path)
+                outcome = self._watch(command_to_run, discard=(copy_path,))
+                if not outcome_succeeded(outcome) or not self._has_content(
+                    copy_path
+                ):
+                    self._remove_quietly(copy_path)
+                    failure = describe_tool_failure_outcome(outcome)
+                    return Failure(
+                        plain=f"the copy of '{name}' could not be written: "
+                        f"{failure.plain}",
+                        detail=failure.detail,
+                    )
+                return None
+
+            def inspect():
+                """Read the scratch copy from scratch and judge it."""
+                try:
+                    return self._copy_proof(
+                        cleanup_checks, copy_path, unit, name, day_box
+                    )
+                except BaseException:
+                    self._remove_quietly(copy_path)
+                    raise
+
+            budget = RewriteBudget()
+            command = build_command()
+            generic_attempts = 0
             problem: Optional[Failure] = None
             measured = None
-            for attempt in range(1, MAX_COPY_ATTEMPTS + 1):
-                self._register_owned_scratch(copy_path)
-                outcome = self._watch(command, discard=(copy_path,))
-                problem, measured = self._copy_result(
-                    cleanup_checks, outcome, copy_path, unit, name, day_box
-                )
-                if problem is None:
-                    break
-                self._remove_quietly(copy_path)
-                if attempt < MAX_COPY_ATTEMPTS:
+            while True:
+                write_problem = write(command)
+                checked = None
+                measured = None
+                if write_problem is None:
+                    checked, measured = inspect()
+                    if checked is None:
+                        break
+                    self._remove_quietly(copy_path)
+
+                if checked is not None:
+                    row = getattr(checked.verdict, "failed", "")
+                    if row == "F4":
+                        # One measured sound correction replaces the unchanged
+                        # retry for a proved sound-end shortfall.
+                        decision = cleanup_checks.sound_rewrite_decision(
+                            checked.verdict, stage="Fixed Copy check"
+                        )
+                        if decision.unavailable:
+                            problem = Failure(
+                                plain=(
+                                    f"{checked.sentence}; the proof was "
+                                    f"unavailable at the Fixed Copy check, so no "
+                                    f"sound rewrite was attempted"
+                                ),
+                                detail=checked.detail or decision.reason,
+                                names_expected=True,
+                            )
+                            break
+                        if not decision.rewrite_allowed:
+                            problem = Failure(
+                                plain=(
+                                    f"{checked.sentence}; no targeted rewrite "
+                                    f"was possible at the Fixed Copy check "
+                                    f"({decision.reason})"
+                                ),
+                                detail=checked.detail or decision.reason,
+                                names_expected=True,
+                            )
+                            break
+
+                        holder = {"measured": None}
+
+                        def inspect_replacement() -> Optional[Failure]:
+                            replacement, replacement_measured = inspect()
+                            if replacement is None:
+                                holder["measured"] = replacement_measured
+                                return None
+                            return self._after_targeted_rewrite_failure(
+                                replacement
+                            )
+
+                        rewrote, rewrite_problem = self._one_targeted_rewrite(
+                            person_name,
+                            copy_path,
+                            decision,
+                            budget,
+                            write=lambda target: write(build_command(target)),
+                            inspect=inspect_replacement,
+                        )
+                        if rewrite_problem is not None:
+                            problem = Failure(
+                                plain=(
+                                    f"the copy of '{name}' failed its check: "
+                                    f"{rewrite_problem.plain}"
+                                ),
+                                detail=rewrite_problem.detail,
+                                names_expected=True,
+                            )
+                            break
+                        # The replacement passed its full new read and check.
+                        measured = holder["measured"]
+                        if rewrote:
+                            batch.repaired += 1
+                            message = (
+                                f"{person_name}: the copy of '{relative}' had "
+                                f"its sound rewritten once to the proved picture "
+                                f"end after the Fixed Copy check refused it, and "
+                                f"the replacement passed every check."
+                            )
+                            logger.info(message)
+                            self._run_messages.append(message)
+                        break
+
+                if generic_attempts == 0:
+                    generic_attempts = 1
+                    plain_so_far = (
+                        write_problem.plain
+                        if write_problem is not None
+                        else checked.sentence
+                    )
                     logger.warning(
                         f"{person_name}: the copy of '{relative}' did not pass "
-                        f"({problem.plain}); it is written once more."
+                        f"({plain_so_far}); it is written once more."
                     )
+                    continue
+                if write_problem is not None:
+                    problem = write_problem
+                else:
+                    problem = Failure(
+                        plain=checked.sentence,
+                        detail=checked.detail,
+                        names_expected=bool(
+                            getattr(checked.verdict, "measurement", None)
+                        ),
+                    )
+                break
+
             if problem is not None:
+                self._remove_quietly(copy_path)
                 # The Clip is never touched and no day file is written, so the
                 # next run's ordinary path can heal it. Dropping it from a
                 # finished day would hide it behind a day file that can never
@@ -11651,39 +11801,28 @@ class DayCleanup:
                     f"stays exactly where it lies."
                 )
                 batch.failure = problem
+                batch.failed_picture_count = unit.facts.picture_count
                 return
             batch.copies.append(copy_path)
             batch.measurements.append(measured)
             batch.survivors.append(unit)
 
-    def _copy_result(
+    def _copy_proof(
         self,
         cleanup_checks,
-        outcome,
         copy_path: str,
         unit: "PreparedClip",
         name: str,
         day_box=None,
-    ) -> Tuple[Optional[Failure], Optional[object]]:
-        """Return why one written copy is not fit for the day, or ``None``.
+    ) -> Tuple[Optional["ProofProblem"], Optional[object]]:
+        """Judge one written copy as a Fixed Copy and say what stopped it.
 
-        A copy is judged as a Fixed Copy against its Clip, and its measured
-        numbers are handed back with the answer. The two faults a copy can have
-        are the tool refusing to write it and its own check refusing what it
-        wrote; both are reported in the same shape, because both mean the same
-        thing to the person reading the note.
+        The measured copy numbers are handed back beside a passing ``None``.
+        A refusal carries the check's own verdict and measurement so the shared
+        one-rewrite contract can ask whether the measure gives a trustworthy
+        sound target; an unavailable proof is marked rather than treated as a
+        refusal with a guessable correction.
         """
-        if not outcome_succeeded(outcome) or not self._has_content(copy_path):
-            failure = describe_tool_failure_outcome(outcome)
-            return (
-                Failure(
-                    plain=f"the copy of '{name}' could not be written: "
-                    f"{failure.plain}",
-                    detail=failure.detail,
-                ),
-                None,
-            )
-
         measured = cleanup_checks.measure_fixed_copy(
             self._tool_path,
             copy_path,
@@ -11704,21 +11843,39 @@ class DayCleanup:
             if measured is not None
             else None
         )
-        if measured is None or not verdict.passed:
+        if measured is not None and verdict.passed:
+            return None, measured.copy
+        if verdict is not None:
+            plain = f"the copy of '{name}' failed its check: {self._copy_problem(verdict)}"
+            unavailable = bool(
+                (
+                    verdict.failed == "F4"
+                    and getattr(measured.copy, "clock_problem", "")
+                )
+                or (
+                    verdict.failed == "F2"
+                    and not (
+                        measured.copy.picture_count_proved
+                        and measured.original.picture_count_proved
+                    )
+                )
+            )
+        else:
             plain = (
-                self._copy_problem(verdict)
-                if verdict is not None
-                else "the Original could not be decoded before the copy could "
-                "be checked"
+                f"the copy of '{name}' failed its check: the Original could not "
+                f"be decoded before the copy could be checked"
             )
-            return (
-                Failure(
-                    plain=f"the copy of '{name}' failed its check: {plain}",
-                    names_expected=verdict is not None,
-                ),
-                None,
-            )
-        return None, measured.copy
+            unavailable = True
+        return (
+            ProofProblem(
+                sentence=plain,
+                stage="Fixed Copy check",
+                verdict=verdict,
+                measurement=measured,
+                unavailable=unavailable,
+            ),
+            None,
+        )
 
     def _build_copy_join(
         self,
@@ -12057,6 +12214,9 @@ class DayCleanup:
         final_path: str,
         problem: Failure,
         expected_pictures: Optional[int] = None,
+        *,
+        verified_pictures: Optional[int] = None,
+        failed_picture_count: Optional[int] = None,
     ) -> PersonResult:
         """Report a day that failed its build and leave every Original as it lies.
 
@@ -12075,7 +12235,22 @@ class DayCleanup:
         """
         where = os.path.basename(final_path) if final_path else "the day's file"
         parts = [problem.detail] if problem.detail else []
-        if expected_pictures is not None and not problem.names_expected:
+        if verified_pictures is not None:
+            # A failed copy's day has only the copies that already passed their
+            # own check behind it; zero means none did, never that the clips
+            # hold no pictures.
+            label = (
+                f"pictures in previously verified copies: {verified_pictures}"
+            )
+            if verified_pictures == 0:
+                label += " (no earlier Fixed Copy passed)"
+            parts.append(label)
+            if failed_picture_count is not None:
+                parts.append(
+                    "the failed Clip's own picture count is "
+                    f"{failed_picture_count}"
+                )
+        elif expected_pictures is not None and not problem.names_expected:
             parts.append(
                 f"the Clips it was built from have {expected_pictures} pictures"
             )

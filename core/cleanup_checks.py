@@ -1478,6 +1478,55 @@ def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
                 "cannot correct"
             ),
         )
+    if row == "F4" and getattr(source, "retimed", False):
+        # A re-timed copy is laid on the day's 30-a-second grid, so its sound
+        # target may only be corrected against a picture coverage that the
+        # Original's own native and converted counts explain, and a copy
+        # picture end that really matches that proved count.
+        original = getattr(measurement, "original", None)
+        if original is None:
+            return SoundRewriteDecision(
+                stage=stage,
+                unavailable=True,
+                reason="the Original's measurement was missing",
+            )
+        if not getattr(source, "picture_count_proved", False) or not getattr(
+            original, "picture_count_proved", False
+        ):
+            return SoundRewriteDecision(
+                stage=stage,
+                unavailable=True,
+                reason=(
+                    "the picture count through the day's conversion was "
+                    "unavailable for the copy or its Original"
+                ),
+            )
+        intended = original.pictures
+        native = original.native_pictures
+        low, high = min(intended, native), max(intended, native)
+        if not (low <= source.pictures <= high):
+            return SoundRewriteDecision(
+                stage=stage,
+                reason=(
+                    f"the copy's {source.pictures} pictures are not explained by "
+                    f"the Original's {intended} converted and {native} native "
+                    f"pictures"
+                ),
+            )
+        expected_end = source.pictures / FRAME_RATE
+        measured_seconds = getattr(source, "recording_seconds", None)
+        if (
+            measured_seconds is None
+            or abs(measured_seconds - expected_end) > PICTURE_FRAME_SECONDS
+        ):
+            return SoundRewriteDecision(
+                stage=stage,
+                unavailable=True,
+                reason=(
+                    f"the copy's picture end ({measured_seconds}) does not match "
+                    f"its proved {source.pictures}-picture count"
+                ),
+            )
     if row in ("F4", "U4"):
         target = getattr(source, "picture_end_on_clock", None)
     else:
