@@ -64,7 +64,15 @@ class FakeTools:
         self.prove_calls.append(lease)
         return self.readiness
 
-    def run(self, command, *, lease=None, deadline_seconds=None, watch_progress=False):
+    def run(
+        self,
+        command,
+        *,
+        lease=None,
+        deadline_seconds=None,
+        watch_progress=False,
+        reducer=None,
+    ):
         self.run_calls.append((tuple(command), lease))
         return self.run_result
 

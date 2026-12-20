@@ -65,6 +65,13 @@ _VALID_LEFTOVER_ORIGINALS = (
 
 DEFAULT_LEFTOVER_ORIGINALS = LEFTOVER_ORIGINALS_FINISH
 
+# What the Daily Cleanup does with the Original Clips after a verified day is
+# published: `move-to-recovery` moves each eligible Original to private
+# recovery, and `keep` leaves every Original and Person Folder in place.
+ORIGINALS_MOVE = "move-to-recovery"
+ORIGINALS_KEEP = "keep"
+ORIGINALS_CHOICES = (ORIGINALS_MOVE, ORIGINALS_KEEP)
+
 # The Processing Gate selector: which rule answers when the Daily Cleanup may
 # process. `count` begins only while fewer recordings than the threshold run;
 # `schedule` holds inside an Allowed Period; `off` holds nothing (the force path).
@@ -83,8 +90,7 @@ DEFAULT_CLEANUP_GATE_COUNT = 2
 DEFAULT_CLEANUP_GATE_SETTLE_SECONDS = 30
 DEFAULT_CLEANUP_GATE_POLL_SECONDS = 30
 
-_VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
-LOG_LEVELS = _VALID_LOG_LEVELS
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 _VALID_TRUE_WORDS = ("true", "1", "yes", "on")
 
@@ -461,8 +467,8 @@ def parse_log_level(value: str, default: str = "INFO") -> str:
     except AttributeError as e:
         logger.warning(f"Invalid log level '{value}': {e}. Using default {default}.")
         return default
-    if level not in _VALID_LOG_LEVELS:
-        accepted = ", ".join(_VALID_LOG_LEVELS)
+    if level not in LOG_LEVELS:
+        accepted = ", ".join(LOG_LEVELS)
         logger.warning(
             f"Invalid log level '{value}': accepted values are {accepted}. "
             f"Using default {default}."

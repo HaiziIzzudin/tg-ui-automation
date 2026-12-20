@@ -21,6 +21,9 @@ from . import clip_normalizer
 from .tool_watchdog import reported_seconds
 
 
+LONG_JOB_SECONDS = 600.0
+
+
 @dataclass(frozen=True)
 class Deadlines:
     """The locked starting values for owned media work."""
@@ -31,6 +34,7 @@ class Deadlines:
     terminate_grace_seconds: float = 5.0
     poll_seconds: float = 0.05
     reader_join_seconds: float = 2.0
+    long_job_seconds: float = LONG_JOB_SECONDS
 
 
 class ProcessControl:

@@ -15,8 +15,8 @@ import uuid
 from typing import Optional
 
 from . import logging_setup
+from . import termux_storage
 
-STATE_PARTS = (".local", "state", "tg-ui-automation", "cleanup")
 LOG_DIR_NAME = "logs"
 LOG_PREFIX = "cleanup-"
 MAX_LOG_BYTES = 5 * 1024 * 1024
@@ -24,12 +24,8 @@ BACKUP_COUNT = 2
 MAX_LOG_FILES = 20
 
 
-def state_dir_for(home: str) -> str:
-    return os.path.join(home, *STATE_PARTS)
-
-
 def log_dir_for(home: str) -> str:
-    return os.path.join(state_dir_for(home), LOG_DIR_NAME)
+    return os.path.join(termux_storage.state_dir_for(home), LOG_DIR_NAME)
 
 
 def level_for(name: str) -> int:

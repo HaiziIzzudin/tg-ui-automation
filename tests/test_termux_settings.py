@@ -57,6 +57,16 @@ class TestDefaults:
         assert settings.disk_stop_bytes == int(2 * 1024 ** 3)
 
 
+    def test_originals_choices_are_owned_by_the_shared_config(self):
+        from core import config
+
+        assert termux_settings._CHOICE_FIELDS["CLEANUP_ORIGINALS"][1:] == (
+            config.ORIGINALS_MOVE,
+            config.ORIGINALS_CHOICES,
+        )
+        assert not hasattr(termux_settings, "ORIGINALS_MOVE")
+
+
 class TestOverrides:
     def test_every_spec_key_can_be_overridden(self, home, tmp_path):
         staging = tmp_path / "private staging"

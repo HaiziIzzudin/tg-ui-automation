@@ -2073,6 +2073,14 @@ class EvidenceUnavailable(ClipUnreadable):
     """
 
 
+class MachineToolFault(ClipUnreadable):
+    """The media tool could not start, timed out, or was cancelled.
+
+    This is always a machine fault: no verdict about any Clip or day file may be
+    reached from it, and every Original stays where it lies for a later retry.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Bounded evidence reducers for Cleanup tool commands
 # ---------------------------------------------------------------------------
@@ -3370,11 +3378,22 @@ class DayNote:
         self._records: List[NoteRecord] = list(records)
         self._sync_file = None
         self._sync_dir = None
+        self._scratch_register = None
+        self._scratch_forget = None
 
-    def configure_durability(self, sync_file=None, sync_dir=None) -> None:
+    def configure_durability(
+        self,
+        sync_file=None,
+        sync_dir=None,
+        *,
+        scratch_register=None,
+        scratch_forget=None,
+    ) -> None:
         """Attach the Android file and folder sync hooks for durable notes."""
         self._sync_file = sync_file
         self._sync_dir = sync_dir
+        self._scratch_register = scratch_register
+        self._scratch_forget = scratch_forget
 
     @property
     def path(self) -> str:
@@ -3536,6 +3555,8 @@ class DayNote:
         temporary = os.path.join(
             os.path.dirname(self._path), TEMP_PREFIX + os.path.basename(self._path)
         )
+        if self._scratch_register is not None:
+            self._scratch_register(temporary)
         with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
             for record in records:
                 handle.write(record.line() + "\n")
@@ -3543,6 +3564,8 @@ class DayNote:
             if self._sync_file is not None:
                 self._sync_file(temporary)
         os.replace(temporary, self._path)
+        if self._scratch_forget is not None:
+            self._scratch_forget(temporary)
         if self._sync_dir is not None:
             self._sync_dir(os.path.dirname(self._path))
         self._records = list(records)
@@ -4633,6 +4656,8 @@ class DayCleanup:
         file_ops=None,
         strict_prior_results: bool = False,
         staging_root: Optional[str] = None,
+        scratch_ledger=None,
+        scratch_sweeper=None,
     ) -> None:
         self._gate = gate
         self._media = media
@@ -4642,6 +4667,8 @@ class DayCleanup:
         self._file_ops = file_ops
         self._strict_prior_results = bool(strict_prior_results)
         self._staging_root = staging_root
+        self._scratch_ledger = scratch_ledger
+        self._scratch_sweeper = scratch_sweeper
         self._android_park_problem = ""
         self._intentionally_kept: set = set()
         self._run_messages: List[str] = []
@@ -5104,7 +5131,7 @@ class DayCleanup:
         self._gate_beat()
         try:
             return self._watch_run(command)
-        except tool_watchdog.ToolWentSilent:
+        except (tool_watchdog.ToolWentSilent, MachineToolFault):
             for path in discard:
                 self._remove_quietly(path)
             raise
@@ -5290,7 +5317,12 @@ class DayCleanup:
                 reason="the day note cannot be read safely",
             )
         if self._file_ops is not None:
-            note.configure_durability(self._file_ops.sync_file, self._file_ops.sync_dir)
+            note.configure_durability(
+                self._file_ops.sync_file,
+                self._file_ops.sync_dir,
+                scratch_register=self._register_owned_scratch,
+                scratch_forget=self._forget_owned_scratch,
+            )
             try:
                 self._validate_android_note_paths(note)
             except Exception as error:
@@ -5339,6 +5371,14 @@ class DayCleanup:
         if note.complete and self._recovery_failed:
             note.reopen()
             self._note_start_count = note.record_count
+
+        # Android sweeps only the scratch this folder's private ledger proves is
+        # owned by an older run, and only after recovery has had its chance to
+        # reconcile receipt-backed staged files. The folder lease is already held.
+        if self._file_ops is not None and self._scratch_sweeper is not None:
+            sweep_failure = self._sweep_owned_scratch()
+            if sweep_failure is not None:
+                return sweep_failure
 
         if self._strict_prior_results:
             prior_note_problem = self._strict_prior_note_problem(layout)
@@ -5421,11 +5461,6 @@ class DayCleanup:
         # that is working right now.
         if self._file_ops is None:
             self._sweep_leftovers()
-        else:
-            logger.debug(
-                "Leftover scratch sweep is skipped on Android; only proved "
-                "owned scratch may be removed."
-            )
 
         # The whole day is weighed before anything is written, so a day that
         # does not fit is refused outright rather than cleaned person by person.
@@ -5775,12 +5810,74 @@ class DayCleanup:
         return self._file_ops is not None
 
     def _android_os(self):
-        adapter = getattr(self._file_ops, "_os", None)
+        adapter = getattr(self._file_ops, "adapter", None)
         if adapter is not None:
             return adapter
         from . import termux_storage
 
         return termux_storage.LocalStorageOS()
+
+    def _register_owned_scratch(self, path: str) -> None:
+        """Record one scratch path in the private ownership ledger before writing."""
+        if self._scratch_ledger is None:
+            return
+        try:
+            self._scratch_ledger.register(
+                self._relative(path),
+                self._run_token,
+                now=self._wall_clock().timestamp(),
+            )
+        except Exception as error:
+            raise ClipUnreadable(
+                "the private scratch ownership record could not be updated, so "
+                f"nothing was started: {_one_line(str(error))}"
+            ) from error
+
+    def _forget_owned_scratch(self, path: str) -> None:
+        """Drop a removed scratch path from the private ownership ledger."""
+        if self._scratch_ledger is None:
+            return
+        try:
+            self._scratch_ledger.forget(self._relative(path))
+        except Exception as error:
+            logger.warning(
+                f"The scratch ownership record for '{self._relative(path)}' "
+                f"could not be updated: {error}"
+            )
+
+    def _sweep_owned_scratch(self) -> Optional[DayResult]:
+        """Sweep only legacy-ledger-owned scratch while the folder lease is held."""
+        try:
+            result = self._scratch_sweeper(self._day_folder, self._run_token)
+        except Exception as error:
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=None,
+                messages=(
+                    "The leftover temporary-file record could not be checked "
+                    f"safely, so nothing in the day was changed: {error}",
+                ),
+                reason="the leftover temporary-file record could not be read safely",
+            )
+        for path in getattr(result, "removed", ()) or ():
+            logger.info(
+                f"Removed the leftover temporary file "
+                f"'{os.path.basename(path)}'."
+            )
+        for relative, reason in getattr(result, "refused", ()) or ():
+            logger.warning(
+                f"Left the temporary file '{relative}' in place because its "
+                f"ownership was not proved: {reason}"
+            )
+        for relative, reason in getattr(result, "left_behind", ()) or ():
+            message = (
+                f"The leftover temporary file '{relative}' could not be "
+                f"removed: {reason}. Close whatever program is using it and run "
+                "again."
+            )
+            logger.error(message)
+            self._run_messages.append(message)
+        return None
 
     def _android_staging_root(self) -> Optional[str]:
         if self._staging_root:
@@ -5790,7 +5887,7 @@ class DayCleanup:
 
     def _android_keep_originals(self) -> bool:
         mode = getattr(self._disposition, "originals_mode", None)
-        return str(mode).strip().lower() == "keep"
+        return str(mode).strip().lower() == config.ORIGINALS_KEEP
 
     def _is_handled_folder_activity(self, layout: DayLayout, person: str) -> bool:
         return bool(
@@ -6546,6 +6643,8 @@ class DayCleanup:
                 # build's own measurements, so the same grouping cap applies.
                 groups_joined=self._groups_joined(len(expectation.pieces)),
             )
+        except MachineToolFault:
+            raise
         except ClipUnreadable:
             self._say_already_at_the_top(person_name, day_file, pending)
             return PersonResult(person=person_name)
@@ -7012,6 +7111,8 @@ class DayCleanup:
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
             )
+        except MachineToolFault:
+            raise
         except ClipUnreadable as error:
             return str(error)
         verdict = cleanup_checks.check_day_file(measured, coverage_floor=0.0)
@@ -7231,6 +7332,8 @@ class DayCleanup:
                 # build's own measurements, so the same grouping cap applies.
                 groups_joined=self._groups_joined(len(expectation.pieces)),
             )
+        except MachineToolFault:
+            raise
         except ClipUnreadable as error:
             return self._block_stray_day_file(person_name, stray, str(error))
         if not proof.passed:
@@ -7409,6 +7512,8 @@ class DayCleanup:
                     )
                 if measured is not None and measured.sound == cleanup_checks.SOUND_ABSENT:
                     silenced.append(path)
+        except MachineToolFault:
+            raise
         except ClipUnreadable as error:
             return DayFileExpectation(name=wanted, problem=str(error))
 
@@ -7443,6 +7548,7 @@ class DayCleanup:
         parked = os.path.join(
             self._day_folder, TEMP_PREFIX + os.path.basename(stray)
         )
+        self._register_owned_scratch(parked)
         try:
             os.replace(stray, parked)
         except OSError as error:
@@ -7548,10 +7654,12 @@ class DayCleanup:
         file is being built. The run token in front is what keeps two runs
         apart: an older run's stuck tool cannot be holding this run's name.
         """
-        return os.path.join(
+        temporary = os.path.join(
             folder,
             f"{TEMP_PREFIX}{self._run_token}-{os.path.basename(final_path)}",
         )
+        self._register_owned_scratch(temporary)
+        return temporary
 
     def _promote_day_file(
         self,
@@ -7684,6 +7792,8 @@ class DayCleanup:
         try:
             try:
                 problem = prove(final_path)
+            except MachineToolFault:
+                raise
             except ClipUnreadable as error:
                 problem = str(error)
             if problem is not None:
@@ -7742,6 +7852,7 @@ class DayCleanup:
                 record_kind, path=self._relative(final_path), detail=record_detail
             )
         )
+        self._forget_owned_scratch(temporary_path)
         for original in silenced:
             self._note_silence_fill(original)
         if built_pictures:
@@ -8399,11 +8510,14 @@ class DayCleanup:
         size. A header that will not print leaves both facts unlearned, which the
         line says honestly rather than inventing.
         """
-        outcome = self._attempt(
-            f"reading the picture's frame and codec of '{os.path.basename(path)}'",
-            lambda: self._run(build_declared_span_command(self._tool_path, path)),
-            None,
-        )
+        try:
+            outcome = self._attempt(
+                f"reading the picture's frame and codec of '{os.path.basename(path)}'",
+                lambda: self._run(build_declared_span_command(self._tool_path, path)),
+                None,
+            )
+        except ClipUnreadable:
+            return PictureIdentity()
         if outcome is None:
             return PictureIdentity()
         try:
@@ -8708,6 +8822,7 @@ class DayCleanup:
             folder, f"{TEMP_PREFIX}black-{os.path.basename(path)}"
         )
         self._remove_quietly(built_path)
+        self._register_owned_scratch(built_path)
         try:
             encoder = self._choose_encoder()
             outcome = self._watch(
@@ -9304,7 +9419,7 @@ class DayCleanup:
             outcome = self._watch(
                 self._build_piece_cut_command(path, pattern)
             )
-        except tool_watchdog.ToolWentSilent:
+        except (tool_watchdog.ToolWentSilent, MachineToolFault):
             # A stopped cut is not a result: any piece it left goes now, so the
             # Original is the only file of this Clip that stays.
             for partial in glob.glob(pattern.replace("%03d", "*")):
@@ -9322,6 +9437,8 @@ class DayCleanup:
             for piece in sorted(glob.glob(pattern.replace("%03d", "*")))
             if self._has_content(piece)
         ]
+        for piece in written:
+            self._register_owned_scratch(piece)
         if outcome_return_code(outcome) != 0 and not written:
             logger.warning(
                 f"The cut of '{os.path.basename(path)}' wrote nothing: "
@@ -9447,6 +9564,8 @@ class DayCleanup:
         if base.startswith(TEMP_PREFIX):
             base = base[len(TEMP_PREFIX):]
         built_path = os.path.join(folder, f"{TEMP_PREFIX}silent-{base}")
+        self._remove_quietly(built_path)
+        self._register_owned_scratch(built_path)
         outcome = self._watch(
             self._build_silent_piece_command(
                 piece_path,
@@ -9624,6 +9743,7 @@ class DayCleanup:
             os.path.dirname(path), f"{TEMP_PREFIX}rebuilt-{basename}"
         )
         self._remove_quietly(output)
+        self._register_owned_scratch(output)
         rebuild_with = getattr(self._repair, "rebuild", None) if self._repair is not None else None
         if callable(rebuild_with):
             attempt = rebuild_with(reference, path, output)
@@ -10038,6 +10158,7 @@ class DayCleanup:
                     folder,
                     f"{TEMP_PREFIX}sound-{index:02d}-{os.path.basename(temporary_path)}",
                 )
+                self._register_owned_scratch(copy_path)
                 outcome = self._watch(
                     self._build_sound_only_command(
                         unit.original,
@@ -10129,6 +10250,8 @@ class DayCleanup:
 
         try:
             reading = self._sound_reading(path)
+        except MachineToolFault:
+            raise
         except ClipUnreadable as error:
             return f"the day's sound proof was unavailable: {error}"
         if reading is None:
@@ -10386,6 +10509,8 @@ class DayCleanup:
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
             )
+        except MachineToolFault:
+            raise
         except ClipUnreadable as error:
             return f"the copy's own proof was unavailable: {error}"
         if measured is None:
@@ -11112,6 +11237,7 @@ class DayCleanup:
             problem: Optional[Failure] = None
             measured = None
             for attempt in range(1, MAX_COPY_ATTEMPTS + 1):
+                self._register_owned_scratch(copy_path)
                 outcome = self._watch(command, discard=(copy_path,))
                 problem, measured = self._copy_result(
                     cleanup_checks, outcome, copy_path, unit, name, day_box
@@ -11234,6 +11360,7 @@ class DayCleanup:
             group_path = os.path.join(
                 folder, f"{TEMP_PREFIX}group-{index:02d}-{base}"
             )
+            self._register_owned_scratch(group_path)
             problem = self._join_files(
                 group, group_path, creation_moment, scratch, index
             )
@@ -11271,6 +11398,7 @@ class DayCleanup:
         """
         folder = os.path.dirname(output_path)
         list_path = os.path.join(folder, f"{TEMP_PREFIX}join-{number:02d}.txt")
+        self._register_owned_scratch(list_path)
         with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("ffconcat version 1.0\n")
             for path in paths:
@@ -11428,6 +11556,8 @@ class DayCleanup:
                 merged=True,
                 day_box=healed.box,
             )
+        except MachineToolFault:
+            raise
         except ClipUnreadable as error:
             return Failure(
                 plain="the day file's own proof was unavailable",
@@ -12364,7 +12494,8 @@ class DayCleanup:
         """Return True when *path* exists and holds at least one byte."""
         return clip_normalizer.has_content(path)
 
-    @staticmethod
-    def _remove_quietly(path: str) -> None:
+    def _remove_quietly(self, path: str) -> None:
         """Remove *path* if it is there; a missing file is not an error."""
         clip_normalizer.remove_quietly(path)
+        if os.path.basename(path).startswith(TEMP_PREFIX) and not os.path.exists(path):
+            self._forget_owned_scratch(path)

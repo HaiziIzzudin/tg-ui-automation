@@ -788,6 +788,275 @@ class TestPublicationAndFailureHandling:
 
 
 @needs_real_tools
+class TestOwnedScratchSweep:
+    def test_old_owned_scratch_is_swept_and_unowned_scratch_is_kept(self, tmp_path):
+        home, staging, day, settings, admission, adapter = make_day(tmp_path)
+        make_clip(day / "Alice" / "Alice_20260105_010203.mp4", seconds=0.4)
+        person = day / "Alice"
+        old_scratch = person / (termux_storage.TEMP_PREFIX + "old.mp4")
+        old_scratch.write_bytes(b"owned old scratch")
+        unowned = person / (termux_storage.TEMP_PREFIX + "unowned.mp4")
+        unowned.write_bytes(b"unowned scratch")
+
+        admitted = admission.admit(str(day), for_run=True)
+        assert admitted.admitted is True, admitted.reason
+        identity = admitted.lease.identity_key
+        admitted.lease.release()
+        ledger = termux_storage.ScratchLedger(
+            termux_storage.scratch_ledger_dir_for(str(home)),
+            day_identity=identity,
+        )
+        ledger.register("Alice/" + old_scratch.name, "old-run", now=100.0)
+
+        report = run_day(day, settings, admission)
+
+        assert report.exit_code == 0, report.lines
+        assert not old_scratch.exists()
+        assert unowned.exists()
+        assert unowned.read_bytes() == b"unowned scratch"
+        remaining = [record.relative_path for record in ledger.records()]
+        assert "Alice/" + old_scratch.name not in remaining
+
+    def test_interrupted_run_scratch_is_registered_and_swept_on_the_next_run(
+        self, tmp_path
+    ):
+        home, staging, day, settings, admission, adapter = make_day(tmp_path)
+        original = make_clip(
+            day / "Alice" / "Alice_20260105_010203.mp4", seconds=0.4
+        )
+        final_path = str(day / "Alice_20260105_010203.mp4")
+        from core import termux_media
+
+        def fault(command, **kwargs):
+            text = [str(part) for part in command]
+            if final_path in text:
+                return termux_media.ToolResult(
+                    return_code=-1,
+                    output="",
+                    problem=termux_media.TOOL_TIMED_OUT_PROBLEM,
+                )
+            return None
+
+        first = run_day(
+            day, settings, admission, tools=RecordingTools(fault=fault)
+        )
+        assert first.exit_code == 1
+        scratch = [
+            path
+            for path in day.rglob(termux_storage.TEMP_PREFIX + "*")
+            if path.is_file()
+        ]
+        assert scratch, "the interrupted run left owned scratch"
+        assert Path(original).exists()
+
+        second = run_day(day, settings, admission)
+
+        assert second.exit_code == 0, second.lines
+        assert not [
+            path
+            for path in day.rglob(termux_storage.TEMP_PREFIX + "*")
+            if path.is_file()
+        ]
+        assert (day / "Alice_20260105_010203.mp4").is_file()
+
+
+class TestEngineRunnerContract:
+    def _good_mp4(self, tmp_path):
+        path = tmp_path / "clip.mp4"
+        path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+        return str(path)
+
+    def test_measurement_commands_get_the_long_deadline_not_the_short_probe_limit(
+        self, tmp_path
+    ):
+        from types import SimpleNamespace
+        from core import termux_day, termux_media
+
+        calls = []
+
+        class Tools:
+            def run(
+                self,
+                command,
+                *,
+                lease=None,
+                deadline_seconds=None,
+                watch_progress=False,
+                reducer=None,
+            ):
+                calls.append((tuple(command), deadline_seconds, watch_progress))
+                return termux_media.ToolResult(return_code=0, output="")
+
+        lease = SimpleNamespace(folder=str(tmp_path))
+        runner = termux_day.TermuxEngineRunner(
+            Tools(), lease, long_deadline_seconds=777.0
+        )
+        source = self._good_mp4(tmp_path)
+        commands = [
+            cleanup_engine.build_decoded_facts_command("ffmpeg", source),
+            cleanup_engine.build_converted_count_command("ffmpeg", source),
+            cleanup_engine.build_tolerant_read_command("ffmpeg", source),
+        ]
+        for command in commands:
+            runner(command)
+        runner(["ffmpeg", "-i", source], watch_progress=True)
+        assert [call[1] for call in calls[:3]] == [777.0, 777.0, 777.0]
+        assert all(call[2] is False for call in calls[:3])
+        assert calls[3][1] is None and calls[3][2] is True
+
+    def test_media_command_validation_runs_on_the_engine_execution_path(
+        self, tmp_path
+    ):
+        from types import SimpleNamespace
+        from core import termux_day, termux_media, termux_toolchain
+
+        ran = []
+
+        class Tools:
+            def run(
+                self,
+                command,
+                *,
+                lease=None,
+                deadline_seconds=None,
+                watch_progress=False,
+                reducer=None,
+            ):
+                ran.append(tuple(command))
+                return termux_media.ToolResult(return_code=0, output="")
+
+        lease = SimpleNamespace(folder=str(tmp_path))
+        runner = termux_day.TermuxEngineRunner(Tools(), lease)
+        source = self._good_mp4(tmp_path)
+
+        runner(["ffmpeg", "-i", source, "-f", "null", "-"])
+        runner([
+            "ffmpeg", "-f", "lavfi", "-i", "color=c=black:s=16x16",
+            "-f", "null", "-",
+        ])
+        with pytest.raises(termux_toolchain.InvalidMediaInput):
+            runner(["ffmpeg", "-i", "http://example.test/a.mp4"])
+        assert len(ran) == 2
+
+    def test_generated_concat_list_validates_against_the_day_folder(self, tmp_path):
+        from types import SimpleNamespace
+        from core import termux_day, termux_media
+
+        from core import clip_normalizer
+
+        work = tmp_path / "work"
+        work.mkdir()
+        source = self._good_mp4(work)
+        output = str(work / "out.mp4")
+        list_path = work / (".daycleanup-tmp-join-01.txt")
+        list_path.write_text(
+            "ffconcat version 1.0\n"
+            f"file '{source.replace(os.sep, '/')}'\n",
+            encoding="utf-8",
+        )
+        ran = []
+
+        class Tools:
+            def run(
+                self,
+                command,
+                *,
+                lease=None,
+                deadline_seconds=None,
+                watch_progress=False,
+                reducer=None,
+            ):
+                ran.append(tuple(command))
+                return termux_media.ToolResult(return_code=0, output="")
+
+        lease = SimpleNamespace(folder=str(work))
+        runner = termux_day.TermuxEngineRunner(Tools(), lease)
+        command = clip_normalizer.build_group_join_command(
+            str(list_path),
+            output,
+            clip_normalizer.CAPABILITY_CREATION_TIME,
+        )
+        runner(command)
+        assert len(ran) == 1
+
+
+@needs_real_tools
+class TestMachineToolFaultPreservation:
+    def test_measurement_timeout_is_a_machine_fault_with_reason_and_keeps_original(
+        self, tmp_path
+    ):
+        home, staging, day, settings, admission, adapter = make_day(
+            tmp_path, originals="move-to-recovery"
+        )
+        original = make_clip(
+            day / "Alice" / "Alice_20260105_010203.mp4", seconds=0.4
+        )
+        from core import termux_media
+
+        def fault(command, **kwargs):
+            text = [str(part) for part in command]
+            if (
+                "-progress" in text
+                and "0:v:0" in text
+                and str(original) in text
+            ):
+                return termux_media.ToolResult(
+                    return_code=-1,
+                    output="",
+                    problem=termux_media.TOOL_TIMED_OUT_PROBLEM,
+                )
+            return None
+
+        report = run_day(
+            day, settings, admission, tools=RecordingTools(fault=fault)
+        )
+
+        assert report.exit_code == 1
+        joined = " ".join(report.lines)
+        assert "did not finish in time" in joined
+        note = note_text(day)
+        for mark in ("UNREADABLE", "EMPTY", "LOST", "FIXED", "MERGED", "COMPLETE"):
+            assert mark not in note
+        assert Path(original).exists()
+
+    def test_watched_job_timeout_is_a_machine_fault_with_reason_and_keeps_original(
+        self, tmp_path
+    ):
+        home, staging, day, settings, admission, adapter = make_day(
+            tmp_path, originals="move-to-recovery"
+        )
+        original = make_clip(
+            day / "Alice" / "Alice_20260105_010203.mp4", seconds=0.4
+        )
+        from core import termux_media
+
+        def fault(command, **kwargs):
+            text = [str(part) for part in command]
+            if any(
+                part.endswith(".mp4") and ".daycleanup-tmp-" in part
+                for part in text
+            ):
+                return termux_media.ToolResult(
+                    return_code=-1,
+                    output="",
+                    problem=termux_media.TOOL_TIMED_OUT_PROBLEM,
+                )
+            return None
+
+        report = run_day(
+            day, settings, admission, tools=RecordingTools(fault=fault)
+        )
+
+        assert report.exit_code == 1
+        joined = " ".join(report.lines)
+        assert "did not finish in time" in joined
+        note = note_text(day)
+        for mark in ("UNREADABLE", "EMPTY", "LOST", "FIXED", "MERGED", "COMPLETE"):
+            assert mark not in note
+        assert Path(original).exists()
+
+
+@needs_real_tools
 class TestExtensionPoints:
     def test_custom_repair_readiness_is_asked_and_can_fail_readiness(self):
         from core import termux_media, termux_entry, termux_repair
