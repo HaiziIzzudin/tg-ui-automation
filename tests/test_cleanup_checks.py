@@ -505,6 +505,47 @@ class TestAFixedCopy:
         assert not result.passed
         assert result.failed == "F2"
 
+    def test_a_re_timed_copy_without_a_proved_original_count_is_refused(self):
+        # A conversion that could not be read left the Original's own count in
+        # its place. That is a different basis from the copy's converted count,
+        # so even a small disagreement has no proved reference to be admitted
+        # against.
+        original = unit(
+            pictures=176,
+            recording_seconds=176 / 30,
+            own_pictures=176,
+        )
+        original = replace(
+            original, count_basis=cleanup_checks.COUNT_BASIS_NATIVE
+        )
+        search = self.copy(original=original)
+        rebuilt = replace(search.copy, pictures=180, retimed=True)
+        result = cleanup_checks.check_fixed_copy(
+            replace(search, copy=rebuilt)
+        )
+
+        assert not result.passed
+        assert result.failed == "F2"
+        assert "conversion" in result.reason
+        assert "180" in result.reason
+        assert "176" in result.reason
+
+    def test_a_re_timed_copy_whose_own_count_basis_is_unproved_is_refused(self):
+        search = self.copy()
+        rebuilt = replace(
+            search.copy,
+            pictures=302,
+            retimed=True,
+            count_basis=cleanup_checks.COUNT_BASIS_NATIVE,
+        )
+        result = cleanup_checks.check_fixed_copy(
+            replace(search, copy=rebuilt)
+        )
+
+        assert not result.passed
+        assert result.failed == "F2"
+        assert "conversion" in result.reason
+
     def test_a_copy_whose_picture_time_drifted_past_a_tenth_fails(self):
         search = self.copy()
         shifted = replace(search.copy, recording_seconds=10.2)
@@ -1166,6 +1207,21 @@ class TestMeasuringAFile:
         measured = cleanup_checks.measure_file("ffmpeg", "a.mp4", tool)
 
         assert measured.pictures == 300
+        # The number stands in for display and reports, but its basis is the
+        # file's own count, not the day's conversion: no check may treat it as
+        # a proved conversion reference.
+        assert measured.count_basis == cleanup_checks.COUNT_BASIS_NATIVE
+        assert not measured.picture_count_proved
+
+    def test_a_measured_conversion_is_marked_as_the_count_basis(self):
+        tool = FakeTool(pictures=(255, 10.2), converted=306, sound=(0, 10_200_000))
+
+        measured = cleanup_checks.measure_file("ffmpeg", "a.mp4", tool)
+
+        assert measured.pictures == 306
+        assert measured.own_pictures == 255
+        assert measured.count_basis == cleanup_checks.COUNT_BASIS_CONVERTED
+        assert measured.picture_count_proved
 
     def test_a_file_that_cannot_be_read_is_no_measurement(self):
         class Unreadable(FakeTool):
