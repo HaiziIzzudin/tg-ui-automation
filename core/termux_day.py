@@ -107,6 +107,7 @@ class TermuxEngineRunner:
 class KeepOriginalsDisposition(cleanup_engine.DayDisposition):
     """Explicit Android keep mode: verify the day, leave everything else in place."""
 
+    originals_mode = "keep"
     readiness_line = (
         "Originals: will stay in place on purpose because the cleanup is set "
         "to keep them."
@@ -203,6 +204,7 @@ def build_day_cleanup(
         repair=repair,
         file_ops=file_ops,
         strict_prior_results=True,
+        staging_root=getattr(lease, "staging_root", settings.staging_root),
         free_space_bytes=file_ops._os.disk_free,
     )
     if sleep is not None:
