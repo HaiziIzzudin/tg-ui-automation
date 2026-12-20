@@ -165,6 +165,27 @@ class Blocker:
 
 
 @dataclass(frozen=True)
+class DestinationTargetObservation:
+    """Read-only destination state and identities for one planned Clip.
+
+    Carry path spelling, existing parent identities, the identity of the
+    existing ancestor used for the volume check, and whether the target was
+    already occupied when the plan was checked. Later approval rechecks this.
+    """
+
+    destination_path: str
+    day_folder_path: str
+    person_folder_path: str
+    day_folder_observation: Optional[DirectoryObservation] = None
+    person_folder_observation: Optional[DirectoryObservation] = None
+    existing_ancestor_path: Optional[str] = None
+    existing_ancestor_observation: Optional[DirectoryObservation] = None
+    existing_ancestor_volume: Optional[int] = None
+    target_exists: bool = False
+    target_observation: Optional[FileObservation] = None
+
+
+@dataclass(frozen=True)
 class LegacyPlan:
     """The one concrete plan shared by preview and later approved apply."""
 
@@ -177,6 +198,9 @@ class LegacyPlan:
     blockers: Tuple[Blocker, ...] = ()
     source_root_observation: Optional[DirectoryObservation] = None
     output_root_observation: Optional[DirectoryObservation] = None
+    source_volume: Optional[int] = None
+    output_volume: Optional[int] = None
+    destination_observations: Tuple[DestinationTargetObservation, ...] = ()
 
 
 def group_appearances(
@@ -260,6 +284,7 @@ def build_plan(
     exclusions: Iterable[Exclusion] = (),
     source_root_observation: Optional[DirectoryObservation] = None,
     output_root_observation: Optional[DirectoryObservation] = None,
+    destination_probe=None,
 ) -> LegacyPlan:
     """Build the full plan once, including destination blockers from the seam."""
     clips, appearances = group_appearances(
@@ -276,11 +301,23 @@ def build_plan(
         source_root_observation=source_root_observation,
         output_root_observation=output_root_observation,
     )
-    # Destination checks live in their own seam; ticket 03 fills them in.
-    from core.legacy_destination_checks import check_destination_plan
+    # Destination checks live in their own seam; they only observe, never write.
+    from core.legacy_destination_checks import inspect_destinations
 
-    blockers = tuple(check_destination_plan(plan))
-    return replace(plan, blockers=blockers)
+    report = inspect_destinations(plan, probe=destination_probe)
+    return replace(
+        plan,
+        blockers=report.blockers,
+        source_root_observation=(
+            report.source_root_observation or plan.source_root_observation
+        ),
+        output_root_observation=(
+            report.output_root_observation or plan.output_root_observation
+        ),
+        source_volume=report.source_volume,
+        output_volume=report.output_volume,
+        destination_observations=report.observations,
+    )
 
 
 def format_span(span: datetime.timedelta) -> str:
