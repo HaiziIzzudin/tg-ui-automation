@@ -4500,6 +4500,8 @@ class PublishContext:
     staged_identity: object = None
     file_ops: object = None
     input_guard: object = None
+    note: object = None
+    auxiliary_records: Tuple[Tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -4511,6 +4513,30 @@ class DispositionOutcome:
     kept_originals: Tuple[str, ...] = ()
     kept_folder: str = ""
     messages: Tuple[str, ...] = ()
+    promoted_detail: str = ""
+
+
+@dataclass(frozen=True)
+class RecoveryContext:
+    """What a recovery-capable disposition sees before a run continues."""
+
+    day_folder: str
+    note: object
+    layout: object
+    file_ops: object = None
+    input_guard: object = None
+    before_change: Optional[Callable[[str], Optional[str]]] = None
+
+
+@dataclass(frozen=True)
+class RecoveryOutcome:
+    """What receipt reconciliation did before the ordinary run path."""
+
+    failed: Tuple[Tuple[str, str], ...] = ()
+    messages: Tuple[str, ...] = ()
+    changed: bool = False
+    handled_persons: Tuple[str, ...] = ()
+    fatal: str = ""
 
 
 class DayDisposition:
@@ -4526,6 +4552,9 @@ class DayDisposition:
 
     def after_publish(self, context: PublishContext) -> DispositionOutcome:
         return DispositionOutcome()
+
+    def reconcile(self, context: RecoveryContext) -> RecoveryOutcome:
+        return RecoveryOutcome()
 
 
 class DayCleanup:
@@ -4592,6 +4621,9 @@ class DayCleanup:
         self._strict_prior_results = bool(strict_prior_results)
         self._intentionally_kept: set = set()
         self._run_messages: List[str] = []
+        self._guard_waited = False
+        self._recovery_failed: Dict[str, str] = {}
+        self._recovery_handled: set = set()
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
@@ -5177,6 +5209,9 @@ class DayCleanup:
         # findings put the reminder in its report.
         self._space_was_tight = False
         self._run_messages = []
+        self._guard_waited = False
+        self._recovery_failed = {}
+        self._recovery_handled = set()
         # A run walks each Person Folder once and takes each Clip through the
         # ladder once; both guards start empty on every run.
         self._people_visited = set()
@@ -5260,6 +5295,27 @@ class DayCleanup:
                 reason="the Day Folder could not be read",
             )
 
+        recovery = self._reconcile_recovery(layout)
+        if recovery.fatal:
+            return self._stopped(
+                layout,
+                reason=recovery.fatal,
+                messages=recovery.messages + (recovery.fatal,),
+                machine_fault=True,
+                always_report=recovery.changed,
+            )
+        if recovery.messages:
+            self._run_messages.extend(recovery.messages)
+        if recovery.changed:
+            layout = self._discover()
+        for person, reason in recovery.failed:
+            self._recovery_failed[person.casefold()] = (person, reason)
+        for person in recovery.handled_persons:
+            self._recovery_handled.add(person.casefold())
+        if note.complete and self._recovery_failed:
+            note.reopen()
+            self._note_start_count = note.record_count
+
         if self._strict_prior_results:
             prior_note_problem = self._strict_prior_note_problem(layout)
             if prior_note_problem is not None:
@@ -5276,37 +5332,47 @@ class DayCleanup:
         # as new work here, so the run says what happened and closes the day
         # again with its complete line last.
         pending_work = self._has_pending_work(layout)
-        if note.complete and not pending_work:
+        if note.complete and not pending_work and not self._recovery_failed:
             summary = self._summarise(layout, complete=True)
+            if recovery.changed:
+                self._write_summary_block(summary)
+                already_message = (
+                    "This day was already complete; recovery records were "
+                    "reconciled."
+                )
+            else:
+                already_message = "This day was already complete; nothing was changed."
             return DayResult(
                 exit_code=EXIT_COMPLETE,
                 summary=summary,
-                messages=("This day was already complete; nothing was changed.",),
+                messages=tuple(self._run_messages) + (already_message,),
             )
 
         if self._input_guard is not None:
-            try:
-                stability = self._input_guard.wait_for_stability()
-            except Exception as error:
-                return DayResult(
-                    exit_code=EXIT_STOPPED,
-                    summary=None,
-                    messages=(
-                        "The staged folder could not be checked for changes: "
-                        f"{error}. Nothing was changed.",
-                    ),
-                    reason="the staged folder could not be checked for changes",
-                )
-            if not stability.stable:
-                sentence = self._guard_change_sentence(
-                    stability.changes, "starting the work"
-                )
-                return DayResult(
-                    exit_code=EXIT_STOPPED,
-                    summary=None,
-                    messages=(sentence,),
-                    reason="the staged folder changed while it was being checked",
-                )
+            if not self._guard_waited:
+                try:
+                    stability = self._input_guard.wait_for_stability()
+                except Exception as error:
+                    return DayResult(
+                        exit_code=EXIT_STOPPED,
+                        summary=None,
+                        messages=(
+                            "The staged folder could not be checked for changes: "
+                            f"{error}. Nothing was changed.",
+                        ),
+                        reason="the staged folder could not be checked for changes",
+                    )
+                if not stability.stable:
+                    sentence = self._guard_change_sentence(
+                        stability.changes, "starting the work"
+                    )
+                    return DayResult(
+                        exit_code=EXIT_STOPPED,
+                        summary=None,
+                        messages=(sentence,),
+                        reason="the staged folder changed while it was being checked",
+                    )
+                self._guard_waited = True
             growth = GrowthScan()
         else:
             growth = self._scan_growth(layout)
@@ -5378,9 +5444,18 @@ class DayCleanup:
         # Every person whose step failed in this run. The run keeps going, so
         # this fills as the loop moves on; the day ends unfinished when it is not
         # empty. A failed person is never a done mark, so a later run retries them.
-        left: List[PersonResult] = []
+        left: List[PersonResult] = [
+            PersonResult.failed(person, reason, machine_fault=True)
+            for person, reason in recovery.failed
+        ]
+        failed_key = {item.person.casefold() for item in left}
 
         for person in layout.people:
+            folded_person = person.casefold()
+            if folded_person in failed_key:
+                continue
+            if folded_person in self._recovery_handled:
+                continue
             clip_paths = [clip.path for clip in layout.clips.get(person, ())]
             pending_paths = [
                 path for path in clip_paths if not self._is_handled(path)
@@ -5628,6 +5703,13 @@ class DayCleanup:
                     continue
                 if not is_clip_file_name(path):
                     continue
+                parsed = parse_clip_name(path)
+                if (
+                    parsed is not None
+                    and parsed.person
+                    and parsed.person.casefold() in self._recovery_handled
+                ):
+                    continue
                 full = os.path.join(self._day_folder, path)
                 if not os.path.isfile(full):
                     return (
@@ -5639,10 +5721,67 @@ class DayCleanup:
                     )
         return None
 
+    def _reconcile_recovery(self, layout: DayLayout) -> RecoveryOutcome:
+        if self._disposition is None:
+            return RecoveryOutcome()
+        hook = getattr(self._disposition, "reconcile", None)
+        if hook is None:
+            return RecoveryOutcome()
+        context = RecoveryContext(
+            day_folder=self._day_folder,
+            note=self._note,
+            layout=layout,
+            file_ops=self._file_ops,
+            input_guard=self._input_guard,
+            before_change=self._before_recovery_change,
+        )
+        try:
+            outcome = hook(context)
+        except Exception as error:
+            return RecoveryOutcome(
+                fatal=(
+                    "The recovery records could not be checked before continuing, "
+                    f"so nothing was moved or rebuilt: {_one_line(str(error))}"
+                )
+            )
+        if not isinstance(outcome, RecoveryOutcome):
+            return RecoveryOutcome(
+                fatal="The recovery check did not return a usable answer; nothing was moved."
+            )
+        return outcome
+
+    def _before_recovery_change(self, action: str) -> Optional[str]:
+        if self._input_guard is None:
+            return None
+        if not self._guard_waited:
+            try:
+                stability = self._input_guard.wait_for_stability()
+            except Exception as error:
+                return (
+                    "The staged folder could not be checked for changes: "
+                    f"{error}. Nothing further was changed."
+                )
+            if not stability.stable:
+                sentence = self._guard_change_sentence(stability.changes, action)
+                return sentence
+            self._guard_waited = True
+        try:
+            changes = self._input_guard.recheck_commit()
+        except Exception as error:
+            return (
+                "The staged folder could not be checked before continuing: "
+                f"{error}. Nothing further was changed."
+            )
+        if changes:
+            return self._guard_change_sentence(changes, action)
+        return None
+
     def _strict_prior_problem(
         self, person: str, pending_paths: Sequence[str]
     ) -> Optional[str]:
         """Fail closed on an ambiguous earlier result until receipts land."""
+        if person.casefold() in self._recovery_handled:
+            return None
         unrecorded = self._unrecorded_day_file_for(person)
         if unrecorded is not None:
             return (
@@ -6905,6 +7044,21 @@ class DayCleanup:
         """P2 to P5: move the proved file to the top, prove it again, record it, dispose."""
         folder = os.path.dirname(temporary_path)
         originals = tuple(healed.originals) + self._empty_originals_for(person_name)
+        auxiliary_records = tuple(
+            [
+                (NOTE_SILENCE, self._relative(original), SILENCE_FILL_NOTE)
+                for original in silenced
+            ]
+            + (
+                [
+                    (NOTE_BLACK, clip.relative, BLACK_PICTURE_NOTE)
+                    for clip in healed.clips
+                    if clip.picture_built
+                ]
+                if built_pictures
+                else []
+            )
+        )
         context = PublishContext(
             person=person_name,
             day_folder=self._day_folder,
@@ -6916,6 +7070,8 @@ class DayCleanup:
             originals=originals,
             file_ops=self._file_ops,
             input_guard=self._input_guard,
+            note=self._note,
+            auxiliary_records=auxiliary_records,
         )
 
         if os.path.lexists(final_path):
@@ -6950,6 +7106,8 @@ class DayCleanup:
                 staged_identity=identity_before,
                 file_ops=self._file_ops,
                 input_guard=self._input_guard,
+                note=self._note,
+                auxiliary_records=context.auxiliary_records,
             )
 
         if self._disposition is not None:
@@ -7149,6 +7307,9 @@ class DayCleanup:
                     person_name, guard_problem, machine_fault=True
                 )
         outcome = self._disposition.after_publish(context)
+        for message in outcome.messages:
+            logger.info(message)
+            self._run_messages.append(message)
         if outcome.failure:
             return PersonResult.failed(
                 person_name,
@@ -7159,11 +7320,10 @@ class DayCleanup:
             self._record_kept_intentionally(path)
         if outcome.kept_folder:
             self._record_kept_intentionally(outcome.kept_folder)
-        for message in outcome.messages:
-            logger.info(message)
-            self._run_messages.append(message)
         kept_any = bool(outcome.kept_originals or outcome.kept_folder)
-        if kept_any:
+        if getattr(outcome, "promoted_detail", ""):
+            detail = outcome.promoted_detail
+        elif kept_any:
             detail = (
                 "Originals and the Person Folder were kept in place on purpose "
                 "because the cleanup is set to keep them"

@@ -227,14 +227,6 @@ def _stopped_report(message: str, extra_lines=()) -> RunReport:
     )
 
 
-MOVE_TO_RECOVERY_NOT_READY = (
-    "Cleanup not started: moving Originals to private recovery is not "
-    "available on this Android build yet. Nothing was changed. Set "
-    "CLEANUP_ORIGINALS to keep in the cleanup settings to finish this day "
-    "while keeping every Original in place."
-)
-
-
 def _run_admitted(
     folder: str,
     settings,
@@ -248,8 +240,6 @@ def _run_admitted(
     sleep=None,
     clock=None,
 ) -> RunReport:
-    if getattr(settings, "originals", "move-to-recovery") != "keep":
-        return _stopped_report(MOVE_TO_RECOVERY_NOT_READY)
     try:
         readiness = tools.prove_ready(settings, lease=lease)
     except Exception as error:

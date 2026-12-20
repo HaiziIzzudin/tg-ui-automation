@@ -150,10 +150,18 @@ def build_day_cleanup(
     file_ops = TermuxFileOps(os_adapter)
     runner = TermuxEngineRunner(tools, lease)
     repair = repair if repair is not None else DisabledIndexRepair()
-    if disposition is None and (
-        getattr(settings, "originals", "move-to-recovery") == "keep"
-    ):
-        disposition = KeepOriginalsDisposition()
+    if disposition is None:
+        from .termux_recovery import RecoveryDisposition
+
+        disposition = RecoveryDisposition(
+            folder,
+            getattr(lease, "staging_root", settings.staging_root),
+            originals_mode=getattr(settings, "originals", "move-to-recovery"),
+            leftover_originals=getattr(
+                settings, "leftover_originals", cleanup_engine.LEFTOVER_ORIGINALS_FINISH
+            ),
+            os_adapter=file_ops._os,
+        )
     capability = clip_normalizer.ToolCapability(
         ready=True,
         identity=f"FFmpeg {toolchain.version}",
