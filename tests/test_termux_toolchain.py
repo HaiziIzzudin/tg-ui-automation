@@ -614,6 +614,32 @@ class TestFakeAudioCases:
         with pytest.raises(termux_toolchain.MediaToolFault):
             termux_toolchain.probe_audio("ffmpeg", "ffprobe", source, runner)
 
+    def test_unreadable_media_bytes_are_damage_not_a_machine_fault(self, tmp_path):
+        source = self._source(tmp_path)
+        damaged = ScriptedRunner(
+            answers=[
+                (
+                    "-select_streams a",
+                    _tool_result(1, "moov atom not found\nInvalid data found"),
+                )
+            ]
+        )
+        facts = termux_toolchain.probe_audio(
+            "ffmpeg", "ffprobe", source, damaged
+        )
+        assert facts.case == termux_toolchain.AUDIO_CORRUPT
+        assert facts.as_reading().broken
+        permission = ScriptedRunner(
+            answers=[
+                (
+                    "-select_streams a",
+                    _tool_result(1, "Permission denied"),
+                )
+            ]
+        )
+        with pytest.raises(termux_toolchain.MediaToolFault):
+            termux_toolchain.probe_audio("ffmpeg", "ffprobe", source, permission)
+
     def test_present_stream_that_decodes_zero_seconds_is_empty_not_corrupt(self, tmp_path):
         source = self._source(tmp_path)
         runner = ScriptedRunner(
