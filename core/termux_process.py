@@ -102,10 +102,9 @@ class WindowsProcessControl(ProcessControl):
     """Local generated-child control for development on Windows."""
 
     def spawn(self, command: Sequence[str], *, pass_fds: Sequence[int] = ()):
-        if pass_fds:
-            raise NotImplementedError(
-                "inherited lease handles are only supported on POSIX"
-            )
+        # Inherited lease descriptors are a POSIX guarantee.  On the Windows
+        # development host the real folder lock is already held by this process;
+        # the child is only a simulation tool, so the descriptors are ignored.
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )

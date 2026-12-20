@@ -34,6 +34,11 @@ class ToolResult:
     return_code: int
     output: str = ""
     problem: str = ""
+    facts: Any = None
+    stats: Any = None
+    feed_complete: bool = True
+    read_error: str = ""
+    diagnostic_truncated: bool = False
 
 
 class ToolUnavailable(RuntimeError):
@@ -52,6 +57,7 @@ class ToolRunner(Protocol):
         lease: Optional[FolderLease] = None,
         deadline_seconds: Optional[float] = None,
         watch_progress: bool = False,
+        reducer: Any = None,
     ) -> ToolResult:
         """Run one owned tool invocation while the folder lease stays held."""
 
@@ -127,13 +133,19 @@ class _RunState:
 
 
 class _ProgressTap:
-    def __init__(self, state: _RunState) -> None:
+    def __init__(self, state: _RunState, purpose: Any = None) -> None:
         self._state = state
+        self._purpose = purpose
 
     def stream(self, text: str) -> None:
-        return None
+        if self._purpose is not None:
+            hook = getattr(self._purpose, "stream", None)
+            if hook is not None:
+                hook(text)
 
     def record(self, text: str, truncated: bool) -> None:
+        if self._purpose is not None:
+            self._purpose.record(text, truncated)
         if truncated:
             return
         reported = reported_seconds(text)
@@ -141,10 +153,22 @@ class _ProgressTap:
             self._state.offer_progress(reported)
 
     def facts(self):
+        if self._purpose is not None:
+            getter = getattr(self._purpose, "facts", None)
+            if getter is not None:
+                return getter()
         return None
 
     def retained_bytes(self) -> int:
-        return 128
+        extra = 0
+        if self._purpose is not None:
+            estimator = getattr(self._purpose, "retained_bytes", None)
+            if callable(estimator):
+                try:
+                    extra = max(0, int(estimator()))
+                except Exception:
+                    extra = 0
+        return 128 + extra
 
 
 class OwnedToolRunner:
@@ -181,6 +205,23 @@ class OwnedToolRunner:
             toolchain=proven.toolchain,
         )
 
+    def _result(
+        self, process, collector, state, problem: str, return_code=None
+    ) -> ToolResult:
+        code = self._return_code(process) if return_code is None else int(return_code)
+        purpose = getattr(collector, "_reducer", None)
+        facts = purpose.facts() if purpose is not None else None
+        return ToolResult(
+            return_code=code,
+            output=collector.diagnostic,
+            problem=problem,
+            facts=facts,
+            stats=collector.stats,
+            feed_complete=bool(state.feed_complete),
+            read_error=state.read_error,
+            diagnostic_truncated=collector.diagnostic_truncated,
+        )
+
     def _stop(self, process, stream, worker) -> None:
         termux_process.stop_owned_group(
             self._control,
@@ -205,6 +246,7 @@ class OwnedToolRunner:
         lease: Optional[FolderLease] = None,
         deadline_seconds: Optional[float] = None,
         watch_progress: bool = False,
+        reducer: Any = None,
     ) -> ToolResult:
         command_list = list(command or ())
         if not command_list:
@@ -235,7 +277,7 @@ class OwnedToolRunner:
         stream = getattr(process, "stdout", None)
         state = _RunState()
         collector = bounded_capture.BoundedCollector(
-            reducer=_ProgressTap(state)
+            reducer=_ProgressTap(state, reducer)
         )
         chunk_size = max(1, bounded_capture.MAX_CHUNK_BYTES)
 
@@ -317,11 +359,7 @@ class OwnedToolRunner:
                     break
             if stop_problem:
                 self._stop(process, stream, worker)
-                return ToolResult(
-                    return_code=self._return_code(process),
-                    output=collector.diagnostic,
-                    problem=stop_problem,
-                )
+                return self._result(process, collector, state, stop_problem)
             termux_process.join_reader(worker, self._deadlines.reader_join_seconds)
             bounded_capture.close_stream(stream)
             try:
@@ -330,24 +368,14 @@ class OwnedToolRunner:
                 )
             except subprocess.TimeoutExpired:
                 self._stop(process, stream, worker)
-                return ToolResult(
-                    return_code=self._return_code(process),
-                    output=collector.diagnostic,
-                    problem=TOOL_TIMED_OUT_PROBLEM,
+                return self._result(
+                    process, collector, state, TOOL_TIMED_OUT_PROBLEM
                 )
-            return ToolResult(
-                return_code=int(return_code),
-                output=collector.diagnostic,
-                problem="",
-            )
+            return self._result(process, collector, state, "", return_code)
         except KeyboardInterrupt:
             self._cancel_event.set()
             self._stop(process, stream, worker)
-            return ToolResult(
-                return_code=self._return_code(process),
-                output=collector.diagnostic,
-                problem=TOOL_CANCELLED_PROBLEM,
-            )
+            return self._result(process, collector, state, TOOL_CANCELLED_PROBLEM)
         except BaseException:
             self._stop(process, stream, worker)
             raise
@@ -368,6 +396,7 @@ class UnavailableToolRunner:
         lease: Optional[FolderLease] = None,
         deadline_seconds: Optional[float] = None,
         watch_progress: bool = False,
+        reducer: Any = None,
     ) -> ToolResult:
         raise ToolUnavailable(
             "Android media tool execution is not available yet."
