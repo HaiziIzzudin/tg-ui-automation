@@ -42,6 +42,18 @@ run. The setup is shared with the cleanup rather than copied, because two
 programs that each spell their own logging invite the drift it exists to end.
 """
 
+import sys
+
+if sys.platform != "win32":
+    _REFUSAL = (
+        "This command only runs on Windows. On Termux, only manual Daily "
+        "Cleanup is supported."
+    )
+    if __name__ == "__main__":
+        print(_REFUSAL, file=sys.stderr)
+        raise SystemExit(1)
+    raise ImportError(_REFUSAL)
+
 import datetime
 import logging
 import os

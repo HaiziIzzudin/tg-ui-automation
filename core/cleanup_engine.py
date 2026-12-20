@@ -170,6 +170,7 @@ from . import index_rebuild
 from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
+from .day_folders import recording_day_from_folder_name
 
 logger = logging.getLogger(__name__)
 
@@ -513,31 +514,6 @@ def persons_named_in(paths: Sequence[str]) -> Tuple[str, ...]:
         seen.add(folded)
         found.append(name.person)
     return tuple(found)
-
-
-def recording_day_from_folder_name(folder_name: str) -> Optional[datetime.date]:
-    """Return the Recording Day a Day Folder's name carries, or ``None``.
-
-    The name is the prefix, one dash, and eight digits, or the eight digits
-    alone when there is no prefix. The date must be a real calendar date: a
-    folder called ``Clips-20241301`` is not a Day Folder, and guessing a nearby
-    day would be worse than refusing. The date format comes from ``day_folders``
-    so this reader and the writer can never disagree about the shape.
-    """
-    text = folder_name.strip()
-    date_text_length = len(datetime.date(2000, 1, 1).strftime(
-        day_folders.DAY_FOLDER_DATE_FORMAT
-    ))
-    if len(text) < date_text_length or not text[-date_text_length:].isdigit():
-        return None
-    if len(text) > date_text_length and text[-date_text_length - 1] != "-":
-        return None
-    try:
-        return datetime.datetime.strptime(
-            text[-date_text_length:], day_folders.DAY_FOLDER_DATE_FORMAT
-        ).date()
-    except ValueError:
-        return None
 
 
 # ---------------------------------------------------------------------------

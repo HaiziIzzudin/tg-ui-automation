@@ -1,6 +1,18 @@
 ### Segmented into 2 hours per clip
 ### Loops forever: if ffmpeg exits (stream disconnect), it restarts automatically.
 
+### Refuse before the recording loop on Android Termux, even when this script
+### was copied from a full Windows checkout.
+$isAndroid = [bool](
+    $env:TERMUX_VERSION -or
+    ($env:PREFIX -and $env:PREFIX -match 'com\.termux') -or
+    (Test-Path -LiteralPath '/system/build.prop' -ErrorAction SilentlyContinue)
+)
+if ($isAndroid) {
+    [Console]::Error.WriteLine("This recording loop only runs on Windows. On Termux, only manual Daily Cleanup is supported.")
+    exit 1
+}
+
 $streamUrl = "http://orangepi.local:8080/8df78d67-af15-48d0-8deb-b26ef6555b4c.m3u8"
 $retryDelaySeconds = 5
 
