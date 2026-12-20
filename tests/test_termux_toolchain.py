@@ -1,6 +1,5 @@
 """Android media toolchain: resolution, proof, local MP4, shape and sound probes."""
 
-import json
 import os
 import shutil
 import stat
@@ -14,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core import cleanup_engine, clip_normalizer, termux_settings, termux_toolchain
+from core import cleanup_engine, clip_normalizer, termux_toolchain
 
 
 def _fake_native(path):

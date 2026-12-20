@@ -13,10 +13,9 @@ import json
 import os
 import re
 import shutil
-import stat
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 from . import cleanup_engine
 from . import clip_normalizer
@@ -928,10 +927,6 @@ class AndroidMedia:
             self.runner,
             lease=self.lease,
         )
-
-    def _finalize(self, command):
-        validate_media_command(command, allowed_concat_root=None)
-        return command
 
     def normalize_command(self, source_path, output_path, creation_time, *, shape=None, box=None):
         validate_local_mp4(source_path)
