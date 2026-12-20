@@ -93,6 +93,28 @@ def make_rotated(source, destination, angle):
     return str(destination)
 
 
+def corrupt_audio_packet(path):
+    probed = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "packet=pos,size", "-of", "json", str(path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    packets = json.loads(probed.stdout)["packets"]
+    middle = packets[len(packets) // 2]
+    pos = int(middle["pos"])
+    size = int(middle["size"])
+    data = bytearray(Path(path).read_bytes())
+    for offset in range(pos, min(len(data), pos + size)):
+        data[offset] = 0xFF
+    Path(path).write_bytes(data)
+    return str(path)
+
+
 def make_day(tmp_path, originals="keep", **overrides):
     home = tmp_path / "home"
     home.mkdir()
@@ -262,6 +284,26 @@ class TestGeneratedHealthyDays:
         assert abs(audio.seconds - 1.2) <= 1.0 / 30 + 0.06
         note = (day / "cleanup-day.txt").read_text(encoding="utf-8")
         assert "MERGED    Alice_20260105_010203.mp4" in note
+
+    def test_corrupt_sound_clip_stays_unfinished_and_original_is_kept(self, tmp_path):
+        home, staging, day, settings, admission, adapter = make_day(tmp_path)
+        source = make_clip(
+            day / "Alice" / "Alice_20260105_010203.mp4",
+            size="1280x720",
+            seconds=0.6,
+        )
+        corrupt_audio_packet(source)
+        report = run_day(day, settings, admission)
+        assert report.exit_code == 1, report.lines
+        assert not (day / "Alice_20260105_010203.mp4").exists()
+        assert Path(source).is_file()
+        note = (day / "cleanup-day.txt").read_text(encoding="utf-8")
+        assert "LOST" not in note
+        assert "EMPTY" not in note
+        assert any(
+            "sound could not be decoded" in line
+            for line in report.lines
+        )
 
     def test_empty_generated_day_is_settled_with_no_day_file(self, tmp_path):
         home, staging, day, settings, admission, adapter = make_day(tmp_path)

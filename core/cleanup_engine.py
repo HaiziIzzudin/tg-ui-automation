@@ -8382,6 +8382,11 @@ class DayCleanup:
                 shape=self._surveyed_shape(path),
             )
 
+        if self._android_policy() and self._sound_reader is not None:
+            reading = self._sound_reading(path)
+            if reading is not None and reading.broken:
+                raise ClipUnreadable(CORRUPT_SOUND_REASON)
+
         rescue_seconds = self._picture_rescue_seconds(path, healthy)
         if rescue_seconds is not None:
             logger.info(
