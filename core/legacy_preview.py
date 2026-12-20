@@ -30,8 +30,12 @@ def _format_cutoff(minutes: int) -> str:
     return f"{minutes} minutes"
 
 
-def render_summary(plan: LegacyPlan) -> str:
-    """Render shared summary, exclusion counts and every blocker generically."""
+def render_summary(plan: LegacyPlan, show_files: bool = False) -> str:
+    """Render shared summary, exclusion counts and every blocker generically.
+
+    With *show_files*, add every planned source-to-destination pair and each
+    individual exclusion with its reason. The summary and blockers stay.
+    """
     lines = [
         "Legacy participant recording filing plan",
         f"Input folder: {safe_display(plan.source_root)}",
@@ -76,6 +80,28 @@ def render_summary(plan: LegacyPlan) -> str:
             lines.append(f"  {safe_display(reason)}: {counts[reason]}")
     else:
         lines.append("Excluded files left in place: 0")
+
+    if show_files:
+        lines.append("")
+        if plan.clips:
+            lines.append(f"Planned moves: {len(plan.clips)}")
+            for clip in plan.clips:
+                lines.append(
+                    f"  {safe_display(clip.source_path)} -> "
+                    f"{safe_display(clip.destination_path)}"
+                )
+        else:
+            lines.append("Planned moves: 0")
+        lines.append("")
+        if plan.exclusions:
+            lines.append(f"Excluded entries: {len(plan.exclusions)}")
+            for exclusion in plan.exclusions:
+                lines.append(
+                    f"  {safe_display(exclusion.path)}: "
+                    f"{safe_display(exclusion.reason)}"
+                )
+        else:
+            lines.append("Excluded entries: 0")
 
     if plan.blockers:
         lines.append("")
