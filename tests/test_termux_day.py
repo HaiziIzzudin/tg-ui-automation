@@ -300,6 +300,8 @@ class TestGeneratedHealthyDays:
         note = (day / "cleanup-day.txt").read_text(encoding="utf-8")
         assert "LOST" not in note
         assert "EMPTY" not in note
+        assert "ATTEMPT" not in note
+        assert "UNREADABLE" in note
         assert any(
             "sound could not be decoded" in line
             for line in report.lines

@@ -2077,6 +2077,15 @@ class EvidenceUnavailable(ClipUnreadable):
     """
 
 
+class CorruptSoundClip(Exception):
+    """A Clip whose sound bytes are proved corrupt; its Original is kept."""
+
+    def __init__(self, relative: str, detail: str = "") -> None:
+        super().__init__(detail or CORRUPT_SOUND_REASON)
+        self.relative = relative
+        self.detail = detail or CORRUPT_SOUND_REASON
+
+
 class MachineToolFault(ClipUnreadable):
     """The media tool could not start, timed out, or was cancelled.
 
@@ -6336,6 +6345,19 @@ class DayCleanup:
             reason = str(error)
             logger.error(f"{person_name}: {reason}")
             return PersonResult.failed(person_name, reason, machine_fault=True)
+        except CorruptSoundClip as error:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_UNREADABLE,
+                    path=error.relative,
+                    detail=error.detail,
+                )
+            )
+            reason = (
+                f"{error.relative}: {error.detail}; the Original was kept"
+            )
+            logger.error(f"{person_name}: {reason}.")
+            return PersonResult.failed(person_name, reason)
         except RepairUnavailable as error:
             self._note_attempts(person_name, pending)
             reason = str(error)
@@ -8385,7 +8407,7 @@ class DayCleanup:
         if self._android_policy() and self._sound_reader is not None:
             reading = self._sound_reading(path)
             if reading is not None and reading.broken:
-                raise ClipUnreadable(CORRUPT_SOUND_REASON)
+                raise CorruptSoundClip(relative, CORRUPT_SOUND_REASON)
 
         rescue_seconds = self._picture_rescue_seconds(path, healthy)
         if rescue_seconds is not None:
