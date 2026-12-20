@@ -1,13 +1,24 @@
 """Android media tool execution seam with an inherited folder lock lease.
 
-Ticket 03 supplies the real owned child-process runner and ticket 04 the real
-tool proofs. Until then both default handlers fail closed.
+:class:`OwnedToolRunner` starts each native tool without a shell, with closed
+stdin, bounded output, its own process group and separate starting deadlines.
+It consumes the storage lock contract: a lease may expose ``child_fds()`` to
+give the open descriptors every child must inherit so the lock stays held
+while an old writer can still access the Day Folder.  The runner never releases
+the lease; the caller releases it only after every owned tool has stopped.
 """
 
+import subprocess
+import threading
+import time
 from dataclasses import dataclass
-from typing import Optional, Protocol, Sequence, Tuple, runtime_checkable
+from typing import Any, Callable, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
+from . import bounded_capture
+from . import termux_process
+from .termux_process import Deadlines, ProcessControl
 from .termux_storage import FolderLease
+from .tool_watchdog import reported_seconds
 
 
 @dataclass(frozen=True)
@@ -44,12 +55,293 @@ class ToolRunner(Protocol):
         """Run one owned tool invocation while the folder lease stays held."""
 
 
+@runtime_checkable
+class InheritableFolderLease(FolderLease, Protocol):
+    """A folder lease that children must inherit to stay excluded."""
+
+    def child_fds(self) -> Sequence[int]:
+        """Return the open descriptors every owned child must inherit."""
+
+
+def lease_child_fds(lease) -> Tuple[int, ...]:
+    """Return descriptors a lease requires owned children to inherit."""
+    if lease is None:
+        return ()
+    child_fds = getattr(lease, "child_fds", None)
+    if child_fds is None:
+        child_fds = getattr(lease, "inheritable_fds", None)
+    if child_fds is None:
+        return ()
+    descriptors = tuple(int(fd) for fd in child_fds())
+    if any(fd < 0 for fd in descriptors):
+        raise ValueError("a lease descriptor cannot be negative")
+    return descriptors
+
+
 UNAVAILABLE_TOOL_LINE = (
     "Media tools: not checked yet; Android tool checks are not available yet."
 )
 UNAVAILABLE_TOOL_PROBLEM = (
     "the media tools are not ready (see the lines above); nothing was changed"
 )
+
+TOOL_LAUNCH_FAILED_PROBLEM = (
+    "the media tool could not be started, so nothing was finished and "
+    "everything is where it was"
+)
+TOOL_TIMED_OUT_PROBLEM = (
+    "the media tool did not finish in time, so it was stopped; nothing was "
+    "finished and everything is where it was"
+)
+TOOL_CANCELLED_PROBLEM = (
+    "the cleanup was interrupted, so the media tool was stopped; nothing was "
+    "finished and everything is where it was"
+)
+
+
+class _RunState:
+    """Fixed-size shared state between the drain worker and control loop."""
+
+    def __init__(self) -> None:
+        self.condition = threading.Condition()
+        self.progress_seconds: Optional[float] = None
+        self.progress_generation = 0
+        self.done = False
+        self.feed_complete = True
+        self.read_error = ""
+
+    def offer_progress(self, seconds: float) -> None:
+        with self.condition:
+            if self.progress_seconds is None or seconds > self.progress_seconds:
+                self.progress_seconds = seconds
+                self.progress_generation += 1
+                self.condition.notify_all()
+
+    def finish(self, feed_complete: bool, read_error: str) -> None:
+        with self.condition:
+            self.feed_complete = feed_complete
+            self.read_error = read_error
+            self.done = True
+            self.condition.notify_all()
+
+
+class _ProgressTap:
+    def __init__(self, state: _RunState) -> None:
+        self._state = state
+
+    def stream(self, text: str) -> None:
+        return None
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            return
+        reported = reported_seconds(text)
+        if reported is not None:
+            self._state.offer_progress(reported)
+
+    def facts(self):
+        return None
+
+    def retained_bytes(self) -> int:
+        return 128
+
+
+class OwnedToolRunner:
+    def __init__(
+        self,
+        *,
+        control: Optional[ProcessControl] = None,
+        deadlines: Optional[Deadlines] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        self._control = control if control is not None else termux_process.default_process_control()
+        self._deadlines = deadlines if deadlines is not None else Deadlines()
+        self._clock = clock
+        self._sleep = sleep
+        self._cancel_event = cancel_event or threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def prove_ready(self, settings, *, lease: Optional[FolderLease] = None) -> ToolReadiness:
+        return ToolReadiness(
+            ready=False,
+            lines=(UNAVAILABLE_TOOL_LINE,),
+            problem=UNAVAILABLE_TOOL_PROBLEM,
+        )
+
+    def _stop(self, process, stream, worker) -> None:
+        termux_process.stop_owned_group(
+            self._control,
+            process,
+            stream,
+            worker,
+            grace_seconds=self._deadlines.terminate_grace_seconds,
+            clock=self._clock,
+            sleep=self._sleep,
+            poll_seconds=self._deadlines.poll_seconds,
+            reader_join_seconds=self._deadlines.reader_join_seconds,
+        )
+
+    def _return_code(self, process) -> int:
+        code = getattr(process, "returncode", None)
+        return int(code) if isinstance(code, int) else -1
+
+    def run(
+        self,
+        command: Sequence[str],
+        *,
+        lease: Optional[FolderLease] = None,
+        deadline_seconds: Optional[float] = None,
+        watch_progress: bool = False,
+    ) -> ToolResult:
+        command_list = list(command or ())
+        if not command_list:
+            return ToolResult(
+                return_code=-1,
+                output="",
+                problem=TOOL_LAUNCH_FAILED_PROBLEM,
+            )
+        if self._cancel_event.is_set():
+            return ToolResult(
+                return_code=-1, output="", problem=TOOL_CANCELLED_PROBLEM
+            )
+        prepared = (
+            termux_process.progress_command(command_list)
+            if watch_progress
+            else command_list
+        )
+        try:
+            pass_fds = lease_child_fds(lease)
+            process = self._control.spawn(prepared, pass_fds=pass_fds)
+        except Exception as error:
+            detail = bounded_capture.bounded_text(str(error))
+            return ToolResult(
+                return_code=-1,
+                output="",
+                problem=f"{TOOL_LAUNCH_FAILED_PROBLEM} ({detail})",
+            )
+        stream = getattr(process, "stdout", None)
+        state = _RunState()
+        collector = bounded_capture.BoundedCollector(
+            reducer=_ProgressTap(state)
+        )
+        chunk_size = max(1, bounded_capture.MAX_CHUNK_BYTES)
+
+        def drain() -> None:
+            feed_complete = True
+            read_error = ""
+            try:
+                if stream is not None:
+                    while True:
+                        chunk = bounded_capture.read_chunk(stream, chunk_size)
+                        if not chunk:
+                            break
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode("utf-8", errors="replace")
+                        collector.feed(chunk)
+            except Exception as error:
+                feed_complete = False
+                read_error = bounded_capture.bounded_text(str(error))
+            try:
+                collector.finish(complete=feed_complete)
+            except Exception as error:
+                if feed_complete:
+                    feed_complete = False
+                    read_error = bounded_capture.bounded_text(str(error))
+            state.finish(feed_complete, read_error)
+
+        worker = threading.Thread(
+            target=drain, daemon=True, name="termux-tool-drain"
+        )
+        worker.start()
+        start = self._clock()
+        last_seen_generation = 0
+        last_advance: Optional[float] = None
+        stop_problem = ""
+        explicit_limit: Optional[float] = None
+        if not watch_progress:
+            explicit_limit = (
+                self._deadlines.short_probe_seconds
+                if deadline_seconds is None
+                else max(0.0, float(deadline_seconds))
+            )
+        try:
+            while True:
+                if self._cancel_event.is_set():
+                    stop_problem = TOOL_CANCELLED_PROBLEM
+                    break
+                with state.condition:
+                    if (
+                        not state.done
+                        and state.progress_generation == last_seen_generation
+                    ):
+                        state.condition.wait(
+                            timeout=self._deadlines.poll_seconds
+                        )
+                    done = state.done
+                    generation = state.progress_generation
+                if done:
+                    break
+                now = self._clock()
+                if watch_progress:
+                    if generation != last_seen_generation:
+                        last_seen_generation = generation
+                        last_advance = now
+                    if last_advance is None:
+                        if (
+                            now - start
+                            >= self._deadlines.first_progress_seconds
+                        ):
+                            stop_problem = TOOL_TIMED_OUT_PROBLEM
+                            break
+                    elif (
+                        now - last_advance
+                        >= self._deadlines.last_progress_seconds
+                    ):
+                        stop_problem = TOOL_TIMED_OUT_PROBLEM
+                        break
+                elif explicit_limit is not None and now - start >= explicit_limit:
+                    stop_problem = TOOL_TIMED_OUT_PROBLEM
+                    break
+            if stop_problem:
+                self._stop(process, stream, worker)
+                return ToolResult(
+                    return_code=self._return_code(process),
+                    output=collector.diagnostic,
+                    problem=stop_problem,
+                )
+            termux_process.join_reader(worker, self._deadlines.reader_join_seconds)
+            bounded_capture.close_stream(stream)
+            try:
+                return_code = self._control.wait(
+                    process, self._deadlines.terminate_grace_seconds
+                )
+            except subprocess.TimeoutExpired:
+                self._stop(process, stream, worker)
+                return ToolResult(
+                    return_code=self._return_code(process),
+                    output=collector.diagnostic,
+                    problem=TOOL_TIMED_OUT_PROBLEM,
+                )
+            return ToolResult(
+                return_code=int(return_code),
+                output=collector.diagnostic,
+                problem="",
+            )
+        except KeyboardInterrupt:
+            self._cancel_event.set()
+            self._stop(process, stream, worker)
+            return ToolResult(
+                return_code=self._return_code(process),
+                output=collector.diagnostic,
+                problem=TOOL_CANCELLED_PROBLEM,
+            )
+        except BaseException:
+            self._stop(process, stream, worker)
+            raise
 
 
 class UnavailableToolRunner:
@@ -75,3 +367,7 @@ class UnavailableToolRunner:
 
 def default_tool_runner() -> ToolRunner:
     return UnavailableToolRunner()
+
+
+def owned_tool_runner() -> ToolRunner:
+    return OwnedToolRunner()
