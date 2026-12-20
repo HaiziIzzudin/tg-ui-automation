@@ -201,6 +201,8 @@ class LegacyPlan:
     source_volume: Optional[int] = None
     output_volume: Optional[int] = None
     destination_observations: Tuple[DestinationTargetObservation, ...] = ()
+    source_observed_at: Optional[float] = None
+    single_person: bool = False
 
 
 def group_appearances(
@@ -285,11 +287,17 @@ def build_plan(
     source_root_observation: Optional[DirectoryObservation] = None,
     output_root_observation: Optional[DirectoryObservation] = None,
     destination_probe=None,
+    source_observed_at: Optional[float] = None,
+    single_person: bool = False,
 ) -> LegacyPlan:
     """Build the full plan once, including destination blockers from the seam."""
     clips, appearances = group_appearances(
         tuple(candidates), output_root, gap_minutes
     )
+    if source_observed_at is None:
+        import time
+
+        source_observed_at = time.monotonic()
     plan = LegacyPlan(
         source_root=source_root,
         output_root=output_root,
@@ -300,6 +308,8 @@ def build_plan(
         blockers=(),
         source_root_observation=source_root_observation,
         output_root_observation=output_root_observation,
+        source_observed_at=source_observed_at,
+        single_person=single_person,
     )
     # Destination checks live in their own seam; they only observe, never write.
     from core.legacy_destination_checks import inspect_destinations
