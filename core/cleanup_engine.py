@@ -9314,6 +9314,7 @@ class DayCleanup:
                             packets,
                             audio_packets,
                             allow_missing_declaration=self._android_policy(),
+                            allow_empty_sound_packets=self._android_policy(),
                         )
         except Exception as error:  # tool gone, failed, timeout or bad evidence
             logger.warning(

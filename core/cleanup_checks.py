@@ -466,7 +466,12 @@ class SourceTiming:
 
 
 def build_source_timing(
-    header, packets, audio_packets=None, *, allow_missing_declaration: bool = False
+    header,
+    packets,
+    audio_packets=None,
+    *,
+    allow_missing_declaration: bool = False,
+    allow_empty_sound_packets: bool = False,
 ) -> SourceTiming:
     """Build exact source-time terms from ffprobe header and packet facts.
 
@@ -555,6 +560,7 @@ def build_source_timing(
     sound_end: Optional[Fraction] = None
     sound_only = Fraction(0)
     dead_tail = Fraction(0)
+    audio_timed = False
     if getattr(header, "audio_seen", False):
         audio_time_base = getattr(header, "audio_time_base", None)
         if audio_time_base is None or audio_time_base <= 0:
@@ -570,15 +576,22 @@ def build_source_timing(
             return SourceTiming(
                 problem="the sound packet timing was missing or incomplete"
             )
-        if (
-            not getattr(audio_packets, "seen", False)
-            or getattr(audio_packets, "count", 0) <= 0
-            or getattr(audio_packets, "min_start_ticks", None) is None
+        sound_count = getattr(audio_packets, "count", 0) or 0
+        if not getattr(audio_packets, "seen", False) or sound_count <= 0:
+            if not allow_empty_sound_packets:
+                return SourceTiming(
+                    problem="the sound packet timing held no packets"
+                )
+        elif (
+            getattr(audio_packets, "min_start_ticks", None) is None
             or getattr(audio_packets, "max_end_ticks", None) is None
         ):
             return SourceTiming(
                 problem="the sound packet timing held no packets"
             )
+        else:
+            audio_timed = True
+    if audio_timed:
         sound_gap = Fraction(getattr(audio_packets, "gap_ticks", 0)) * audio_time_base
         sound_overlap = (
             Fraction(getattr(audio_packets, "overlap_ticks", 0)) * audio_time_base

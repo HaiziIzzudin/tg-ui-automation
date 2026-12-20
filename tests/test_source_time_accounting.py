@@ -892,6 +892,15 @@ def test_audio_packet_timing_missing_bad_or_non_tiling_is_unavailable():
         header, picture, _audio_packets([])
     )
     assert not empty.usable
+    android_empty = cleanup_checks.build_source_timing(
+        header,
+        picture,
+        _audio_packets([]),
+        allow_empty_sound_packets=True,
+    )
+    assert android_empty.usable
+    assert android_empty.picture_end == 10
+    assert android_empty.sound_end is None
 
     malformed = cleanup_engine.parse_source_packets(
         "packet|pts=bad|duration=1000\n"
