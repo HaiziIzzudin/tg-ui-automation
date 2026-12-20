@@ -505,6 +505,47 @@ class TestAFixedCopy:
         assert not result.passed
         assert result.failed == "F2"
 
+    def test_a_re_timed_copy_without_a_proved_original_count_is_refused(self):
+        # A conversion that could not be read left the Original's own count in
+        # its place. That is a different basis from the copy's converted count,
+        # so even a small disagreement has no proved reference to be admitted
+        # against.
+        original = unit(
+            pictures=176,
+            recording_seconds=176 / 30,
+            own_pictures=176,
+        )
+        original = replace(
+            original, count_basis=cleanup_checks.COUNT_BASIS_NATIVE
+        )
+        search = self.copy(original=original)
+        rebuilt = replace(search.copy, pictures=180, retimed=True)
+        result = cleanup_checks.check_fixed_copy(
+            replace(search, copy=rebuilt)
+        )
+
+        assert not result.passed
+        assert result.failed == "F2"
+        assert "conversion" in result.reason
+        assert "180" in result.reason
+        assert "176" in result.reason
+
+    def test_a_re_timed_copy_whose_own_count_basis_is_unproved_is_refused(self):
+        search = self.copy()
+        rebuilt = replace(
+            search.copy,
+            pictures=302,
+            retimed=True,
+            count_basis=cleanup_checks.COUNT_BASIS_NATIVE,
+        )
+        result = cleanup_checks.check_fixed_copy(
+            replace(search, copy=rebuilt)
+        )
+
+        assert not result.passed
+        assert result.failed == "F2"
+        assert "conversion" in result.reason
+
     def test_a_copy_whose_picture_time_drifted_past_a_tenth_fails(self):
         search = self.copy()
         shifted = replace(search.copy, recording_seconds=10.2)
@@ -515,6 +556,62 @@ class TestAFixedCopy:
         assert not result.passed
         assert result.failed == "F3"
         assert "10.20" in result.reason
+
+    def _retimed_copy(self, original_pictures, copy_pictures):
+        original = unit(
+            pictures=original_pictures,
+            recording_seconds=original_pictures / 30,
+            retimed=True,
+        )
+        copy = unit(
+            pictures=copy_pictures,
+            recording_seconds=copy_pictures / 30,
+            retimed=True,
+        )
+        return cleanup_checks.CopyMeasurement(
+            copy=copy,
+            original=original,
+            day_name="copy.mp4",
+            read_name="copy.mp4",
+            picture_copied=False,
+        )
+
+    def test_a_re_timed_copy_three_pictures_long_passes_at_the_boundary(self):
+        # 176 source pictures versus 179 copy pictures is exactly three pictures,
+        # 0.1 seconds on the 30-a-second grid, and the boundary is inclusive.
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 179))
+
+        assert result.passed, result.reason
+        assert result.failures == ()
+
+    def test_a_re_timed_copy_three_pictures_short_passes_at_the_boundary(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 173))
+
+        assert result.passed, result.reason
+        assert result.failures == ()
+
+    def test_a_re_timed_copy_four_pictures_long_fails_f2_and_f3(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 180))
+
+        assert not result.passed
+        assert result.failures == ("F2", "F3")
+
+    def test_a_re_timed_copy_four_pictures_short_fails_f2_and_f3(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(176, 172))
+
+        assert not result.passed
+        assert result.failures == ("F2", "F3")
+
+    def test_a_re_timed_copy_at_the_boundary_passes_for_a_short_clip_too(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(30, 33))
+
+        assert result.passed, result.reason
+
+    def test_a_re_timed_copy_four_pictures_over_a_short_clip_fails_f2_and_f3(self):
+        result = cleanup_checks.check_fixed_copy(self._retimed_copy(30, 34))
+
+        assert not result.passed
+        assert result.failures == ("F2", "F3")
 
     def test_a_copy_read_under_another_name_fails(self):
         result = cleanup_checks.check_fixed_copy(
@@ -1166,6 +1263,21 @@ class TestMeasuringAFile:
         measured = cleanup_checks.measure_file("ffmpeg", "a.mp4", tool)
 
         assert measured.pictures == 300
+        # The number stands in for display and reports, but its basis is the
+        # file's own count, not the day's conversion: no check may treat it as
+        # a proved conversion reference.
+        assert measured.count_basis == cleanup_checks.COUNT_BASIS_NATIVE
+        assert not measured.picture_count_proved
+
+    def test_a_measured_conversion_is_marked_as_the_count_basis(self):
+        tool = FakeTool(pictures=(255, 10.2), converted=306, sound=(0, 10_200_000))
+
+        measured = cleanup_checks.measure_file("ffmpeg", "a.mp4", tool)
+
+        assert measured.pictures == 306
+        assert measured.own_pictures == 255
+        assert measured.count_basis == cleanup_checks.COUNT_BASIS_CONVERTED
+        assert measured.picture_count_proved
 
     def test_a_file_that_cannot_be_read_is_no_measurement(self):
         class Unreadable(FakeTool):

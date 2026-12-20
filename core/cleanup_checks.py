@@ -128,8 +128,22 @@ SOUND_END_FLAG_MICROSECONDS = int(SOUND_END_FLAG_SECONDS * MICROSECONDS)
 PICTURE_TOLERANCE = 2
 RETIMED_PICTURE_TOLERANCE = 3
 
+# The two bases a measured picture count can have. ``converted`` means the
+# count was really measured through the day's 30-a-second conversion and is a
+# proved reference for a re-timed copy and its sound target. ``native`` means
+# that conversion could not be read, so the file's own decoded count stood in:
+# it is still reported, but it is never treated as the conversion reference.
+COUNT_BASIS_CONVERTED = "converted"
+COUNT_BASIS_NATIVE = "native"
+
 # The picture-time band (U3 / F3 / S4), in seconds.
 PICTURE_TIME_TOLERANCE_SECONDS = 0.1
+
+# The same band in pictures, for two durations that are both on the day's
+# 30-a-second grid: 0.1 seconds is exactly three pictures, so comparing whole
+# pictures makes the inclusive boundary exact instead of a floating-point
+# subtraction of two divided counts that can land just past 0.1.
+PICTURE_TIME_TOLERANCE_PICTURES = 3
 
 # A day file may run past its pictures' length by one sound frame for each group
 # joined, and by no more.
@@ -241,6 +255,9 @@ class UnitMeasurement:
     # decoding it a second time. ``None``/empty means "not learned", never "wrong".
     frame: Optional["clip_normalizer.PictureShape"] = None
     codec: str = ""
+    # Which count ``pictures`` really is: the proved conversion count, or the
+    # file's own count standing in when the conversion could not be read.
+    count_basis: str = COUNT_BASIS_CONVERTED
     # Where each stream starts on the file's own presentation clock. A decode's
     # progress end is relative to its own stream, so an edit-list offset or
     # AAC priming offset has to be added back before picture and sound ends are
@@ -251,6 +268,21 @@ class UnitMeasurement:
     # read. The sound-end checks then report an unavailable proof, never a
     # refusal invented from a one-stream reading.
     clock_problem: str = ""
+
+    @property
+    def picture_count_proved(self) -> bool:
+        """True when ``pictures`` was measured through the day's conversion."""
+        return self.count_basis == COUNT_BASIS_CONVERTED
+
+    @property
+    def converted_pictures(self) -> Optional[int]:
+        """Return the proved converted count, or ``None`` when unproved."""
+        return self.pictures if self.picture_count_proved else None
+
+    @property
+    def native_pictures(self) -> int:
+        """Return the file's own decoded picture count (its native basis)."""
+        return self.own_pictures if self.own_pictures is not None else self.pictures
 
     @property
     def picture_seconds(self) -> float:
@@ -1012,7 +1044,9 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
     * **F2** within 2 pictures — 3 when the picture was re-timed — of the
       Original's count through the same conversion, when the picture was encoded
       again. The conversion itself rounds, so that is where the allowance sits.
-    * **F3** its picture time is within 0.1 seconds of the Original's.
+    * **F3** its picture time is within 0.1 seconds of the Original's: compared
+      as whole pictures on the 30-a-second grid when the picture was encoded
+      again, and as native presentation time when the picture was copied.
     * **F4** its sound ends with its pictures: within one sound frame after them,
       or one picture frame before them when the picture was encoded again (a
       re-timed picture may round one frame past the sound's cut).
@@ -1040,7 +1074,27 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
             measurement.copy.retimed or measurement.original.retimed
         )
         gap = measurement.copy.pictures - measurement.original.pictures
-        if abs(gap) > tolerance:
+        unproved = []
+        if not measurement.original.picture_count_proved:
+            unproved.append(
+                f"the copy holds {measurement.copy.pictures} pictures while the "
+                f"Original has no proved count through the day's conversion "
+                f"(its own {measurement.original.native_pictures}-picture count "
+                f"stood in)"
+            )
+        if not measurement.copy.picture_count_proved:
+            unproved.append(
+                f"the copy has no proved count through the day's conversion "
+                f"(its own {measurement.copy.native_pictures}-picture count stood "
+                f"in, where the Original becomes {measurement.original.pictures})"
+            )
+        if unproved:
+            failures.append("F2")
+            reasons.append(
+                "the re-timed copy has no conversion count reference: "
+                + "; ".join(unproved)
+            )
+        elif abs(gap) > tolerance:
             failures.append("F2")
             reasons.append(
                 f"the copy holds {measurement.copy.pictures} pictures where the "
@@ -1059,12 +1113,21 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
     # copied keeps its own timeline, and one that was encoded again was laid on
     # the day's grid, so its time is its count over 30.
     if measurement.encoded_again:
-        copy_time = measurement.copy.picture_seconds
-        original_time = measurement.original.picture_seconds
+        copy_pictures = measurement.copy.pictures
+        original_pictures = measurement.original.pictures
+        copy_time = copy_pictures / FRAME_RATE
+        original_time = original_pictures / FRAME_RATE
+        picture_time_too_far = (
+            abs(copy_pictures - original_pictures)
+            > PICTURE_TIME_TOLERANCE_PICTURES
+        )
     else:
         copy_time = measurement.copy.recording_seconds
         original_time = measurement.original.recording_seconds
-    if abs(copy_time - original_time) > PICTURE_TIME_TOLERANCE_SECONDS:
+        picture_time_too_far = (
+            abs(copy_time - original_time) > PICTURE_TIME_TOLERANCE_SECONDS
+        )
+    if picture_time_too_far:
         failures.append("F3")
         reasons.append(
             f"the copy's picture runs {copy_time:.2f} seconds where the "
@@ -1829,12 +1892,15 @@ def measure_file(
         if converted_status in (0, DAMAGE_STATUS):
             converted_facts = cleanup_engine.decoded_facts_from_outcome(converted)
         # A conversion that cannot be read leaves the file's own count standing in,
-        # exactly as the engine does, rather than stopping the day.
-        pictures = (
-            converted_facts.frame_count
-            if converted_facts is not None
-            else own.frame_count
-        )
+        # exactly as the engine does, rather than stopping the day. The basis
+        # travels with the number so a check never mistakes the stand-in for a
+        # proved conversion reference.
+        if converted_facts is not None:
+            pictures = converted_facts.frame_count
+            count_basis = COUNT_BASIS_CONVERTED
+        else:
+            pictures = own.frame_count
+            count_basis = COUNT_BASIS_NATIVE
 
         # The frame and the codec come from the very decode that counts the
         # pictures: the tool prints the file's own stream line while that decode
@@ -1920,6 +1986,7 @@ def measure_file(
         retimed=retimed,
         frame=frame,
         codec=codec,
+        count_basis=count_basis,
         picture_start_seconds=picture_start_seconds,
         sound_start_seconds=sound_start_seconds,
         clock_problem=clock_problem,

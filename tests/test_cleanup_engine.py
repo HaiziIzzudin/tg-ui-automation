@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core import test_seam
 from core import cleanup_engine
+from core import cleanup_checks
 from core import clip_normalizer
 from core import index_rebuild
 from core.cleanup_engine import (
@@ -2537,6 +2538,35 @@ class TestSoundFacts:
 
         assert facts.picture_count == 300
         assert facts.sound_facts().picture_seconds == 10.0
+        assert not facts.converted_count_proved
+        assert facts.count_basis == cleanup_checks.COUNT_BASIS_NATIVE
+
+    def test_a_measured_conversion_is_marked_as_a_proved_count_basis(self):
+        facts = cleanup_engine.DecodedFacts(
+            frame_count=255, seconds=10.2, converted_frames=306
+        )
+
+        assert facts.converted_count_proved
+        assert facts.count_basis == cleanup_checks.COUNT_BASIS_CONVERTED
+        assert facts.picture_count == 306
+
+    def test_a_fallback_native_measurement_never_becomes_a_conversion_fact(self):
+        measured = cleanup_checks.UnitMeasurement(
+            pictures=196,
+            recording_seconds=196 / 30,
+            own_pictures=196,
+            count_basis=cleanup_checks.COUNT_BASIS_NATIVE,
+        )
+
+        facts = cleanup_engine.DecodedFacts(
+            frame_count=measured.native_pictures,
+            seconds=measured.recording_seconds,
+            converted_frames=measured.converted_pictures,
+        )
+
+        assert facts.frame_count == 196
+        assert facts.converted_frames is None
+        assert not facts.converted_count_proved
 
     def test_the_picture_count_is_asked_through_the_day_files_own_conversion(self):
         command = cleanup_engine.build_converted_count_command("ffmpeg", "a.mp4")
