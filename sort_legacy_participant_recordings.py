@@ -7,7 +7,14 @@ prints it. This first slice is read-only even when work is pending.
 
 import argparse
 import sys
+import time
 
+from core.legacy_apply import (
+    CANCELLED_LINE,
+    NOTHING_MOVED_LINE,
+    apply_plan,
+    ask_for_approval,
+)
 from core.legacy_plan import DEFAULT_GAP_MINUTES, build_plan
 from core.legacy_preview import render_summary
 from core.legacy_scan import (
@@ -24,8 +31,6 @@ EXIT_PROBLEM = 1
 EXIT_BAD_INPUT = 2
 
 PROMPT_TEXT = "Folder path: "
-NOTHING_MOVED_LINE = "Preview only: nothing was moved."
-CANCELLED_LINE = "Cancelled: nothing was moved."
 
 
 def _positive_minutes(text: str) -> int:
@@ -145,10 +150,21 @@ def main(
     stdout=None,
     stderr=None,
     interactive=None,
+    *,
+    clock=None,
+    sleep=None,
+    lock_factory=None,
+    probe=None,
+    renamer=None,
+    before_move=None,
 ):
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
     stderr = sys.stderr if stderr is None else stderr
+    if clock is None:
+        clock = time.monotonic
+    if sleep is None:
+        sleep = time.sleep
     if interactive is None:
         interactive = _stream_is_tty(stdin) and _stream_is_tty(stdout)
 
@@ -192,6 +208,7 @@ def main(
         stderr.write(f"Could not plan from an incomplete scan: {exc}\n")
         return EXIT_PROBLEM
 
+    source_observed_at = clock()
     try:
         plan = build_plan(
             source_root=source_root,
@@ -201,23 +218,44 @@ def main(
             exclusions=scan.exclusions,
             source_root_observation=scan.source_root_observation,
             output_root_observation=output_observation,
+            source_observed_at=source_observed_at,
+            single_person=args.person_folder is not None,
         )
     except ValueError as exc:
         stderr.write(f"Invalid input: {exc}\n")
         return EXIT_BAD_INPUT
 
     stdout.write(render_summary(plan, show_files=args.show_files) + "\n")
-    stdout.write(NOTHING_MOVED_LINE + "\n")
 
     if plan.blockers:
+        stdout.write(NOTHING_MOVED_LINE + "\n")
         return EXIT_PROBLEM
     if args.preview:
+        stdout.write(NOTHING_MOVED_LINE + "\n")
         return EXIT_OK
-    # Ordinary invocation in this first read-only slice: never prompts or
-    # writes. Pending work reports exit 1 as an unapproved noninteractive run.
-    if plan.clips:
+    if not plan.clips:
+        stdout.write(NOTHING_MOVED_LINE + "\n")
+        return EXIT_OK
+    if not interactive:
+        stdout.write(NOTHING_MOVED_LINE + "\n")
         return EXIT_PROBLEM
-    return EXIT_OK
+
+    if not ask_for_approval(plan, stdin, stdout):
+        stdout.write(CANCELLED_LINE + "\n")
+        return EXIT_OK
+
+    result = apply_plan(
+        plan,
+        clock=clock,
+        sleep=sleep,
+        lock_factory=lock_factory,
+        probe=probe,
+        renamer=renamer,
+        before_move=before_move,
+    )
+    for line in result.lines():
+        stdout.write(line + "\n")
+    return result.exit_code
 
 
 if __name__ == "__main__":
