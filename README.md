@@ -39,6 +39,10 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
    SECOND_WINDOW_TITLE=YourTargetWindowTitle
    ```
 
+## Android Termux (manual Daily Cleanup only)
+
+This is a separate setup outside the Windows installation above. A native Termux phone runs only manual Daily Cleanup through its own allowlisted bundle; it does not use `requirements.txt`, `.env`, Windows tools, recording, OBS, or scheduling. Follow the separate Termux operator guide at [termux/README.md](termux/README.md). The Windows setup below is unchanged.
+
 ## Usage
 Run the script using Python:
 ```bash

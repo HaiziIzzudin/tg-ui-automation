@@ -40,16 +40,29 @@ class TestRefusalMessage:
         )
 
 
+SUPPORTED_LAUNCHERS = (
+    "main.py",
+    "record_streams.py",
+    "move_old_recordings.py",
+    "sort_legacy_participant_recordings.py",
+)
+# sort_legacy_participant_recordings.py is not present in this checkout; the
+# list covers every supported launcher present today and picks it up if added.
 LAUNCHERS = [
     name
-    for name in (
-        "main.py",
-        "record_streams.py",
-        "move_old_recordings.py",
-        "sort_legacy_participant_recordings.py",
-    )
+    for name in SUPPORTED_LAUNCHERS
     if (ROOT / name).exists()
 ]
+
+
+def test_full_checkout_refusal_list_covers_all_present_supported_launchers():
+    present = [
+        name for name in SUPPORTED_LAUNCHERS if (ROOT / name).is_file()
+    ]
+    assert "main.py" in present
+    assert "record_streams.py" in present
+    assert "move_old_recordings.py" in present
+    assert set(present) == set(LAUNCHERS)
 FLAGS = ["--help", "--dry-run", "--check-obs", "--preview", "--apply", ""]
 
 
@@ -121,6 +134,43 @@ def test_direct_import_raises_the_stated_import_error_on_android(launcher):
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == platform_entry.UNSUPPORTED_LAUNCHER_REASON
+
+
+@pytest.mark.parametrize("launcher", LAUNCHERS)
+def test_refusal_from_copied_checkout_ignores_windows_settings_and_packages(
+    launcher, tmp_path
+):
+    target = tmp_path / launcher
+    target.write_text(
+        (ROOT / launcher).read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (tmp_path / ".env").write_text(
+        "CLEANUP_GATE=off\nBROADCAST_ENABLED=true\n", encoding="utf-8"
+    )
+    (tmp_path / "example.env").write_text(
+        "CLEANUP_GATE=off\n", encoding="utf-8"
+    )
+    (tmp_path / "requirements.txt").write_text(
+        "pyautogui\npsutil\nsend2trash\n", encoding="utf-8"
+    )
+    script = (
+        "import runpy, sys; sys.platform = 'android'; "
+        "sys.argv = [sys.argv[1], '--help']; "
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-S", "-c", script, str(target)],
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert completed.returncode == 1, completed.stderr
+    assert completed.stdout == ""
+    assert completed.stderr.strip() == platform_entry.UNSUPPORTED_LAUNCHER_REASON
 
 
 def test_powershell_recorder_has_guard_before_the_recording_loop():
