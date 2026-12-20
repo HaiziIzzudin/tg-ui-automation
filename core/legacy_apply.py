@@ -193,6 +193,8 @@ class MoveResult:
     first_problem_path: Optional[str] = None
     reason: Optional[str] = None
     succeeded: bool = False
+    trashed_folders: Tuple[str, ...] = ()
+    trash_notes: Tuple[str, ...] = ()
 
     def lines(self) -> Tuple[str, ...]:
         lines = [f"Moved: {self.moved} clip(s). Pending: {self.pending} clip(s)."]
@@ -203,9 +205,106 @@ class MoveResult:
             )
         if self.reason is not None:
             lines.append("Reason: " + _safe_display(self.reason))
+        for folder in self.trashed_folders:
+            lines.append(
+                "Sent folder to recycle bin: " + _safe_display(folder)
+            )
+        for note in self.trash_notes:
+            lines.append(_safe_display(note))
         if self.succeeded:
             lines.append("Done: all moves finished.")
         return tuple(lines)
+
+
+def _send_folder_to_trash(path: str) -> None:
+    """Send one emptied legacy folder to the Windows recycle bin."""
+    from send2trash import send2trash
+
+    send2trash(path)
+
+
+def user_source_folders(plan: LegacyPlan) -> Tuple[str, ...]:
+    """Return the original unsorted person folders whose Clips are planned.
+
+    Explicit single-person mode names one folder. Archive mode includes only
+    child person folders that held accepted Clips, never the archive root
+    itself, so loose Clips at the top level never cause the archive to go.
+    """
+    if not plan.clips:
+        return ()
+    if plan.single_person:
+        return (plan.source_root,)
+    root_key = windows_key(os.path.abspath(plan.source_root))
+    folders: Dict[str, str] = {}
+    for clip in plan.clips:
+        parent = os.path.dirname(clip.source_path)
+        key = windows_key(os.path.abspath(parent))
+        if key == root_key:
+            continue
+        folders.setdefault(key, parent)
+    return tuple(folders[key] for key in sorted(folders))
+
+
+def _recycle_user_folders(
+    plan: LegacyPlan,
+    recycle_folder: Callable[[str], None],
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Send each emptied legacy person folder to the recycle bin.
+
+    A folder that still holds any entry, has become a link or is no longer a
+    folder is left untouched and named. A recycle failure is reported without
+    undoing the completed moves.
+    """
+    trashed: List[str] = []
+    notes: List[str] = []
+    for folder in user_source_folders(plan):
+        try:
+            st = os.lstat(folder)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            notes.append(
+                "Could not check the original folder before recycling it: "
+                + _safe_display(folder)
+                + "; "
+                + str(exc)
+            )
+            continue
+        if is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            notes.append(
+                "Original folder was not recycled because it is no longer "
+                "an ordinary folder: " + _safe_display(folder)
+            )
+            continue
+        try:
+            with os.scandir(folder) as entries:
+                has_entries = next(entries, None) is not None
+        except OSError as exc:
+            notes.append(
+                "Could not check the original folder before recycling it: "
+                + _safe_display(folder)
+                + "; "
+                + str(exc)
+            )
+            continue
+        if has_entries:
+            notes.append(
+                "Original folder was left in place because it still has files "
+                "inside: " + _safe_display(folder)
+            )
+            continue
+        try:
+            recycle_folder(folder)
+        except Exception as exc:
+            notes.append(
+                "Could not send the original folder to the recycle bin: "
+                + _safe_display(folder)
+                + "; "
+                + str(exc)
+            )
+            continue
+        trashed.append(folder)
+    return tuple(trashed), tuple(notes)
 
 
 class _Stop(Exception):
@@ -778,6 +877,7 @@ def apply_plan(
     probe: Optional[DestinationProbe] = None,
     renamer=None,
     before_move: Optional[Callable] = None,
+    recycle_folder: Optional[Callable[[str], None]] = None,
 ) -> MoveResult:
     """Apply an already-approved plan, stopping safely on the first problem."""
     clock = time.monotonic if clock is None else clock
@@ -785,6 +885,7 @@ def apply_plan(
     probe = probe or DestinationProbe()
     renamer = renamer or WindowsSameVolumeRenamer()
     lock_factory = lock_factory or (lambda: WindowsMoveLock())
+    recycle_folder = recycle_folder or _send_folder_to_trash
 
     total = len(plan.clips)
     moved = 0
@@ -952,11 +1053,14 @@ def apply_plan(
                     clip.source_path,
                     f"could not prepare or check the move: {exc}",
                 )
+        trashed, trash_notes = _recycle_user_folders(plan, recycle_folder)
         return MoveResult(
             exit_code=0,
             moved=moved,
             pending=0,
             succeeded=True,
+            trashed_folders=trashed,
+            trash_notes=trash_notes,
         )
     except KeyboardInterrupt:
         return _failed_result(

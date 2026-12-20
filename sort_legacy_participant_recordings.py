@@ -175,6 +175,7 @@ def main(
     probe=None,
     renamer=None,
     before_move=None,
+    recycle_folder=None,
 ):
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
@@ -270,6 +271,7 @@ def main(
         probe=probe,
         renamer=renamer,
         before_move=before_move,
+        recycle_folder=recycle_folder,
     )
     for line in result.lines():
         stdout.write(line + "\n")

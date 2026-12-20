@@ -63,6 +63,7 @@ def _run(
     renamer=None,
     before_move=None,
     stdin=None,
+    recycle_folder=None,
 ):
     out = io.StringIO()
     err = io.StringIO()
@@ -78,6 +79,7 @@ def _run(
         lock_factory=lock_factory,
         renamer=renamer,
         before_move=before_move,
+        recycle_folder=recycle_folder if recycle_folder is not None else (lambda path: None),
     )
     return code, out.getvalue(), err.getvalue()
 
@@ -802,3 +804,146 @@ def test_interruption_during_apply_before_move_releases_lock(tmp_path):
     assert "interrupted" in out.lower()
     assert (archive / "Alice_240601_100000.mp4").exists()
     assert (archive / "Alice_240601_120000.mp4").exists()
+
+
+def test_archive_mode_recycles_only_emptied_child_person_folders_after_success(
+    tmp_path,
+):
+    archive = tmp_path / "archive"
+    _empty(
+        archive,
+        "Alice_240601_120000.mp4",
+        "Alice/Alice_240601_130000.mp4",
+        "Bob/Bob_240601_140000.mp4",
+    )
+    recycled = []
+
+    def fake_recycle(path):
+        recycled.append(path)
+        os.rmdir(path)
+
+    code, out, err = _run(
+        [str(archive)],
+        stdin_text="MOVE\n",
+        recycle_folder=fake_recycle,
+    )
+    assert code == 0, out + err
+    assert sorted(recycled) == sorted(
+        [str(archive / "Alice"), str(archive / "Bob")]
+    )
+    assert archive.exists()
+    assert not (archive / "Alice").exists()
+    assert not (archive / "Bob").exists()
+    assert "Sent folder to recycle bin:" in out
+
+
+def test_single_person_mode_recycles_the_original_person_folder_after_success(
+    tmp_path,
+):
+    name = "Ana_Maria_🎥_日本 語"
+    archive = tmp_path / "archive"
+    person = archive / name
+    _empty(person, f"{name}_240601_120000.mp4")
+    out_root = tmp_path / "Out"
+    out_root.mkdir()
+    recycled = []
+
+    def fake_recycle(path):
+        recycled.append(path)
+        os.rmdir(path)
+
+    code, out, err = _run(
+        [
+            "--person-folder",
+            str(person),
+            "--output-root",
+            str(out_root),
+        ],
+        stdin_text="MOVE\n",
+        recycle_folder=fake_recycle,
+    )
+    assert code == 0, out + err
+    assert recycled == [str(person)]
+    assert not person.exists()
+    assert archive.exists()
+
+
+def test_partial_move_never_recycles_any_original_person_folder(tmp_path):
+    archive = tmp_path / "archive"
+    _empty(
+        archive,
+        "Alice/Alice_240601_120000.mp4",
+        "Bob/Bob_240601_120000.mp4",
+    )
+    renamer = RecordingRenamer(fail_on=2)
+    recycled = []
+
+    code, out, err = _run(
+        [str(archive)],
+        stdin_text="MOVE\n",
+        renamer=renamer,
+        recycle_folder=recycled.append,
+    )
+    assert code == 1, out + err
+    assert recycled == []
+    assert (archive / "Alice").exists() or (archive / "Bob").exists()
+
+
+def test_person_folder_with_leftover_file_is_not_recycled_and_is_reported(
+    tmp_path,
+):
+    archive = tmp_path / "archive"
+    _empty(
+        archive,
+        "Alice/Alice_240601_120000.mp4",
+        "Alice/note.txt",
+    )
+    recycled = []
+
+    code, out, err = _run(
+        [str(archive)],
+        stdin_text="MOVE\n",
+        recycle_folder=recycled.append,
+    )
+    assert code == 0, out + err
+    assert recycled == []
+    assert (archive / "Alice" / "note.txt").exists()
+    assert "left in place because it still has files inside" in out
+
+
+def test_recycle_failure_is_reported_and_completed_moves_stay(tmp_path):
+    archive = tmp_path / "archive"
+    _empty(archive, "Alice/Alice_240601_120000.mp4")
+
+    def failing_recycle(path):
+        raise OSError("recycle bin refused")
+
+    code, out, err = _run(
+        [str(archive)],
+        stdin_text="MOVE\n",
+        recycle_folder=failing_recycle,
+    )
+    assert code == 0, out + err
+    assert (archive / "Recordings-20240601" / "Alice" / "Alice_240601_120000.mp4").exists()
+    assert "Could not send the original folder to the recycle bin" in out
+    assert "recycle bin refused" in out
+
+
+def test_preview_and_cancel_never_recycle_person_folders(tmp_path):
+    archive = tmp_path / "archive"
+    _empty(archive, "Alice/Alice_240601_120000.mp4")
+    recycled = []
+
+    preview_code, preview_out, _ = _run(
+        [str(archive), "--preview"],
+        recycle_folder=recycled.append,
+    )
+    cancel_code, cancel_out, _ = _run(
+        [str(archive)],
+        stdin_text="no\n",
+        recycle_folder=recycled.append,
+    )
+    assert preview_code == 0 and "nothing was moved" in preview_out
+    assert cancel_code == 0 and "Cancelled" in cancel_out
+    assert recycled == []
+    assert (archive / "Alice" / "Alice_240601_120000.mp4").exists()
