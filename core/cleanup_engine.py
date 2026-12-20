@@ -6476,14 +6476,14 @@ class DayCleanup:
             kind = getattr(error, "kind", "refused")
             if kind == "write":
                 reason = (
-                    "the black picture a rescued Clip needs could not be written, "
+                    "the Built Picture a rescued Clip needs could not be written, "
                     f"so {person_name}'s day was left unfinished and everything is "
                     f"where it was: {error}"
                 )
                 machine_fault = True
             elif kind == "unavailable":
                 reason = (
-                    "the black picture a rescued Clip needs was written, but its "
+                    "the Built Picture a rescued Clip needs was written, but its "
                     "proof was unavailable, so "
                     f"{person_name}'s day was left unfinished and everything is "
                     f"where it was: {error}"
@@ -6491,7 +6491,7 @@ class DayCleanup:
                 machine_fault = False
             else:
                 reason = (
-                    "the black picture a rescued Clip needs was written but "
+                    "the Built Picture a rescued Clip needs was written but "
                     "refused its own check, so "
                     f"{person_name}'s day was left unfinished and everything is "
                     f"where it was: {error}"
@@ -7991,6 +7991,7 @@ class DayCleanup:
             )
         )
         self._forget_owned_scratch(temporary_path)
+        self._remove_stale_day_scratch(folder, final_path)
         for original in silenced:
             self._note_silence_fill(original)
         if built_pictures:
@@ -8022,6 +8023,35 @@ class DayCleanup:
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
         )
+
+    def _remove_stale_day_scratch(self, folder: str, final_path: str) -> None:
+        """Remove this day file's old scratch after its success is recorded.
+
+        A previous run that failed its final-name proof put its scratch back in
+        the Person Folder under a temporary name ending in the day file's own
+        name. Once this run has proved and recorded the real file, that old
+        scratch is history, not another run's work; leaving it would keep the
+        Person Folder from the recycle bin and report a stale refusal. Other
+        temporary files are left to the age-based sweep.
+        """
+        if self._file_ops is not None or not os.path.isdir(folder):
+            return
+        base = os.path.basename(final_path)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith(TEMP_PREFIX) and name.endswith(base)):
+                continue
+            leftover = os.path.join(folder, name)
+            if not os.path.isfile(leftover):
+                continue
+            self._remove_quietly(leftover)
+            logger.info(
+                f"Removed the leftover temporary file "
+                f"'{self._relative(leftover)}'."
+            )
 
     def _rollback_publication(
         self, final_path: str, temporary_path: str, identity
@@ -9022,6 +9052,11 @@ class DayCleanup:
                 verdict=verdict.verdict,
                 measurement=verdict.measurement,
                 unavailable=unavailable,
+                detail=self._check_diagnostic(
+                    verdict.verdict,
+                    "Built Picture check",
+                    verdict.measurement,
+                ),
             )
             return problem, verdict.verdict, verdict.measurement
 
@@ -9048,8 +9083,11 @@ class DayCleanup:
             if decision.unavailable:
                 self._remove_quietly(built_path)
                 raise PictureRescueFailed(
-                    f"{checked.sentence}; the proof was unavailable at the Built "
-                    f"Picture check, so no targeted rewrite was attempted",
+                    say_plainly(
+                        f"{checked.sentence}; the proof was unavailable at the "
+                        f"Built Picture check, so no targeted rewrite was attempted",
+                        checked.detail,
+                    ),
                     kind="unavailable",
                 )
             if decision.rewrite_allowed:
@@ -9082,15 +9120,21 @@ class DayCleanup:
                     self._remove_quietly(built_path)
                     if not wrote[0]:
                         raise PictureRescueFailed(
-                            f"the black picture of '{relative}' was written, but "
-                            f"its one targeted rewrite could not be written: "
-                            f"{rewrite_problem.plain}",
+                            say_plainly(
+                                f"the black picture of '{relative}' was written, "
+                                f"but its one targeted rewrite could not be "
+                                f"written: {rewrite_problem.plain}",
+                                rewrite_problem.detail,
+                            ),
                             kind="write",
                         )
                     raise PictureRescueFailed(
-                        f"the black picture of '{relative}' was written but "
-                        f"refused its own check after one targeted rewrite: "
-                        f"{rewrite_problem.plain}",
+                        say_plainly(
+                            f"the black picture of '{relative}' was written but "
+                            f"refused its own check after one targeted rewrite: "
+                            f"{rewrite_problem.plain}",
+                            rewrite_problem.detail,
+                        ),
                         kind="refused",
                     )
                 repaired = rewrote
@@ -9099,8 +9143,11 @@ class DayCleanup:
             # stands and nothing is guessed or rewritten.
             self._remove_quietly(built_path)
             raise PictureRescueFailed(
-                f"{checked.sentence}; no targeted rewrite was possible "
-                f"({decision.reason})",
+                say_plainly(
+                    f"{checked.sentence}; no targeted rewrite was possible "
+                    f"({decision.reason})",
+                    checked.detail,
+                ),
                 kind="refused",
             )
 
@@ -10748,7 +10795,12 @@ class DayCleanup:
             problem = (
                 write_problem
                 if write_problem is not None
-                else Failure(plain=checked.sentence, detail=checked.detail)
+                else Failure(
+                    plain=(
+                        f"{checked.stage} refused it: {checked.sentence}"
+                    ),
+                    detail=checked.detail,
+                )
             )
             logger.error(
                 f"{person_name}: the second build of the day's file still failed "
@@ -10836,6 +10888,79 @@ class DayCleanup:
             return cleanup_checks.COVERAGE_FLOOR
         return 0.0
 
+    @staticmethod
+    def _check_diagnostic(verdict, stage: str, measurement=None) -> str:
+        """Return exact check facts for the labelled detail of a refusal.
+
+        The human sentence says the cause in plain words; this tail keeps the
+        exact endpoints, the clock they were compared on, the picture counts and
+        the check row, so a fixer can tell a rounding boundary from a real
+        disagreement without decoding the files again.
+        """
+        row = getattr(verdict, "failed", "") or ",".join(
+            getattr(verdict, "failures", ()) or ()
+        )
+        measured = (
+            measurement
+            if measurement is not None
+            else getattr(verdict, "measurement", None)
+        )
+        parts = [f"check {row} at the {stage}" if row else f"the {stage}"]
+        if measured is None:
+            return "; ".join(parts)
+        copy = getattr(measured, "copy", None)
+        if copy is not None:
+            original = getattr(measured, "original", None)
+            parts.append(
+                f"copy pictures {copy.pictures} (native {copy.native_pictures}, "
+                f"basis {copy.count_basis})"
+            )
+            if original is not None:
+                parts.append(
+                    f"Original pictures {original.pictures} (native "
+                    f"{original.native_pictures}, basis {original.count_basis})"
+                )
+            problem = getattr(copy, "clock_problem", "")
+            if problem:
+                parts.append(f"presentation clock unavailable: {problem}")
+            else:
+                parts.append(
+                    "clock basis: presentation clock; copy picture end "
+                    f"{copy.picture_end_on_clock:.6f} s (start "
+                    f"{copy.picture_start_seconds:.6f} s) and sound end "
+                    f"{copy.sound_end_on_clock:.6f} s (start "
+                    f"{copy.sound_start_seconds:.6f} s)"
+                )
+                if original is not None:
+                    parts.append(
+                        f"Original picture end {original.picture_end_on_clock:.6f} s "
+                        f"and sound end {original.sound_end_on_clock:.6f} s"
+                    )
+            return "; ".join(parts)
+        if hasattr(measured, "pieces"):
+            expected = sum(piece.pictures for piece in measured.pieces)
+            parts.append(
+                f"day file pictures {measured.pictures} from {expected} expected; "
+                f"clock basis: presentation clock; picture end "
+                f"{measured.picture_end_on_clock:.6f} s and sound end "
+                f"{measured.sound_end_on_clock:.6f} s"
+            )
+            problem = getattr(measured, "clock_problem", "")
+            if problem:
+                parts.append(f"presentation clock unavailable: {problem}")
+            return "; ".join(parts)
+        parts.append(
+            f"pictures {measured.pictures} (native "
+            f"{getattr(measured, 'native_pictures', measured.pictures)}, basis "
+            f"{getattr(measured, 'count_basis', '')}); clock basis: presentation "
+            f"clock; picture end {measured.picture_end_on_clock:.6f} s and sound "
+            f"end {measured.sound_end_on_clock:.6f} s"
+        )
+        problem = getattr(measured, "clock_problem", "")
+        if problem:
+            parts.append(f"presentation clock unavailable: {problem}")
+        return "; ".join(parts)
+
     def _verify_against_original(
         self,
         source_path: str,
@@ -10875,7 +11000,8 @@ class DayCleanup:
         )
         if problem is None:
             return None
-        return problem.sentence
+        sentence = f"{problem.sentence} (the {problem.stage})"
+        return say_plainly(sentence, problem.detail)
 
     def _check_against_original(
         self,
@@ -10950,6 +11076,9 @@ class DayCleanup:
                 verdict=verdict,
                 measurement=measured,
                 unavailable=unavailable,
+                detail=self._check_diagnostic(
+                    verdict, "Fixed Copy check", measured
+                ),
             )
 
         day = self._day_measurement_from_copy(measured, accounting, box=box)
@@ -10963,13 +11092,19 @@ class DayCleanup:
         unavailable = bool(
             getattr(day, "clock_problem", "") and day_verdict.failed == "D4"
         )
+        diagnostic = self._check_diagnostic(
+            day_verdict, "single-file day check", day
+        )
+        combined = "; ".join(
+            part for part in (problem.detail, diagnostic) if part
+        )
         return ProofProblem(
             sentence=say_plainly(problem.plain, problem.detail),
             stage="single-file day check",
             verdict=day_verdict,
             measurement=day,
             unavailable=unavailable,
-            detail=problem.detail,
+            detail=combined,
         )
 
     def _one_targeted_rewrite(
@@ -11032,12 +11167,12 @@ class DayCleanup:
         elif problem.stage == "Fixed Copy check" and row == "F4":
             sentence = (
                 "the fixed copy's sound does not end with its pictures after one "
-                f"targeted rewrite: {problem.verdict.reason}"
+                f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
             )
         elif problem.stage == "single-file day check" and row == "D4":
             sentence = (
                 "the day file's sound does not end with its pictures after one "
-                f"targeted rewrite: {problem.verdict.reason}"
+                f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
             )
         else:
             sentence = (
@@ -11771,7 +11906,7 @@ class DayCleanup:
         base = os.path.basename(temporary_path)
         for index, unit in enumerate(units, start=1):
             relative = self._relative(unit.path)
-            name = os.path.basename(unit.path)
+            name = relative
             copy_path = os.path.join(
                 folder, f"{TEMP_PREFIX}copy-{index:02d}-{base}"
             )
@@ -11887,7 +12022,8 @@ class DayCleanup:
                         if rewrite_problem is not None:
                             problem = Failure(
                                 plain=(
-                                    f"the copy of '{name}' failed its check: "
+                                    f"the copy of '{name}' failed its check at "
+                                    f"the Fixed Copy check: "
                                     f"{rewrite_problem.plain}"
                                 ),
                                 detail=rewrite_problem.detail,
@@ -11989,7 +12125,10 @@ class DayCleanup:
         if measured is not None and verdict.passed:
             return None, measured.copy
         if verdict is not None:
-            plain = f"the copy of '{name}' failed its check: {self._copy_problem(verdict)}"
+            plain = (
+                f"the copy of '{name}' failed its check at the Fixed Copy "
+                f"check: {self._copy_problem(verdict)}"
+            )
             unavailable = bool(
                 (
                     verdict.failed == "F4"
@@ -12003,12 +12142,17 @@ class DayCleanup:
                     )
                 )
             )
+            detail = self._check_diagnostic(
+                verdict, "Fixed Copy check", measured
+            )
         else:
             plain = (
-                f"the copy of '{name}' failed its check: the Original could not "
-                f"be decoded before the copy could be checked"
+                f"the copy of '{name}' failed its check at the Fixed Copy "
+                f"check: the Original could not be decoded before the copy "
+                f"could be checked"
             )
             unavailable = True
+            detail = "the Original could not be decoded before the copy could be checked"
         return (
             ProofProblem(
                 sentence=plain,
@@ -12016,6 +12160,7 @@ class DayCleanup:
                 verdict=verdict,
                 measurement=measured,
                 unavailable=unavailable,
+                detail=detail,
             ),
             None,
         )
@@ -12704,17 +12849,12 @@ class DayCleanup:
         note = self._note
         skips = list(self._skip_details(note))
         kept = self._kept_summary(note)
-        kept_keys = {path.casefold() for path in kept}
         skipped = 0
         if note:
             skipped = sum(
                 1
-                for record in note.records(NOTE_SKIPPED)
-                if not (
-                    record.path
-                    and record.path.casefold() in kept_keys
-                    and record.detail in _KEPT_DETAILS
-                )
+                for record in self._current_skip_records(note)
+                if record.kind == NOTE_SKIPPED and record.detail not in _KEPT_DETAILS
             )
         healed_reports, left_out, settled, pictures = self._day_reports(note, layout)
 
@@ -12946,6 +13086,40 @@ class DayCleanup:
         ]
         return not waiting
 
+    def _current_skip_records(self, note: Optional[DayNote]) -> Tuple[NoteRecord, ...]:
+        """Return the retryable refusal records that still describe this day.
+
+        A later successful run supersedes the retryable SKIPPED or UNREADABLE
+        report for the same file. The older record stays in the note as history,
+        but the summary must not keep calling a finished person unfinished or
+        add an old refusal to the day's current totals. Where one file gathered
+        several retryable reports before it was decided, the latest one is the
+        current reason.
+        """
+        if note is None:
+            return ()
+        handled = note.handled_paths()
+        latest: Dict[str, NoteRecord] = {}
+        order: List[str] = []
+        for record in note.all_records():
+            if record.kind not in (NOTE_SKIPPED, NOTE_UNREADABLE):
+                continue
+            if record.path:
+                key = record.path.casefold()
+                if key in handled:
+                    continue
+                name = os.path.basename(record.path)
+                if name.startswith(TEMP_PREFIX) and not os.path.exists(
+                    self._path_of(record.path)
+                ):
+                    continue
+            else:
+                key = f"\0{record.kind}:{record.detail}"
+            if key not in latest:
+                order.append(key)
+            latest[key] = record
+        return tuple(latest[key] for key in order)
+
     def _skip_details(self, note: Optional[DayNote]) -> List[str]:
         """Return one sentence per skipped file, quoted from the note's own line.
 
@@ -12953,13 +13127,14 @@ class DayCleanup:
         rather than summarised: "the day file has 1209 pictures where the Clips it
         was built from have 1202" tells someone what to look at, while "picture
         check failed" does not. The count beside it is the note's count, so the
-        two can never disagree.
+        two can never disagree. A refusal a later successful run superseded is
+        history, not the day's current outcome, so it is left out here.
         """
         if note is None:
             return []
         details: List[str] = []
-        for record in note.records(NOTE_SKIPPED):
-            if record.detail in _KEPT_DETAILS:
+        for record in self._current_skip_records(note):
+            if record.kind != NOTE_SKIPPED or record.detail in _KEPT_DETAILS:
                 continue
             if record.path:
                 details.append(f"{record.path} ({record.detail})")
@@ -12988,12 +13163,11 @@ class DayCleanup:
         """
         reasons: Dict[str, str] = {}
         if self._note is not None:
-            for kind in (NOTE_SKIPPED, NOTE_UNREADABLE):
-                for record in self._note.records(kind):
-                    if record.path and record.path.casefold() not in reasons:
-                        reasons[record.path.casefold()] = (
-                            record.detail or "left untouched"
-                        )
+            for record in self._current_skip_records(self._note):
+                if record.path:
+                    reasons[record.path.casefold()] = (
+                        record.detail or "left untouched"
+                    )
 
         handled = self._note.handled_paths() if self._note else set()
         screen = {
