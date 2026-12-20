@@ -78,19 +78,20 @@ class TestFailClosedDefaults:
         assert result.lease is None
         assert result.reason
 
-    def test_default_tool_readiness_never_reports_ready(self, settings):
+    def test_default_tool_readiness_refuses_a_missing_media_tool(self, settings):
+        from dataclasses import replace
+
+        missing = replace(settings, ffmpeg_path="ffmpeg-definitely-not-installed")
         readiness = termux_media.default_tool_runner().prove_ready(
-            settings, lease=None
+            missing, lease=None
         )
         assert readiness.ready is False
         assert readiness.lines
         assert readiness.problem
 
-    def test_default_tool_runner_refuses_to_start_a_process(self, settings):
-        with pytest.raises(termux_media.ToolUnavailable):
-            termux_media.default_tool_runner().run(
-                ["ffmpeg", "-version"], lease=None
-            )
+    def test_default_tool_runner_is_the_owned_runner(self, settings):
+        runner = termux_media.default_tool_runner()
+        assert isinstance(runner, termux_media.OwnedToolRunner)
 
 
 class TestCheckCleanup:

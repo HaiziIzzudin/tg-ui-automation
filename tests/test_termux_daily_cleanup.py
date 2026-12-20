@@ -186,6 +186,7 @@ class TestAndroidFailClosed:
         self, android_entry, capsys
     ):
         module, home, settings = android_entry
+        write_settings(settings, {"STREAMS_FFMPEG_PATH": "ffmpeg-not-installed-xyz"})
         assert module.main(["--check"]) == 1
         printed = capsys.readouterr().out
         assert "not checked" in printed
@@ -226,7 +227,10 @@ class TestAndroidFailClosed:
         self, android_entry, tmp_path, capsys
     ):
         module, home, settings = android_entry
-        write_settings(settings, {"LOG_LEVEL": "ERROR"})
+        write_settings(
+            settings,
+            {"LOG_LEVEL": "ERROR", "STREAMS_FFMPEG_PATH": "ffmpeg-not-installed-xyz"},
+        )
         folder = day_folder(tmp_path)
         assert module.main(["--check"]) == 1
         check_text = capsys.readouterr().out

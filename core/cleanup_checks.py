@@ -465,7 +465,9 @@ class SourceTiming:
         return float(self.dead_tail)
 
 
-def build_source_timing(header, packets, audio_packets=None) -> SourceTiming:
+def build_source_timing(
+    header, packets, audio_packets=None, *, allow_missing_declaration: bool = False
+) -> SourceTiming:
     """Build exact source-time terms from ffprobe header and packet facts.
 
     The whole calculation uses Fractions on the common source clock. Sound
@@ -476,6 +478,12 @@ def build_source_timing(header, packets, audio_packets=None) -> SourceTiming:
     intervals, or intervals that cannot be put on the declared container's
     clock) make the timing unusable rather than turning a missing fact into
     measured zero.
+
+    *allow_missing_declaration* is the Android segmented-MP4 path: a file whose
+    header carries no duration is not called lost or empty on that fact alone.
+    Its span is taken from the exact picture/sound packet evidence instead,
+    while malformed or missing packet evidence still makes the timing unusable.
+    The Windows default stays strict and refuses the missing declaration.
     """
     if getattr(header, "unsafe", False) or getattr(header, "truncated", False) or getattr(header, "malformed", False):
         return SourceTiming(problem="the source header report was incomplete or malformed")
@@ -485,7 +493,8 @@ def build_source_timing(header, packets, audio_packets=None) -> SourceTiming:
     if container_start is None:
         return SourceTiming(problem="the container origin was missing")
     declared = getattr(header, "container_duration", None)
-    if declared is None or declared <= 0:
+    missing_declaration = declared is None or declared <= 0
+    if missing_declaration and not allow_missing_declaration:
         return SourceTiming(problem="the declared recording span was missing or not positive")
     if not getattr(header, "video_seen", False):
         return SourceTiming(problem="the picture stream timing was missing")
@@ -528,13 +537,14 @@ def build_source_timing(header, packets, audio_packets=None) -> SourceTiming:
             )
         )
 
-    container_end = container_start + declared
+    container_end = None if missing_declaration else container_start + declared
     if picture_start < container_start - SOURCE_TIME_SLOP:
         return SourceTiming(
             problem="the picture timing starts before the container's declared span"
         )
     if (
-        picture_start > container_start + SOURCE_TIME_SLOP
+        container_end is not None
+        and picture_start > container_start + SOURCE_TIME_SLOP
         and picture_end > container_end + SOURCE_TIME_SLOP
     ):
         return SourceTiming(
@@ -590,32 +600,44 @@ def build_source_timing(header, packets, audio_packets=None) -> SourceTiming:
             )
         sound_start = Fraction(audio_packets.min_start_ticks) * audio_time_base
         sound_end = Fraction(audio_packets.max_end_ticks) * audio_time_base
-        if (
-            sound_end < container_start - SOURCE_TIME_SLOP
-            or sound_start > container_end + SOURCE_TIME_SLOP
-        ):
-            return SourceTiming(
-                problem="the sound timing does not line up with the container's declared span"
-            )
-        if (
-            picture_end <= container_end + SOURCE_TIME_SLOP
-            and sound_end > container_end + SOURCE_TIME_SLOP
-        ):
-            return SourceTiming(
-                problem=(
-                    "the sound timing runs past the container's declared span "
-                    "while the picture ends inside it"
+        if container_end is not None:
+            if (
+                sound_end < container_start - SOURCE_TIME_SLOP
+                or sound_start > container_end + SOURCE_TIME_SLOP
+            ):
+                return SourceTiming(
+                    problem="the sound timing does not line up with the container's declared span"
                 )
+            if (
+                picture_end <= container_end + SOURCE_TIME_SLOP
+                and sound_end > container_end + SOURCE_TIME_SLOP
+            ):
+                return SourceTiming(
+                    problem=(
+                        "the sound timing runs past the container's declared span "
+                        "while the picture ends inside it"
+                    )
+                )
+            if sound_end > picture_end and sound_start < container_end:
+                low = max(picture_end, sound_start, container_start)
+                high = min(sound_end, container_end)
+                if high > low:
+                    sound_only = high - low
+        elif sound_end < container_start - SOURCE_TIME_SLOP:
+            return SourceTiming(
+                problem="the sound timing starts before the container origin"
             )
-        if sound_end > picture_end and sound_start < container_end:
-            low = max(picture_end, sound_start, container_start)
-            high = min(sound_end, container_end)
-            if high > low:
-                sound_only = high - low
         after_media = max(picture_end, sound_end)
     else:
         after_media = picture_end
 
+    if container_end is None:
+        if after_media <= container_start:
+            return SourceTiming(
+                problem="the packet evidence held no positive recording span"
+            )
+        container_end = after_media
+        declared = container_end - container_start
     if picture_end < container_end:
         tail_start = max(after_media, container_start)
         if container_end > tail_start:
@@ -1527,6 +1549,7 @@ def measure_file(
     silence_built: bool = False,
     silence_declared: bool = False,
     shape_reader: Optional[Callable] = None,
+    sound_reader: Optional[Callable] = None,
 ) -> Optional[UnitMeasurement]:
     """Decode *path* and return what its pictures and its sound really hold.
 
@@ -1585,8 +1608,11 @@ def measure_file(
         # for a day file this program wrote.
         identity = cleanup_engine.picture_identity_from_outcome(converted)
 
-        sound = run(cleanup_engine.build_sound_facts_command(tool_path, path))
-        reading = cleanup_engine.sound_reading_from_outcome(sound)
+        if sound_reader is not None:
+            reading = sound_reader(tool_path, path)
+        else:
+            sound = run(cleanup_engine.build_sound_facts_command(tool_path, path))
+            reading = cleanup_engine.sound_reading_from_outcome(sound)
 
         frame = None
         if shape_reader is not None:
@@ -1652,6 +1678,7 @@ def measure_salvaged_piece(
     kept_seconds: float,
     silence_built: bool = False,
     silence_declared: bool = False,
+    sound_reader: Optional[Callable] = None,
 ) -> Optional[PieceMeasurement]:
     """Decode one piece cut out of a damaged Clip, and judge it against itself.
 
@@ -1670,6 +1697,7 @@ def measure_salvaged_piece(
             runner,
             silence_built=silence_built,
             silence_declared=silence_declared,
+            sound_reader=sound_reader,
         )
     except cleanup_engine.ClipUnreadable:
         return None
@@ -1698,6 +1726,7 @@ def measure_fixed_copy(
     original: Optional[UnitMeasurement] = None,
     day_box: Optional["clip_normalizer.PictureShape"] = None,
     shape_reader: Optional[Callable] = None,
+    sound_reader: Optional[Callable] = None,
 ) -> Optional[CopyMeasurement]:
     """Decode a Fixed Copy and its Original, and hand both to the copy check.
 
@@ -1716,14 +1745,23 @@ def measure_fixed_copy(
     run = runner or cleanup_engine.run_bounded_cleanup_command
     try:
         copy_unit = measure_file(
-            tool_path, copy_path, run, retimed=retimed, shape_reader=shape_reader
+            tool_path,
+            copy_path,
+            run,
+            retimed=retimed,
+            shape_reader=shape_reader,
+            sound_reader=sound_reader,
         )
     except cleanup_engine.ClipUnreadable:
         copy_unit = None
     if original is None:
         try:
             original_unit = measure_file(
-                tool_path, original_path, run, shape_reader=shape_reader
+                tool_path,
+                original_path,
+                run,
+                shape_reader=shape_reader,
+                sound_reader=sound_reader,
             )
         except cleanup_engine.ClipUnreadable:
             return None
@@ -1773,6 +1811,7 @@ def measure_day_file(
     merged: bool = True,
     day_box: Optional["clip_normalizer.PictureShape"] = None,
     shape_reader: Optional[Callable] = None,
+    sound_reader: Optional[Callable] = None,
 ) -> DayMeasurement:
     """Decode the finished day file and hand it, with its own numbers, to the check.
 
@@ -1794,7 +1833,13 @@ def measure_day_file(
     """
     run = runner or cleanup_engine.run_bounded_cleanup_command
     try:
-        unit = measure_file(tool_path, path, run, shape_reader=shape_reader)
+        unit = measure_file(
+            tool_path,
+            path,
+            run,
+            shape_reader=shape_reader,
+            sound_reader=sound_reader,
+        )
     except cleanup_engine.ClipUnreadable:
         unit = None
     if unit is None or unit.pictures <= 0:
