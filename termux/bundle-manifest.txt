@@ -1,0 +1,33 @@
+# Allowlisted cleanup-only Termux bundle.
+# One repository-relative source path per line. Nothing outside this list ships.
+daily_cleanup.py
+core/__init__.py
+core/bounded_capture.py
+core/clip_names.py
+core/clip_normalizer.py
+core/cleanup_checks.py
+core/cleanup_engine.py
+core/config.py
+core/day_folders.py
+core/index_rebuild.py
+core/logging_setup.py
+core/paths.py
+core/streams_config.py
+core/test_seam.py
+core/tool_outcome.py
+core/tool_watchdog.py
+core/termux_day.py
+core/termux_entry.py
+core/termux_imported.py
+core/termux_logging.py
+core/termux_media.py
+core/termux_process.py
+core/termux_recovery.py
+core/termux_repair.py
+core/termux_reports.py
+core/termux_settings.py
+core/termux_storage.py
+core/termux_toolchain.py
+tools/untrunc/test-broken.mp4
+tools/untrunc/test-reference.mp4
+termux/README.md
