@@ -8407,7 +8407,9 @@ class DayCleanup:
         if self._android_policy() and self._sound_reader is not None:
             reading = self._sound_reading(path)
             if reading is not None and reading.broken:
-                raise CorruptSoundClip(relative, CORRUPT_SOUND_REASON)
+                picture = self._decoded_facts(path)
+                if picture is not None and picture.frame_count > 0:
+                    raise CorruptSoundClip(relative, CORRUPT_SOUND_REASON)
 
         rescue_seconds = self._picture_rescue_seconds(path, healthy)
         if rescue_seconds is not None:

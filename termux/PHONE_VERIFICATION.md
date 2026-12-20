@@ -1,6 +1,6 @@
-# Termux phone verification checklist (owed)
+# Termux phone verification checklist
 
-Status: **OWED and UNVERIFIED**. An agent on a Windows host cannot run these device-only checks. Do not claim the Termux release qualified until every item below is checked on the authorized Termux phone and any failure is recorded as such.
+Status: **PARTIALLY VERIFIED on 2026-12-20** on the authorized Termux phone over SSH using generated media only. Default and keep runs, Unicode and spaces, mixed and rotated pictures, absent/empty/corrupt audio, missing FFprobe, malformed settings, occupied target refusal, retrieval, competing runs, Ctrl+C, killed-parent lock inheritance (separate live-child lease check), low space and permission failures passed. These checks found and fixed source-timing, empty-sound, corrupt-sound and installer line-ending defects. Still covered only by automated tests: a true no-header-duration fixture (FFmpeg 9.1 still reported a duration for the generated fragmented file) and interruption exactly between publication and Original moves. Recheck any item changed later.
 
 Use **generated media only**. Do not run cleanup, decode, export, or view the confidential samples. Do not use a live recording folder. Keep generated scratch under a fresh private folder and remove it when finished.
 
