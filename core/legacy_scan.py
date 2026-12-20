@@ -32,7 +32,6 @@ from core.legacy_plan import (
 )
 
 REASON_NOT_LEGACY_NAME = "not a legacy Clip filename"
-REASON_USERNAME_MISMATCH = "username does not match folder"
 REASON_LINKED_ENTRY = "linked entry skipped"
 REASON_NESTED_FOLDER = "nested folder not scanned"
 REASON_NOT_REGULAR = "not a regular file"
@@ -43,7 +42,6 @@ __all__ = [
     "REASON_NESTED_FOLDER",
     "REASON_NOT_LEGACY_NAME",
     "REASON_NOT_REGULAR",
-    "REASON_USERNAME_MISMATCH",
     "ScanError",
     "ScanResult",
     "scan_archive",
@@ -329,11 +327,11 @@ def _consider_file(
     if reading is None:
         exclusions.append(Exclusion(path=path, reason=REASON_NOT_LEGACY_NAME))
         return
-    if containing_folder is not None and reading.username != containing_folder:
-        exclusions.append(
-            Exclusion(path=path, reason=REASON_USERNAME_MISMATCH)
-        )
-        return
+    # Inside a legacy person folder the folder's own name wins over the written
+    # prefix, even when the filename carries a different username.
+    username = (
+        containing_folder if containing_folder is not None else reading.username
+    )
     try:
         st = os.lstat(path)
     except OSError as exc:
@@ -342,7 +340,7 @@ def _consider_file(
         ClipCandidate(
             source_path=path,
             relative_path=relative,
-            username=reading.username,
+            username=username,
             filename=filename,
             start=reading.start,
             observation=file_observation(st),

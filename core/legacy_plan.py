@@ -38,12 +38,14 @@ class LegacyName:
 
 
 def parse_legacy_name(file_name: str) -> Optional[LegacyName]:
-    """Read ``<username>_YYMMDD_HHMMSS.mp4`` strictly, or return None.
+    """Read a participant Clip name with either date width, or return None.
 
-    The final two underscore-separated fields are read from the right. The
-    username is preserved exactly, including underscores, spaces, emoji and
-    filename case. Unsupported extensions, four-digit modern dates, empty
-    usernames, invalid calendar dates and invalid clocks are refused.
+    Accepted shapes are ``<username>_YYMMDD_HHMMSS.mp4`` and
+    ``<username>_YYYYMMDD_HHMMSS.mp4``. The final two underscore-separated
+    fields are read from the right. The username is preserved exactly,
+    including underscores, spaces, emoji and filename case. Unsupported
+    extensions, screen Clip names, empty usernames, invalid calendar dates and
+    invalid clocks are refused.
     """
     if not isinstance(file_name, str):
         return None
@@ -56,14 +58,23 @@ def parse_legacy_name(file_name: str) -> Optional[LegacyName]:
     username, date_text, clock_text = parts
     if not username:
         return None
-    if not _six_ascii_digits(date_text) or not _six_ascii_digits(clock_text):
+    if not _ascii_digits(date_text, (6, 8)) or not _six_ascii_digits(clock_text):
         return None
-    year = 2000 + int(date_text[0:2])
+    if len(date_text) == 6:
+        year = 2000 + int(date_text[0:2])
+        month = int(date_text[2:4])
+        day = int(date_text[4:6])
+    else:
+        year = int(date_text[0:4])
+        if not 2000 <= year <= 2099:
+            return None
+        month = int(date_text[4:6])
+        day = int(date_text[6:8])
     try:
         start = datetime.datetime(
             year,
-            int(date_text[2:4]),
-            int(date_text[4:6]),
+            month,
+            day,
             int(clock_text[0:2]),
             int(clock_text[2:4]),
             int(clock_text[4:6]),
@@ -71,6 +82,14 @@ def parse_legacy_name(file_name: str) -> Optional[LegacyName]:
     except ValueError:
         return None
     return LegacyName(username=username, start=start)
+
+
+def _ascii_digits(text: str, lengths: Tuple[int, ...]) -> bool:
+    return (
+        len(text) in lengths
+        and text.isascii()
+        and text.isdigit()
+    )
 
 
 def _six_ascii_digits(text: str) -> bool:

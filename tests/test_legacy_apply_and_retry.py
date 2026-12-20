@@ -929,6 +929,29 @@ def test_recycle_failure_is_reported_and_completed_moves_stay(tmp_path):
     assert "recycle bin refused" in out
 
 
+def test_named_folder_and_four_digit_filename_file_under_folder_username(tmp_path):
+    archive = tmp_path / "archive"
+    _empty(archive, "Alice/Bob_20240601_120000.mp4")
+    recycled = []
+
+    def fake_recycle(path):
+        recycled.append(path)
+        os.rmdir(path)
+
+    code, out, err = _run(
+        [str(archive)],
+        stdin_text="MOVE\n",
+        recycle_folder=fake_recycle,
+    )
+    assert code == 0, out + err
+    expected = (
+        archive / "Recordings-20240601" / "Alice" / "Bob_20240601_120000.mp4"
+    )
+    assert expected.exists()
+    assert recycled == [str(archive / "Alice")]
+    assert not (archive / "Alice").exists()
+
+
 def test_preview_and_cancel_never_recycle_person_folders(tmp_path):
     archive = tmp_path / "archive"
     _empty(archive, "Alice/Alice_240601_120000.mp4")

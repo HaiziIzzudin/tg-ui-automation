@@ -61,9 +61,8 @@ def test_preview_positional_folder_prints_summary_and_is_read_only(tmp_path):
     assert "2024-06-01" in out
     assert "2024-06-01 23:50:00" in out
     assert "2024-06-02 03:00:00" in out
-    assert "3 clip" in out
+    assert "4 clip" in out
     assert "not a legacy Clip filename: 2" in out
-    assert "username does not match folder: 1" in out
     assert "nested folder not scanned: 1" in out
     assert "Recordings-20249999" not in out
     assert "Recordings-20240101" not in out
@@ -356,7 +355,9 @@ def test_ordinary_no_work_exits_0(tmp_path):
     assert "not a legacy Clip filename: 1" in out
 
 
-def test_child_folder_mismatch_and_nested_folder_not_used_as_gap_evidence(tmp_path):
+def test_child_folder_name_wins_over_filename_and_nested_folder_is_ignored(
+    tmp_path,
+):
     _empty(
         tmp_path,
         "Alice_240101_100000.mp4",
@@ -364,12 +365,23 @@ def test_child_folder_mismatch_and_nested_folder_not_used_as_gap_evidence(tmp_pa
         "Alice/Bob_240101_190000.mp4",
         "Alice/Nested/Alice_240101_150000.mp4",
     )
-    code, out, _ = _run(["--preview", str(tmp_path)], interactive=False)
+    code, out, _ = _run(
+        ["--preview", str(tmp_path), "--show-files"], interactive=False
+    )
     assert code == 0
-    assert "2 clip" in out
-    assert "username does not match folder: 1" in out
-    # 10:00 and 11:00 are together; mismatch at 19:00 is not evidence.
-    assert "1 appearance" in out
+    assert "3 clip" in out
+    # 10:00 and 11:00 are together; accepted 19:00 starts a second appearance.
+    assert "2 appearance" in out
+    assert "2024-01-01 19:00:00" in out
+    source = str(tmp_path / "Alice" / "Bob_240101_190000.mp4")
+    destination = str(
+        tmp_path
+        / "Recordings-20240101"
+        / "Alice"
+        / "Bob_240101_190000.mp4"
+    )
+    assert any(source in line and destination in line for line in out.splitlines())
+    assert "username does not match folder" not in out
 
 
 def test_directory_listing_failure_fails_planning_not_partial(tmp_path, monkeypatch):

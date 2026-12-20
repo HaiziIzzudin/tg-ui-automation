@@ -44,7 +44,6 @@ def test_person_folder_mode_scans_only_immediate_regular_files_and_uses_output_r
         "Loose_240601_120000.mp4",
         "Alice/Alice_240601_235000.mp4",
         "Alice/Alice_240602_005000.mp4",
-        "Alice/Bob_240601_120000.mp4",
         "Alice/notes.txt",
         "Alice/Nested/Alice_240601_130000.mp4",
         "Bob/Alice_240601_140000.mp4",
@@ -65,7 +64,6 @@ def test_person_folder_mode_scans_only_immediate_regular_files_and_uses_output_r
     assert str(out) in text
     assert "2 clip" in text
     assert "1 appearance" in text
-    assert "username does not match folder: 1" in text
     assert "not a legacy Clip filename: 1" in text
     assert "nested folder not scanned" not in text
     assert "Loose" not in text
@@ -89,8 +87,9 @@ def test_person_folder_requires_exact_on_disk_folder_name_case(tmp_path):
     )
 
     assert code == 0, err
-    assert "1 clip" in text
-    assert "username does not match folder: 1" in text
+    assert "2 clip" in text
+    assert "alice" in text
+    assert "Alice_240601_120000.mp4" not in text
 
 
 def test_wrong_case_typed_person_folder_or_output_root_exits_2_not_mass_excludes(
@@ -228,12 +227,17 @@ def test_show_files_in_archive_mode_lists_pairs_and_individual_exclusions(tmp_pa
     )
     notes_line = next(line for line in detail_lines if str(tmp_path / "notes.txt") in line)
     assert "not a legacy Clip filename" in notes_line
-    mismatch_line = next(
-        line
-        for line in detail_lines
-        if str(tmp_path / "Alice" / "Bob_240602_010000.mp4") in line
+    mismatch_source = str(tmp_path / "Alice" / "Bob_240602_010000.mp4")
+    mismatch_destination = str(
+        tmp_path
+        / "Recordings-20240601"
+        / "Alice"
+        / "Bob_240602_010000.mp4"
     )
-    assert "username does not match folder" in mismatch_line
+    assert any(
+        mismatch_source in line and mismatch_destination in line
+        for line in detail_lines
+    )
     assert "Recordings-20240101" not in detail
     assert _snapshot(tmp_path) == before
 
@@ -271,10 +275,14 @@ def test_show_files_in_person_mode_shows_same_plan_pairs_and_exclusions(tmp_path
         / "Alice_240601_235000.mp4"
     )
     assert any(source in line and destination in line for line in detail_lines)
-    exclusion = next(
-        line for line in detail_lines if str(person / "Bob_240601_120000.mp4") in line
+    mismatch_source = str(person / "Bob_240601_120000.mp4")
+    mismatch_destination = str(
+        out / "Recordings-20240601" / "Alice" / "Bob_240601_120000.mp4"
     )
-    assert "username does not match folder" in exclusion
+    assert any(
+        mismatch_source in line and mismatch_destination in line
+        for line in detail_lines
+    )
     assert _snapshot(tmp_path) == before
 
 

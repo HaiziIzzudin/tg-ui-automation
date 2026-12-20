@@ -60,8 +60,32 @@ def test_parse_legacy_name_rejects_invalid_calendar_and_clock():
     assert parse_legacy_name("foo_240101_120060.mp4") is None
 
 
-def test_parse_legacy_name_rejects_modern_dates_screen_clips_and_malformed_names():
-    assert parse_legacy_name("foo_20240101_120000.mp4") is None
+def test_parse_legacy_name_accepts_four_digit_year_like_two_digit():
+    legacy = parse_legacy_name("foo_240101_120000.mp4")
+    modern = parse_legacy_name("foo_20240101_120000.mp4")
+    assert modern is not None
+    assert modern.username == "foo"
+    assert modern.start == legacy.start == _at(2024, 1, 1, 12, 0, 0)
+
+    unicode_modern = parse_legacy_name(
+        "Ana_Maria_dYZ🎥_日本語 語_20240229_235959.MP4"
+    )
+    assert unicode_modern is not None
+    assert unicode_modern.username == "Ana_Maria_dYZ🎥_日本語 語"
+    assert unicode_modern.start == _at(2024, 2, 29, 23, 59, 59)
+
+
+def test_parse_legacy_name_rejects_bad_four_digit_year_date_and_clock():
+    assert parse_legacy_name("foo_19990101_120000.mp4") is None
+    assert parse_legacy_name("foo_21000101_120000.mp4") is None
+    assert parse_legacy_name("foo_20230229_120000.mp4") is None
+    assert parse_legacy_name("foo_20241301_120000.mp4") is None
+    assert parse_legacy_name("foo_20240101_250000.mp4") is None
+    assert parse_legacy_name("foo_20240101_1200000.mp4") is None
+    assert parse_legacy_name("20240101_120000.mp4") is None
+
+
+def test_parse_legacy_name_rejects_screen_clips_and_malformed_names():
     assert parse_legacy_name("20240101_120000.mp4") is None
     assert parse_legacy_name("_240101_120000.mp4") is None
     assert parse_legacy_name("240101_120000.mp4") is None
@@ -69,6 +93,20 @@ def test_parse_legacy_name_rejects_modern_dates_screen_clips_and_malformed_names
     assert parse_legacy_name("foo_240101_12000.mp4") is None
     assert parse_legacy_name("foo_240101_120000_extra.mp4") is None
     assert parse_legacy_name("foo_٢٤٠١٠١_120000.mp4") is None
+
+
+def test_group_appearances_treats_both_date_formats_as_one_person_timeline():
+    old = _candidate("A_240601_235000.mp4", _at(2024, 6, 1, 23, 50, 0), "A")
+    modern = _candidate(
+        "A_20240602_005000.mp4", _at(2024, 6, 2, 0, 50, 0), "A"
+    )
+    clips, appearances = _appearances([modern, old])
+    assert [clip.filename for clip in clips] == [
+        "A_240601_235000.mp4",
+        "A_20240602_005000.mp4",
+    ]
+    assert len(appearances) == 1
+    assert appearances[0].assigned_date == datetime.date(2024, 6, 1)
 
 
 def _appearances(candidates, gap=360):
