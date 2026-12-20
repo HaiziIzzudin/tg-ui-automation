@@ -716,6 +716,21 @@ def parse_decoded_audio_seconds(output: str) -> float:
     return (microseconds or 0) / 1_000_000
 
 
+_PROBE_SYSTEM_FAULT_MARKERS = (
+    "permission denied",
+    "operation not permitted",
+    "no such file or directory",
+    "input/output error",
+    "too many open files",
+)
+
+
+def _probe_reports_system_fault(output: str) -> bool:
+    """True when a probe failure names the machine, not the media bytes."""
+    text = (output or "").casefold()
+    return any(marker in text for marker in _PROBE_SYSTEM_FAULT_MARKERS)
+
+
 def probe_audio(
     ffmpeg_path: str,
     ffprobe_path: str,
@@ -736,9 +751,19 @@ def probe_audio(
             "the sound stream probe could not finish: " + _result_problem(evidence)
         )
     if _result_code(evidence) != 0:
-        raise MediaToolFault(
-            "the sound stream probe could not read the file (status "
-            f"{_result_code(evidence)})"
+        if _probe_reports_system_fault(_result_output(evidence)):
+            raise MediaToolFault(
+                "the sound stream probe could not read the file (status "
+                f"{_result_code(evidence)})"
+            )
+        # The tool ran to completion and refused the media bytes themselves
+        # (for example a missing index). That is a damaged Clip, never a
+        # machine fault and never a proved absent sound stream.
+        return AudioFacts(
+            case=AUDIO_CORRUPT,
+            seconds=0.0,
+            has_stream=False,
+            strict_decode=False,
         )
     has_stream = parse_audio_stream_evidence(_result_output(evidence))
     if not has_stream:

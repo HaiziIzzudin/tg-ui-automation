@@ -24,7 +24,7 @@ from .termux_storage import (
     StagedInputGuard,
     default_folder_admission,
 )
-from .termux_repair import DisabledIndexRepair
+from .termux_repair import repair_for_settings
 
 CHECK_SWITCH = "--check-cleanup"
 CHECK_SWITCH_SHORT = "--check"
@@ -117,7 +117,6 @@ def check_cleanup(
         else default_folder_admission(settings)
     )
     tools = tools if tools is not None else default_tool_runner()
-    repair = repair if repair is not None else DisabledIndexRepair()
     lines = []
     problem = ""
     lease = None
@@ -173,8 +172,20 @@ def check_cleanup(
                     or "the media tools are not ready (see the lines above); "
                     "nothing was changed"
                 )
+        effective_repair = repair
+        if effective_repair is None:
+            toolchain = getattr(readiness, "toolchain", None)
+            effective_repair = repair_for_settings(
+                settings,
+                tools=tools,
+                lease=lease,
+                video_tool=(
+                    getattr(toolchain, "ffmpeg_path", None)
+                    or getattr(settings, "ffmpeg_path", None)
+                ),
+            )
         try:
-            repair_readiness = repair.check_readiness()
+            repair_readiness = effective_repair.check_readiness()
         except Exception as error:
             lines.append(f"Repair capability: not ready. The check failed: {error}")
             problem = problem or (
@@ -268,6 +279,13 @@ def _run_admitted(
             "Cleanup not started: the media tools did not report a usable "
             "toolchain, so nothing was run."
         )
+    if repair is None:
+        repair = repair_for_settings(
+            settings,
+            tools=tools,
+            lease=lease,
+            video_tool=toolchain.ffmpeg_path,
+        )
     guard = input_guard
     if guard is None:
         guard = StagedInputGuard(
@@ -339,7 +357,6 @@ def run_cleanup(
         else default_folder_admission(settings)
     )
     tools = tools if tools is not None else default_tool_runner()
-    repair = repair if repair is not None else DisabledIndexRepair()
     try:
         result = admission.admit(folder, for_run=True)
     except Exception as error:

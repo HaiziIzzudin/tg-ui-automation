@@ -7858,9 +7858,9 @@ class DayCleanup:
             rebuilt = self._index_rebuild_rung(
                 person_name, path, name, relative, readable, scratch, survey
             )
-        except (IndexRebuildToolGone, LadderExhausted):
-            # A machine fault, and a ladder that must not go further: both reach
-            # the person's step, which ends the day with its own sentence.
+        except (IndexRebuildToolGone, LadderExhausted, RepairUnavailable):
+            # A machine fault, an unavailable repair capability, and a ladder
+            # that must not go further all reach the person's step.
             raise
         except Exception as error:  # a rung that fails is a fact, not a crash
             logger.warning(
@@ -7907,6 +7907,22 @@ class DayCleanup:
             if rescue is not None:
                 self._drop_scratch(scratch, before)
                 return rescue
+            if (
+                readable is None
+                and self._repair is not None
+                and not self._repair.can_rebuild()
+            ):
+                # The local cut and sound rescue were both tried and neither
+                # could read anything. Rebuilding a missing or unreadable index
+                # could still recover this Clip, so an unavailable repair
+                # capability leaves the person unfinished with no verdict.
+                self._drop_scratch(scratch, before)
+                raise RepairUnavailable(
+                    f"'{relative}' will not open and could still need index "
+                    "repair, but index repair is disabled on this Android setup. "
+                    "The Clip and its Original were left untouched and no verdict "
+                    "was recorded; enable a proved index repair tool and rerun"
+                )
             # R5: the Clip is dropped, whole and untouched. Nothing of it is in
             # the day, so it is named and left exactly where it lies — and the
             # pieces this Clip's cut wrote are deleted at its end, because
@@ -8898,12 +8914,11 @@ class DayCleanup:
             return None
 
         if self._repair is not None and not self._repair.can_rebuild():
-            raise RepairUnavailable(
-                f"'{relative}' will not open and could still need index repair, "
-                "but index repair is disabled on this Android setup. The Clip "
-                "and its Original were left untouched and no verdict was "
-                "recorded; enable a proved index repair tool and rerun"
-            )
+            # Index rebuild is unavailable on this setup. Skip that rung and
+            # let the local cut and sound rescue try whatever can be read; the
+            # ladder decides later whether a permanent verdict is honest.
+            logger.info(f"{spoken} will not open; index repair is disabled here")
+            return None
 
         steps = self._steps_for(path)
         steps.enter(RUNG_INDEX_REBUILD)
@@ -8923,13 +8938,17 @@ class DayCleanup:
             os.path.dirname(path), f"{TEMP_PREFIX}rebuilt-{basename}"
         )
         self._remove_quietly(output)
-        attempt = index_rebuild.rebuild(
-            reference,
-            path,
-            output,
-            tool_path=self._untrunc_path,
-            runner=self._rebuild_run,
-        )
+        rebuild_with = getattr(self._repair, "rebuild", None) if self._repair is not None else None
+        if callable(rebuild_with):
+            attempt = rebuild_with(reference, path, output)
+        else:
+            attempt = index_rebuild.rebuild(
+                reference,
+                path,
+                output,
+                tool_path=self._untrunc_path,
+                runner=self._rebuild_run,
+            )
         if not attempt.started:
             # It answered the startup check at the beginning of this run and
             # cannot be started now. Marking anything done under a broken tool

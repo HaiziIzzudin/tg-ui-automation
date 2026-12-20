@@ -13,7 +13,7 @@ from typing import Optional
 from . import bounded_capture
 from . import cleanup_engine
 from . import clip_normalizer
-from .termux_repair import DisabledIndexRepair
+from .termux_repair import repair_for_settings
 
 
 class TermuxFileOps:
@@ -149,7 +149,13 @@ def build_day_cleanup(
     media = AndroidMedia(toolchain, tools, lease=lease)
     file_ops = TermuxFileOps(os_adapter)
     runner = TermuxEngineRunner(tools, lease)
-    repair = repair if repair is not None else DisabledIndexRepair()
+    if repair is None:
+        repair = repair_for_settings(
+            settings,
+            tools=tools,
+            lease=lease,
+            video_tool=toolchain.ffmpeg_path,
+        )
     if disposition is None and (
         getattr(settings, "originals", "move-to-recovery") == "keep"
     ):
