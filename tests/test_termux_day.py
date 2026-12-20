@@ -772,18 +772,19 @@ class TestPublicationAndFailureHandling:
         assert note_text(day) == ""
         assert Path(original).exists()
 
-    def test_move_to_recovery_request_refuses_safely(self, tmp_path):
+    def test_move_to_recovery_moves_originals_to_private_recovery(self, tmp_path):
         home, staging, day, settings, admission, adapter = make_day(
             tmp_path, originals="move-to-recovery"
         )
         original = make_clip(day / "Alice" / "Alice_20260105_010203.mp4", seconds=0.4)
         report = run_day(day, settings, admission)
-        assert report.exit_code == 1
+        assert report.exit_code == 0, report.lines
         text = " ".join(report.lines)
-        assert "private recovery" in text
-        assert "CLEANUP_ORIGINALS" in text
-        assert note_text(day) == ""
-        assert Path(original).exists()
+        assert "moved to private recovery" in text
+        assert ".cleanup-recovery" in text
+        assert not Path(original).exists()
+        assert note_text(day).count("RECYCLED") == 1
+        assert "moved to private recovery" in note_text(day)
 
 
 @needs_real_tools
