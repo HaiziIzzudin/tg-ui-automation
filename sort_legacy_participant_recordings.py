@@ -14,6 +14,8 @@ from core.legacy_scan import (
     InvalidInputError,
     ScanError,
     scan_archive,
+    scan_person_folder,
+    validate_person_mode,
     validate_source_folder,
 )
 
@@ -54,9 +56,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="archive folder; prompts for one when omitted interactively",
     )
     parser.add_argument(
+        "--person-folder",
+        default=None,
+        help="preview one legacy person folder; requires --output-root",
+    )
+    parser.add_argument(
+        "--output-root",
+        default=None,
+        help="existing folder outside the selected person folder for filing",
+    )
+    parser.add_argument(
         "--preview",
         action="store_true",
         help="print the summary and exit without asking to move",
+    )
+    parser.add_argument(
+        "--show-files",
+        action="store_true",
+        help="also list every planned move and each excluded entry with reason",
     )
     parser.add_argument(
         "--gap-minutes",
@@ -110,6 +127,18 @@ def _resolve_source(args, stdin, stdout, stderr, interactive: bool):
     return path_text, None
 
 
+def _mode_option_error(args):
+    if args.person_folder is not None:
+        if args.source is not None:
+            return "use either a positional folder or --person-folder, not both"
+        if args.output_root is None:
+            return "--person-folder requires --output-root"
+        return None
+    if args.output_root is not None:
+        return "--output-root can only be used with --person-folder"
+    return None
+
+
 def main(
     argv=None,
     stdin=None,
@@ -130,20 +159,35 @@ def main(
         code = exc.code
         return code if isinstance(code, int) else EXIT_BAD_INPUT
 
-    raw_source, early_code = _resolve_source(
-        args, stdin, stdout, stderr, interactive
-    )
-    if early_code is not None:
-        return early_code
-
-    try:
-        source_root, source_observation = validate_source_folder(raw_source)
-    except InvalidInputError as exc:
-        stderr.write(f"Invalid input: {exc}\n")
+    option_error = _mode_option_error(args)
+    if option_error is not None:
+        stderr.write(f"Invalid input: {option_error}\n")
         return EXIT_BAD_INPUT
 
     try:
-        scan = scan_archive(source_root, source_observation)
+        if args.person_folder is not None:
+            (
+                source_root,
+                source_observation,
+                output_root,
+                output_observation,
+            ) = validate_person_mode(args.person_folder, args.output_root)
+            scan = scan_person_folder(source_root, source_observation)
+        else:
+            raw_source, early_code = _resolve_source(
+                args, stdin, stdout, stderr, interactive
+            )
+            if early_code is not None:
+                return early_code
+            source_root, source_observation = validate_source_folder(
+                raw_source
+            )
+            output_root = source_root
+            output_observation = source_observation
+            scan = scan_archive(source_root, source_observation)
+    except InvalidInputError as exc:
+        stderr.write(f"Invalid input: {exc}\n")
+        return EXIT_BAD_INPUT
     except ScanError as exc:
         stderr.write(f"Could not plan from an incomplete scan: {exc}\n")
         return EXIT_PROBLEM
@@ -151,18 +195,18 @@ def main(
     try:
         plan = build_plan(
             source_root=source_root,
-            output_root=source_root,
+            output_root=output_root,
             gap_minutes=args.gap_minutes,
             candidates=scan.candidates,
             exclusions=scan.exclusions,
             source_root_observation=scan.source_root_observation,
-            output_root_observation=source_observation,
+            output_root_observation=output_observation,
         )
     except ValueError as exc:
         stderr.write(f"Invalid input: {exc}\n")
         return EXIT_BAD_INPUT
 
-    stdout.write(render_summary(plan) + "\n")
+    stdout.write(render_summary(plan, show_files=args.show_files) + "\n")
     stdout.write(NOTHING_MOVED_LINE + "\n")
 
     if plan.blockers:
