@@ -1977,6 +1977,10 @@ def _parse_source_record(
     stripped = (text or "").strip()
     if not stripped:
         return None, {}, False
+    if stripped.startswith("["):
+        # ffprobe prefixes container diagnostics with "[format @ ...]"; they
+        # are not records, and the structured records still have to arrive.
+        return None, {}, False
     pieces = stripped.split("|")
     section = pieces[0].strip()
     if section not in ("format", "stream", "packet"):
@@ -2071,6 +2075,15 @@ class EvidenceUnavailable(ClipUnreadable):
     fault, never a complete unanswered measurement: the fallback defaults for a
     clean but silent tool must not be applied to an incomplete feed.
     """
+
+
+class CorruptSoundClip(Exception):
+    """A Clip whose sound bytes are proved corrupt; its Original is kept."""
+
+    def __init__(self, relative: str, detail: str = "") -> None:
+        super().__init__(detail or CORRUPT_SOUND_REASON)
+        self.relative = relative
+        self.detail = detail or CORRUPT_SOUND_REASON
 
 
 class MachineToolFault(ClipUnreadable):
@@ -6332,6 +6345,19 @@ class DayCleanup:
             reason = str(error)
             logger.error(f"{person_name}: {reason}")
             return PersonResult.failed(person_name, reason, machine_fault=True)
+        except CorruptSoundClip as error:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_UNREADABLE,
+                    path=error.relative,
+                    detail=error.detail,
+                )
+            )
+            reason = (
+                f"{error.relative}: {error.detail}; the Original was kept"
+            )
+            logger.error(f"{person_name}: {reason}.")
+            return PersonResult.failed(person_name, reason)
         except RepairUnavailable as error:
             self._note_attempts(person_name, pending)
             reason = str(error)
@@ -8378,6 +8404,13 @@ class DayCleanup:
                 shape=self._surveyed_shape(path),
             )
 
+        if self._android_policy() and self._sound_reader is not None:
+            reading = self._sound_reading(path)
+            if reading is not None and reading.broken:
+                picture = self._decoded_facts(path)
+                if picture is not None and picture.frame_count > 0:
+                    raise CorruptSoundClip(relative, CORRUPT_SOUND_REASON)
+
         rescue_seconds = self._picture_rescue_seconds(path, healthy)
         if rescue_seconds is not None:
             logger.info(
@@ -9306,7 +9339,11 @@ class DayCleanup:
                         )
                     else:
                         timing = cleanup_checks.build_source_timing(
-                            header, packets, audio_packets
+                            header,
+                            packets,
+                            audio_packets,
+                            allow_missing_declaration=self._android_policy(),
+                            allow_empty_sound_packets=self._android_policy(),
                         )
         except Exception as error:  # tool gone, failed, timeout or bad evidence
             logger.warning(

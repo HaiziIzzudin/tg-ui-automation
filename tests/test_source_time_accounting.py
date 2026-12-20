@@ -793,6 +793,81 @@ def test_sound_overrun_is_rejected_but_origin_short_declaration_stays_numeric():
     assert shorter.dead_tail == 0
 
 
+def test_ffprobe_bracketed_container_warnings_are_not_malformed_records():
+    header_text = (
+        "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] stream 1, missing mandatory atoms, "
+        "broken header\n"
+        "stream|index=0|codec_type=video|time_base=1/1000|start_pts=0|"
+        "start_time=0.000000|duration_ts=1000|duration=1.000000\n"
+        "format|start_time=0.000000|duration=1.000000\n"
+    )
+    header = cleanup_engine.parse_source_header(header_text)
+    assert not header.malformed
+    assert header.format_seen
+    packets = cleanup_engine.parse_source_packets(
+        "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] warning\n"
+        "packet|pts=0|duration=1000\n"
+    )
+    assert not packets.malformed
+    assert packets.count == 1
+
+
+def test_aac_encoder_padding_past_declared_span_is_not_extra_sound():
+    padding = Fraction(1024, 48000)
+    timing = cleanup_checks.build_source_timing(
+        _header(0, 10, audio=(0, 10)),
+        _packets([(0, 10)]),
+        _audio_packets([(0, 10 + padding)]),
+    )
+    assert timing.usable
+    assert timing.picture_span == 10
+    assert timing.sound_only == 0
+    assert timing.dead_tail == 0
+
+
+def test_android_source_timing_uses_packet_span_when_header_duration_is_missing(
+    tmp_path,
+):
+    header_text = (
+        "stream|index=0|codec_type=video|time_base=1/1000|start_pts=0|"
+        "start_time=0.000000|duration_ts=10000|duration=10.000000\n"
+        "stream|index=1|codec_type=audio|time_base=1/1000|start_pts=0|"
+        "start_time=0.000000|duration_ts=10000|duration=10.000000\n"
+        "format|start_time=0.000000|duration=N/A\n"
+    )
+    path = tmp_path / "source.mp4"
+    path.write_bytes(b"x")
+
+    def run_android():
+        replies = [
+            test_seam.LegacyCommandOutcome(0, header_text),
+            test_seam.LegacyCommandOutcome(0, "packet|pts=0|duration=10000\n"),
+            test_seam.LegacyCommandOutcome(0, "packet|pts=0|duration=10000\n"),
+        ]
+        engine = object.__new__(cleanup_engine.DayCleanup)
+        engine._file_ops = object()
+        engine._tool_path = "ffmpeg"
+        engine._source_timings = {}
+        engine._run = lambda _command: replies.pop(0)
+        return engine._source_timing(str(path))
+
+    timing = run_android()
+    assert timing.usable
+    assert timing.declared == Fraction(10)
+
+    replies = [
+        test_seam.LegacyCommandOutcome(0, header_text),
+        test_seam.LegacyCommandOutcome(0, "packet|pts=0|duration=10000\n"),
+        test_seam.LegacyCommandOutcome(0, "packet|pts=0|duration=10000\n"),
+    ]
+    windows = object.__new__(cleanup_engine.DayCleanup)
+    windows._file_ops = None
+    windows._tool_path = "ffmpeg"
+    windows._source_timings = {}
+    windows._run = lambda _command: replies.pop(0)
+    assert not windows._source_timing(str(path)).usable
+
+
 def test_independent_audio_packets_override_rounded_header_sound_duration():
     timing = cleanup_checks.build_source_timing(
         _header(0, 15, audio=(0, Fraction(21, 2))),
@@ -817,6 +892,15 @@ def test_audio_packet_timing_missing_bad_or_non_tiling_is_unavailable():
         header, picture, _audio_packets([])
     )
     assert not empty.usable
+    android_empty = cleanup_checks.build_source_timing(
+        header,
+        picture,
+        _audio_packets([]),
+        allow_empty_sound_packets=True,
+    )
+    assert android_empty.usable
+    assert android_empty.picture_end == 10
+    assert android_empty.sound_end is None
 
     malformed = cleanup_engine.parse_source_packets(
         "packet|pts=bad|duration=1000\n"

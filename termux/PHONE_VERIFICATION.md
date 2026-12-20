@@ -1,6 +1,6 @@
-# Termux phone verification checklist (owed)
+# Termux phone verification checklist
 
-Status: **OWED and UNVERIFIED**. An agent on a Windows host cannot run these device-only checks. Do not claim the Termux release qualified until every item below is checked on the authorized Termux phone and any failure is recorded as such.
+Status: **PARTIALLY VERIFIED on 2026-12-20** on the authorized Termux phone over SSH using generated media only. Default and keep runs, Unicode and spaces, mixed and rotated pictures, absent/empty/corrupt audio, missing FFprobe, malformed settings, occupied target refusal, retrieval, competing runs, Ctrl+C, killed-parent lock inheritance (separate live-child lease check), low space and permission failures passed. These checks found and fixed source-timing, empty-sound, corrupt-sound and installer line-ending defects. Still covered only by automated tests: a true no-header-duration fixture (FFmpeg 9.1 still reported a duration for the generated fragmented file) and interruption exactly between publication and Original moves. Recheck any item changed later.
 
 Use **generated media only**. Do not run cleanup, decode, export, or view the confidential samples. Do not use a live recording folder. Keep generated scratch under a fresh private folder and remove it when finished.
 
@@ -101,14 +101,16 @@ mkclip "$WORK/absent-audio.mp4" 640x360 0.4 videoonly
 # Corrupt AAC packet: overwrite one middle audio packet with 0xFF bytes (generated fixture only).
 mkclip "$WORK/corrupt-audio.mp4" 640x360 0.6 av
 python - "$WORK/corrupt-audio.mp4" <<'PY'
-import subprocess, sys
+import json, subprocess, sys
 from pathlib import Path
 path = sys.argv[1]
 p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
-    "-show_entries", "packet=pos,size", "-of", "csv=p=0", path],
+    "-show_entries", "packet=pos,size", "-of", "json", path],
     capture_output=True, text=True, check=True)
-lines = [x.strip() for x in p.stdout.splitlines() if x.strip()]
-pos, size = map(int, lines[len(lines)//2].split(","))
+packets = json.loads(p.stdout)["packets"]
+middle = packets[len(packets) // 2]
+pos = int(middle["pos"])
+size = int(middle["size"])
 data = bytearray(Path(path).read_bytes())
 for i in range(pos, min(len(data), pos + size)):
     data[i] = 0xFF
