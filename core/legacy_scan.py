@@ -135,13 +135,9 @@ def _reject_path_text(raw_path: str) -> str:
     return text
 
 
-def validate_source_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
-    """Validate a supplied archive folder and return (absolute path, identity).
-
-    Rejects special path forms, ambiguous spellings, missing folders, links or
-    junctions anywhere in the supplied path, and a selected Day Folder or its
-    immediate child.
-    """
+def _validate_existing_folder(
+    raw_path: str, label: str
+) -> Tuple[str, os.stat_result]:
     text = _reject_path_text(raw_path)
     absolute = os.path.abspath(text)
     drive, tail = os.path.splitdrive(absolute)
@@ -151,12 +147,14 @@ def validate_source_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
     try:
         root_stat = os.lstat(current) if current else None
     except OSError as exc:
-        raise InvalidInputError(f"the folder path is not reachable: {exc}") from exc
+        raise InvalidInputError(f"the {label} path is not reachable: {exc}") from exc
     if root_stat is not None:
         if _is_reparse(root_stat):
-            raise InvalidInputError("the folder path goes through a link or junction")
+            raise InvalidInputError(
+                f"the {label} path goes through a link or junction"
+            )
         if not stat.S_ISDIR(root_stat.st_mode):
-            raise InvalidInputError("the folder path is not a folder")
+            raise InvalidInputError(f"the {label} path is not a folder")
 
     final_stat = root_stat
     for index, part in enumerate(parts):
@@ -164,9 +162,11 @@ def validate_source_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
         try:
             st = os.lstat(current)
         except OSError as exc:
-            raise InvalidInputError(f"folder not found: {absolute}") from exc
+            raise InvalidInputError(f"{label} not found: {absolute}") from exc
         if _is_reparse(st):
-            raise InvalidInputError("the folder path goes through a link or junction")
+            raise InvalidInputError(
+                f"the {label} path goes through a link or junction"
+            )
         is_last = index == len(parts) - 1
         if is_last:
             if not stat.S_ISDIR(st.st_mode):
@@ -180,14 +180,91 @@ def validate_source_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
 
     if parts and is_reserved_day_folder_name(parts[-1]):
         raise InvalidInputError(
-            "the selected folder is a dated Day Folder, not legacy input"
+            f"the selected {label} is a dated Day Folder, not legacy input"
         )
     if len(parts) >= 2 and is_reserved_day_folder_name(parts[-2]):
         raise InvalidInputError(
-            "the selected folder is inside a dated Day Folder, not legacy input"
+            f"the selected {label} is inside a dated Day Folder, not legacy input"
         )
 
+    return absolute, final_stat
+
+
+def validate_source_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
+    """Validate a supplied archive folder and return (absolute path, identity).
+
+    Rejects special path forms, ambiguous spellings, missing folders, links or
+    junctions anywhere in the supplied path, and a selected Day Folder or its
+    immediate child.
+    """
+    absolute, final_stat = _validate_existing_folder(raw_path, "folder")
     return absolute, _directory_observation(absolute, final_stat)
+
+
+def validate_output_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
+    """Validate an explicitly supplied output root for single-person mode."""
+    absolute, final_stat = _validate_existing_folder(raw_path, "output folder")
+    return absolute, _directory_observation(absolute, final_stat)
+
+
+def _is_same_or_inside(path: str, folder: str) -> bool:
+    path_key = os.path.abspath(path).rstrip("\\/").casefold()
+    folder_key = os.path.abspath(folder).rstrip("\\/").casefold()
+    if path_key == folder_key:
+        return True
+    return path_key.startswith(folder_key + os.sep)
+
+
+def validate_person_mode(
+    raw_person_folder: str, raw_output_root: str
+) -> Tuple[str, DirectoryObservation, str, DirectoryObservation]:
+    """Validate both roots for explicit single-person mode."""
+    person_root, person_observation = validate_source_folder(raw_person_folder)
+    output_root, output_observation = validate_output_folder(raw_output_root)
+    if _is_same_or_inside(output_root, person_root):
+        raise InvalidInputError(
+            "the output folder must be outside the selected person folder"
+        )
+    return person_root, person_observation, output_root, output_observation
+
+
+def scan_person_folder(
+    source_root: str,
+    source_root_observation: DirectoryObservation,
+    folder_name: Optional[str] = None,
+) -> ScanResult:
+    """Scan only immediate regular files inside one legacy person folder."""
+    if folder_name is None:
+        folder_name = os.path.basename(os.path.normpath(source_root))
+    candidates: List[ClipCandidate] = []
+    exclusions: List[Exclusion] = []
+
+    for entry in _list_entries(source_root):
+        path = os.path.join(source_root, entry.name)
+        kind = _entry_kind(path)
+        if kind == _LINK:
+            exclusions.append(Exclusion(path=path, reason=REASON_LINKED_ENTRY))
+        elif kind == _DIRECTORY:
+            continue
+        elif kind == _REGULAR_FILE:
+            _consider_file(
+                entry.name,
+                path,
+                entry.name,
+                folder_name,
+                candidates,
+                exclusions,
+            )
+        else:
+            exclusions.append(Exclusion(path=path, reason=REASON_NOT_REGULAR))
+
+    exclusions.sort(key=lambda item: (item.path.casefold(), item.path))
+    candidates.sort(key=lambda item: (item.start, item.relative_path))
+    return ScanResult(
+        candidates=tuple(candidates),
+        exclusions=tuple(exclusions),
+        source_root_observation=source_root_observation,
+    )
 
 
 def scan_archive(
