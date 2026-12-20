@@ -1977,6 +1977,10 @@ def _parse_source_record(
     stripped = (text or "").strip()
     if not stripped:
         return None, {}, False
+    if stripped.startswith("["):
+        # ffprobe prefixes container diagnostics with "[format @ ...]"; they
+        # are not records, and the structured records still have to arrive.
+        return None, {}, False
     pieces = stripped.split("|")
     section = pieces[0].strip()
     if section not in ("format", "stream", "packet"):

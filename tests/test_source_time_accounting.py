@@ -793,6 +793,25 @@ def test_sound_overrun_is_rejected_but_origin_short_declaration_stays_numeric():
     assert shorter.dead_tail == 0
 
 
+def test_ffprobe_bracketed_container_warnings_are_not_malformed_records():
+    header_text = (
+        "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] stream 1, missing mandatory atoms, "
+        "broken header\n"
+        "stream|index=0|codec_type=video|time_base=1/1000|start_pts=0|"
+        "start_time=0.000000|duration_ts=1000|duration=1.000000\n"
+        "format|start_time=0.000000|duration=1.000000\n"
+    )
+    header = cleanup_engine.parse_source_header(header_text)
+    assert not header.malformed
+    assert header.format_seen
+    packets = cleanup_engine.parse_source_packets(
+        "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] warning\n"
+        "packet|pts=0|duration=1000\n"
+    )
+    assert not packets.malformed
+    assert packets.count == 1
+
+
 def test_aac_encoder_padding_past_declared_span_is_not_extra_sound():
     padding = Fraction(1024, 48000)
     timing = cleanup_checks.build_source_timing(
