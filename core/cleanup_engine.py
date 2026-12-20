@@ -1901,12 +1901,17 @@ def build_source_header_command(tool_path: str, path: str) -> List[str]:
 
 
 def build_source_packets_command(tool_path: str, path: str) -> List[str]:
-    """Return the ffprobe command that streams the selected picture packets."""
+    """Return the ffprobe command that streams the selected picture packets.
+
+    The packet flags are requested so edit-list discards are visible as
+    independent evidence: a packet ffprobe marks discarded is not presented
+    coverage, even though it still carries a timestamp and duration.
+    """
     return [
         resolve_ffprobe_path(tool_path),
         "-v", "error",
         "-select_streams", "v:0",
-        "-show_entries", "packet=pts,duration",
+        "-show_entries", "packet=pts,duration,flags",
         "-of", "compact",
         path,
     ]
@@ -1918,7 +1923,7 @@ def build_source_audio_packets_command(tool_path: str, path: str) -> List[str]:
         resolve_ffprobe_path(tool_path),
         "-v", "error",
         "-select_streams", "a:0",
-        "-show_entries", "packet=pts,duration",
+        "-show_entries", "packet=pts,duration,flags",
         "-of", "compact",
         path,
     ]
@@ -2769,7 +2774,14 @@ def _packet_endpoint_hash(value: int, seed: int) -> int:
 
 
 class SourcePacketsReducer(_ToolEvidenceReducer):
-    """Folds the picture packet stream into one fixed-size interval summary."""
+    """Folds presented packet intervals into one fixed-size summary.
+
+    A packet marked discarded by the container's edit list is not presented
+    content: ffprobe's own ``D`` flag is independent evidence that its interval
+    was trimmed, so it is left out of the count, span, duration and tiling
+    check. Packets arriving out of decode order still tile by presentation
+    time because the summary is order-independent.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -2798,6 +2810,8 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         duration = _parse_exact_integer(fields.get("duration"))
         if pts is None or duration is None or duration <= 0:
             self._malformed = True
+            return
+        if "D" in fields.get("flags", ""):
             return
         end = pts + duration
         self._seen = True
