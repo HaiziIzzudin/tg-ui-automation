@@ -66,7 +66,7 @@ Faults never raise. A measurement that could not be taken is a value that says
 what failed, so a step can log it and carry on.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -303,6 +303,10 @@ class UnitMeasurement(PresentationFields):
     # Which count ``pictures`` really is: the proved conversion count, or the
     # file's own count standing in when the conversion could not be read.
     count_basis: str = COUNT_BASIS_CONVERTED
+    # Exact presented endpoints read for this artifact when an ordinary
+    # sound-end refusal was escalated (or a final-name/adoption exact proof was
+    # required). ``None`` keeps the ordinary fast presentation-clock path.
+    exact: Optional["ExactEndpoints"] = None
 
     @property
     def picture_count_proved(self) -> bool:
@@ -478,6 +482,11 @@ class DayMeasurement(PresentationFields):
     # What the file's own sound was measured as; presentation offsets come from
     # the shared PresentationFields base.
     sound: str = SOUND_KEPT
+    # The file's own decoded picture count when the caller knew it, kept apart
+    # from the converted count above so exact proof can reconcile both.
+    native_pictures: int = 0
+    # Exact presented endpoints when exact proof was required for this file.
+    exact: Optional["ExactEndpoints"] = None
 
     @property
     def picture_seconds(self) -> float:
@@ -786,6 +795,597 @@ def build_source_timing(
 
 
 # ---------------------------------------------------------------------------
+# Exact presented endpoints for one artifact
+# ---------------------------------------------------------------------------
+# The ordinary sound check compares decoded progress ends shifted by stream
+# starts. That is fast and stays the ordinary path. When it refuses F4 or single
+# D4, the exact reader below proves both ends from the presented packet intervals
+# of the same selected streams, on the movie timeline after container clipping.
+# It retains integer ticks and exact Fractions, applies edit/discard/priming
+# evidence once, reconciles it with the decode that produced the count, and
+# refuses missing or contradictory facts.
+
+EXACT_ROUTE_NATIVE = "native"
+EXACT_ROUTE_RETIMED = "retimed"
+EXACT_ROUTE_JOINED = "joined"
+SOUND_FRAME_EXACT = Fraction(1024, 48000)
+
+
+@dataclass(frozen=True)
+class ExactEndpoints:
+    """Exact presented endpoints of one artifact's selected picture and sound.
+
+    The endpoints are exclusive ends on the movie's one common clock, kept as
+    exact Fractions (nonzero or negative origins are preserved once). ``route`` says which picture basis was
+    proved: native picture intervals, a 30-a-second re-timed copy grid, or a
+    joined file's own grid. ``available`` is False whenever any required fact
+    was missing, clipped beyond the documented allowance, or contradicted the
+    decode; ``problem`` says which fact in plain words.
+    """
+
+    available: bool = False
+    problem: str = ""
+    route: str = EXACT_ROUTE_NATIVE
+    picture_start: Optional[Fraction] = None
+    picture_end: Optional[Fraction] = None
+    sound_start: Optional[Fraction] = None
+    sound_end: Optional[Fraction] = None
+    picture_count: int = 0
+    picture_time_base: Optional[Fraction] = None
+    sound_time_base: Optional[Fraction] = None
+    sound_samples: Optional[Fraction] = None
+
+    @property
+    def usable(self) -> bool:
+        return self.available
+
+    @property
+    def difference_microseconds(self) -> Optional[int]:
+        """Return ``round((sound end - picture end) * 1e6)`` once, ties even."""
+        if self.sound_end is None or self.picture_end is None:
+            return None
+        return int(round((self.sound_end - self.picture_end) * MICROSECONDS))
+
+
+def _exact_unavailable(route: str, problem: str) -> ExactEndpoints:
+    return ExactEndpoints(available=False, problem=problem, route=route)
+
+
+def _exact_seconds(value) -> Optional[Fraction]:
+    if value is None:
+        return None
+    if isinstance(value, Fraction):
+        return value
+    try:
+        return Fraction(str(value))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _exact_tick_tolerance(time_base: Fraction) -> Fraction:
+    return max(SOURCE_TIME_SLOP, time_base)
+
+
+def _exact_stream_bounds(
+    *,
+    what: str,
+    raw_start: Fraction,
+    raw_end: Fraction,
+    header_start: Optional[Fraction],
+    header_duration: Optional[Fraction],
+    container_start: Fraction,
+    container_end: Fraction,
+    time_base: Fraction,
+    pre_roll: Fraction,
+) -> Tuple[Optional[Fraction], Optional[Fraction], str]:
+    """Clip one stream's presented interval onto the movie timeline.
+
+    Packet timestamps already carry the container's edit/discard decision: a
+    discarded packet is excluded by the reducer, and a negative priming packet
+    is clipped by the movie's own origin. The header's stream origin and
+    duration must agree with the presented intervals, allowing only one codec
+    pre-roll/final-frame bound and the stream's own tick quantization.
+    """
+    tolerance = _exact_tick_tolerance(time_base)
+    if header_start is None:
+        return None, None, f"the {what} stream's presentation origin was missing"
+    if header_duration is None or header_duration <= 0:
+        return None, None, f"the {what} stream's final duration was missing or not positive"
+    if abs(raw_start - header_start) > pre_roll:
+        return (
+            None,
+            None,
+            f"the {what} packets start outside their declared presentation origin by more than one codec frame",
+        )
+    header_end = header_start + header_duration
+    if raw_end < header_end - pre_roll:
+        return (
+            None,
+            None,
+            f"the {what} packets end before their declared final duration",
+        )
+    if raw_end > header_end + pre_roll:
+        return (
+            None,
+            None,
+            f"the {what} packets run past their declared final duration by more than one codec frame",
+        )
+    if raw_end > container_end + pre_roll:
+        return (
+            None,
+            None,
+            f"the {what} packets run past the movie's final duration by more than one codec frame",
+        )
+    if raw_start < container_start - pre_roll:
+        return (
+            None,
+            None,
+            f"the {what} packets start before the movie origin by more than one codec frame",
+        )
+    start = max(raw_start, container_start)
+    end = min(raw_end, header_end, container_end)
+    if end <= start:
+        return None, None, f"the {what} stream holds no positive presented interval"
+    return start, end, ""
+
+
+def _grid_problem(
+    packets,
+    time_base: Fraction,
+    accepted_count: int,
+    *,
+    rate: Fraction = Fraction(FRAME_RATE),
+) -> str:
+    """Return why presented picture intervals do not tile the rate grid."""
+    if accepted_count <= 0:
+        return "the accepted picture count was missing or not positive"
+    if packets.count != accepted_count:
+        return (
+            f"the presented picture intervals are {packets.count} where the "
+            f"accepted picture count is {accepted_count}"
+        )
+    if (
+        packets.min_duration_ticks is None
+        or packets.max_duration_ticks is None
+        or packets.max_end_duration_ticks is None
+        or packets.min_start_ticks is None
+        or packets.max_end_ticks is None
+    ):
+        return "the picture intervals held no usable frame duration"
+    period_ticks = Fraction(1, 1) / rate / time_base
+    lower = period_ticks.numerator // period_ticks.denominator
+    upper = -(-period_ticks.numerator // period_ticks.denominator)
+    if (
+        packets.min_duration_ticks < lower
+        or packets.max_duration_ticks > upper
+        or packets.max_end_duration_ticks < lower
+        or packets.max_end_duration_ticks > upper
+    ):
+        return (
+            "the presented picture intervals are not whole picture periods on "
+            "the day's frame grid"
+        )
+    span_ticks = packets.max_end_ticks - packets.min_start_ticks
+    if abs(Fraction(span_ticks) - accepted_count * period_ticks) > 1:
+        return (
+            "the presented picture grid span does not match the accepted "
+            "picture count beyond one time-base tick"
+        )
+    return ""
+
+
+def build_exact_endpoints(
+    header,
+    video_packets,
+    audio_packets,
+    *,
+    route: str = EXACT_ROUTE_NATIVE,
+    decoded_picture_count: Optional[int] = None,
+    decoded_picture_seconds=None,
+    decoded_sound_seconds=None,
+    accepted_picture_count: Optional[int] = None,
+    original_native_count: Optional[int] = None,
+    original_converted_count: Optional[int] = None,
+    original_coverage_seconds=None,
+    sound_kept: bool = True,
+) -> ExactEndpoints:
+    """Build exact presented endpoints from bounded probe facts.
+
+    This is the pure half of exact proof. The adapter ``read_exact_endpoints``
+    runs the existing bounded header and selected-stream packet probes; this
+    function validates them, clips both streams onto one movie timeline, checks
+    the route's picture basis and reconciles the result with the decode facts.
+    """
+    if (
+        getattr(header, "unsafe", False)
+        or getattr(header, "truncated", False)
+        or getattr(header, "malformed", False)
+    ):
+        return _exact_unavailable(
+            route, "the exact presentation header report was incomplete or malformed"
+        )
+    if sound_kept:
+        if not getattr(header, "audio_seen", False):
+            return _exact_unavailable(
+                route, "the sound stream's exact presentation timing was missing"
+            )
+        if audio_packets is None:
+            return _exact_unavailable(
+                route, "the sound packet timing was missing"
+            )
+    timing = build_source_timing(header, video_packets, audio_packets)
+    if not timing.usable:
+        return _exact_unavailable(route, timing.problem or "the exact timing was unavailable")
+    container_start = timing.container_start
+    container_end = timing.container_end
+    if container_start is None or container_end is None:
+        return _exact_unavailable(route, "the movie's final duration or origin was missing")
+    video_tb = getattr(header, "video_time_base", None)
+    if video_tb is None or video_tb <= 0:
+        return _exact_unavailable(route, "the picture stream time base was missing or invalid")
+    if (
+        getattr(video_packets, "min_start_ticks", None) is None
+        or getattr(video_packets, "max_end_ticks", None) is None
+    ):
+        return _exact_unavailable(route, "the picture packet timing held no presented intervals")
+    picture_start, picture_end, problem = _exact_stream_bounds(
+        what="picture",
+        raw_start=Fraction(video_packets.min_start_ticks) * video_tb,
+        raw_end=Fraction(video_packets.max_end_ticks) * video_tb,
+        header_start=getattr(header, "video_start", None),
+        header_duration=getattr(header, "video_duration", None),
+        container_start=container_start,
+        container_end=container_end,
+        time_base=video_tb,
+        pre_roll=Fraction(1, FRAME_RATE),
+    )
+    if problem:
+        return _exact_unavailable(route, problem)
+
+    sound_start = sound_end = None
+    sound_tb = None
+    sound_samples = None
+    if sound_kept:
+        sound_tb = getattr(header, "audio_time_base", None)
+        if sound_tb is None or sound_tb <= 0:
+            return _exact_unavailable(
+                route, "the sound stream time base was missing or invalid"
+            )
+        if (
+            getattr(audio_packets, "min_start_ticks", None) is None
+            or getattr(audio_packets, "max_end_ticks", None) is None
+        ):
+            return _exact_unavailable(route, "the sound packet timing held no presented intervals")
+        sound_start, sound_end, problem = _exact_stream_bounds(
+            what="sound",
+            raw_start=Fraction(audio_packets.min_start_ticks) * sound_tb,
+            raw_end=Fraction(audio_packets.max_end_ticks) * sound_tb,
+            header_start=getattr(header, "audio_start", None),
+            header_duration=getattr(header, "audio_duration", None),
+            container_start=container_start,
+            container_end=container_end,
+            time_base=sound_tb,
+            pre_roll=SOUND_FRAME_EXACT,
+        )
+        if problem:
+            return _exact_unavailable(route, problem)
+        sample_rate = getattr(header, "audio_sample_rate", None)
+        if sample_rate is not None and sample_rate > 0:
+            sound_samples = (sound_end - sound_start) * sample_rate
+
+    if decoded_picture_count is not None and decoded_picture_count != video_packets.count:
+        return _exact_unavailable(
+            route,
+            f"the decoded picture count {decoded_picture_count} does not match "
+            f"the {video_packets.count} presented picture intervals",
+        )
+    picture_span = picture_end - picture_start
+    if decoded_picture_seconds is not None:
+        decoded_span = _exact_seconds(decoded_picture_seconds)
+        if decoded_span is None or abs(decoded_span - picture_span) > _exact_tick_tolerance(video_tb):
+            return _exact_unavailable(
+                route,
+                "the decoded picture end does not match the exact presented picture intervals",
+            )
+    if sound_kept and decoded_sound_seconds is not None:
+        decoded_sound = _exact_seconds(decoded_sound_seconds)
+        sound_span = sound_end - sound_start
+        tolerance = _exact_tick_tolerance(sound_tb)
+        if decoded_sound is None or decoded_sound < sound_span - tolerance:
+            return _exact_unavailable(
+                route,
+                "the decoded sound coverage does not match the exact presented sound intervals",
+            )
+        excess = decoded_sound - sound_span
+        if excess > tolerance:
+            # A container can trim the last decoded sound frame to a shorter
+            # presented packet duration. The decoder still reports the whole
+            # frame, so allow only that deterministically accounted tail, and
+            # only at the movie's clipped end.
+            last_trim = Fraction(0)
+            if (
+                getattr(audio_packets, "max_duration_ticks", None) is not None
+                and getattr(audio_packets, "max_end_duration_ticks", None) is not None
+                and audio_packets.max_duration_ticks > audio_packets.max_end_duration_ticks
+            ):
+                last_trim = Fraction(
+                    audio_packets.max_duration_ticks
+                    - audio_packets.max_end_duration_ticks
+                ) * sound_tb
+            padding_allowance = min(SOUND_FRAME_EXACT, last_trim)
+            movie_end = min(container_end, header.audio_start + header.audio_duration)
+            raw_sound_end = Fraction(audio_packets.max_end_ticks) * sound_tb
+            if (
+                excess > padding_allowance + tolerance
+                or raw_sound_end < movie_end - tolerance
+            ):
+                return _exact_unavailable(
+                    route,
+                    "the decoded sound coverage does not match the exact presented sound intervals",
+                )
+
+    if route == EXACT_ROUTE_NATIVE and accepted_picture_count is not None:
+        if accepted_picture_count <= 0 or video_packets.count != accepted_picture_count:
+            return _exact_unavailable(
+                route,
+                f"the presented picture intervals are {video_packets.count} where "
+                f"the accepted native picture count is {accepted_picture_count}",
+            )
+    if route in (EXACT_ROUTE_RETIMED, EXACT_ROUTE_JOINED):
+        if accepted_picture_count is None:
+            accepted_picture_count = video_packets.count if route == EXACT_ROUTE_JOINED else None
+        if route == EXACT_ROUTE_RETIMED:
+            if (
+                original_native_count is None
+                or original_native_count <= 0
+                or original_converted_count is None
+                or original_converted_count <= 0
+            ):
+                return _exact_unavailable(
+                    route,
+                    "the admitted input's independent native and converted picture counts were unavailable",
+                )
+            if accepted_picture_count is None or accepted_picture_count <= 0:
+                return _exact_unavailable(
+                    route, "the accepted re-timed copy picture count was unavailable"
+                )
+            low, high = sorted((original_native_count, original_converted_count))
+            if not (low <= accepted_picture_count <= high):
+                return _exact_unavailable(
+                    route,
+                    f"the accepted {accepted_picture_count} pictures are not explained "
+                    f"by the admitted input's {original_converted_count} converted and "
+                    f"{original_native_count} native pictures",
+                )
+            coverage = _exact_seconds(original_coverage_seconds)
+            converted_span = Fraction(original_converted_count, FRAME_RATE)
+            if (
+                coverage is None
+                or coverage <= 0
+                or abs(converted_span - coverage)
+                > _exact_seconds(PICTURE_TIME_TOLERANCE_SECONDS)
+            ):
+                return _exact_unavailable(
+                    route,
+                    "the admitted input's converted picture coverage was unavailable or contradicted its recorded span",
+                )
+        problem = _grid_problem(
+            video_packets,
+            video_tb,
+            accepted_picture_count if accepted_picture_count is not None else 0,
+        )
+        if problem:
+            return _exact_unavailable(route, problem)
+
+    return ExactEndpoints(
+        available=True,
+        route=route,
+        picture_start=picture_start,
+        picture_end=picture_end,
+        sound_start=sound_start,
+        sound_end=sound_end,
+        picture_count=int(video_packets.count),
+        picture_time_base=video_tb,
+        sound_time_base=sound_tb,
+        sound_samples=sound_samples,
+    )
+
+
+def read_exact_endpoints(
+    tool_path: str,
+    path: str,
+    runner: Optional[Callable] = None,
+    *,
+    route: str = EXACT_ROUTE_NATIVE,
+    decoded_picture_count: Optional[int] = None,
+    decoded_picture_seconds=None,
+    decoded_sound_seconds=None,
+    accepted_picture_count: Optional[int] = None,
+    original_native_count: Optional[int] = None,
+    original_converted_count: Optional[int] = None,
+    original_coverage_seconds=None,
+    sound_kept: bool = True,
+) -> ExactEndpoints:
+    """Read one artifact's exact endpoints from bounded selected-stream probes."""
+    run = runner or cleanup_engine.run_bounded_cleanup_command
+    try:
+        header_outcome = run(cleanup_engine.build_source_header_command(tool_path, path))
+        status = cleanup_engine.outcome_return_code(header_outcome)
+        if status != 0:
+            return _exact_unavailable(
+                route,
+                f"the exact presentation header read failed (status {status})",
+            )
+        header = cleanup_engine.source_header_from_outcome(header_outcome)
+        if (
+            getattr(header, "unsafe", False)
+            or getattr(header, "truncated", False)
+            or getattr(header, "malformed", False)
+        ):
+            return _exact_unavailable(
+                route, "the exact presentation header report was incomplete or malformed"
+            )
+        if sound_kept and not getattr(header, "audio_seen", False):
+            return _exact_unavailable(
+                route, "the sound stream's exact presentation timing was missing"
+            )
+        video_outcome = run(cleanup_engine.build_source_packets_command(tool_path, path))
+        video_status = cleanup_engine.outcome_return_code(video_outcome)
+        if video_status != 0:
+            return _exact_unavailable(
+                route,
+                f"the exact picture packet read failed (status {video_status})",
+            )
+        video_packets = cleanup_engine.source_packets_from_outcome(video_outcome)
+        audio_packets = None
+        if getattr(header, "audio_seen", False):
+            audio_outcome = run(cleanup_engine.build_source_audio_packets_command(tool_path, path))
+            audio_status = cleanup_engine.outcome_return_code(audio_outcome)
+            if audio_status != 0:
+                return _exact_unavailable(
+                    route,
+                    f"the exact sound packet read failed (status {audio_status})",
+                )
+            audio_packets = cleanup_engine.source_packets_from_outcome(audio_outcome)
+    except (tool_watchdog.ToolWentSilent, cleanup_engine.MachineToolFault):
+        raise
+    except Exception as error:
+        return _exact_unavailable(
+            route,
+            "the exact presentation timing could not be read "
+            f"({str(error).splitlines()[0] if str(error) else type(error).__name__})",
+        )
+    return build_exact_endpoints(
+        header,
+        video_packets,
+        audio_packets,
+        route=route,
+        decoded_picture_count=decoded_picture_count,
+        decoded_picture_seconds=decoded_picture_seconds,
+        decoded_sound_seconds=decoded_sound_seconds,
+        accepted_picture_count=accepted_picture_count,
+        original_native_count=original_native_count,
+        original_converted_count=original_converted_count,
+        original_coverage_seconds=original_coverage_seconds,
+        sound_kept=sound_kept,
+    )
+
+
+def _exact_for_copy(
+    tool_path: str,
+    copy_path: str,
+    measured: "CopyMeasurement",
+    runner: Optional[Callable],
+) -> ExactEndpoints:
+    """Read exact endpoints with the route and count context of a Fixed Copy."""
+    copy = measured.copy
+    route = EXACT_ROUTE_RETIMED if measured.encoded_again else EXACT_ROUTE_NATIVE
+    decoded_count = copy.own_pictures if copy.own_pictures is not None else copy.pictures
+    accepted = None
+    original_native = None
+    original_converted = None
+    original_coverage = None
+    if route == EXACT_ROUTE_RETIMED:
+        original = measured.original
+        if copy.picture_count_proved and copy.own_pictures is not None:
+            accepted = copy.pictures
+        if (
+            original is not None
+            and original.picture_count_proved
+            and original.own_pictures is not None
+        ):
+            original_native = original.native_pictures
+            original_converted = original.pictures
+            original_coverage = original.recording_seconds
+    return read_exact_endpoints(
+        tool_path,
+        copy_path,
+        runner,
+        route=route,
+        decoded_picture_count=decoded_count if decoded_count else None,
+        decoded_picture_seconds=copy.recording_seconds,
+        decoded_sound_seconds=(
+            copy.sound_seconds if copy.sound == SOUND_KEPT else None
+        ),
+        accepted_picture_count=accepted,
+        original_native_count=original_native,
+        original_converted_count=original_converted,
+        original_coverage_seconds=original_coverage,
+        sound_kept=copy.sound == SOUND_KEPT,
+    )
+
+
+def read_exact_for_copy(
+    tool_path: str,
+    copy_path: str,
+    measured: "CopyMeasurement",
+    runner: Optional[Callable] = None,
+) -> ExactEndpoints:
+    """Public shared seam: exact proof for a measured Fixed Copy."""
+    return _exact_for_copy(tool_path, copy_path, measured, runner)
+
+
+def attach_exact_copy(
+    measured: "CopyMeasurement", exact: ExactEndpoints
+) -> "CopyMeasurement":
+    """Return the copy measurement with its exact proof attached to the copy."""
+    return replace(measured, copy=replace(measured.copy, exact=exact))
+
+
+def _exact_for_day(
+    tool_path: str,
+    path: str,
+    measured: "DayMeasurement",
+    runner: Optional[Callable],
+    *,
+    route: Optional[str] = None,
+) -> ExactEndpoints:
+    """Read exact endpoints with the route and count context of a day file."""
+    chosen_route = route or (
+        EXACT_ROUTE_JOINED if measured.merged else EXACT_ROUTE_NATIVE
+    )
+    native = measured.native_pictures if measured.native_pictures > 0 else None
+    accepted = None
+    if chosen_route == EXACT_ROUTE_JOINED:
+        accepted = measured.pictures
+    elif chosen_route == EXACT_ROUTE_RETIMED:
+        accepted = measured.pictures
+    sound_kept = measured.sound == SOUND_KEPT
+    return read_exact_endpoints(
+        tool_path,
+        path,
+        runner,
+        route=chosen_route,
+        decoded_picture_count=native,
+        decoded_picture_seconds=measured.picture_end_seconds,
+        decoded_sound_seconds=(
+            measured.file_seconds if sound_kept else None
+        ),
+        accepted_picture_count=accepted,
+        sound_kept=sound_kept,
+    )
+
+
+def read_exact_for_day(
+    tool_path: str,
+    path: str,
+    measured: "DayMeasurement",
+    runner: Optional[Callable] = None,
+    *,
+    route: Optional[str] = None,
+) -> ExactEndpoints:
+    """Public shared seam: exact proof for a measured day file."""
+    return _exact_for_day(tool_path, path, measured, runner, route=route)
+
+
+def attach_exact_day(
+    measured: "DayMeasurement", exact: ExactEndpoints
+) -> "DayMeasurement":
+    """Return the day measurement with its exact proof attached."""
+    return replace(measured, exact=exact)
+
+
+# ---------------------------------------------------------------------------
 # The bands
 # ---------------------------------------------------------------------------
 
@@ -835,8 +1435,23 @@ def judge_sound_end(
     The comparison is made in whole microseconds, the unit a decode reports its
     times in, so the last digit of a long second figure cannot decide a band.
     """
-    early = int(round(early_seconds * MICROSECONDS))
-    excess = round((sound_seconds - picture_end_seconds) * MICROSECONDS)
+    early_exact = _exact_seconds(early_seconds)
+    sound_exact = _exact_seconds(sound_seconds)
+    picture_exact = _exact_seconds(picture_end_seconds)
+    if early_exact is None or sound_exact is None or picture_exact is None:
+        return False, "its sound end could not be compared with its pictures", ""
+    early = int(round(early_exact * MICROSECONDS))
+    # Subtract the two exact ends first, then round the signed difference once
+    # to a whole microsecond, ties to even. Rounding each end separately can move
+    # the boundary by a microsecond.
+    excess = int(round((sound_exact - picture_exact) * MICROSECONDS))
+    return _judge_sound_microseconds(excess, early)
+
+
+def _judge_sound_microseconds(
+    excess: int, early: int
+) -> Tuple[bool, str, str]:
+    """Judge an already rounded signed difference in whole microseconds."""
     if excess < -early:
         return (
             False,
@@ -868,9 +1483,44 @@ def judge_sound_end(
     )
 
 
+def judge_exact_sound_end(
+    exact: Optional[ExactEndpoints],
+    *,
+    early_microseconds: int = 0,
+) -> Tuple[bool, str, str]:
+    """Judge one exact endpoint proof with the signed band for its route."""
+    if exact is None:
+        return False, "its exact sound-end proof was unavailable", ""
+    if not exact.available:
+        return (
+            False,
+            f"its exact {exact.route} sound-end proof was unavailable on the "
+            f"exact presentation timeline: {exact.problem}",
+            "",
+        )
+    if exact.sound_end is None or exact.picture_end is None:
+        return (
+            False,
+            f"its exact {exact.route} sound-end proof did not hold both "
+            "presented endpoints (exact proof unavailable)",
+            "",
+        )
+    excess = int(round((exact.sound_end - exact.picture_end) * MICROSECONDS))
+    ok, reason, note = _judge_sound_microseconds(
+        excess, int(early_microseconds)
+    )
+    if not ok:
+        return (
+            False,
+            f"its exact {exact.route} sound-end proof refused: {reason}",
+            note,
+        )
+    return ok, reason, note
+
+
 def _judge_sound(
     measurement, row: str, failures: list, reasons: list, notes: list,
-    early_seconds: float = 0.0,
+    early_seconds: float = 0.0, *, use_exact: bool = False,
 ) -> None:
     """Judge one file's sound, appending its failure or its note to the lists.
 
@@ -894,6 +1544,27 @@ def _judge_sound(
             "its sound would not decode and was replaced by silence, but the day "
             "note does not say so"
         )
+        return
+
+    exact = getattr(measurement, "exact", None)
+    if use_exact and exact is not None:
+        early_exact = _exact_seconds(early_seconds)
+        early_microseconds = (
+            int(round(early_exact * MICROSECONDS)) if early_exact is not None else 0
+        )
+        ok, reason, note = judge_exact_sound_end(
+            exact, early_microseconds=early_microseconds
+        )
+        if not ok:
+            failures.append(row)
+            reasons.append(reason)
+        elif note:
+            notes.append(note)
+        if measurement.sound == SOUND_BUILT and ok:
+            notes.append(
+                "its sound would not decode, so the day note names the built silence "
+                "in its place"
+            )
         return
 
     problem = getattr(measurement, "clock_problem", "")
@@ -1178,6 +1849,7 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
         early_seconds=(
             COPY_SOUND_EARLY_SECONDS if measurement.encoded_again else 0.0
         ),
+        use_exact=True,
     )
 
     # F6: the copy's picture frame is exactly the day's Day Box. A picture one
@@ -1398,7 +2070,27 @@ def check_day_file(
             reasons.append(sentence)
 
     if measurement.picture_end_seconds > 0:
-        if measurement.clock_problem:
+        exact = getattr(measurement, "exact", None)
+        if exact is not None and measurement.sound != SOUND_ABSENT:
+            # An exact single-file D4 allows no early end whatever the picture
+            # route; only a joined day inherits the re-timed early bound.
+            early_exact = _exact_seconds(
+                COPY_SOUND_EARLY_SECONDS if measurement.merged else 0.0
+            )
+            early_microseconds = (
+                int(round(early_exact * MICROSECONDS))
+                if early_exact is not None
+                else 0
+            )
+            ok, reason, note = judge_exact_sound_end(
+                exact, early_microseconds=early_microseconds
+            )
+            if not ok:
+                failures.append("D4")
+                reasons.append(reason)
+            elif note:
+                notes.append(note)
+        elif measurement.clock_problem:
             failures.append("D4")
             reasons.append(
                 "its sound end could not be compared with its picture on one "
@@ -1553,6 +2245,26 @@ def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
             )
     else:
         source = measurement
+    exact = getattr(source, "exact", None)
+    if exact is not None:
+        if not getattr(exact, "available", False):
+            return SoundRewriteDecision(
+                stage=stage,
+                unavailable=True,
+                reason=(
+                    f"the exact {getattr(exact, 'route', 'native')} sound-end "
+                    f"proof was unavailable: {getattr(exact, 'problem', '')}"
+                ),
+            )
+        return SoundRewriteDecision(
+            stage=stage,
+            rewrite_allowed=False,
+            reason=(
+                f"the exact {exact.route} proof showed an out-of-band sound end; "
+                "ticket 04 holds without writing and no correction writer is "
+                "enabled yet"
+            ),
+        )
     problem = getattr(source, "clock_problem", "")
     if problem:
         return SoundRewriteDecision(
@@ -2340,6 +3052,7 @@ def measure_day_file(
         picture_start_seconds=unit.picture_start_seconds,
         sound_start_seconds=unit.sound_start_seconds,
         clock_problem=unit.clock_problem,
+        native_pictures=unit.own_pictures if unit.own_pictures is not None else 0,
     )
 
 
@@ -2375,6 +3088,7 @@ class DayFileProof:
     expected_name: str
     day_file_name: str
     verdict: CheckResult
+    exact_required: bool = False
 
     @property
     def name_matches(self) -> bool:
@@ -2396,6 +3110,11 @@ class DayFileProof:
                 f"its name is not the name this day would write, "
                 f'"{self.expected_name}"'
             )
+        if self.exact_required and not self.verdict.passed:
+            return (
+                "the final-name day-file check refused it: "
+                f"{self.verdict.reason}"
+            )
         return self.verdict.reason
 
 
@@ -2408,6 +3127,8 @@ def prove_day_file(
     expected_name: str = "",
     merged: bool = True,
     groups_joined: int = 1,
+    require_exact: bool = False,
+    exact_route: Optional[str] = None,
 ) -> DayFileProof:
     """Decode a day file at the top and judge it against *pieces*.
 
@@ -2435,8 +3156,18 @@ def prove_day_file(
         final_name=day_file_path,
         merged=merged,
     )
+    if require_exact and measured.readable:
+        exact = _exact_for_day(
+            tool_path,
+            day_file_path,
+            measured,
+            runner,
+            route=exact_route,
+        )
+        measured = attach_exact_day(measured, exact)
     return DayFileProof(
         expected_name=expected_name,
         day_file_name=clip_names.file_name_of(day_file_path),
         verdict=check_day_file(measured),
+        exact_required=require_exact,
     )

@@ -374,10 +374,16 @@ class FakeRecordingTool:
                 1, f"{source}: No such file or directory\n"
             )
         media_seconds = Fraction(str(facts[1])) if facts else Fraction(0)
+        sound_end_override = self._lookup(self.sound_ends, source)
+        sound_seconds = (
+            Fraction(str(sound_end_override))
+            if sound_end_override is not None
+            else media_seconds
+        )
         if declared_override is not None:
             declared = Fraction(str(declared_override))
         else:
-            declared = media_seconds
+            declared = max(media_seconds, sound_seconds)
         knob = self._lookup(self.source_timings, source) or {}
         start = self._source_seconds(knob.get("start_time", 0))
         declared = self._source_seconds(knob.get("duration", declared))
@@ -420,12 +426,13 @@ class FakeRecordingTool:
                     knob.get("audio_start_time", start)
                 )
                 audio_duration = self._source_seconds(
-                    knob.get("audio_duration", media_seconds)
+                    knob.get("audio_duration", sound_seconds)
                 )
         if audio_start is not None:
             audio_base = Fraction(1, 1_000_000)
             lines.append(
-                "stream|index=1|codec_type=audio|time_base=1/1000000|"
+                "stream|index=1|codec_type=audio|sample_rate=48000|"
+                "time_base=1/1000000|"
                 "start_pts=%d|start_time=%s|duration_ts=%d|duration=%s"
                 % (
                     int(audio_start / audio_base),
@@ -473,13 +480,19 @@ class FakeRecordingTool:
             elif self._lookup(self.sounds, source) == SOUND_ABSENT:
                 intervals = []
             else:
+                sound_end_override = self._lookup(self.sound_ends, source)
+                sound_seconds = (
+                    sound_end_override
+                    if sound_end_override is not None
+                    else facts[1]
+                )
                 intervals = [
                     (
                         self._source_seconds(
                             knob.get("audio_start_time", knob.get("start_time", 0))
                         ),
                         self._source_seconds(
-                            knob.get("audio_duration", facts[1])
+                            knob.get("audio_duration", sound_seconds)
                         ),
                     )
                 ]
@@ -494,7 +507,27 @@ class FakeRecordingTool:
                 start = self._source_seconds(
                     knob.get("picture_start_time", knob.get("start_time", 0))
                 )
-                intervals = [(start, self._source_seconds(facts[1]))]
+                frames, seconds = facts
+                total_ticks = int(self._source_seconds(seconds) / time_base)
+                start_ticks = int(start / time_base)
+                if frames and frames > 0 and total_ticks >= frames:
+                    # The default written file is a real picture sequence: one
+                    # presented interval per picture, splitting any remainder
+                    # deterministically so the span stays exact.
+                    base_ticks, remainder = divmod(total_ticks, frames)
+                    intervals = []
+                    cursor = start_ticks
+                    for index in range(frames):
+                        duration_ticks = base_ticks + (1 if index < remainder else 0)
+                        intervals.append(
+                            (
+                                Fraction(cursor) * time_base,
+                                Fraction(duration_ticks) * time_base,
+                            )
+                        )
+                        cursor += duration_ticks
+                else:
+                    intervals = [(start, self._source_seconds(facts[1]))]
         lines = []
         for pts, duration in intervals:
             pts_ticks = int(pts / time_base)

@@ -337,7 +337,7 @@ def _shorten_first_close(tool, short_seconds=9.988, every=False):
     return runner
 
 
-def test_genuinely_short_sound_is_repaired_once_to_the_proved_picture_end(
+def test_genuinely_short_sound_is_held_without_a_rewrite_after_exact_proof(
     tmp_path, clock, caplog
 ):
     day_folder = tmp_path / DAY_FOLDER_NAME
@@ -347,32 +347,35 @@ def test_genuinely_short_sound_is_repaired_once_to_the_proved_picture_end(
     bin_folder = tmp_path / "recycle-bin"
     bin_folder.mkdir()
     tool = FakeRecordingTool()
-    write_clip(person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0)
+    source = write_clip(
+        person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+    )
     runner = _shorten_first_close(tool)
+    before = snapshot(day_folder)
     caplog.set_level("INFO", logger="core.cleanup_engine")
 
     result = make_engine(
         day_folder, tool, bin_folder, clock, runner=runner
     ).run()
 
-    assert result.exit_code == EXIT_COMPLETE, result.reason
-    # First write and one targeted rewrite, both copying the picture untouched.
-    assert len(runner.writes) == 2
-    for command in runner.writes:
-        assert command[command.index("-c:v") + 1] == "copy"
-    assert "atrim=end=10.000000" in " ".join(runner.writes[1])
-    assert (day_folder / "Alif_20260105_231500.mp4").is_file()
-    lines = note_lines(day_folder)
-    fixed = [line for line in lines if line.startswith("FIXED")]
-    assert len(fixed) == 1
-    assert "sound rewritten once to the proved picture end" in fixed[0]
-    assert "rewritten once to the proved picture end" in caplog.text
-    assert result.messages and any(
-        "rewritten once" in message for message in result.messages
+    assert result.exit_code == EXIT_STOPPED
+    # Ticket 04 is read-only: one ordinary write, then exact proof, no rewrite.
+    assert len(runner.writes) == 1
+    assert source.read_bytes() == b"clip bytes"
+    assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+    assert set(snapshot(day_folder)) - set(before) == {DAY_NOTE_NAME}
+    assert not any(
+        line.startswith(("FIXED", "MERGED", "REWRITTEN", "RECYCLED", "LOST", "EMPTY"))
+        for line in note_lines(day_folder)
     )
+    unfinished = result.summary.unfinished[0]
+    assert "Fixed Copy check refused it" in unfinished
+    assert "exact native" in unfinished
+    assert "no sound rewrite was attempted" in unfinished
+    assert "rewritten once" not in caplog.text
 
 
-def test_a_failed_rewrite_still_leaves_the_original_kept_and_reports_the_stage(
+def test_a_failed_exact_proof_still_leaves_the_original_kept_and_reports_the_stage(
     tmp_path, clock, caplog
 ):
     day_folder = tmp_path / DAY_FOLDER_NAME
@@ -394,8 +397,8 @@ def test_a_failed_rewrite_still_leaves_the_original_kept_and_reports_the_stage(
     ).run()
 
     assert result.exit_code == EXIT_STOPPED
-    # At most one targeted rewrite: initial write plus the single correction.
-    assert len(runner.writes) == 2
+    # One ordinary write only; the refused bytes are read exactly and held.
+    assert len(runner.writes) == 1
     assert source.read_bytes() == b"clip bytes"
     assert not (day_folder / "Alif_20260105_231500.mp4").exists()
     assert set(snapshot(day_folder)) - set(before) == {DAY_NOTE_NAME}
@@ -405,10 +408,10 @@ def test_a_failed_rewrite_still_leaves_the_original_kept_and_reports_the_stage(
         for line in lines
     )
     unfinished = result.summary.unfinished[0]
-    assert "after one targeted rewrite" in unfinished
-    assert "fixed copy's sound does not end with its pictures" in unfinished
-    assert "12.0 ms before its pictures do" in unfinished
-    assert "rewritten once" in caplog.text
+    assert "Fixed Copy check refused it" in unfinished
+    assert "no sound rewrite was attempted" in unfinished
+    assert "rewritten once" not in caplog.text
+    assert "after one targeted rewrite" not in unfinished
 
 
 def test_unavailable_sound_clock_proof_blocks_without_a_rewrite(
@@ -668,21 +671,25 @@ def test_generated_short_sound_fails_then_passes_only_after_a_verified_rewrite(t
         read_name=str(failed),
         picture_copied=True,
     )
-    verdict = cleanup_checks.check_fixed_copy(failed_copy)
+    exact = cleanup_checks.read_exact_for_copy(
+        FFMPEG, str(failed), failed_copy
+    )
+    assert exact.available, exact.problem
+    exact_failed_copy = cleanup_checks.attach_exact_copy(failed_copy, exact)
+    verdict = cleanup_checks.check_fixed_copy(exact_failed_copy)
     assert not verdict.passed
     assert verdict.failed == "F4"
-    decision = cleanup_checks.sound_rewrite_decision(
-        verdict, stage="Fixed Copy check"
-    )
-    assert decision.rewrite_allowed
-    assert decision.target_seconds > 1.99
+    # Ticket 04 has no correction writer: an exact proved mismatch is held,
+    # never silently retargeted or accepted from the old float target.
+    assert exact.difference_microseconds < -1_000
 
-    # One targeted rewrite to the proved picture end keeps the copied picture.
+    # A manual write to the exact picture end is still a genuine control that
+    # exact proof admits the corrected bytes without widening any band.
     repaired = tmp_path / "repaired.mp4"
     command = clip_normalizer.build_single_clip_command(
         str(source), str(repaired),
         datetime.datetime(2026, 1, 5, 23, 0, 0),
-        sound=clip_normalizer.SoundFacts(decision.target_seconds, True),
+        sound=clip_normalizer.SoundFacts(float(exact.picture_end), True),
         shape=_SHAPE, box=_SHAPE,
     )
     assert command[command.index("-c:v") + 1] == "copy"
@@ -696,7 +703,13 @@ def test_generated_short_sound_fails_then_passes_only_after_a_verified_rewrite(t
         read_name=str(repaired),
         picture_copied=True,
     )
-    final_verdict = cleanup_checks.check_fixed_copy(repaired_copy)
+    repaired_exact = cleanup_checks.read_exact_for_copy(
+        FFMPEG, str(repaired), repaired_copy
+    )
+    assert repaired_exact.available, repaired_exact.problem
+    final_verdict = cleanup_checks.check_fixed_copy(
+        cleanup_checks.attach_exact_copy(repaired_copy, repaired_exact)
+    )
     assert final_verdict.passed, final_verdict.reason
     assert _picture_md5(repaired) == _picture_md5(source)
     repaired_ends = _presented_ends(repaired)
