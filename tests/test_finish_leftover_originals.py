@@ -236,10 +236,10 @@ class TestLeftoverOriginalsThatAddUpAreFinished:
 # A stale Clip the note already handled is sent to the bin again
 # ---------------------------------------------------------------------------
 
-class TestStaleHandledOriginalsAreRecycled:
-    """A finished day clears Originals the note already says were handled."""
+class TestStaleHandledOriginalsAreHeldOnOldRecords:
+    """An old handled-path record never authorizes removing a present file."""
 
-    def test_a_restored_original_of_a_finished_day_is_recycled_again(
+    def test_a_restored_original_of_a_finished_day_is_kept_and_reported(
         self, tmp_path, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -252,7 +252,8 @@ class TestStaleHandledOriginalsAreRecycled:
         builds_before = len(tool.single_clip_commands())
 
         # The note already says this Original was handled, but the file is
-        # physically back in the person's folder.
+        # physically back in the person's folder. That old path record is not
+        # identity proof for the file present now.
         person.mkdir()
         source.write_bytes(b"clip bytes")
         second_bin = tmp_path / "recycle-bin-again"
@@ -263,12 +264,18 @@ class TestStaleHandledOriginalsAreRecycled:
         ).run()
 
         assert second.exit_code == EXIT_COMPLETE, second.reason
-        assert not source.exists()
-        assert not person.exists()
-        assert bin_names(second_bin) == ["Alif", CLIP_NAME]
+        assert source.read_bytes() == b"clip bytes"
+        assert person.is_dir()
+        assert bin_names(second_bin) == []
         assert day_file.read_bytes() == recorded
         assert len(tool.single_clip_commands()) == builds_before
         assert any(
+            line.startswith("SKIPPED")
+            and CLIP_NAME in line
+            and "old record does not prove" in line
+            for line in note_lines(day_folder)
+        )
+        assert not any(
             line.startswith("RECYCLED")
             and CLIP_NAME in line
             and "back in her folder" in line
@@ -282,7 +289,7 @@ class TestStaleHandledOriginalsAreRecycled:
     ):
         # The old Original was recorded as recycled, but it is back in her
         # folder beside a new Clip that still has to be handled. The new day is
-        # built from the new Clip, and the stale Original goes with it.
+        # built from the new Clip; the old unproved leftover stays beside it.
         person = day_folder / "Alif"
         person.mkdir()
         stale = person / "Alif_260105_225900.mp4"
@@ -295,9 +302,9 @@ class TestStaleHandledOriginalsAreRecycled:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert not stale.exists()
-        assert not person.exists()
-        assert bin_names(bin_folder) == ["Alif", stale.name, CLIP_NAME]
+        assert stale.read_bytes() == b"old clip bytes"
+        assert person.is_dir()
+        assert bin_names(bin_folder) == [CLIP_NAME]
         final = day_folder / "Alif_20260105_231500.mp4"
         assert final.is_file()
         assert any(
@@ -305,6 +312,12 @@ class TestStaleHandledOriginalsAreRecycled:
             for line in note_lines(day_folder)
         )
         assert any(
+            line.startswith("SKIPPED")
+            and stale.name in line
+            and "old record does not prove" in line
+            for line in note_lines(day_folder)
+        )
+        assert not any(
             line.startswith("RECYCLED")
             and stale.name in line
             and "back in her folder" in line
@@ -330,7 +343,7 @@ class TestStaleHandledOriginalsAreRecycled:
         assert source.read_bytes() == b"clip bytes"
         assert person.is_dir()
 
-    def test_a_stale_original_the_bin_refuses_is_named_and_kept(
+    def test_a_stale_original_on_an_old_record_is_named_and_kept(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -340,11 +353,8 @@ class TestStaleHandledOriginalsAreRecycled:
         with open(day_folder / "cleanup-day.txt", "a", encoding="utf-8") as note:
             note.write("RECYCLED  Alif/" + CLIP_NAME + "\n")
 
-        def refuse(path):
-            raise OSError("the file is held open by another program")
-
         result = make_engine(
-            day_folder, tool, bin_folder, clock, recycle=refuse
+            day_folder, tool, bin_folder, clock
         ).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
@@ -354,8 +364,12 @@ class TestStaleHandledOriginalsAreRecycled:
         assert any(
             line.startswith("SKIPPED")
             and CLIP_NAME in line
-            and "could not be moved to the recycle bin" in line
+            and "old record does not prove" in line
             for line in note_lines(day_folder)
+        )
+        assert any(
+            CLIP_NAME in line and "old record does not prove" in line
+            for line in result.summary.left_behind
         )
 
 
