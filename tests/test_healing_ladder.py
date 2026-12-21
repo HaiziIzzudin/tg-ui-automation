@@ -637,7 +637,7 @@ class TestTheLadderNeverTouchesWhatItShouldNot:
         assert cuts(tool) == []
         assert result.summary.screen_clips == 1
 
-    def test_a_tool_that_raises_on_every_rung_leaves_the_clip_lost(
+    def test_a_tool_that_vanishes_during_the_ladder_leaves_the_clip_undecided(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -659,14 +659,20 @@ class TestTheLadderNeverTouchesWhatItShouldNot:
             day_folder, tool, bin_folder, clock, runner=explode
         ).run()
 
-        # Nothing raised out of the run. Every rung that raised decided nothing,
-        # so the Clip's own drop is its verdict — written in this run — and the
-        # day, with no unit left, is settled.
-        assert result.exit_code == EXIT_COMPLETE, result.reason
+        # A launch failure in a later rung decides nothing: the Clip stays
+        # undecided, its Original stays put, and no loss mark is invented.
+        assert result.exit_code == EXIT_STOPPED
         assert source.is_file()
         assert not list(person.glob(TEMP_PREFIX + "*"))
         assert note_kinds(day_folder, SALVAGED_LINE) == []
-        assert note_kinds(day_folder, LOST_LINE) != []
+        assert note_kinds(day_folder, LOST_LINE) == []
+        assert len(note_kinds(day_folder, "ATTEMPT")) == 1
+
+        # Once the tool answers again, one healthy run finishes the day.
+        healthy = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert healthy.exit_code == EXIT_COMPLETE, healthy.reason
+        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+        assert len(note_kinds(day_folder, "ATTEMPT")) == 1
 
 
 # ---------------------------------------------------------------------------

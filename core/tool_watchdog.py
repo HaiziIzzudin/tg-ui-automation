@@ -100,6 +100,7 @@ def watch_progress(
     poll_seconds: float = WATCHDOG_POLL_SECONDS,
     stop: Callable[[], None] = lambda: None,
     tick: Optional[Callable[[], None]] = None,
+    expect_progress: bool = False,
 ) -> str:
     """Read one run's output until it ends or falls silent, and return it.
 
@@ -108,19 +109,25 @@ def watch_progress(
 
     The reported time only ever counts forward. A report that repeats the time
     already seen, or prints none at all, is silence; a report that moves is the
-    run still working, and it resets the window. The window is not measured
-    before the first heartbeat, so a program that never reports progress is
-    never stopped. When the window has passed with no new time, ``stop`` is
-    called, :class:`ToolWentSilent` is raised, and the bounded output read so far
-    rides on the exception for the log.
+    run still working, and it resets the window. When ``expect_progress`` is
+    true the window starts at launch and the first valid progress must arrive
+    before it expires; a job that promises progress but never gives a valid
+    first update is a fault, not a slow success. Once valid progress arrives,
+    the advancing-progress rule governs. When ``expect_progress`` is false the
+    window is not measured before the first heartbeat, so a program that never
+    reports progress is never stopped. When the window has passed with no new
+    time, ``stop`` is called, :class:`ToolWentSilent` is raised, and the bounded
+    output read so far rides on the exception for the log.
     """
     collector = bounded_capture.BoundedCollector()
     last_time: Optional[float] = None
-    # The window only starts at the first heartbeat. A run that never reports a
-    # progress line is not measured for silence at all: silence is the *absence
-    # of new reported time* after the run said it was working, never the absence
+    # The window only starts at the first heartbeat unless the job promises
+    # progress. A run that never reports a progress line is not measured for
+    # silence at all when progress was not promised: silence is the *absence of
+    # new reported time* after the run said it was working, never the absence
     # of any report, because a program that prints none is not by that fact dead.
     last_advance: Optional[float] = None
+    started = clock() if expect_progress else None
 
     while True:
         if tick is not None:
@@ -140,10 +147,14 @@ def watch_progress(
             if reported is not None and (last_time is None or reported > last_time):
                 last_time = reported
                 last_advance = clock()
-        if (
-            last_advance is not None
-            and clock() - last_advance >= window_seconds
-        ):
+        now = clock()
+        if last_advance is not None:
+            expired = now - last_advance >= window_seconds
+        elif expect_progress and started is not None:
+            expired = now - started >= window_seconds
+        else:
+            expired = False
+        if expired:
             stop()
             raise ToolWentSilent(output=collector.diagnostic)
 
@@ -270,6 +281,7 @@ def _run_bounded_watched(
     clock: Callable[[], float],
     poll_seconds: float,
     tick: Optional[Callable[[], None]],
+    expect_progress: bool = False,
 ):
     stream = getattr(process, "stdout", None)
     state = _WatchState()
@@ -302,6 +314,7 @@ def _run_bounded_watched(
 
     worker = threading.Thread(target=drain, daemon=True, name="cleanup-tool-drain")
     worker.start()
+    started = clock() if expect_progress else None
     last_seen_generation = 0
     last_advance: Optional[float] = None
     try:
@@ -323,10 +336,14 @@ def _run_bounded_watched(
             if generation != last_seen_generation:
                 last_seen_generation = generation
                 last_advance = clock()
-            if (
-                last_advance is not None
-                and clock() - last_advance >= window_seconds
-            ):
+            now = clock()
+            if last_advance is not None:
+                expired = now - last_advance >= window_seconds
+            elif expect_progress and started is not None:
+                expired = now - started >= window_seconds
+            else:
+                expired = False
+            if expired:
                 # Completion is ordered before silence: a child that reached
                 # clean EOF at the boundary is a result, never a stop.
                 with state.condition:
@@ -370,10 +387,12 @@ def _run_legacy_source(
     clock: Callable[[], float],
     poll_seconds: float,
     tick: Optional[Callable[[], None]],
+    expect_progress: bool = False,
 ):
     collector = bounded_capture.BoundedCollector(limits=limits, reducer=reducer)
     last_time: Optional[float] = None
     last_advance: Optional[float] = None
+    started = clock() if expect_progress else None
     feed_complete = True
     read_error = ""
 
@@ -401,10 +420,14 @@ def _run_legacy_source(
                 ):
                     last_time = reported
                     last_advance = clock()
-            if (
-                last_advance is not None
-                and clock() - last_advance >= window_seconds
-            ):
+            now = clock()
+            if last_advance is not None:
+                expired = now - last_advance >= window_seconds
+            elif expect_progress and started is not None:
+                expired = now - started >= window_seconds
+            else:
+                expired = False
+            if expired:
                 try:
                     process.terminate()
                 except Exception:
@@ -450,6 +473,7 @@ def run_watched_command(
     tick: Optional[Callable[[], None]] = None,
     reducer: Optional[Any] = None,
     limits: bounded_capture.CaptureLimits = bounded_capture.DEFAULT_LIMITS,
+    expect_progress: Optional[bool] = None,
 ) -> bounded_capture.CapturedOutcome:
     """Run one long tool job under the watchdog and return its bounded outcome.
 
@@ -459,10 +483,17 @@ def run_watched_command(
     time, the child and reader are closed with bounded cleanup, and
     :class:`ToolWentSilent` is raised with a bounded diagnostic excerpt.
 
+    A command that asks for ffmpeg's progress report promises progress, so its
+    silence window starts at launch and the first valid update must arrive in
+    time. A command without that promise keeps the old rule: its window starts
+    only after a valid update.
+
     ``line_source`` is the injected event seam the existing watchdog tests use.
     Production Cleanup passes no line source and always uses the drain worker.
     """
     prepared = clip_normalizer.with_progress_report(command)
+    if expect_progress is None:
+        expect_progress = "-progress" in prepared
     process = (spawn or _start_process)(prepared)
     if line_source is not None:
         source = line_source(process)
@@ -475,6 +506,7 @@ def run_watched_command(
             clock=clock,
             poll_seconds=poll_seconds,
             tick=tick,
+            expect_progress=expect_progress,
         )
     return _run_bounded_watched(
         reducer=reducer,
@@ -484,4 +516,5 @@ def run_watched_command(
         clock=clock,
         poll_seconds=poll_seconds,
         tick=tick,
+        expect_progress=expect_progress,
     )
