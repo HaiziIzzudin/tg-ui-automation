@@ -223,6 +223,8 @@ def _control_copy(
             outcome.return_code == 0
             and "-filter_complex" in command
             and "-i" in command
+            and "-y" in command
+            and any("atrim=end=" in str(part) for part in command)
         ):
             source = command[command.index("-i") + 1]
             if os.path.basename(source) == source_name:
@@ -295,9 +297,17 @@ def test_a_constituent_sound_shortfall_is_refused_by_exact_proof_without_rewrite
     assert _no_day_marks(day_folder) == []
     unfinished = result.summary.unfinished[0]
     assert "Fixed Copy check" in unfinished
-    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in unfinished
+    assert "the proved sound-end mismatch was held without writing a replacement" in unfinished
     assert "no sound rewrite was attempted" in unfinished
     assert "join was not built" in unfinished
+    assert "stage=Fixed Copy check" in unfinished
+    assert "route=retimed" in unfinished
+    assert "before picture end=" in unfinished
+    assert "before sound end=" in unfinished
+    assert "sound origin=0.000000 s" in unfinished
+    assert "planned sample boundary=281600 at 48000/s" in unfinished
+    assert "failed check=F4" in unfinished
+    assert "already matches the baseline's effective sound plan" in unfinished
     assert f"({expected_microseconds} us" in unfinished or (
         "before its pictures do" in unfinished
     )
@@ -342,10 +352,11 @@ def test_a_refused_constituent_is_not_rewritten_retried_or_joined(
     assert _no_day_marks(day_folder) == []
     unfinished = result.summary.unfinished[0]
     assert "fixed copy's sound does not end with its pictures" in unfinished
-    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in unfinished
+    assert "the proved sound-end mismatch was held without writing a replacement" in unfinished
     assert "no sound rewrite was attempted" in unfinished
     assert "join was not built" in unfinished
     assert "66.7 ms before its pictures do" in unfinished
+    assert "reason_kind=equivalent_plan" in unfinished
     assert "pictures in previously verified copies: 0" in unfinished
     assert "no earlier Fixed Copy passed" in unfinished
     assert "the failed Clip's own picture count is 176" in unfinished
@@ -380,8 +391,10 @@ def test_an_unexplained_picture_growth_blocks_without_a_rewrite(
     assert "179" in unfinished
     assert "176" in unfinished
     assert "not explained" in unfinished
-    assert "exact retimed sound-end proof was unavailable" in unfinished
+    assert "reason_kind=proof_unavailable" in unfinished
+    assert "the exact presentation proof was unavailable" in unfinished
     assert "no sound rewrite was attempted" in unfinished
+    assert "join was not built" in unfinished
     assert "rewritten once" not in caplog.text
     assert "pictures in previously verified copies: 0" in unfinished
     assert "no earlier Fixed Copy passed" in unfinished
@@ -453,6 +466,8 @@ def test_a_failed_second_copy_labels_the_earlier_verified_copies(
     assert "pictures in previously verified copies: 176" in unfinished
     assert "no earlier Fixed Copy passed" not in unfinished
     assert "the failed Clip's own picture count is 100 (basis converted" in unfinished
+    assert "the proved sound-end mismatch was held without writing a replacement" in unfinished
+    assert "reason_kind=equivalent_plan" in unfinished
 
 
 def test_an_unproved_count_basis_is_unavailable_and_writes_the_copy_once(
@@ -559,6 +574,8 @@ def _proof_only_constituent_runner(tool, controlled, first):
             outcome.return_code == 0
             and "-filter_complex" in command
             and "-i" in command
+            and "-y" in command
+            and any("atrim=end=" in str(part) for part in command)
             and os.path.basename(command[command.index("-i") + 1]) == first.name
         ):
             output = command[-1]
@@ -1008,7 +1025,7 @@ class _ShortFirstCopyMedia:
         self, list_path, output_path, creation_time, *, allowed_root=None, allowed_paths=None
     ):
         return clip_normalizer.build_group_join_command(
-            list_path, output_path, creation_time, "ffmpeg"
+            list_path, output_path, creation_time, "ffmpeg", copyts=True
         )
 
 
@@ -1016,7 +1033,7 @@ class _ShortFirstCopyMedia:
     FFMPEG is None or FFPROBE is None,
     reason="ffmpeg and ffprobe are not on PATH",
 )
-def test_generated_six_six_point_seven_ms_shortfall_holds_without_rewrite_or_join(
+def test_generated_two_clip_constituent_sound_corrects_then_joins_with_exact_final_proof(
     tmp_path,
 ):
     day_folder = tmp_path / DAY_FOLDER_NAME
@@ -1040,6 +1057,27 @@ def test_generated_six_six_point_seven_ms_shortfall_holds_without_rewrite_or_joi
     )
     bin_box = tmp_path / "recycle-bin"
     bin_box.mkdir()
+    real_runner = cleanup_engine.run_bounded_cleanup_command
+    commands = {"correction": 0, "copy": 0, "join": 0}
+    final_paths = []
+
+    def runner(command):
+        outcome = real_runner(command)
+        parts = list(command)
+        if cleanup_engine.outcome_return_code(outcome) == 0:
+            if any("atrim=start_sample=" in str(part) for part in parts):
+                commands["correction"] += 1
+            elif (
+                "-filter_complex" in parts
+                and "-y" in parts
+                and any("atrim=end=" in str(part) for part in parts)
+            ):
+                commands["copy"] += 1
+            elif "-f" in parts and parts[parts.index("-f") + 1] == "concat":
+                commands["join"] += 1
+                final_paths.append(parts[-1])
+        return outcome
+
     engine = cleanup_engine.DayCleanup(
         str(day_folder),
         index_check=ready,
@@ -1047,20 +1085,55 @@ def test_generated_six_six_point_seven_ms_shortfall_holds_without_rewrite_or_joi
             str(path), str(bin_box / os.path.basename(str(path)))
         ),
         recycle_probe=lambda: None,
+        free_space_bytes=lambda folder: 10 ** 12,
         growth_check_seconds=0.1,
         wait_poll_seconds=0.1,
         disk_warn_bytes=1024 ** 2,
         disk_stop_bytes=1024,
         media=media,
+        runner=runner,
     )
     result = engine.run()
 
-    assert result.exit_code == EXIT_STOPPED
-    # The exact proof refused this genuine shortfall without a rewrite or join.
-    assert len(media.copies) == 1
-    assert media.copies[0][0] == str(first)
-    assert first.is_file()
-    assert second.is_file()
-    assert list(bin_box.iterdir()) == []
-    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
-    assert _no_day_marks(day_folder) == []
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = day_folder / "Alif_20260105_230000.mp4"
+    assert final.is_file()
+    assert commands["copy"] == 2
+    assert commands["correction"] == 1
+    assert commands["join"] == 1
+    assert not first.exists() and not second.exists()
+    assert (bin_box / first.name).is_file()
+    assert (bin_box / second.name).is_file()
+    merged = [
+        line for line in note_lines(day_folder) if line.startswith("MERGED")
+    ]
+    assert len(merged) == 1
+    assert "sound rewritten once" in merged[0]
+    assert "sample boundary 281600" in merged[0]
+    assert "at the Fixed Copy check" in merged[0]
+    assert "sound end proved on the exact presentation timeline without a rewrite" not in merged[0]
+    log_text = "\n".join(result.messages)
+    assert "written_and_proved" in log_text
+    assert "exact joined D4" in log_text
+    # The final file really has both Clip pictures in order and its exact
+    # joined presentation endpoint is in the joined band at the final name.
+    total_frames = 276
+    first_pixel = _frame_rgb(final, 0)
+    last_pixel = _frame_rgb(final, total_frames - 1)
+    assert first_pixel[0] > first_pixel[2]
+    assert last_pixel[2] > last_pixel[0]
+    ends = _presented_ends(final)
+    exact = cleanup_checks.read_exact_endpoints(
+        FFMPEG,
+        str(final),
+        route=cleanup_checks.EXACT_ROUTE_JOINED,
+        decoded_picture_count=total_frames,
+        decoded_picture_seconds=total_frames / 30,
+        decoded_sound_seconds=ends["audio"],
+        accepted_picture_count=total_frames,
+    )
+    assert exact.available, exact.problem
+    ok, reason, _note = cleanup_checks.judge_exact_sound_end(
+        exact, early_microseconds=33334
+    )
+    assert ok, reason

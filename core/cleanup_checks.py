@@ -1086,7 +1086,17 @@ def build_exact_endpoints(
     picture_span = picture_end - picture_start
     if decoded_picture_seconds is not None:
         decoded_span = _exact_seconds(decoded_picture_seconds)
-        if decoded_span is None or abs(decoded_span - picture_span) > _exact_tick_tolerance(video_tb):
+        picture_tolerance = _exact_tick_tolerance(video_tb)
+        if route == EXACT_ROUTE_JOINED:
+            # A concatenated container can shift the first presented picture
+            # off zero; the decoder's progress end then counts one whole frame
+            # past the stream-relative span even though its frame count and the
+            # exact packet intervals agree. Allow at most that one picture
+            # period, never an arbitrary drift.
+            picture_tolerance = max(
+                picture_tolerance, Fraction(1, int(FRAME_RATE))
+            )
+        if decoded_span is None or abs(decoded_span - picture_span) > picture_tolerance:
             return _exact_unavailable(
                 route,
                 "the decoded picture end does not match the exact presented picture intervals",
@@ -2721,6 +2731,20 @@ def build_sound_correction_plan(
                 reason_kind = "unresolved_baseline_plan"
                 base_reason = "the baseline sound plan held no positive samples"
                 old_boundary = None
+            elif abs(target - picture_exact) <= (
+                Fraction(1, 1_000_000)
+                + (
+                    baseline_exact.picture_time_base
+                    if baseline_exact is not None
+                    and baseline_exact.picture_time_base is not None
+                    else Fraction(0)
+                )
+            ):
+                # The writer names its target to six decimal places and the
+                # presented picture end is quantized to its tick. A target that
+                # is the picture end written in that decimal form is the same
+                # plan, not a one-sample tail change from the rounding.
+                old_boundary = boundary
     old_tuple = (
         _effective_sound_plan(old_boundary, real)
         if old_boundary is not None

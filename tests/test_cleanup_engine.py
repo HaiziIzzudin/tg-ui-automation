@@ -1302,7 +1302,7 @@ def summary_payloads(day_folder):
     return [
         line[len("SUMMARY   "):]
         for line in note_lines(day_folder)
-        if line.startswith("SUMMARY") and "=" in line
+        if line.startswith("SUMMARY") and line.startswith("SUMMARY   day=")
     ]
 
 
@@ -1311,7 +1311,7 @@ def summary_block(day_folder):
     return [
         line[len("SUMMARY   "):]
         for line in note_lines(day_folder)
-        if line.startswith("SUMMARY") and "=" not in line
+        if line.startswith("SUMMARY   ") and not line.startswith("SUMMARY   day=")
     ]
 
 
