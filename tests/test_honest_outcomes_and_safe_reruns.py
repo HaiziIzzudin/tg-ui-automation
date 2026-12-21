@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import daily_cleanup
 from core import cleanup_engine
+from core import clip_normalizer
 from core import test_seam
 from core.cleanup_engine import (
     DAY_NOTE_NAME,
@@ -178,6 +179,8 @@ def short_copy_runner(tool, source_name, state):
             outcome.return_code == 0
             and "-filter_complex" in command
             and "-i" in command
+            and "-y" in command
+            and any("atrim=end=" in str(part) for part in command)
         ):
             source = command[command.index("-i") + 1]
             if os.path.basename(source) == source_name:
@@ -252,18 +255,21 @@ def test_mixed_outcome_then_safe_rerun_through_real_entry(
     assert "Unfinished:     Bilal:" in block
     assert BILAL_FIRST in block or "Bilal_261106_230000.mp4" in block
     assert "Fixed Copy check" in block
-    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in block
+    assert (
+        "the proved sound-end mismatch was held without writing a replacement"
+        in block
+    )
     assert "no sound rewrite was attempted and the join was not built" in block
+    assert "reason_kind=equivalent_plan" in block
+    assert "stage=Fixed Copy check" in block
+    assert "route=retimed" in block
+    assert "before picture end=5.866666" in block
+    assert "before sound end=5.800000" in block
+    assert "failed check=F4" in block
     assert "after one targeted rewrite" not in block
     assert "pictures in previously verified copies: 0" in block
     assert "no earlier Fixed Copy passed" in block
     assert "the failed Clip's own picture count is 176" in block
-    assert "check F4 at the Fixed Copy check" in block
-    assert "clock basis: presentation clock" in block
-    assert "copy picture end 5.866666" in block
-    assert "sound end 5.800000" in block
-    assert "copy pictures 176" in block
-    assert "Original pictures 176" in block
     assert "People:         2 (1 finished, 1 stopped)" in block
     assert "Day complete:   NO" in block
     assert "Bilal:" in first_printed
@@ -546,38 +552,62 @@ def test_a_failed_rewrite_write_is_reported_as_a_write_failure_through_entry(
 ):
     tool = FakeRecordingTool()
     day_folder, alif, alif_clip, bilal, first, second = _mixed_setup(tmp_path, tool)
-    state = {"short": True}
-    base = short_copy_runner(tool, first.name, state)
-    writes = {"count": 0}
+    writes = {"count": 0, "corrections": 0}
+    original_copy_command = clip_normalizer.build_copy_command
+
+    def legacy_first_copy(
+        source_path, output_path, creation_time, box, **kwargs
+    ):
+        if os.path.basename(source_path) == first.name and kwargs.get("sound"):
+            sound = kwargs["sound"]
+            kwargs["sound"] = clip_normalizer.SoundFacts(
+                sound.picture_seconds - 2 / 30,
+                sound.has_usable_sound,
+            )
+        return original_copy_command(
+            source_path, output_path, creation_time, box, **kwargs
+        )
+
+    monkeypatch.setattr(
+        clip_normalizer, "build_copy_command", legacy_first_copy
+    )
+    real = tool.__call__
 
     def rewrite_write_fails(command):
+        if any("atrim=start_sample=" in str(part) for part in command):
+            writes["corrections"] += 1
+            return test_seam.LegacyCommandOutcome(1, "disk full")
+        outcome = real(command)
         if (
-            "-filter_complex" in command
+            outcome.return_code == 0
+            and "-filter_complex" in command
             and "-i" in command
+            and "-y" in command
+            and any("atrim=end=" in str(part) for part in command)
             and os.path.basename(command[command.index("-i") + 1]) == first.name
         ):
             writes["count"] += 1
-            if writes["count"] == 2:
-                return test_seam.LegacyCommandOutcome(1, "disk full")
-        return base(command)
+            tool.sound_ends[command[-1]] = _atrim_target(command)
+        return outcome
 
     drive_entry(monkeypatch, tool, bin_folder, clock, runner=rewrite_write_fails)
     code = daily_cleanup.main([str(day_folder)])
     assert code == EXIT_STOPPED
     assert files_unchanged(first, second)
     block = "\n".join(summary_block(day_folder))
-    # No correction writer is enabled for this ladder yet: the exact refusal
-    # stops before any second write, so the injected rewrite write is never
-    # reached and is not reported as a write failure.
+    # The one changed sample plan ran once; its failed write was reported as a
+    # write failure and no join followed.
     assert writes["count"] == 1
-    assert "could not be written" not in block
-    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in block
-    assert "no sound rewrite was attempted and the join was not built" in block
-    assert "after one targeted rewrite" not in block
+    assert writes["corrections"] == 1
+    assert "could not be written" in block
+    assert "outcome=write_failed" in block
+    assert "stage=Fixed Copy check" in block
+    assert "failed check=F4" in block
+    assert "join was not built" in block
+    assert "no sound rewrite was attempted" not in block
     assert "Fixed Copy check" in block
     assert BILAL_FIRST in block
     assert "no earlier Fixed Copy passed" in block
-    assert "cleanup again" not in block.lower()
     assert not any(
         line.startswith(("FIXED", "MERGED", "RECYCLED"))
         and "Bilal" in line

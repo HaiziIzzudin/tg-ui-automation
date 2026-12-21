@@ -1156,6 +1156,8 @@ def build_group_join_command(
     output_path: str,
     creation_time: datetime.datetime,
     tool_path: str = DEFAULT_VIDEO_TOOL,
+    *,
+    copyts: bool = False,
 ) -> List[str]:
     """Return the command that joins uniform files into one, by copying.
 
@@ -1173,6 +1175,12 @@ def build_group_join_command(
     every frame is present, which is the check the caller relies on. The finished
     file gets ``faststart`` so its index sits at the front, and the creation time
     is stamped afresh because a copy of metadata never preserves it.
+
+    When *copyts* is on, the demuxer keeps the copies' own presentation
+    timestamps from zero instead of letting the muxer shift the first picture
+    back by one sound frame. The Windows join opts in so nested Group File joins
+    tile without a seam offset; the default stays unchanged for Android and
+    direct callers.
     """
     moment = format_creation_time(creation_time)
     return [
@@ -1181,6 +1189,7 @@ def build_group_join_command(
         "-nostdin",
         "-v", "error",
         "-y",
+        *(["-copyts"] if copyts else []),
         "-f", "concat",
         "-safe", "0",
         "-i", list_path,
