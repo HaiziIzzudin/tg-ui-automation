@@ -12,6 +12,7 @@ on a two-second synthetic Clip and skips with a clear message when the tool is
 absent; it is the only test that spends time in a real encoder.
 """
 import datetime
+import hashlib
 import os
 import re
 import shutil
@@ -175,6 +176,15 @@ class FakeRecordingTool:
         self.tolerant_reads_return_nothing = set()
         self.rebuild_references = {}
         self.rebuild_outputs = []
+        # The identity of each file's picture payload sequence. A copying
+        # command inherits its source's identity, so a reproduced picture keeps
+        # the same ordered payload hashes.
+        self.picture_ids = {}
+        # What the read-only normalized sound observation answers, keyed by
+        # source path. A missing entry answers the source's sound duration at
+        # 48,000 samples a second.
+        self.normalized_samples = {}
+        self.normalized_failures = set()
 
     def shape(self, tool_path, path):
         """Answer the picture's size the way one written frame would.
@@ -229,18 +239,26 @@ class FakeRecordingTool:
         if wanted is None:
             return None
         prefix = cleanup_engine.TEMP_PREFIX
+        matches = []
         for stored, value in table.items():
             base = os.path.basename(stored)
             if not base.startswith(prefix):
                 continue
             inner = base[len(prefix):]
             # A day file's temporary name is the run's own token, one dash, and
-            # the real name; drop the token and compare the name exactly.
+            # the real name; drop the token and compare the name exactly. A
+            # sound-correction candidate carries one more ``sound-`` marker.
             token = re.match(r"^[0-9a-f]{8}-", inner)
             if token:
                 inner = inner[token.end():]
+            if inner.startswith("sound-"):
+                inner = inner[len("sound-"):]
             if inner == wanted:
-                return value
+                matches.append(value)
+        if matches:
+            # The correction candidate is written after its retained baseline,
+            # so the newest matching table entry is the live artifact.
+            return matches[-1]
         return None
 
     def converted_count(self, path):
@@ -259,6 +277,11 @@ class FakeRecordingTool:
         # command line: a healthy reference, a broken Clip, and -dst.
         if index_rebuild.QUIET_FLAG in command and "-dst" in command:
             return self._rebuild(command)
+
+        # The read-only normalized sound observation prints one final sample
+        # count from astats.
+        if any("astats=metadata=1:reset=0" in str(part) for part in command):
+            return self._normalized_sound_answer(command)
 
         # The source timing probes are ffprobe commands with compact output.
         if "-show_entries" in command:
@@ -307,7 +330,36 @@ class FakeRecordingTool:
                 return test_seam.LegacyCommandOutcome(1, "cannot open the input")
 
         output = command[-1]
-        if "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
+        correction = bool(
+            any(
+                "atrim=start_sample=" in str(part)
+                or "apad=whole_len=" in str(part)
+                for part in command
+            )
+        )
+        if correction:
+            # The sample-addressed writer copies the baseline picture unchanged
+            # and normalizes the admitted source sound once to the planned
+            # sample count.
+            content = b"corrected copy"
+            frames, seconds = self._lookup(self.media, sources[0])
+            self.sound_ends[output] = self._correction_sound_end(command, seconds)
+            self.shapes[output] = self.shape(None, sources[0])
+            self.codecs[output] = self._lookup(self.codecs, sources[0]) or "h264"
+            converted = self.converted_count(sources[0])
+            if len(sources) > 1:
+                knob = self._lookup(self.source_timings, sources[0]) or {}
+                origin = Fraction(str(knob.get("audio_start_time", 0)))
+                self.source_timings[output] = {
+                    "start_time": knob.get("start_time", 0),
+                    "duration": max(seconds, float(self._correction_sound_end_spans(command, origin))),
+                    "video_start_time": knob.get("video_start_time", 0),
+                    "video_duration": knob.get("video_duration", seconds),
+                    "audio_start_time": float(origin),
+                    "audio_duration": float(self._correction_sound_end_spans(command, origin)),
+                    "audio": (float(origin), float(self._correction_sound_end_spans(command, origin))),
+                }
+        elif "-c:v" in command and command[command.index("-c:v") + 1] == "copy":
             # A remux carries the picture and its timeline across untouched, and
             # the sound chain cuts the sound at that picture.
             content = b"fixed copy"
@@ -345,10 +397,51 @@ class FakeRecordingTool:
         Path(output).write_bytes(content)
         self.media[output] = (frames, seconds)
         self.converted[output] = converted
+        if output not in self.picture_ids:
+            inherited = self._lookup(self.picture_ids, sources[0])
+            self.picture_ids[output] = inherited or str(sources[0])
         if "-vn" in command:
             # The sound-only day writes no picture stream at all.
             self.pictureless.add(str(output))
         return test_seam.LegacyCommandOutcome(0, "")
+
+    def _correction_sound_end_spans(self, command, origin):
+        boundary = 0
+        for part in command:
+            text = str(part)
+            if "end_sample=" in text:
+                try:
+                    boundary = int(text.split("end_sample=", 1)[1].split(",")[0].split("]")[0])
+                except ValueError:
+                    boundary = 0
+        return Fraction(boundary, clip_normalizer.TARGET_AUDIO_SAMPLE_RATE) + origin
+
+    def _correction_sound_end(self, command, seconds):
+        knob_origin = Fraction(0)
+        end = self._correction_sound_end_spans(command, knob_origin)
+        return float(end)
+
+    def _normalized_sound_answer(self, command):
+        source = command[command.index("-i") + 1]
+        if str(source) in self.normalized_failures:
+            return test_seam.LegacyCommandOutcome(1, "normalized sound read failed\n")
+        override = self._lookup(self.normalized_samples, source)
+        if override is not None:
+            samples = int(override)
+        else:
+            knob = self._lookup(self.source_timings, source) or {}
+            if "audio" in knob and knob["audio"] is not None:
+                duration = Fraction(str(knob["audio"][1]))
+            else:
+                sound_end = self._lookup(self.sound_ends, source)
+                facts = self._lookup(self.media, source)
+                duration = Fraction(str(
+                    sound_end if sound_end is not None else (facts[1] if facts else 0)
+                ))
+            samples = int(duration * clip_normalizer.TARGET_AUDIO_SAMPLE_RATE)
+        return test_seam.LegacyCommandOutcome(
+            0, f"Number of samples: {samples}\n"
+        )
 
     @staticmethod
     def _source_time_base(knob):
@@ -529,12 +622,20 @@ class FakeRecordingTool:
                 else:
                     intervals = [(start, self._source_seconds(facts[1]))]
         lines = []
-        for pts, duration in intervals:
+        want_hash = "-show_data_hash" in command
+        picture_id = self._lookup(self.picture_ids, source) or str(source)
+        for index, (pts, duration) in enumerate(intervals):
             pts_ticks = int(pts / time_base)
             duration_ticks = int(duration / time_base)
-            lines.append(
-                f"packet|pts={pts_ticks}|duration={duration_ticks}\n"
-            )
+            line = f"packet|pts={pts_ticks}|duration={duration_ticks}"
+            if want_hash:
+                digest = hashlib.md5(
+                    f"{picture_id}|{index}|{pts_ticks}|{duration_ticks}".encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+                line += f"|data_hash=MD5:{digest}"
+            lines.append(line + "\n")
         return test_seam.LegacyCommandOutcome(0, "".join(lines))
 
     @staticmethod
