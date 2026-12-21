@@ -701,7 +701,8 @@ class TestTheHealingMarks:
         ):
             note.append(NoteRecord(kind, "Alif/x.mp4"))
 
-        assert "alif/x.mp4" in note.handled_paths()
+        assert "Alif/x.mp4" in note.handled_paths()
+        assert "alif/x.mp4" not in note.handled_paths()
 
     def test_a_salvaged_clip_is_never_healed_again(
         self, day_folder, tool, bin_folder, clock

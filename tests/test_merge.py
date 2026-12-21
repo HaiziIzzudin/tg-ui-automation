@@ -1220,8 +1220,8 @@ class TestEndState:
         lines = note_lines(day_folder)
         assert sum(1 for line in lines if line.startswith("SKIPPED")) == 1
         note = cleanup_engine.DayNote.load(str(day_folder))
-        assert "alif/alif_260105_230000.mp4" not in note.handled_paths()
-        assert "alif/alif_260105_233000.mp4" not in note.handled_paths()
+        assert "Alif/Alif_260105_230000.mp4" not in note.handled_paths()
+        assert "Alif/Alif_260105_233000.mp4" not in note.handled_paths()
 
     def test_a_refused_bin_keeps_every_original_and_the_day_is_still_finished(
         self, day_folder, person, tool, bin_box, clock

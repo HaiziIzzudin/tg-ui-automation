@@ -910,7 +910,7 @@ class TestTheBlackKind:
         loaded = DayNote.load(str(tmp_path))
 
         assert loaded.count(NOTE_BLACK) == 1
-        assert "alif/alif_260105_231500.mp4" not in loaded.handled_paths()
+        assert "Alif/Alif_260105_231500.mp4" not in loaded.handled_paths()
 
     def test_the_kind_is_registered_wherever_kinds_are_listed(self):
         assert NOTE_BLACK in cleanup_engine.NOTE_KINDS

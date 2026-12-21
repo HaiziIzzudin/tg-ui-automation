@@ -63,7 +63,7 @@ def clock():
 
 
 def busy_replacer(real, when, failures):
-    """Return an ``os.replace`` that refuses *failures* times for *when* targets."""
+    """Return an ``os.rename`` that refuses *failures* times for *when* targets."""
     state = {"left": failures}
 
     def replace(source, target, *args, **kwargs):
@@ -95,10 +95,10 @@ class TestWaitingForAMomentaryHandle:
         source = tmp_path / "source.mp4"
         target = tmp_path / "target.mp4"
         source.write_bytes(b"day")
-        real = os.replace
+        real = os.rename
         monkeypatch.setattr(
             cleanup_engine.os,
-            "replace",
+            "rename",
             busy_replacer(real, lambda name: name.endswith("target.mp4"), 2),
         )
         pauses = []
@@ -117,10 +117,10 @@ class TestWaitingForAMomentaryHandle:
         source = tmp_path / "source.mp4"
         target = tmp_path / "target.mp4"
         source.write_bytes(b"day")
-        real = os.replace
+        real = os.rename
         monkeypatch.setattr(
             cleanup_engine.os,
-            "replace",
+            "rename",
             busy_replacer(real, lambda name: name.endswith("target.mp4"), 99),
         )
         pauses = []
@@ -172,11 +172,11 @@ class TestARealDayMeetsARealLock:
         person = day_folder / "Alif"
         person.mkdir()
         original = write_clip(person, CLIP_NAME, tool)
-        real = os.replace
+        real = os.rename
         final_path = day_folder / DAY_FILE_NAME
         monkeypatch.setattr(
             cleanup_engine.os,
-            "replace",
+            "rename",
             busy_replacer(
                 real, lambda name: name.endswith(os.path.basename(str(final_path))), 99
             ),
