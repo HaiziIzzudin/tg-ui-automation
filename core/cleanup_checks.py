@@ -213,6 +213,10 @@ class CheckResult:
     reason: str = ""
     note: str = ""
     measurement: Optional[object] = None
+    # The sentence for every failed row, in the same order as ``failures``.
+    # ``reason`` stays the leading sentence for older callers; the aggregate
+    # keeps later rows (for example joined D4 behind D3) reportable.
+    reasons: Tuple[str, ...] = ()
 
     @property
     def failed(self) -> str:
@@ -1603,6 +1607,7 @@ def _verdict(
         reason=reasons[0] if reasons else "",
         note="; ".join(notes),
         measurement=measurement,
+        reasons=tuple(reasons),
     )
 
 

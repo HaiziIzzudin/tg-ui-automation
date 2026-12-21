@@ -673,6 +673,106 @@ def _copy_measurement_with_exact(
     )
 
 
+def test_joined_exact_builder_holds_internal_gap_and_overlap_with_equal_counts_and_endpoints():
+    count = 60
+    time_base = Fraction(1, 30_000)
+    header = _header(
+        start=0,
+        duration=2,
+        video_start=0,
+        video_duration=2,
+        video_tb=time_base,
+        audio=(0, 2),
+    )
+    grid = _grid_ticks(count, time_base)
+    clean_video = _packets_from_ticks(grid, time_base)
+    clean_audio = _seconds_packets([(0, 2)], Fraction(1, 48_000))
+    common = dict(
+        route=cleanup_checks.EXACT_ROUTE_JOINED,
+        decoded_picture_count=count,
+        decoded_picture_seconds=2.0,
+        decoded_sound_seconds=2.0,
+        accepted_picture_count=count,
+    )
+    clean = cleanup_checks.build_exact_endpoints(
+        header, clean_video, clean_audio, **common
+    )
+    assert clean.available, clean.problem
+
+    # Picture intervals: one frame starts 500 ticks early, overlapping its
+    # predecessor, and leaves a 500-tick gap before the next. Count and final
+    # endpoint are unchanged.
+    bad_picture = list(grid)
+    pts, duration = bad_picture[20]
+    bad_picture[20] = (pts - 500, duration)
+    damaged_video = _packets_from_ticks(bad_picture, time_base)
+    picture_exact = cleanup_checks.build_exact_endpoints(
+        header, damaged_video, clean_audio, **common
+    )
+    assert not picture_exact.available
+    assert "gap" in picture_exact.problem or "overlap" in picture_exact.problem
+
+    # Sound intervals: the same equal-count, equal-endpoint overlap and gap
+    # must also hold on the sound stream alone.
+    audio_ticks = [(index * 24_000, 24_000) for index in range(4)]
+    clean_audio_ticks = _packets_from_ticks(audio_ticks, Fraction(1, 48_000))
+    good_audio = cleanup_checks.build_exact_endpoints(
+        header, clean_video, clean_audio_ticks, **common
+    )
+    assert good_audio.available, good_audio.problem
+    bad_audio_ticks = list(audio_ticks)
+    pts, duration = bad_audio_ticks[2]
+    bad_audio_ticks[2] = (pts - 4_800, duration)
+    damaged_audio = _packets_from_ticks(
+        bad_audio_ticks, Fraction(1, 48_000)
+    )
+    sound_exact = cleanup_checks.build_exact_endpoints(
+        header, clean_video, damaged_audio, **common
+    )
+    assert not sound_exact.available
+    assert "gap" in sound_exact.problem or "overlap" in sound_exact.problem
+
+
+def test_joined_exact_d4_uses_joined_band_and_keeps_d3_and_all_reasons():
+    def joined_day(difference_us, file_seconds=10.0):
+        return cleanup_checks.DayMeasurement(
+            pictures=300,
+            file_seconds=file_seconds,
+            picture_end_seconds=10.0,
+            pieces=(cleanup_checks.PieceVerdict(pictures=300),),
+            groups_joined=1,
+            recorded_seconds=10.0,
+            kept_seconds=10.0,
+            read_name="day.mp4",
+            final_name="day.mp4",
+            merged=True,
+            exact=_exact_available(difference_us, route="joined"),
+            native_pictures=300,
+        )
+
+    assert cleanup_checks.check_day_file(
+        joined_day(-33_334)
+    ).passed
+    assert "D4" in cleanup_checks.check_day_file(joined_day(-33_335)).failures
+
+    # D3 stays failed while the exact joined D4 passes; both deciding reasons
+    # remain in the aggregate verdict.
+    verdict = cleanup_checks.check_day_file(
+        joined_day(0, file_seconds=9.8)
+    )
+    assert "D3" in verdict.failures
+    assert "D4" not in verdict.failures
+    assert len(verdict.reasons) == len(verdict.failures)
+    assert "seconds long where its" in verdict.reasons[0]
+
+    # When both fail, both rows and both sentences are kept.
+    both = cleanup_checks.check_day_file(
+        joined_day(-50_000, file_seconds=9.8)
+    )
+    assert set(both.failures) >= {"D3", "D4"}
+    assert len(both.reasons) == len(both.failures)
+
+
 def test_exact_sound_pass_does_not_clear_another_failing_required_row():
     day = cleanup_checks.DayMeasurement(
         pictures=300,

@@ -845,6 +845,10 @@ class Failure:
     plain: str
     detail: str = ""
     names_expected: bool = False
+    # True when a second build/retry must not run: the failure is an endpoint
+    # refusal or an unavailable endpoint proof, where an identical rewrite is
+    # never the answer.
+    no_retry: bool = False
 
 
 def _one_line(text: str) -> str:
@@ -3495,6 +3499,7 @@ MAX_COPY_ATTEMPTS = 2
 # The stage names carried in a proof problem and its report.
 STAGE_FIXED_COPY = "Fixed Copy check"
 STAGE_SINGLE_FILE = "single-file day check"
+STAGE_JOINED_DAY = "joined day check"
 STAGE_BUILT_PICTURE = "Built Picture check"
 
 
@@ -3558,6 +3563,8 @@ class ExactReview:
     exact_sound_passed: bool = False
     exact: object = None
     problem: Optional[ProofProblem] = None
+    deciding_row: str = ""
+    artifact_measurement: object = None
 
 
 class ClipSteps:
@@ -4282,6 +4289,15 @@ class CopyBatch:
     failed_picture_count: Optional[int] = None
     failed_picture_basis: str = ""
     failed_picture_native: Optional[int] = None
+    # Copies accepted through read-only exact proof (without a rewrite) and how
+    # many of those were proof-only. Any escalation makes the joined file owe
+    # exact joined D4 on its own timeline and again at its final name.
+    escalated: int = 0
+    proof_only: int = 0
+
+    @property
+    def exact_required(self) -> bool:
+        return self.escalated > 0
 
 
 @dataclass(frozen=True)
@@ -9205,6 +9221,16 @@ class DayCleanup:
                         f"passed every check."
                     )
                 return None
+            if problem.no_retry:
+                # An endpoint refusal or unavailable endpoint proof gets one
+                # build and no identical rebuild: another join with the same
+                # inputs cannot change the endpoint evidence.
+                logger.info(
+                    f"{person_name}: build {number} of the day's file stopped at "
+                    f"an endpoint refusal or unavailable endpoint proof "
+                    f"({problem.plain}); it was not rebuilt from the same pieces."
+                )
+                return problem
             if number < MAX_DAY_BUILDS:
                 logger.warning(
                     f"{person_name}: build {number} of {MAX_DAY_BUILDS} of the "
@@ -9213,6 +9239,13 @@ class DayCleanup:
                 )
         plain = problem.plain if problem is not None else "no build was made"
         detail = problem.detail if problem is not None else ""
+        if problem is not None and problem.no_retry:
+            logger.error(
+                f"{person_name}: the day's file was left unfinished ({plain}), "
+                f"so every Original stays where it lies and nothing was marked."
+                + (f" ({detail})" if detail else "")
+            )
+            return problem
         logger.error(
             f"{person_name}: the second build of the day's file still failed "
             f"({plain}), so the day was left unfinished; every Original stays "
@@ -12280,7 +12313,11 @@ class DayCleanup:
                     if review.problem is None:
                         return ScratchAttemptOutcome(
                             "exact_passed",
-                            measured=review,
+                            measured=(
+                                review.artifact_measurement
+                                if review.artifact_measurement is not None
+                                else review
+                            ),
                             checked=checked,
                             used_unchanged_retry=retried,
                             exact_review=review,
@@ -12623,8 +12660,7 @@ class DayCleanup:
                 return Failure(
                     plain=(
                         "the day file's exact sound-end proof was unavailable at "
-                        "the final single-file check, so it is not a complete copy "
-                        "of the day"
+                        "the day-file check, so it is not a complete copy of the day"
                     ),
                     detail=verdict.reason,
                     names_expected=True,
@@ -12996,6 +13032,7 @@ class DayCleanup:
 
         batch = CopyBatch()
         scratch: List[str] = []
+        join_proof_state = {"exact_required": False}
 
         try:
             build_error: Optional[Failure] = None
@@ -13064,6 +13101,7 @@ class DayCleanup:
             def build() -> Optional[Failure]:
                 """Join the copies once, and check the day file that came out."""
                 before = len(scratch)
+                capture: dict = {}
                 try:
                     problem = self._build_copy_join(
                         batch.copies, groups, temporary_path, creation_moment, scratch
@@ -13074,7 +13112,11 @@ class DayCleanup:
                             healed,
                             batch.measurements,
                             len(groups),
+                            require_exact=batch.exact_required,
+                            capture=capture,
                         )
+                    if problem is None and capture.get("exact_required"):
+                        join_proof_state["exact_required"] = True
                 except BaseException:
                     self._remove_quietly(temporary_path)
                     self._drop_scratch(scratch, before)
@@ -13117,6 +13159,25 @@ class DayCleanup:
         )
         if batch.repaired:
             record_detail += ", sound rewritten once to the proved picture end"
+        if batch.proof_only:
+            record_detail += (
+                ", sound end proved on the exact presentation timeline without "
+                f"a rewrite for {batch.proof_only} Fixed Copy(s)"
+            )
+
+        def prove_final(path: str) -> Optional[str]:
+            failure = self._verify_copy_join(
+                path,
+                healed,
+                batch.measurements,
+                len(groups),
+                require_exact=join_proof_state["exact_required"],
+                final=True,
+            )
+            if failure is None:
+                return None
+            return say_plainly(failure.plain, failure.detail)
+
         outcome = self._promote_day_file(
             person_name,
             healed,
@@ -13124,9 +13185,7 @@ class DayCleanup:
             final_path,
             NOTE_MERGED,
             record_detail,
-            lambda path: self._verify_copy_join(
-                path, healed, batch.measurements, len(groups)
-            ),
+            prove_final,
             # A whole Clip with no usable sound is declared by the promotion, as
             # the one-Clip path declares it. A piece's rescue was declared by the
             # ladder against the Clip it came from, so a scratch path never
@@ -13231,11 +13290,32 @@ class DayCleanup:
                     )
                 return None
 
+            last_refusal: List[ProofProblem] = []
+
             def inspect():
                 """Read the scratch copy from scratch and judge it."""
                 try:
-                    return self._copy_proof(
+                    refusal, payload = self._copy_proof(
                         cleanup_checks, copy_path, unit, name, day_box
+                    )
+                    if refusal is not None:
+                        last_refusal.append(refusal)
+                    return refusal, payload
+                except BaseException:
+                    self._remove_quietly(copy_path)
+                    raise
+
+            def inspect_exact() -> ExactReview:
+                """Read this refused copy once with exact presented endpoints."""
+                original = last_refusal[-1] if last_refusal else None
+                try:
+                    return self._copy_exact_review(
+                        cleanup_checks,
+                        copy_path,
+                        unit,
+                        name,
+                        day_box,
+                        original,
                     )
                 except BaseException:
                     self._remove_quietly(copy_path)
@@ -13259,6 +13339,9 @@ class DayCleanup:
                 discard_failed=lambda: self._remove_quietly(copy_path),
                 rewrite_rows=(cleanup_checks.ROW_F4,),
                 on_retry=warn_retry,
+                exact_inspect=(
+                    None if self._android_policy() else inspect_exact
+                ),
             )
             if attempt.stop in ("passed", "rewritten"):
                 measured = attempt.measured
@@ -13272,6 +13355,64 @@ class DayCleanup:
                     )
                     logger.info(message)
                     self._run_messages.append(message)
+            elif attempt.stop == "exact_passed":
+                measured = attempt.measured
+                review = attempt.exact_review
+                batch.escalated += 1
+                batch.proof_only += 1
+                message = (
+                    f"{person_name}: the copy of '{relative}' was refused at the "
+                    f"{review.stage} ({review.original_refusal}); its exact "
+                    f"{review.route} sound-end proof passed in band on the same "
+                    f"bytes without a rewrite (deciding check: exact F4 passed), "
+                    f"so the verified copy enters the join and the joined file "
+                    f"will be proved again with exact joined D4."
+                )
+                logger.info(message)
+                self._run_messages.append(message)
+            elif attempt.stop == "exact_failed":
+                review = attempt.exact_review
+                checked = attempt.checked
+                if review.unavailable:
+                    exact_words = (
+                        f"the exact {review.route} sound-end proof was "
+                        f"unavailable at the {STAGE_FIXED_COPY}"
+                    )
+                elif review.exact is None:
+                    exact_words = review.deciding
+                elif review.exact_sound_passed:
+                    deciding = review.deciding_row or "another required row"
+                    exact_words = (
+                        f"its exact {review.route} sound-end proof passed in "
+                        f"band, but the {STAGE_FIXED_COPY} still refused "
+                        f"{deciding}"
+                    )
+                else:
+                    deciding = review.deciding_row or cleanup_checks.ROW_F4
+                    exact_words = (
+                        f"the exact {review.route} proof refused it at the "
+                        f"{STAGE_FIXED_COPY} ({deciding})"
+                    )
+                problem = Failure(
+                    plain=(
+                        f"the copy of '{name}' was refused at the {review.stage} "
+                        f"({review.original_refusal}); {exact_words}, so no sound "
+                        f"rewrite was attempted and the join was not built"
+                    ),
+                    detail=(
+                        review.problem.detail
+                        if review.problem is not None
+                        and review.problem.detail
+                        else (
+                            review.exact.problem
+                            if review.exact is not None
+                            and not getattr(review.exact, "available", False)
+                            else review.deciding
+                        )
+                    ),
+                    names_expected=True,
+                    no_retry=True,
+                )
             elif attempt.stop == "unavailable":
                 checked = attempt.checked
                 decision = attempt.decision
@@ -13360,6 +13501,9 @@ class DayCleanup:
         unit: "PreparedClip",
         name: str,
         day_box=None,
+        *,
+        require_exact: bool = False,
+        capture: Optional[dict] = None,
     ) -> Tuple[Optional["ProofProblem"], Optional[object]]:
         """Judge one written copy as a Fixed Copy and say what stopped it.
 
@@ -13367,7 +13511,9 @@ class DayCleanup:
         A refusal carries the check's own verdict and measurement so the shared
         one-rewrite contract can ask whether the measure gives a trustworthy
         sound target; an unavailable proof is marked rather than treated as a
-        refusal with a guessable correction.
+        refusal with a guessable correction. With *require_exact* the same bytes
+        are also read with exact presented endpoints and those endpoints feed
+        F4 only; the other Fixed Copy rows keep their own facts.
         """
         measured = cleanup_checks.measure_fixed_copy(
             self._tool_path,
@@ -13384,11 +13530,22 @@ class DayCleanup:
             shape_reader=self._read_shape,
             sound_reader=self._sound_reader,
         )
+        if require_exact and measured is not None:
+            exact = cleanup_checks.read_exact_for_copy(
+                self._tool_path, copy_path, measured, self._watch
+            )
+            measured = cleanup_checks.attach_exact_copy(measured, exact)
+            if capture is not None:
+                capture["exact"] = exact
+                capture["measurement"] = measured
+                capture["route"] = exact.route
         verdict = (
             cleanup_checks.check_fixed_copy(measured)
             if measured is not None
             else None
         )
+        if capture is not None:
+            capture["verdict"] = verdict
         if measured is not None and verdict.passed:
             return None, measured.copy
         if verdict is not None:
@@ -13396,11 +13553,14 @@ class DayCleanup:
                 f"the copy of '{name}' failed its check at the Fixed Copy "
                 f"check: {self._copy_problem(verdict)}"
             )
+            copy_exact = getattr(measured.copy, "exact", None)
             unavailable = bool(
                 (
                     verdict.failed == cleanup_checks.ROW_F4
                     and getattr(measured.copy, "clock_problem", "")
+                    and copy_exact is None
                 )
+                or (copy_exact is not None and not copy_exact.available)
                 or (
                     verdict.failed == cleanup_checks.ROW_F2
                     and not (
@@ -13430,6 +13590,115 @@ class DayCleanup:
                 detail=detail,
             ),
             None,
+        )
+
+    def _copy_exact_review(
+        self,
+        cleanup_checks,
+        copy_path: str,
+        unit: "PreparedClip",
+        name: str,
+        day_box,
+        original: Optional["ProofProblem"],
+    ) -> "ExactReview":
+        """Read one refused constituent copy with exact presented endpoints."""
+        original_stage = STAGE_FIXED_COPY
+        original_sentence = (
+            original.sentence if original is not None else "the first check refused it"
+        )
+        if original is not None:
+            original_measurement = getattr(original, "measurement", None)
+            copied = getattr(
+                original_measurement, "copy", original_measurement
+            )
+            sound_shape = getattr(
+                copied, "sound", cleanup_checks.SOUND_KEPT
+            )
+            if sound_shape != cleanup_checks.SOUND_KEPT:
+                return ExactReview(
+                    stage=original_stage,
+                    route=cleanup_checks.EXACT_ROUTE_RETIMED,
+                    original_refusal=original_sentence,
+                    passed=False,
+                    unavailable=False,
+                    deciding=(
+                        f"the sound was measured as '{sound_shape}', so this "
+                        f"kept-sound escalation did not apply"
+                    ),
+                    exact=None,
+                    problem=original,
+                    deciding_row=getattr(
+                        getattr(original, "verdict", None), "failed", ""
+                    ),
+                )
+        capture = {}
+        exact_problem, payload = self._copy_proof(
+            cleanup_checks,
+            copy_path,
+            unit,
+            name,
+            day_box,
+            require_exact=True,
+            capture=capture,
+        )
+        route = capture.get("route") or cleanup_checks.EXACT_ROUTE_RETIMED
+        exact = capture.get("exact")
+        if exact is None and exact_problem is not None:
+            measured_exact = getattr(
+                getattr(exact_problem, "measurement", None), "exact", None
+            )
+            if measured_exact is not None:
+                exact = measured_exact
+            else:
+                copy_measurement = getattr(
+                    getattr(exact_problem, "measurement", None), "copy", None
+                )
+                exact = getattr(copy_measurement, "exact", None)
+        if exact_problem is None:
+            return ExactReview(
+                stage=original_stage,
+                route=route,
+                original_refusal=original_sentence,
+                passed=True,
+                deciding=(
+                    "exact proof passed every required check on the same bytes; "
+                    "the old refusal was not confirmed by the exact timing"
+                ),
+                exact=exact,
+                artifact_measurement=payload,
+            )
+        unavailable = bool(
+            exact_problem.unavailable
+            or (exact is not None and not getattr(exact, "available", False))
+        )
+        failures = tuple(
+            getattr(getattr(exact_problem, "verdict", None), "failures", ()) or ()
+        )
+        sound_refused = any(
+            row in (cleanup_checks.ROW_F4, cleanup_checks.ROW_D4)
+            for row in failures
+        )
+        sound_passed = bool(
+            exact is not None
+            and getattr(exact, "available", False)
+            and not sound_refused
+        )
+        return ExactReview(
+            stage=original_stage,
+            route=route,
+            original_refusal=original_sentence,
+            passed=False,
+            unavailable=unavailable and not sound_passed,
+            deciding=(
+                f"the exact proof decided at the {exact_problem.stage}: "
+                f"{exact_problem.sentence}"
+            ),
+            exact_sound_passed=sound_passed,
+            exact=exact,
+            problem=exact_problem,
+            deciding_row=getattr(
+                getattr(exact_problem, "verdict", None), "failed", ""
+            ),
         )
 
     def _build_copy_join(
@@ -13598,33 +13867,20 @@ class DayCleanup:
         healed: HealedPerson,
         copies: Sequence[object],
         groups: int,
+        *,
+        require_exact: bool = False,
+        capture: Optional[dict] = None,
+        final: bool = False,
     ) -> Optional[Failure]:
         """Return why the joined day file is not good, or ``None``.
 
-        The day-file check of ``cleanup_checks`` judges it, so every number is
-        compared in one place at the bands the design fixes, and a step never
-        keeps an allowance of its own:
-
-        * **D1** every piece it was built from passed its own check — each copy
-          was judged as a Fixed Copy before the join, so its verdict is carried,
-          not re-judged;
-        * **D2** its picture count is exactly the sum of those copies' measured
-          counts: the join copies contents instead of encoding them again, so one
-          picture's difference is one picture really lost or gained;
-        * **D3** its picture length is that sum, plus at most one sound frame for
-          each join; up to 50 ms beyond that is accepted and noted;
-        * **D4** its sound ends with its pictures, within one picture frame before
-          them (measured: 12.0 ms early on the example day);
-        * **D5** it can be read under its own name;
-        * **D6** it keeps at least half of the day's recorded span;
-        * **D7** its own numbers add up — what it keeps, plus what is missing,
-          plus the ends where the recorder stopped, is the day's recorded span.
-
-        ``copies`` are each survivor's own measured numbers, so the pieces the
-        day is judged against are the exact counts its bytes hold — never a
-        second projection from the Clips' lengths. Every unit of the day is in
-        the join: a copy that failed its check twice gives the whole day up, so
-        there is no dropped copy whose picture time has to be counted as missing.
+        The ordinary day-file check is the fast path. When its D4 refuses, or a
+        contributing Fixed Copy used exact escalation, the joined file's own
+        selected streams are read once with exact endpoints on the joined
+        timeline and D4 is judged from those endpoints. Every other D row keeps
+        its own facts: clearing D4 never clears D3, D2, coverage or any other
+        guard, and an endpoint refusal or unavailable proof never authorizes a
+        second identical join, a trim, a pad or a seam repair.
         """
         from . import cleanup_checks
 
@@ -13668,13 +13924,157 @@ class DayCleanup:
                 plain="the day file's own proof was unavailable",
                 detail=_one_line(str(error)),
             )
-        verdict = cleanup_checks.check_day_file(
+        ordinary_verdict = cleanup_checks.check_day_file(
             measured, coverage_floor=self._coverage_floor()
         )
+        verdict = ordinary_verdict
+        ordinary_failure = ""
+        if not ordinary_verdict.passed:
+            ordinary_problem = self._day_problem(ordinary_verdict)
+            ordinary_detail = ordinary_problem.detail
+            ordinary_rows = tuple(ordinary_verdict.failures or ())
+            ordinary_reasons = tuple(ordinary_verdict.reasons or ())
+            if len(ordinary_reasons) == len(ordinary_rows):
+                extra_rows = [
+                    f"{row}: {reason}"
+                    for row, reason in zip(ordinary_rows, ordinary_reasons)
+                    if row != ordinary_verdict.failed and reason
+                ]
+                if extra_rows:
+                    ordinary_detail = "; ".join(
+                        part
+                        for part in (ordinary_detail, *extra_rows)
+                        if part
+                    )
+            ordinary_failure = say_plainly(
+                ordinary_problem.plain, ordinary_detail
+            )
+        needs_exact = bool(
+            not self._android_policy()
+            and (
+                require_exact
+                or cleanup_checks.ROW_D4 in ordinary_verdict.failures
+            )
+        )
+        exact_used = False
+        exact = None
+        if needs_exact and measured.readable:
+            exact = cleanup_checks.read_exact_for_day(
+                self._tool_path,
+                output_path,
+                measured,
+                self._watch,
+                route=cleanup_checks.EXACT_ROUTE_JOINED,
+            )
+            measured = cleanup_checks.attach_exact_day(measured, exact)
+            verdict = cleanup_checks.check_day_file(
+                measured, coverage_floor=self._coverage_floor()
+            )
+            exact_used = True
+        if capture is not None:
+            capture.update(
+                exact_required=bool(require_exact or exact_used),
+                exact_used=exact_used,
+                exact=exact,
+                ordinary_verdict=ordinary_verdict,
+                verdict=verdict,
+            )
         if verdict.passed:
             self._note_accepted_band(verdict, output_path)
+            if exact_used and not final:
+                route = cleanup_checks.EXACT_ROUTE_JOINED
+                if not ordinary_verdict.passed:
+                    message = (
+                        f"the joined day file was refused at the {STAGE_JOINED_DAY} "
+                        f"({ordinary_failure}); its exact {route} sound-end proof "
+                        f"passed on the joined file's own timeline without a rewrite, "
+                        f"and the day file will be proved again with exact joined D4 "
+                        f"at its final name."
+                    )
+                else:
+                    message = (
+                        "a contributing Fixed Copy used exact escalation, so the "
+                        f"joined day file was proved with exact {route} sound-end "
+                        "proof on its own timeline without a rewrite; the day file "
+                        "will be proved again with exact joined D4 at its final name."
+                    )
+                logger.info(message)
+                self._run_messages.append(message)
             return None
-        return self._day_problem(verdict)
+        problem = self._day_problem(verdict)
+        if not needs_exact:
+            return problem
+        route = cleanup_checks.EXACT_ROUTE_JOINED
+        exact_unavailable = bool(
+            exact is None or not getattr(exact, "available", False)
+        )
+        failures = tuple(getattr(verdict, "failures", ()) or ())
+        reasons = tuple(getattr(verdict, "reasons", ()) or ())
+        if len(reasons) != len(failures):
+            reasons = (verdict.reason,) if verdict.reason else ()
+        row_detail = "; ".join(
+            f"{row}: {reason}"
+            for row, reason in zip(failures, reasons)
+            if reason
+        )
+        if exact_unavailable:
+            exact_problem = (
+                getattr(exact, "problem", "")
+                if exact is not None
+                else "the joined file could not be read for exact proof"
+            )
+            exact_words = (
+                f"the exact {route} sound-end proof was unavailable at the "
+                f"{STAGE_JOINED_DAY}: {exact_problem}"
+            )
+        elif cleanup_checks.ROW_D4 in failures:
+            exact_words = (
+                f"its exact {route} sound-end proof refused it at the "
+                f"{STAGE_JOINED_DAY} ({cleanup_checks.ROW_D4})"
+            )
+        else:
+            exact_words = (
+                f"its exact {route} sound-end proof passed in band at the "
+                f"{STAGE_JOINED_DAY}, but the day still failed "
+                f"{', '.join(failures) or 'another required row'}"
+            )
+        if ordinary_verdict.passed:
+            starter = (
+                "a contributing Fixed Copy used exact escalation, so the joined "
+                f"day file required exact {route} proof"
+            )
+            plain = (
+                f"{problem.plain}; {starter}; {exact_words}, so the join was not "
+                f"rebuilt, no join repair was attempted and the day file was not "
+                f"promoted"
+            )
+        else:
+            plain = (
+                f"{problem.plain}; {exact_words}, so the join was not rebuilt, "
+                f"no join repair was attempted and the day file was not promoted"
+            )
+        detail_parts = [part for part in (problem.detail, row_detail) if part]
+        if exact is not None:
+            detail_parts.append(
+                self._check_diagnostic(verdict, STAGE_JOINED_DAY, measured)
+            )
+        detail_parts.append(
+            f"original refusal at the {STAGE_JOINED_DAY}: "
+            f"{ordinary_failure or 'none; exact joined proof was required by a contributing Fixed Copy'}"
+        )
+        seen = []
+        for part in detail_parts:
+            if part and part not in seen:
+                seen.append(part)
+        detail = "; ".join(seen)
+        if final:
+            plain = f"the final-name join proof failed: {plain}"
+        return Failure(
+            plain=plain,
+            detail=detail,
+            names_expected=problem.names_expected,
+            no_retry=True,
+        )
 
     def _empty_originals_for(self, person_name: str) -> Tuple[str, ...]:
         """Return the Clips this person's Empty verdicts name, still on disk.
