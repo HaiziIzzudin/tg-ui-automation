@@ -622,6 +622,7 @@ def test_watched_worker_progress_job_with_only_chatter_stops_at_the_window():
             tick=tick,
             window_seconds=120.0,
             reducer=cleanup_engine.FailureFactsReducer(),
+            expect_progress=True,
         )
     assert process.terminated is True
     assert process.waited is True

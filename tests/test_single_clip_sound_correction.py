@@ -32,6 +32,10 @@ from core.cleanup_engine import (
 )
 from core.clip_normalizer import PictureShape
 
+from sound_correction_helpers import legacy_target_command as _legacy_target_command
+from sound_correction_helpers import is_correction_command as _is_correction_command
+from sound_correction_helpers import run_tool as _run_tool
+
 from test_cleanup_engine import (
     DAY_FOLDER_NAME,
     FakeClock,
@@ -91,6 +95,49 @@ def _exact(
     )
 
 
+def _corroboration_for(mapping, exact, *, source=None, baseline=None):
+    if (
+        not mapping.available
+        or mapping.origin is None
+        or exact is None
+        or not exact.available
+        or exact.sound_start is None
+        or exact.sound_end is None
+    ):
+        return None
+    start = max(exact.sound_start, mapping.origin)
+    end = min(exact.sound_end, mapping.real_end)
+    if end <= start:
+        return None
+    rate = mapping.sample_rate
+    def ceil_sample(value):
+        scaled = Fraction(value) * rate
+        return -(-scaled.numerator // scaled.denominator)
+    expected = ceil_sample(end - mapping.origin) - ceil_sample(
+        start - mapping.origin
+    )
+    default = cleanup_checks.SoundOverlapObservation(
+        available=True,
+        samples=expected,
+        rms_db=-20.0,
+        peak_db=-16.0,
+        zero_crossings_rate=0.018333,
+    )
+    return cleanup_checks.SoundCorroboration(
+        source=source or default,
+        baseline=baseline or default,
+        expected_samples=expected,
+    )
+
+
+def _plan(mapping, picture_end, target, exact, **kwargs):
+    if "corroboration" not in kwargs:
+        kwargs["corroboration"] = _corroboration_for(mapping, exact)
+    return cleanup_checks.build_sound_correction_plan(
+        mapping, picture_end, target, exact, **kwargs
+    )
+
+
 def test_sample_boundary_exact_example_and_fractional_straddle():
     picture_end = Fraction(10_025, 1000)
     origin = Fraction(25, 1000)
@@ -107,7 +154,7 @@ def test_sample_boundary_exact_example_and_fractional_straddle():
     assert boundary == 480_005
     assert origin + Fraction(boundary - 1, 48_000) < straddle_end
     assert origin + Fraction(boundary, 48_000) >= straddle_end
-    straddle_plan = cleanup_checks.build_sound_correction_plan(
+    straddle_plan = _plan(
         _mapping(origin=origin, real_samples=480_010),
         straddle_end,
         10.0,
@@ -129,7 +176,7 @@ def test_sample_boundary_exact_example_and_fractional_straddle():
 
 def test_plan_short_sound_appends_only_missing_tail_silence():
     mapping = _mapping(real_samples=93_600)  # 1.95 s
-    plan = cleanup_checks.build_sound_correction_plan(
+    plan = _plan(
         mapping,
         Fraction(2),
         1.95,
@@ -147,7 +194,7 @@ def test_plan_short_sound_appends_only_missing_tail_silence():
 
 def test_plan_overlong_sound_trims_only_samples_starting_at_or_after_picture_end():
     mapping = _mapping(real_samples=105_600)  # 2.2 s
-    plan = cleanup_checks.build_sound_correction_plan(
+    plan = _plan(
         mapping,
         Fraction(2),
         2.1,
@@ -164,7 +211,7 @@ def test_plan_overlong_sound_trims_only_samples_starting_at_or_after_picture_end
 
 def test_plan_retains_real_in_span_tail_samples_omitted_by_baseline():
     mapping = _mapping(real_samples=105_600)  # 2.2 s
-    plan = cleanup_checks.build_sound_correction_plan(
+    plan = _plan(
         mapping,
         Fraction(2),
         1.95,
@@ -187,7 +234,7 @@ def origin_kept_before_end(plan):
 
 def test_plan_nonzero_and_negative_origins_are_exact_or_held():
     origin = Fraction(25, 1000)
-    positive = cleanup_checks.build_sound_correction_plan(
+    positive = _plan(
         _mapping(origin=origin, real_samples=480_000),
         Fraction(10_025, 1000),
         10.0,
@@ -204,7 +251,7 @@ def test_plan_nonzero_and_negative_origins_are_exact_or_held():
     assert not positive.safe_to_write
     assert positive.reason_kind == "unsupported_origin"
 
-    negative = cleanup_checks.build_sound_correction_plan(
+    negative = _plan(
         _mapping(origin=Fraction(-25, 1000), real_samples=480_000),
         Fraction(9_975, 1000),
         9.9,
@@ -221,7 +268,7 @@ def test_plan_nonzero_and_negative_origins_are_exact_or_held():
 
 def test_plan_equivalent_plan_and_unresolved_baseline_hold():
     mapping = _mapping(real_samples=96_000)
-    equivalent = cleanup_checks.build_sound_correction_plan(
+    equivalent = _plan(
         mapping,
         Fraction(2),
         2.0,
@@ -233,7 +280,7 @@ def test_plan_equivalent_plan_and_unresolved_baseline_hold():
     assert equivalent.reason_kind == "equivalent_plan"
     assert "already matches" in equivalent.reason
 
-    unresolved = cleanup_checks.build_sound_correction_plan(
+    unresolved = _plan(
         mapping,
         Fraction(2),
         None,
@@ -242,7 +289,7 @@ def test_plan_equivalent_plan_and_unresolved_baseline_hold():
     assert not unresolved.safe_to_write
     assert unresolved.reason_kind == "unresolved_baseline_plan"
 
-    zero_target = cleanup_checks.build_sound_correction_plan(
+    zero_target = _plan(
         mapping,
         Fraction(2),
         0.0,
@@ -319,7 +366,7 @@ def test_source_mapping_holds_interior_hole_overlap_bad_priming_and_count_mismat
 
 
 def test_plan_holds_unavailable_mapping_and_baseline_mismatch():
-    unknown = cleanup_checks.build_sound_correction_plan(
+    unknown = _plan(
         _mapping(available=False, problem="unknown origin"),
         Fraction(2),
         1.95,
@@ -328,7 +375,7 @@ def test_plan_holds_unavailable_mapping_and_baseline_mismatch():
     assert not unknown.available
     assert unknown.reason_kind == "mapping_unavailable"
 
-    mismatch = cleanup_checks.build_sound_correction_plan(
+    mismatch = _plan(
         _mapping(origin=Fraction(25, 1000), real_samples=96_000),
         Fraction(10_025, 1000),
         9.9,
@@ -341,7 +388,7 @@ def test_plan_holds_unavailable_mapping_and_baseline_mismatch():
     assert not mismatch.safe_to_write
     assert mismatch.reason_kind == "baseline_mismatch"
 
-    no_overlap = cleanup_checks.build_sound_correction_plan(
+    no_overlap = _plan(
         _mapping(origin=0, real_samples=48_000),
         Fraction(100),
         99.5,
@@ -354,11 +401,91 @@ def test_plan_holds_unavailable_mapping_and_baseline_mismatch():
     assert not no_overlap.safe_to_write
     assert no_overlap.reason_kind == "baseline_mismatch"
 
-    no_baseline = cleanup_checks.build_sound_correction_plan(
+    no_baseline = _plan(
         _mapping(), Fraction(2), 1.95, None
     )
     assert not no_baseline.safe_to_write
     assert no_baseline.reason_kind == "baseline_mismatch"
+
+
+def test_plan_requires_decoded_overlap_corroboration_coverage_and_content():
+    mapping = _mapping(real_samples=96_000)
+    exact = _exact(picture_end=Fraction(2), sound_end=Fraction(2))
+
+    # Positive: matching decoded coverage and content admits the plan.
+    positive = _plan(mapping, Fraction(2), 1.95, exact)
+    assert positive.safe_to_write, positive.problem
+
+    # Negative: no decoded observation at all holds.
+    missing = cleanup_checks.build_sound_correction_plan(
+        mapping, Fraction(2), 1.95, exact, corroboration=None
+    )
+    assert not missing.safe_to_write
+    assert missing.reason_kind == "baseline_mismatch"
+    assert "not verified" in missing.reason
+
+    # Negative: decoded coverage shorter than the overlap holds.
+    short = _corroboration_for(mapping, exact)
+    short = cleanup_checks.SoundCorroboration(
+        source=short.source,
+        baseline=cleanup_checks.SoundOverlapObservation(
+            available=True,
+            samples=short.expected_samples - 4000,
+            rms_db=-20.0,
+            peak_db=-16.0,
+            zero_crossings_rate=0.018333,
+        ),
+        expected_samples=short.expected_samples,
+    )
+    held_coverage = cleanup_checks.build_sound_correction_plan(
+        mapping, Fraction(2), 1.95, exact, corroboration=short
+    )
+    assert not held_coverage.safe_to_write
+    assert "coverage" in held_coverage.reason
+
+    # Negative: same level but different decoded content (frequency) holds.
+    other = cleanup_checks.SoundOverlapObservation(
+        available=True,
+        samples=short.expected_samples,
+        rms_db=-20.0,
+        peak_db=-16.0,
+        zero_crossings_rate=0.036667,
+    )
+    held_content = cleanup_checks.build_sound_correction_plan(
+        mapping,
+        Fraction(2),
+        1.95,
+        exact,
+        corroboration=cleanup_checks.SoundCorroboration(
+            source=short.source,
+            baseline=other,
+            expected_samples=short.expected_samples,
+        ),
+    )
+    assert not held_content.safe_to_write
+    assert "content" in held_content.reason
+
+    # Negative: decoded level disagrees beyond encoding tolerance.
+    wrong_level = cleanup_checks.SoundOverlapObservation(
+        available=True,
+        samples=short.expected_samples,
+        rms_db=-30.0,
+        peak_db=-26.0,
+        zero_crossings_rate=0.018333,
+    )
+    held_level = cleanup_checks.build_sound_correction_plan(
+        mapping,
+        Fraction(2),
+        1.95,
+        exact,
+        corroboration=cleanup_checks.SoundCorroboration(
+            source=short.source,
+            baseline=wrong_level,
+            expected_samples=short.expected_samples,
+        ),
+    )
+    assert not held_level.safe_to_write
+    assert "level" in held_level.reason
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +595,7 @@ def test_replacement_picture_proof_rejects_same_count_drift_reorder_and_missing_
 
 
 def test_replacement_sound_proof_rejects_wrong_origin_short_coverage_and_excess_tail():
-    plan = cleanup_checks.build_sound_correction_plan(
+    plan = _plan(
         _mapping(real_samples=93_600),
         Fraction(2),
         1.95,
@@ -492,7 +619,7 @@ def test_replacement_sound_proof_rejects_wrong_origin_short_coverage_and_excess_
 
 def test_correction_record_reports_all_deciding_fields():
     mapping = _mapping(real_samples=93_600)
-    plan = cleanup_checks.build_sound_correction_plan(
+    plan = _plan(
         mapping, Fraction(2), 1.95, _exact(picture_end=Fraction(2), sound_end=Fraction(195, 100))
     )
     record = cleanup_checks.correction_record_from_plan(
@@ -522,20 +649,6 @@ def test_correction_record_reports_all_deciding_fields():
 # ---------------------------------------------------------------------------
 # Fake-writer engine controls
 # ---------------------------------------------------------------------------
-
-def _legacy_target_command(command, target):
-    new = []
-    for part in command:
-        text = str(part)
-        if "apad=whole_dur=" in text or "atrim=end=" in text:
-            text = re.sub(r"apad=whole_dur=[0-9.]+", f"apad=whole_dur={target}", text)
-            text = re.sub(r"atrim=end=[0-9.]+", f"atrim=end={target}", text)
-        new.append(text)
-    return new
-
-
-def _is_correction_command(command):
-    return any("atrim=start_sample=" in str(part) for part in command)
 
 
 def _engine_with_legacy_baseline(
@@ -773,6 +886,31 @@ def test_fake_writer_another_failing_row_blocks_write(tmp_path, caplog):
     assert runner.state["correction_writes"] == 0
     assert "also failed F6" in caplog.text
     assert "no sound rewrite was attempted" in caplog.text
+    _assert_no_day_output(day_folder, source, bin_folder)
+
+
+def test_fake_writer_holds_when_baseline_decoded_sound_content_disagrees(tmp_path, caplog):
+    day_folder, person, bin_folder = _one_person(tmp_path)
+    tool = FakeRecordingTool()
+    source = _clip_with_sound(tool, person, sound_seconds=9.9)
+
+    def change_sound_content(output, fake, command):
+        fake.sound_profiles[output] = "other_content"
+
+    runner = _baseline_runner(
+        tool, target="9.900000", mutate_baseline=change_sound_content
+    )
+    caplog.set_level("INFO", logger="core.cleanup_engine")
+
+    result = _engine_with_legacy_baseline(
+        day_folder, tool, bin_folder, FakeClock(), target="9.900000", runner=runner
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert runner.state["baseline_writes"] == 1
+    assert runner.state["correction_writes"] == 0
+    assert "decoded sound content" in caplog.text
+    assert "held without writing a replacement" in caplog.text
     _assert_no_day_output(day_folder, source, bin_folder)
 
 
@@ -1045,15 +1183,6 @@ needs_media_tools = pytest.mark.skipif(
 )
 
 
-def _run_tool(command):
-    subprocess.run(
-        command,
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-
 
 def _picture_hashes(path):
     completed = subprocess.run(
@@ -1231,14 +1360,7 @@ def test_generated_sound_correction_through_real_windows_entry(
     assert _picture_hashes(saved_baseline) == _picture_hashes(final)
     assert _picture_hashes(final) == baseline_picture
     # The final file is proved again independently at its final name.
-    final_exact = cleanup_checks.read_exact_endpoints(
-        FFMPEG,
-        str(final),
-        route=cleanup_checks.EXACT_ROUTE_NATIVE,
-        decoded_picture_count=60,
-        decoded_picture_seconds=2.0,
-        decoded_sound_seconds=_presented_ends(final)["audio"],
-    )
+    final_exact = cleanup_checks.read_exact_endpoints(FFMPEG, str(final), context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_NATIVE, decoded_picture_count=60, decoded_picture_seconds=2.0, decoded_sound_seconds=_presented_ends(final)["audio"]))
     assert final_exact.available, final_exact.problem
     assert final_exact.picture_end == Fraction(2)
     ok, _, _ = cleanup_checks.judge_exact_sound_end(
@@ -1429,18 +1551,7 @@ def test_generated_retimed_sound_corrects_through_real_windows_entry(
     assert final.is_file()
     assert not source.exists()
     # Re-timed final file has a full 30 fps picture grid and exact D4 band.
-    final_exact = cleanup_checks.read_exact_endpoints(
-        FFMPEG,
-        str(final),
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=60,
-        decoded_picture_seconds=2.0,
-        decoded_sound_seconds=_presented_ends(final)["audio"],
-        accepted_picture_count=60,
-        original_native_count=60,
-        original_converted_count=60,
-        original_coverage_seconds=2.0,
-    )
+    final_exact = cleanup_checks.read_exact_endpoints(FFMPEG, str(final), context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=60, decoded_picture_seconds=2.0, decoded_sound_seconds=_presented_ends(final)["audio"], accepted_picture_count=60, original_native_count=60, original_converted_count=60, original_coverage_seconds=2.0))
     assert final_exact.available, final_exact.problem
     ok, _, _ = cleanup_checks.judge_exact_sound_end(
         final_exact, early_microseconds=0

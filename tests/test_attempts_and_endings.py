@@ -370,9 +370,10 @@ class TestTwoBuildsPerDay:
 
         def fail_the_first_build(command):
             if is_a_day_build(command) and not refused:
-                real(command)
+                outcome = real(command)
+                tool.converted[command[-1]] -= 1
                 refused.append(list(command))
-                return test_seam.LegacyCommandOutcome(1, "encoder failed")
+                return outcome
             return real(command)
 
         caplog.set_level("INFO", logger="core.cleanup_engine")
@@ -393,6 +394,39 @@ class TestTwoBuildsPerDay:
         assert "build 1 of 2" in said
         assert "second build" in said
 
+    def test_a_write_fault_is_not_retried_identically(
+        self, day_folder, tool, bin_folder, clock, caplog
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+        )
+        real = tool.__call__
+        attempts = []
+
+        def fail_every_write(command):
+            if is_a_day_build(command):
+                attempts.append(list(command))
+                return test_seam.LegacyCommandOutcome(1, "encoder failed")
+            return real(command)
+
+        before = snapshot(person)
+        caplog.set_level("INFO", logger="core.cleanup_engine")
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, runner=fail_every_write
+        ).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert len(attempts) == 1
+        assert snapshot(person) == before
+        assert scratch_files(day_folder) == []
+        assert note_kinds(day_folder, SALVAGED_LINE) == []
+        assert note_kinds(day_folder, LOST_LINE) == []
+        said = " ".join(record.getMessage() for record in caplog.records)
+        assert "could not be written" in said
+        assert "build 1 of 2" not in said
+
     def test_a_second_failing_build_gives_up_and_changes_nothing(
         self, day_folder, tool, bin_folder, clock, caplog
     ):
@@ -406,8 +440,9 @@ class TestTwoBuildsPerDay:
 
         def refuse_every_build(command):
             if is_a_day_build(command):
-                real(command)
-                return test_seam.LegacyCommandOutcome(1, "encoder failed")
+                outcome = real(command)
+                tool.converted[command[-1]] -= 1
+                return outcome
             return real(command)
 
         before = snapshot(person)
@@ -439,7 +474,7 @@ class TestTwoBuildsPerDay:
         assert not any(line.startswith("COMPLETE") for line in lines)
         assert all(path.stat().st_size > 0 for path in person.iterdir())
 
-    def test_a_failed_merge_is_rebuilt_once_from_the_same_pieces(
+    def test_a_failed_merge_write_fault_is_not_rebuilt_identically(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -463,7 +498,6 @@ class TestTwoBuildsPerDay:
 
         def fail_the_first_merge(command):
             if is_a_day_build(command) and not refused:
-                real(command)
                 refused.append(list(command))
                 return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return real(command)
@@ -472,17 +506,12 @@ class TestTwoBuildsPerDay:
             day_folder, tool, bin_folder, clock, runner=fail_the_first_merge
         ).run()
 
-        assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert result.summary.merged == 1
-        builds = day_builds(tool)
-        assert len(builds) == 2
-        # The piece a check threw out stays out of both builds, and the second
-        # build holds exactly the pieces the first one did.
-        assert sources_of(builds[0]) == sources_of(builds[1])
-        dropped = person / (TEMP_PREFIX + "piece-001-" + hurt.name)
-        for command in builds:
-            assert str(dropped) not in command
-        assert len(note_kinds(day_folder, SALVAGED_LINE)) == 1
+        assert result.exit_code == EXIT_STOPPED
+        assert len(refused) == 1
+        assert first.read_bytes() == b"clip bytes"
+        assert hurt.read_bytes() == b"clip bytes"
+        assert note_kinds(day_folder, SALVAGED_LINE) == []
+        assert note_kinds(day_folder, LOST_LINE) == []
 
 
 # ---------------------------------------------------------------------------

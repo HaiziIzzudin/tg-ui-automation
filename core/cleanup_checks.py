@@ -812,7 +812,38 @@ def build_source_timing(
 EXACT_ROUTE_NATIVE = "native"
 EXACT_ROUTE_RETIMED = "retimed"
 EXACT_ROUTE_JOINED = "joined"
+EXACT_ROUTES = (EXACT_ROUTE_NATIVE, EXACT_ROUTE_RETIMED, EXACT_ROUTE_JOINED)
 SOUND_FRAME_EXACT = Fraction(1024, 48000)
+
+
+@dataclass(frozen=True)
+class ExactProofContext:
+    """All optional proof inputs for one exact endpoint read.
+
+    Bundling these together keeps the route, the decoded reconciliation facts
+    and the admitted input's independent counts/coverage from travelling as a
+    seven-field data clump through every exact read.
+    """
+
+    route: str = EXACT_ROUTE_NATIVE
+    decoded_picture_count: Optional[int] = None
+    decoded_picture_seconds: object = None
+    decoded_sound_seconds: object = None
+    accepted_picture_count: Optional[int] = None
+    original_native_count: Optional[int] = None
+    original_converted_count: Optional[int] = None
+    original_coverage_seconds: object = None
+    sound_kept: bool = True
+
+
+@dataclass(frozen=True)
+class AdmittedExactBasis:
+    """The admitted input's independent picture facts for adopted proof."""
+
+    native_count: Optional[int] = None
+    converted_count: Optional[int] = None
+    converted_count_proved: bool = False
+    coverage_seconds: object = None
 
 
 @dataclass(frozen=True)
@@ -927,7 +958,10 @@ def _exact_stream_bounds(
             f"the {what} packets start before the movie origin by more than one codec frame",
         )
     start = max(raw_start, container_start)
-    end = min(raw_end, header_end, container_end)
+    # The presented packet intervals establish the endpoint. The header's final
+    # duration is only an independent agreement check above; it must never
+    # shorten or clamp a real presented end onto an accepted band edge.
+    end = raw_end
     if end <= start:
         return None, None, f"the {what} stream holds no positive presented interval"
     return start, end, ""
@@ -983,15 +1017,7 @@ def build_exact_endpoints(
     video_packets,
     audio_packets,
     *,
-    route: str = EXACT_ROUTE_NATIVE,
-    decoded_picture_count: Optional[int] = None,
-    decoded_picture_seconds=None,
-    decoded_sound_seconds=None,
-    accepted_picture_count: Optional[int] = None,
-    original_native_count: Optional[int] = None,
-    original_converted_count: Optional[int] = None,
-    original_coverage_seconds=None,
-    sound_kept: bool = True,
+    context: Optional[ExactProofContext] = None,
 ) -> ExactEndpoints:
     """Build exact presented endpoints from bounded probe facts.
 
@@ -1000,6 +1026,20 @@ def build_exact_endpoints(
     function validates them, clips both streams onto one movie timeline, checks
     the route's picture basis and reconciles the result with the decode facts.
     """
+    ctx = context or ExactProofContext()
+    route = ctx.route
+    if route not in EXACT_ROUTES:
+        return _exact_unavailable(
+            route, f"the exact picture route '{route}' was unknown"
+        )
+    decoded_picture_count = ctx.decoded_picture_count
+    decoded_picture_seconds = ctx.decoded_picture_seconds
+    decoded_sound_seconds = ctx.decoded_sound_seconds
+    accepted_picture_count = ctx.accepted_picture_count
+    original_native_count = ctx.original_native_count
+    original_converted_count = ctx.original_converted_count
+    original_coverage_seconds = ctx.original_coverage_seconds
+    sound_kept = ctx.sound_kept
     if (
         getattr(header, "unsafe", False)
         or getattr(header, "truncated", False)
@@ -1127,12 +1167,7 @@ def build_exact_endpoints(
                     - audio_packets.max_end_duration_ticks
                 ) * sound_tb
             padding_allowance = min(SOUND_FRAME_EXACT, last_trim)
-            movie_end = min(container_end, header.audio_start + header.audio_duration)
-            raw_sound_end = Fraction(audio_packets.max_end_ticks) * sound_tb
-            if (
-                excess > padding_allowance + tolerance
-                or raw_sound_end < movie_end - tolerance
-            ):
+            if excess > padding_allowance + tolerance:
                 return _exact_unavailable(
                     route,
                     "the decoded sound coverage does not match the exact presented sound intervals",
@@ -1210,17 +1245,12 @@ def read_exact_endpoints(
     path: str,
     runner: Optional[Callable] = None,
     *,
-    route: str = EXACT_ROUTE_NATIVE,
-    decoded_picture_count: Optional[int] = None,
-    decoded_picture_seconds=None,
-    decoded_sound_seconds=None,
-    accepted_picture_count: Optional[int] = None,
-    original_native_count: Optional[int] = None,
-    original_converted_count: Optional[int] = None,
-    original_coverage_seconds=None,
-    sound_kept: bool = True,
+    context: Optional[ExactProofContext] = None,
 ) -> ExactEndpoints:
     """Read one artifact's exact endpoints from bounded selected-stream probes."""
+    ctx = context or ExactProofContext()
+    route = ctx.route
+    sound_kept = ctx.sound_kept
     run = runner or cleanup_engine.run_bounded_cleanup_command
     try:
         header_outcome = run(cleanup_engine.build_source_header_command(tool_path, path))
@@ -1273,23 +1303,15 @@ def read_exact_endpoints(
         header,
         video_packets,
         audio_packets,
-        route=route,
-        decoded_picture_count=decoded_picture_count,
-        decoded_picture_seconds=decoded_picture_seconds,
-        decoded_sound_seconds=decoded_sound_seconds,
-        accepted_picture_count=accepted_picture_count,
-        original_native_count=original_native_count,
-        original_converted_count=original_converted_count,
-        original_coverage_seconds=original_coverage_seconds,
-        sound_kept=sound_kept,
+        context=ctx,
     )
 
 
-def _exact_for_copy(
+def read_exact_for_copy(
     tool_path: str,
     copy_path: str,
     measured: "CopyMeasurement",
-    runner: Optional[Callable],
+    runner: Optional[Callable] = None,
 ) -> ExactEndpoints:
     """Read exact endpoints with the route and count context of a Fixed Copy."""
     copy = measured.copy
@@ -1311,10 +1333,7 @@ def _exact_for_copy(
             original_native = original.native_pictures
             original_converted = original.pictures
             original_coverage = original.recording_seconds
-    return read_exact_endpoints(
-        tool_path,
-        copy_path,
-        runner,
+    context = ExactProofContext(
         route=route,
         decoded_picture_count=decoded_count if decoded_count else None,
         decoded_picture_seconds=copy.recording_seconds,
@@ -1327,16 +1346,7 @@ def _exact_for_copy(
         original_coverage_seconds=original_coverage,
         sound_kept=copy.sound == SOUND_KEPT,
     )
-
-
-def read_exact_for_copy(
-    tool_path: str,
-    copy_path: str,
-    measured: "CopyMeasurement",
-    runner: Optional[Callable] = None,
-) -> ExactEndpoints:
-    """Public shared seam: exact proof for a measured Fixed Copy."""
-    return _exact_for_copy(tool_path, copy_path, measured, runner)
+    return read_exact_endpoints(tool_path, copy_path, runner, context=context)
 
 
 def attach_exact_copy(
@@ -1346,40 +1356,6 @@ def attach_exact_copy(
     return replace(measured, copy=replace(measured.copy, exact=exact))
 
 
-def _exact_for_day(
-    tool_path: str,
-    path: str,
-    measured: "DayMeasurement",
-    runner: Optional[Callable],
-    *,
-    route: Optional[str] = None,
-) -> ExactEndpoints:
-    """Read exact endpoints with the route and count context of a day file."""
-    chosen_route = route or (
-        EXACT_ROUTE_JOINED if measured.merged else EXACT_ROUTE_NATIVE
-    )
-    native = measured.native_pictures if measured.native_pictures > 0 else None
-    accepted = None
-    if chosen_route == EXACT_ROUTE_JOINED:
-        accepted = measured.pictures
-    elif chosen_route == EXACT_ROUTE_RETIMED:
-        accepted = measured.pictures
-    sound_kept = measured.sound == SOUND_KEPT
-    return read_exact_endpoints(
-        tool_path,
-        path,
-        runner,
-        route=chosen_route,
-        decoded_picture_count=native,
-        decoded_picture_seconds=measured.picture_end_seconds,
-        decoded_sound_seconds=(
-            measured.file_seconds if sound_kept else None
-        ),
-        accepted_picture_count=accepted,
-        sound_kept=sound_kept,
-    )
-
-
 def read_exact_for_day(
     tool_path: str,
     path: str,
@@ -1387,9 +1363,78 @@ def read_exact_for_day(
     runner: Optional[Callable] = None,
     *,
     route: Optional[str] = None,
+    admitted: Optional[AdmittedExactBasis] = None,
 ) -> ExactEndpoints:
-    """Public shared seam: exact proof for a measured day file."""
-    return _exact_for_day(tool_path, path, measured, runner, route=route)
+    """Read exact endpoints with the route and count context of a day file."""
+    native = measured.native_pictures if measured.native_pictures > 0 else None
+    sound_kept = measured.sound == SOUND_KEPT
+    decoded_sound = measured.file_seconds if sound_kept else None
+    decoded_seconds = measured.picture_end_seconds
+    chosen_route = route or (
+        EXACT_ROUTE_JOINED if measured.merged else EXACT_ROUTE_NATIVE
+    )
+    if chosen_route != EXACT_ROUTE_NATIVE or admitted is None:
+        accepted = None
+        if chosen_route in (EXACT_ROUTE_JOINED, EXACT_ROUTE_RETIMED):
+            accepted = measured.pictures
+        context = ExactProofContext(
+            route=chosen_route,
+            decoded_picture_count=native,
+            decoded_picture_seconds=decoded_seconds,
+            decoded_sound_seconds=decoded_sound,
+            accepted_picture_count=accepted,
+            sound_kept=sound_kept,
+        )
+        return read_exact_endpoints(tool_path, path, runner, context=context)
+    # Single-Clip adoption: try the native proof against the admitted input's
+    # own native count first. A re-timed output is then proved on the 30 fps
+    # grid with the admitted input's independent native/converted counts and
+    # coverage; missing basis evidence holds rather than guessing.
+    admitted_native = (
+        admitted.native_count
+        if admitted.native_count is not None and admitted.native_count > 0
+        else None
+    )
+    native_context = ExactProofContext(
+        route=EXACT_ROUTE_NATIVE,
+        decoded_picture_count=native,
+        decoded_picture_seconds=decoded_seconds,
+        decoded_sound_seconds=decoded_sound,
+        accepted_picture_count=admitted_native,
+        sound_kept=sound_kept,
+    )
+    native_result = read_exact_endpoints(
+        tool_path, path, runner, context=native_context
+    )
+    if native_result.available:
+        return native_result
+    if (
+        admitted.converted_count_proved
+        and admitted_native is not None
+        and admitted.converted_count is not None
+        and admitted.converted_count > 0
+        and admitted.coverage_seconds is not None
+    ):
+        retimed_context = ExactProofContext(
+            route=EXACT_ROUTE_RETIMED,
+            decoded_picture_count=native,
+            decoded_picture_seconds=decoded_seconds,
+            decoded_sound_seconds=decoded_sound,
+            accepted_picture_count=measured.pictures,
+            original_native_count=admitted_native,
+            original_converted_count=admitted.converted_count,
+            original_coverage_seconds=admitted.coverage_seconds,
+            sound_kept=sound_kept,
+        )
+        return read_exact_endpoints(
+            tool_path, path, runner, context=retimed_context
+        )
+    return _exact_unavailable(
+        EXACT_ROUTE_RETIMED,
+        "the admitted input's independent native and converted picture counts "
+        "and coverage were unavailable, so the adopted output's picture route "
+        "could not be proved",
+    )
 
 
 def attach_exact_day(
@@ -2579,6 +2624,158 @@ def read_sound_source_mapping(
     )
 
 
+SOUND_CORROBORATION_COVERAGE_TOLERANCE_SAMPLES = 1024
+SOUND_CORROBORATION_RMS_TOLERANCE_DB = 3.0
+SOUND_CORROBORATION_PEAK_TOLERANCE_DB = 6.0
+SOUND_CORROBORATION_ZERO_RATE_RELATIVE_TOLERANCE = 0.25
+SOUND_CORROBORATION_ZERO_RATE_ABSOLUTE_TOLERANCE = 0.002
+SILENCE_LEVEL_DB = -90.0
+
+
+@dataclass(frozen=True)
+class SoundOverlapObservation:
+    """Decoded sound metrics over the real overlap on one artifact."""
+
+    available: bool = False
+    problem: str = ""
+    samples: Optional[int] = None
+    rms_db: Optional[float] = None
+    peak_db: Optional[float] = None
+    zero_crossings_rate: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class SoundCorroboration:
+    """Both decoded overlap observations compared for one correction plan."""
+
+    source: SoundOverlapObservation = SoundOverlapObservation()
+    baseline: SoundOverlapObservation = SoundOverlapObservation()
+    expected_samples: Optional[int] = None
+
+
+def _ceil_sample_count(seconds: Fraction, rate: int) -> int:
+    scaled = Fraction(seconds) * rate
+    return -(-scaled.numerator // scaled.denominator)
+
+
+def _read_overlap_observation(
+    tool_path: str,
+    path: str,
+    runner: Optional[Callable],
+    *,
+    start_sample: int,
+    end_sample: int,
+    normalize: bool,
+) -> SoundOverlapObservation:
+    run = runner or cleanup_engine.run_bounded_cleanup_command
+    try:
+        outcome = run(
+            cleanup_engine.build_sound_overlap_command(
+                tool_path,
+                path,
+                start_sample=start_sample,
+                end_sample=end_sample,
+                normalize=normalize,
+            )
+        )
+        status = cleanup_engine.outcome_return_code(outcome)
+        if status != 0:
+            return SoundOverlapObservation(
+                problem=f"the decoded overlap sound probe failed (status {status})"
+            )
+        facts = cleanup_engine.sound_overlap_from_outcome(outcome)
+    except (tool_watchdog.ToolWentSilent, cleanup_engine.MachineToolFault):
+        raise
+    except Exception as error:
+        return SoundOverlapObservation(
+            problem=(
+                "the decoded overlap sound probe was unusable "
+                f"({str(error).splitlines()[0] if str(error) else type(error).__name__})"
+            )
+        )
+    if (
+        getattr(facts, "unsafe", False)
+        or getattr(facts, "samples", None) is None
+        or getattr(facts, "rms_db", None) is None
+        or getattr(facts, "peak_db", None) is None
+        or getattr(facts, "zero_crossings_rate", None) is None
+    ):
+        return SoundOverlapObservation(
+            problem="the decoded overlap sound probe was incomplete or malformed"
+        )
+    return SoundOverlapObservation(
+        available=True,
+        samples=int(facts.samples),
+        rms_db=float(facts.rms_db),
+        peak_db=float(facts.peak_db),
+        zero_crossings_rate=float(facts.zero_crossings_rate),
+    )
+
+
+def read_sound_corroboration(
+    tool_path: str,
+    source_path: str,
+    baseline_path: str,
+    mapping: SoundSourceMapping,
+    baseline_exact: Optional[ExactEndpoints],
+    runner: Optional[Callable] = None,
+    *,
+    sample_rate: Optional[int] = None,
+) -> SoundCorroboration:
+    """Decode both artifacts over their real overlap and compare coverage/content."""
+    rate = int(sample_rate or mapping.sample_rate)
+    if not mapping.available or mapping.origin is None or mapping.real_end is None:
+        return SoundCorroboration()
+    if baseline_exact is None or not baseline_exact.available:
+        return SoundCorroboration()
+    if baseline_exact.sound_start is None or baseline_exact.sound_end is None:
+        return SoundCorroboration()
+    overlap_start = max(baseline_exact.sound_start, mapping.origin)
+    overlap_end = min(baseline_exact.sound_end, mapping.real_end)
+    if overlap_end <= overlap_start:
+        return SoundCorroboration()
+    source_start = _ceil_sample_count(overlap_start - mapping.origin, rate)
+    source_end = _ceil_sample_count(overlap_end - mapping.origin, rate)
+    baseline_start = _ceil_sample_count(
+        overlap_start - baseline_exact.sound_start, rate
+    )
+    baseline_end = _ceil_sample_count(
+        overlap_end - baseline_exact.sound_start, rate
+    )
+    expected = source_end - source_start
+    if expected <= 0:
+        return SoundCorroboration()
+    source = _read_overlap_observation(
+        tool_path,
+        source_path,
+        runner,
+        start_sample=source_start,
+        end_sample=source_end,
+        normalize=True,
+    )
+    baseline = _read_overlap_observation(
+        tool_path,
+        baseline_path,
+        runner,
+        start_sample=baseline_start,
+        end_sample=baseline_end,
+        normalize=False,
+    )
+    return SoundCorroboration(
+        source=source,
+        baseline=baseline,
+        expected_samples=expected,
+    )
+
+
+def _db_levels_agree(first: float, second: float, tolerance: float) -> bool:
+    first_silent = first <= SILENCE_LEVEL_DB
+    second_silent = second <= SILENCE_LEVEL_DB
+    if first_silent or second_silent:
+        return first_silent and second_silent
+    return abs(first - second) <= tolerance
+
+
 @dataclass(frozen=True)
 class SoundCorrectionPlan:
     """The exact sample-addressed tail correction and its effective change.
@@ -2627,7 +2824,9 @@ def _effective_sound_plan(
 
 
 def _corroborate_sound_mapping(
-    mapping: SoundSourceMapping, baseline_exact: Optional[ExactEndpoints]
+    mapping: SoundSourceMapping,
+    baseline_exact: Optional[ExactEndpoints],
+    corroboration: Optional[SoundCorroboration] = None,
 ) -> Optional[str]:
     """Return why the baseline does not corroborate the mapping, or ``None``."""
     if baseline_exact is None or not baseline_exact.available:
@@ -2659,6 +2858,69 @@ def _corroborate_sound_mapping(
             "the baseline artifact carries no overlapping real sound to "
             "corroborate the mapped sample range"
         )
+    if corroboration is None:
+        return (
+            "the baseline artifact's decoded sound coverage and content were "
+            "not verified over its real sound overlap"
+        )
+    source = corroboration.source
+    baseline = corroboration.baseline
+    if not source.available:
+        return (
+            "the admitted source's decoded sound over the overlap could not be "
+            f"verified ({source.problem or 'unavailable'})"
+        )
+    if not baseline.available:
+        return (
+            "the baseline artifact's decoded sound over the overlap could not "
+            f"be verified ({baseline.problem or 'unavailable'})"
+        )
+    expected = corroboration.expected_samples
+    if expected is None or expected <= 0:
+        return "the overlap held no positive decoded sample range"
+    for label, observation in (
+        ("admitted source", source),
+        ("baseline artifact", baseline),
+    ):
+        if observation.samples is None or abs(observation.samples - expected) > (
+            SOUND_CORROBORATION_COVERAGE_TOLERANCE_SAMPLES
+        ):
+            return (
+                f"the {label}'s decoded sound coverage was "
+                f"{observation.samples} samples where the overlap holds "
+                f"{expected}, so its coverage does not agree"
+            )
+    if not _db_levels_agree(
+        float(source.rms_db), float(baseline.rms_db),
+        SOUND_CORROBORATION_RMS_TOLERANCE_DB,
+    ):
+        return (
+            "the baseline artifact's decoded sound level over the overlap "
+            f"({baseline.rms_db:.2f} dB RMS) does not agree with the admitted "
+            f"source ({source.rms_db:.2f} dB RMS)"
+        )
+    if not _db_levels_agree(
+        float(source.peak_db), float(baseline.peak_db),
+        SOUND_CORROBORATION_PEAK_TOLERANCE_DB,
+    ):
+        return (
+            "the baseline artifact's decoded peak level over the overlap "
+            f"({baseline.peak_db:.2f} dB) does not agree with the admitted "
+            f"source ({source.peak_db:.2f} dB)"
+        )
+    source_rate = float(source.zero_crossings_rate)
+    baseline_rate = float(baseline.zero_crossings_rate)
+    rate_tolerance = max(
+        SOUND_CORROBORATION_ZERO_RATE_ABSOLUTE_TOLERANCE,
+        SOUND_CORROBORATION_ZERO_RATE_RELATIVE_TOLERANCE
+        * max(abs(source_rate), abs(baseline_rate)),
+    )
+    if abs(source_rate - baseline_rate) > rate_tolerance:
+        return (
+            "the baseline artifact's decoded sound content over the overlap "
+            f"(zero-crossing rate {baseline_rate:.6f}) does not agree with the "
+            f"admitted source ({source_rate:.6f})"
+        )
     return None
 
 
@@ -2669,6 +2931,7 @@ def build_sound_correction_plan(
     baseline_exact: Optional[ExactEndpoints],
     *,
     sample_rate: Optional[int] = None,
+    corroboration: Optional[SoundCorroboration] = None,
 ) -> SoundCorrectionPlan:
     """Plan one exact tail correction and compare it with the baseline plan."""
     rate = int(sample_rate or mapping.sample_rate)
@@ -2754,10 +3017,12 @@ def build_sound_correction_plan(
     baseline_kept = old_tuple[1] if old_tuple is not None else 0
     baseline_trimmed = old_tuple[2] if old_tuple is not None else 0
     baseline_added = old_tuple[3] if old_tuple is not None else 0
-    corroboration = _corroborate_sound_mapping(mapping, baseline_exact)
-    if reason_kind == "" and corroboration is not None:
+    corroboration_problem = _corroborate_sound_mapping(
+        mapping, baseline_exact, corroboration
+    )
+    if reason_kind == "" and corroboration_problem is not None:
         reason_kind = "baseline_mismatch"
-        base_reason = corroboration
+        base_reason = corroboration_problem
     # A kept real sample's start must always lie before the picture endpoint.
     if kept > 0 and origin + Fraction(kept - 1, rate) >= picture_exact:
         reason_kind = "unsafe_boundary"
@@ -4014,6 +4279,7 @@ def prove_day_file(
     groups_joined: int = 1,
     require_exact: bool = False,
     exact_route: Optional[str] = None,
+    admitted: Optional[AdmittedExactBasis] = None,
 ) -> DayFileProof:
     """Decode a day file at the top and judge it against *pieces*.
 
@@ -4042,12 +4308,13 @@ def prove_day_file(
         merged=merged,
     )
     if require_exact and measured.readable:
-        exact = _exact_for_day(
+        exact = read_exact_for_day(
             tool_path,
             day_file_path,
             measured,
             runner,
             route=exact_route,
+            admitted=admitted,
         )
         measured = attach_exact_day(measured, exact)
     return DayFileProof(

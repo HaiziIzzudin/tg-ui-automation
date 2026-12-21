@@ -1178,9 +1178,10 @@ def build_group_join_command(
 
     When *copyts* is on, the demuxer keeps the copies' own presentation
     timestamps from zero instead of letting the muxer shift the first picture
-    back by one sound frame. The Windows join opts in so nested Group File joins
-    tile without a seam offset; the default stays unchanged for Android and
-    direct callers.
+    back by one sound frame. Only a Windows multi-group day opts in, on its
+    group joins and its final group join, because nested Group File joins were
+    measured to leave a seam gap or overlap without it. An ordinary Windows
+    single-step join, Android and direct callers keep the unchanged command.
     """
     moment = format_creation_time(creation_time)
     return [

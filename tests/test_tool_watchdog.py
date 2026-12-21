@@ -212,6 +212,7 @@ def test_watched_bounded_progress_job_with_only_chatter_is_stopped():
             line_source=lambda spawned: spawned.read_event,
             clock=lambda: process.clock.now,
             window_seconds=120.0,
+            expect_progress=True,
         )
 
     assert process.terminated is True
@@ -241,6 +242,58 @@ def test_watched_legacy_progress_job_with_only_chatter_is_stopped():
             line_source=line_source,
             clock=lambda: clock.now,
             window_seconds=120.0,
+            expect_progress=True,
+        )
+
+    assert process.terminated is True
+
+
+def test_a_command_with_progress_flag_is_not_opted_in_without_the_declaration():
+    # Even a command carrying -progress is only given the first-progress
+    # deadline when the caller explicitly declared that it promises progress.
+    clock = FakeClock()
+    run = ScriptedRun(
+        clock,
+        ["chatter line\n", "out_time_us=n/a\n", tool_watchdog.IDLE,
+         tool_watchdog.IDLE, tool_watchdog.IDLE, tool_watchdog.ENDED],
+        step=30.0,
+    )
+    legacy = FakeProcess([])
+
+    def line_source(_process):
+        def read_event(timeout):
+            event = run.read_event(timeout)
+            clock.now = run.clock.now
+            return event
+        return read_event
+
+    outcome = tool_watchdog.run_watched_command(
+        ["ffmpeg", "-progress", "pipe:1", "-i", "in.mp4", "out.mp4"],
+        spawn=lambda command: legacy,
+        line_source=line_source,
+        clock=lambda: clock.now,
+        window_seconds=120.0,
+    )
+
+    assert legacy.terminated is False
+    assert outcome.return_code == 0
+
+
+def test_an_explicit_progress_declaration_on_a_progress_command_starts_at_launch():
+    process = FakeProcess(
+        ["chatter line\n", "out_time_us=n/a\n", tool_watchdog.IDLE,
+         tool_watchdog.IDLE, tool_watchdog.IDLE],
+        step=30.0,
+    )
+
+    with pytest.raises(tool_watchdog.ToolWentSilent):
+        tool_watchdog.run_watched_command(
+            ["ffmpeg", "-progress", "pipe:1", "-i", "in.mp4", "out.mp4"],
+            spawn=lambda command: process,
+            line_source=lambda spawned: spawned.read_event,
+            clock=lambda: process.clock.now,
+            window_seconds=120.0,
+            expect_progress=True,
         )
 
     assert process.terminated is True

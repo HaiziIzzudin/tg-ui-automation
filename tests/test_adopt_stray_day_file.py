@@ -133,6 +133,27 @@ def build_commands(tool):
 class TestAProvedStrayDayFileIsAdopted:
     """The right name and the three comparisons are all a file needs."""
 
+    def test_an_adopted_re_timed_single_clip_output_uses_the_retimed_exact_route(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(
+            person,
+            CLIP_NAME,
+            tool,
+            frames=250,
+            seconds=10.0,
+        )
+        tool.converted[str(source)] = 300
+        stray = put_day_file(day_folder, tool, frames=300, seconds=10.0)
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert stray.is_file()
+        assert note_kinds(day_folder, FIXED_LINE)
+
     def test_a_stray_day_file_that_matches_her_clips_is_recorded_and_finishes_the_day(
         self, day_folder, tool, bin_folder, clock
     ):
