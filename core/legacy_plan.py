@@ -6,16 +6,19 @@ read-only preview and (later) by approved apply.
 """
 
 import datetime
+import hashlib
 import os
 import re
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from core import day_folders
 
 LEGACY_EXTENSION = ".mp4"
 DEFAULT_GAP_MINUTES = 360
 DAY_FOLDER_PREFIX = "Recordings"
+APPROVED_STATE_PREFIX = ".legacy_sort_approved_moves"
+APPROVED_STATE_SUFFIX = ".json"
 
 # Any child folder with this name is dated output, even if the date is not a
 # real calendar date. Case-insensitive on purpose because Windows is.
@@ -213,6 +216,205 @@ class HeldAppearance:
 
 
 @dataclass(frozen=True)
+class ApprovedClipRecord:
+    """One approved Clip with its fixed appearance day, path and identity."""
+
+    source_path: str
+    relative_path: str
+    username: str
+    filename: str
+    start: datetime.datetime
+    planned_date: datetime.date
+    destination_path: str
+    observation: FileObservation
+
+
+@dataclass(frozen=True)
+class ApprovedAppearanceRecord:
+    """One approved appearance and its fixed filing day."""
+
+    username: str
+    assigned_date: datetime.date
+    clips: Tuple[ApprovedClipRecord, ...]
+
+
+@dataclass(frozen=True)
+class ApprovedState:
+    """Durable record of the exact approved subset and its mapping."""
+
+    source_root: str
+    output_root: str
+    single_person: bool
+    appearances: Tuple[ApprovedAppearanceRecord, ...]
+
+
+def is_approved_state_name(name: str) -> bool:
+    return (
+        name.startswith(APPROVED_STATE_PREFIX + "_")
+        and name.endswith(APPROVED_STATE_SUFFIX)
+    )
+
+
+def approved_state_filename(source_root: str) -> str:
+    normalized = os.path.normcase(os.path.abspath(source_root))
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+    return f"{APPROVED_STATE_PREFIX}_{digest}{APPROVED_STATE_SUFFIX}"
+
+
+def approved_state_path(output_root: str, source_root: str) -> str:
+    return os.path.join(output_root, approved_state_filename(source_root))
+
+
+def approved_state_from_plan(plan: "LegacyPlan") -> ApprovedState:
+    appearances = []
+    for appearance in plan.eligible_appearances:
+        clips = tuple(
+            ApprovedClipRecord(
+                source_path=clip.source_path,
+                relative_path=clip.relative_path,
+                username=clip.username,
+                filename=clip.filename,
+                start=clip.start,
+                planned_date=clip.planned_date,
+                destination_path=clip.destination_path,
+                observation=clip.observation,
+            )
+            for clip in appearance.clips
+            if clip.observation is not None
+        )
+        if len(clips) != len(appearance.clips):
+            raise ValueError(
+                "approved Clip has no recorded source identity: "
+                + appearance.username
+            )
+        appearances.append(
+            ApprovedAppearanceRecord(
+                username=appearance.username,
+                assigned_date=appearance.assigned_date,
+                clips=clips,
+            )
+        )
+    return ApprovedState(
+        source_root=plan.source_root,
+        output_root=plan.output_root,
+        single_person=plan.single_person,
+        appearances=tuple(appearances),
+    )
+
+
+def _observation_to_dict(observation: FileObservation) -> Dict[str, Any]:
+    return {
+        "size": observation.size,
+        "mtime_ns": observation.mtime_ns,
+        "device": observation.device,
+        "inode": observation.inode,
+        "file_type": observation.file_type,
+    }
+
+
+def _observation_from_dict(data: Any) -> FileObservation:
+    if not isinstance(data, dict):
+        raise ValueError("saved source identity is missing")
+    return FileObservation(
+        size=int(data["size"]),
+        mtime_ns=int(data["mtime_ns"]),
+        device=int(data["device"]),
+        inode=int(data["inode"]),
+        file_type=str(data["file_type"]),
+    )
+
+
+def approved_state_to_dict(state: ApprovedState) -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "source_root": state.source_root,
+        "output_root": state.output_root,
+        "single_person": state.single_person,
+        "appearances": [
+            {
+                "username": appearance.username,
+                "assigned_date": appearance.assigned_date.isoformat(),
+                "clips": [
+                    {
+                        "source_path": clip.source_path,
+                        "relative_path": clip.relative_path,
+                        "username": clip.username,
+                        "filename": clip.filename,
+                        "start": clip.start.isoformat(),
+                        "planned_date": clip.planned_date.isoformat(),
+                        "destination_path": clip.destination_path,
+                        "observation": _observation_to_dict(clip.observation),
+                    }
+                    for clip in appearance.clips
+                ],
+            }
+            for appearance in state.appearances
+        ],
+    }
+
+
+def approved_state_from_dict(data: Any) -> ApprovedState:
+    if not isinstance(data, dict):
+        raise ValueError("saved approval record is not an object")
+    if data.get("version") != 1:
+        raise ValueError("saved approval record has an unknown version")
+    raw_appearances = data.get("appearances")
+    if not isinstance(raw_appearances, list):
+        raise ValueError("saved approval record has no appearances")
+    appearances = []
+    for raw_appearance in raw_appearances:
+        if not isinstance(raw_appearance, dict):
+            raise ValueError("saved approval appearance is not an object")
+        raw_clips = raw_appearance.get("clips")
+        if not isinstance(raw_clips, list) or not raw_clips:
+            raise ValueError("saved approval appearance has no clips")
+        clips = []
+        for raw_clip in raw_clips:
+            if not isinstance(raw_clip, dict):
+                raise ValueError("saved approval clip is not an object")
+            clips.append(
+                ApprovedClipRecord(
+                    source_path=str(raw_clip["source_path"]),
+                    relative_path=str(raw_clip["relative_path"]),
+                    username=str(raw_clip["username"]),
+                    filename=str(raw_clip["filename"]),
+                    start=datetime.datetime.fromisoformat(
+                        str(raw_clip["start"])
+                    ),
+                    planned_date=datetime.date.fromisoformat(
+                        str(raw_clip["planned_date"])
+                    ),
+                    destination_path=str(raw_clip["destination_path"]),
+                    observation=_observation_from_dict(
+                        raw_clip.get("observation")
+                    ),
+                )
+            )
+        appearances.append(
+            ApprovedAppearanceRecord(
+                username=str(raw_appearance["username"]),
+                assigned_date=datetime.date.fromisoformat(
+                    str(raw_appearance["assigned_date"])
+                ),
+                clips=tuple(clips),
+            )
+        )
+    source_root = data.get("source_root")
+    output_root = data.get("output_root")
+    if not isinstance(source_root, str) or not isinstance(output_root, str):
+        raise ValueError("saved approval record has no roots")
+    single_person = data.get("single_person", False)
+    if not isinstance(single_person, bool):
+        raise ValueError("saved approval record has an invalid mode")
+    return ApprovedState(
+        source_root=source_root,
+        output_root=output_root,
+        single_person=single_person,
+        appearances=tuple(appearances),
+    )
+
+
+@dataclass(frozen=True)
 class LegacyPlan:
     """The one concrete plan shared by preview and later approved apply."""
 
@@ -374,6 +576,16 @@ def group_appearances(
     return tuple(all_clips), tuple(appearances)
 
 
+def appearance_order_key(appearance: Appearance):
+    return (
+        appearance.username.casefold(),
+        appearance.username,
+        appearance.assigned_date,
+        appearance.first_start,
+        appearance.clips[0].relative_path,
+    )
+
+
 def build_plan(
     source_root: str,
     output_root: str,
@@ -384,15 +596,26 @@ def build_plan(
     output_root_observation: Optional[DirectoryObservation] = None,
     source_observed_at: Optional[float] = None,
     single_person: bool = False,
+    restored_appearances: Iterable[Appearance] = (),
 ) -> LegacyPlan:
     """Build the pure plan: grouping, exclusions and observations only.
 
     Destination checks and observations are attached by the separate
     destination-check seam, which returns the same plan object updated.
+    Restored appearances keep their already-approved day mapping.
     """
     clips, appearances = group_appearances(
         tuple(candidates), output_root, gap_minutes
     )
+    restored = tuple(restored_appearances)
+    if restored:
+        combined = sorted(
+            tuple(appearances) + restored, key=appearance_order_key
+        )
+        appearances = tuple(combined)
+        clips = tuple(
+            clip for appearance in appearances for clip in appearance.clips
+        )
     return LegacyPlan(
         source_root=source_root,
         output_root=output_root,

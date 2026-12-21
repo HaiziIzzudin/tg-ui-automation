@@ -19,8 +19,11 @@ from core.legacy_apply import (
     NOTHING_MOVED_LINE,
     PARTIAL_NONINTERACTIVE_LINE,
     PARTIAL_PREVIEW_LINE,
+    ApprovedStateError,
     apply_plan,
     ask_for_approval,
+    load_approved_state,
+    restore_approved_state,
 )
 from core.legacy_destination_checks import build_checked_plan
 from core.legacy_plan import DEFAULT_GAP_MINUTES
@@ -230,17 +233,38 @@ def main(
         return EXIT_PROBLEM
 
     source_observed_at = clock()
+    single_person = args.person_folder is not None
+    try:
+        approved_state = load_approved_state(output_root, source_root)
+    except ApprovedStateError as exc:
+        stderr.write(f"Could not plan from the saved approval record: {exc}\n")
+        return EXIT_PROBLEM
+    restored = restore_approved_state(
+        approved_state, single_person=single_person
+    )
+    excluded_source_keys = {
+        os.path.normcase(os.path.abspath(path))
+        for path in restored.exclude_source_paths
+    }
+    fresh_candidates = [
+        candidate
+        for candidate in scan.candidates
+        if os.path.normcase(os.path.abspath(candidate.source_path))
+        not in excluded_source_keys
+    ]
     try:
         plan = build_checked_plan(
             source_root=source_root,
             output_root=output_root,
             gap_minutes=args.gap_minutes,
-            candidates=scan.candidates,
+            candidates=fresh_candidates,
             exclusions=scan.exclusions,
             source_root_observation=scan.source_root_observation,
             output_root_observation=output_observation,
             source_observed_at=source_observed_at,
-            single_person=args.person_folder is not None,
+            single_person=single_person,
+            restored_appearances=restored.appearances,
+            extra_held_appearances=restored.extra_held,
         )
     except ValueError as exc:
         stderr.write(f"Invalid input: {exc}\n")
