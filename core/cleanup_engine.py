@@ -173,11 +173,12 @@ from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
 from .day_folders import recording_day_from_folder_name
-from .file_safety import exact_path_key
+from .file_safety import exact_path_key, identity_matches
 from .recovery_ledger import (
     RECOVERY_LEDGER_NAME,
     RECOVERY_LEDGER_VERSION,
     RecoveryLedger,
+    file_content_identity,
 )
 
 logger = logging.getLogger(__name__)
@@ -610,6 +611,41 @@ def _quick_file_identity(path: str) -> Optional[Tuple[int, int, int, int]]:
         int(info.st_size),
         int(info.st_mtime_ns),
     )
+
+
+def _publication_identity(path: str):
+    """Return the stable physical fields and content hash of a moved file.
+
+    Windows keeps the physical identity across a rename, so comparing this
+    before the move with the file proved at the final name proves that the
+    proved entry is the one this run moved. ``None`` means no reliable identity
+    could be read.
+    """
+    quick = _quick_file_identity(path)
+    if quick is None:
+        return None
+    full = file_content_identity(path)
+    if full is None:
+        return None
+    fields = (
+        int(full.get("device", -1)),
+        int(full.get("inode", -1)),
+        int(full.get("size", -1)),
+        int(full.get("mtime_ns", -1)),
+    )
+    if fields != tuple(quick):
+        return None
+    return (tuple(quick), str(full.get("sha256", "")))
+
+
+def _publication_identity_matches(path: str, identity) -> bool:
+    """True only when *path* still carries the positively recorded identity."""
+    if identity is None:
+        return False
+    current = _publication_identity(path)
+    if current is None:
+        return False
+    return current == identity
 
 
 def _rename_without_replacing(source: str, target: str) -> None:
@@ -1166,6 +1202,21 @@ STALE_ORIGINAL_RECYCLED_SAID = (
 STALE_ORIGINAL_RECYCLED_DETAIL = (
     "was back in her folder after being recorded as handled, so it went to the "
     "recycle bin again"
+)
+STALE_ORIGINAL_HELD_DETAIL = (
+    "the note records this Clip as handled, but that old record does not prove "
+    "the file now at its path is the same Original, so it was left in place"
+)
+EMPTY_ORIGINAL_HELD_DETAIL = (
+    "the note records this Clip as empty, but the file now at its path could "
+    "not be proved empty again, so it was left in place"
+)
+CHANGED_ORIGINAL_HELD_DETAIL = (
+    "the file changed after it was selected for disposal, so it was left in place"
+)
+SELECTED_ORIGINAL_HELD_DETAIL = (
+    "no stable identity was recorded when it was selected for disposal, so it "
+    "was left in place"
 )
 # Older releases wrote a finished day's record with the person's folder in front
 # of the file name, and left the finished day file inside that folder. The record
@@ -4916,6 +4967,8 @@ class DayCleanup:
         self._scratch_sweeper = scratch_sweeper
         self._android_park_problem = ""
         self._intentionally_kept: set = set()
+        self._disposition_identities: Dict[str, object] = {}
+        self._held_original_reports: set = set()
         self._run_messages: List[str] = []
         self._guard_waited = False
         self._recovery_failed: Dict[str, str] = {}
@@ -5214,6 +5267,56 @@ class DayCleanup:
         problem = move_into_place(source, destination, sleep=self._sleep)
         if problem is not None:
             raise OSError(str(problem))
+
+    def _capture_disposition_identity(self, path: str) -> None:
+        """Remember a Windows file's identity at the moment it is selected."""
+        if self._file_ops is not None:
+            return
+        key = exact_path_key(path)
+        if key in self._disposition_identities:
+            return
+        try:
+            identity = file_content_identity(path)
+        except Exception:
+            identity = None
+        self._disposition_identities[key] = identity
+
+    def _disposition_problem(self, path: str) -> Optional[str]:
+        """Return why *path* must not be recycled now, or ``None`` when safe."""
+        if self._file_ops is not None:
+            return None
+        key = exact_path_key(path)
+        if key not in self._disposition_identities:
+            return SELECTED_ORIGINAL_HELD_DETAIL
+        expected = self._disposition_identities[key]
+        if expected is None:
+            return SELECTED_ORIGINAL_HELD_DETAIL
+        if not os.path.isfile(path) or os.path.islink(path):
+            return "the selected file is no longer an ordinary file at its path, so it was left in place"
+        try:
+            current = file_content_identity(path)
+        except Exception:
+            current = None
+        if current is None:
+            return "its identity could not be checked before moving it, so it was left in place"
+        if not identity_matches(expected, current):
+            return CHANGED_ORIGINAL_HELD_DETAIL
+        return None
+
+    def _report_held_original(
+        self, person_name: str, path: str, detail: str
+    ) -> None:
+        relative = self._relative(path).replace("\\", "/")
+        if relative in self._held_original_reports:
+            return
+        self._held_original_reports.add(relative)
+        logger.warning(
+            f"{person_name}: '{relative}' was kept because {detail}."
+        )
+        if self._note is not None:
+            self._note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
+            )
 
     def _kept_paths(self) -> set:
         if self._note is None:
@@ -5676,6 +5779,8 @@ class DayCleanup:
         self._recovery_failed = {}
         self._recovery_handled = set()
         self._receipt_claim_problems = {}
+        self._disposition_identities = {}
+        self._held_original_reports = set()
         # A run walks each Person Folder once and takes each Clip through the
         # ladder once; both guards start empty on every run.
         self._people_visited = set()
@@ -7238,6 +7343,8 @@ class DayCleanup:
         for claimed in self._receipt_proven_mismatches(person_name, day_file):
             if exact_path_key(claimed) not in {exact_path_key(path) for path in combined}:
                 combined.append(claimed)
+        for path in combined:
+            self._capture_disposition_identity(path)
         expectation = self._day_file_expectation(person_name, combined)
         if not expectation.measured:
             self._say_already_at_the_top(person_name, day_file, pending)
@@ -7804,6 +7911,8 @@ class DayCleanup:
         paths = self._legacy_day_files_in_folder(person_name)
         if not paths:
             return
+        for path in paths:
+            self._capture_disposition_identity(path)
         recycled, remaining = self._recycle_originals(tuple(paths))
         for relative in recycled:
             logger.info(
@@ -7838,18 +7947,61 @@ class DayCleanup:
                 )
 
     def _recycle_stale_handled_originals(self, person_name: str) -> None:
-        """Send already-recorded leftover Clip files back to the Recycle Bin.
+        """Clear stale handled Originals only with independent disposal proof.
 
-        The day file is already recorded at the top, and the note already says
-        these Originals were handled. Sending them again clears the folder
-        without rebuilding, rewriting, or touching anything unknown. A file the
-        bin refuses stays where it is and is named with the reason.
+        The day file is already recorded at the top, and an old note record says
+        these paths were handled before. That old record alone never authorizes
+        removing a file that is physically present now: a same-path replacement
+        is not proved to be the same Original. Only a valid operator-supplied
+        Recovery Record naming that exact Original (with matching physical
+        identity and content hash) allows the move. Everything else stays in
+        place and is reported against the finished output.
         """
         stale = self._stale_handled_originals(person_name)
         if not stale:
             return
-        recycled, remaining = self._recycle_originals(tuple(stale))
-        for relative in recycled:
+        named = self._named_day_file_for(person_name)
+        proven_values = (
+            self._receipt_proven_originals(person_name, named).values()
+            if named is not None
+            else ()
+        )
+        allowed = {exact_path_key(path) for path in proven_values}
+        for path in stale:
+            if exact_path_key(path) in allowed:
+                self._capture_disposition_identity(path)
+        for path in stale:
+            relative = self._relative(path).replace("\\", "/")
+            if exact_path_key(path) not in allowed:
+                self._report_held_original(
+                    person_name, path, STALE_ORIGINAL_HELD_DETAIL
+                )
+                continue
+            problem = self._disposition_problem(path)
+            if problem is not None:
+                self._report_held_original(person_name, path, problem)
+                continue
+            try:
+                self._recycle(path)
+            except Exception as error:
+                error_text = _one_line(str(error))
+                logger.warning(
+                    f"{person_name}: '{relative}' was already recorded as "
+                    f"handled, but it could not be moved to the recycle bin "
+                    f"({error_text}), so it is still on disk."
+                )
+                if self._note is not None:
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_SKIPPED,
+                            path=relative,
+                            detail=(
+                                f"it could not be moved to the recycle bin "
+                                f"({error_text}), so it is still on disk"
+                            ),
+                        )
+                    )
+                continue
             logger.info(
                 STALE_ORIGINAL_RECYCLED_SAID.format(
                     person=person_name, name=os.path.basename(relative)
@@ -7861,23 +8013,6 @@ class DayCleanup:
                         NOTE_RECYCLED,
                         path=relative,
                         detail=STALE_ORIGINAL_RECYCLED_DETAIL,
-                    )
-                )
-        for relative, error in remaining:
-            logger.warning(
-                f"{person_name}: '{relative}' was already recorded as handled, "
-                f"but it could not be moved to the recycle bin ({error}), so it "
-                f"is still on disk."
-            )
-            if self._note is not None:
-                self._note.append_once(
-                    NoteRecord(
-                        NOTE_SKIPPED,
-                        path=relative,
-                        detail=(
-                            f"it could not be moved to the recycle bin ({error}), "
-                            f"so it is still on disk"
-                        ),
                     )
                 )
 
@@ -7943,6 +8078,8 @@ class DayCleanup:
         from . import cleanup_checks
 
         found = os.path.basename(stray)
+        for path in pending:
+            self._capture_disposition_identity(path)
         plausible = {
             day_file_name(person_name, name)
             for name in (
@@ -8330,6 +8467,8 @@ class DayCleanup:
     ) -> Union[PromotedDay, PersonResult]:
         """P2 to P5: move the proved file to the top, prove it again, record it, dispose."""
         folder = os.path.dirname(temporary_path)
+        for original in healed.originals:
+            self._capture_disposition_identity(original)
         originals = tuple(healed.originals) + self._empty_originals_for(person_name)
         auxiliary_records = tuple(
             [
@@ -8399,8 +8538,17 @@ class DayCleanup:
         else:
             # Windows keeps file identity across a rename too. Capture it so a
             # failed read-back can never roll back a different entry that took
-            # the final name after this run published its own output.
-            identity_before = _quick_file_identity(temporary_path)
+            # the final name after this run published its own output, and so
+            # the file proved at the final name can be matched to the file this
+            # run moved. Missing identity publishes nothing.
+            identity_before = _publication_identity(temporary_path)
+            if identity_before is None:
+                return self._promotion_failed(
+                    person_name,
+                    "the built day file's identity could not be read, so it was "
+                    "not moved and nothing was sent to the recycle bin",
+                    self._relative(temporary_path),
+                )
 
         if self._disposition is not None:
             prepare_problem = self._disposition.before_publish(context)
@@ -8466,7 +8614,7 @@ class DayCleanup:
                 problem = str(error)
             if problem is not None:
                 rollback = self._rollback_publication(
-                    final_path, temporary_path, identity_before
+                    final_path, temporary_path, identity_before, folder=folder
                 )
                 note_path = (
                     self._relative(final_path)
@@ -8481,13 +8629,27 @@ class DayCleanup:
                     note_path,
                 )
 
+            if self._file_ops is None and not _publication_identity_matches(
+                final_path, identity_before
+            ):
+                self._rollback_publication(
+                    final_path, temporary_path, identity_before, folder=folder
+                )
+                return self._promotion_failed(
+                    person_name,
+                    "the file proved at the final name is not the file this run "
+                    "moved, so it was not recorded and every Original stays "
+                    "where it lies",
+                    self._relative(final_path),
+                )
+
             try:
                 self._sync_file(final_path)
                 self._sync_dir(folder)
                 self._sync_dir(self._day_folder)
             except OSError as error:
                 self._rollback_publication(
-                    final_path, temporary_path, identity_before
+                    final_path, temporary_path, identity_before, folder=folder
                 )
                 return self._promotion_failed(
                     person_name,
@@ -8501,16 +8663,32 @@ class DayCleanup:
                 guard_problem = self._guard_recheck("commit")
                 if guard_problem is not None:
                     self._rollback_publication(
-                        final_path, temporary_path, identity_before
+                        final_path, temporary_path, identity_before, folder=folder
                     )
                     return PersonResult.failed(
                         person_name, guard_problem, machine_fault=True
                     )
+
+            if self._file_ops is None and not _publication_identity_matches(
+                final_path, identity_before
+            ):
+                self._rollback_publication(
+                    final_path, temporary_path, identity_before, folder=folder
+                )
+                return self._promotion_failed(
+                    person_name,
+                    "the file at the final name changed before the day could be "
+                    "recorded, so it was not marked done and every Original "
+                    "stays where it lies",
+                    self._relative(final_path),
+                )
         except BaseException:
             # A cancellation or unexpected fault before the done mark is
             # committed: park this run's verified result back in owned scratch
             # when it is still ours and the scratch name is free.
-            self._rollback_publication(final_path, temporary_path, identity_before)
+            self._rollback_publication(
+                final_path, temporary_path, identity_before, folder=folder
+            )
             raise
 
         # P4: the done mark.
@@ -8554,16 +8732,37 @@ class DayCleanup:
         )
 
     def _rollback_publication(
-        self, final_path: str, temporary_path: str, identity
+        self,
+        final_path: str,
+        temporary_path: str,
+        identity,
+        *,
+        folder: Optional[str] = None,
     ) -> Optional[str]:
         """Move a failed or uncommitted result back only when it is ours."""
         if self._file_ops is None:
-            if identity is not None and _quick_file_identity(final_path) != identity:
+            if not _publication_identity_matches(final_path, identity):
                 logger.error(
                     "The failed day file is no longer this run's own result, so "
                     "it was left where it is."
                 )
                 return "the failed file was no longer this run's own result"
+            expected_folder = os.path.abspath(
+                folder if folder is not None else os.path.dirname(temporary_path)
+            )
+            if os.path.abspath(os.path.dirname(temporary_path)) != expected_folder:
+                logger.error(
+                    "The rollback target is outside this run's own folder, so the "
+                    "failed day file was left where it is."
+                )
+                return "the rollback target was not this run's own scratch"
+            scratch_name = os.path.basename(temporary_path)
+            if not scratch_name.startswith(TEMP_PREFIX + self._run_token + "-"):
+                logger.error(
+                    "The rollback target is not this run's own scratch, so the "
+                    "failed day file was left where it is."
+                )
+                return "the rollback target was not this run's own scratch"
             if os.path.lexists(temporary_path):
                 logger.error(
                     "The temporary name is occupied, so the failed day file was "
@@ -13128,6 +13327,12 @@ class DayCleanup:
         the note — the one record of truth — rather than this run's own survey, so
         a Clip named in an earlier run is still disposed of by the run that
         finally builds the day. A Clip already gone is not named twice.
+
+        On Windows an old ``EMPTY`` record alone does not authorize removing the
+        file now at that path: a same-path replacement could be a real Clip. The
+        file is checked again for emptiness and its identity is recorded before
+        any move; if that check fails or the file changes, it is kept and
+        reported.
         """
         if self._note is None:
             return ()
@@ -13138,8 +13343,42 @@ class DayCleanup:
             if not relative or not relative.startswith(prefix):
                 continue
             path = self._path_of(relative)
-            if os.path.isfile(path):
+            if not os.path.isfile(path):
+                continue
+            if self._file_ops is not None:
                 found.append(path)
+                continue
+            before = None
+            try:
+                before = file_content_identity(path)
+            except Exception:
+                before = None
+            if before is None:
+                self._report_held_original(
+                    person_name, path, EMPTY_ORIGINAL_HELD_DETAIL
+                )
+                continue
+            try:
+                measured = self._health_read(path)
+                still_empty = self._is_empty_clip(path, measured)
+            except Exception:
+                still_empty = False
+            if not still_empty:
+                self._report_held_original(
+                    person_name, path, EMPTY_ORIGINAL_HELD_DETAIL
+                )
+                continue
+            try:
+                after = file_content_identity(path)
+            except Exception:
+                after = None
+            if after is None or not identity_matches(before, after):
+                self._report_held_original(
+                    person_name, path, CHANGED_ORIGINAL_HELD_DETAIL
+                )
+                continue
+            self._disposition_identities[exact_path_key(path)] = before
+            found.append(path)
         return tuple(found)
 
     def _recycle_originals(
@@ -13166,6 +13405,10 @@ class DayCleanup:
         remaining: List[Tuple[str, str]] = []
         for original in originals:
             relative = self._relative(original)
+            problem = self._disposition_problem(original)
+            if problem is not None:
+                remaining.append((relative, problem))
+                continue
             try:
                 self._recycle(original)
                 recycled.append(relative)
@@ -13193,20 +13436,39 @@ class DayCleanup:
                 continue
             seen.add(key)
             unique.append(original)
-        recycled, remaining = self._recycle_originals(tuple(unique))
-        for relative in recycled:
-            self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-        for relative, error in remaining:
-            self._note.append_once(
-                NoteRecord(
-                    NOTE_SKIPPED,
-                    path=relative,
-                    detail=(
-                        f"it could not be moved to the recycle bin ({error}), so "
-                        f"it is still on disk"
-                    ),
+        for original in unique:
+            relative = self._relative(original)
+            problem = self._disposition_problem(original)
+            if problem is not None:
+                logger.warning(
+                    f"'{relative}' was not recycled because {problem}."
                 )
-            )
+                if self._note is not None:
+                    self._note.append_once(
+                        NoteRecord(NOTE_SKIPPED, path=relative, detail=problem)
+                    )
+                continue
+            try:
+                self._recycle(original)
+            except Exception as error:
+                error_text = _one_line(str(error))
+                if self._note is not None:
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_SKIPPED,
+                            path=relative,
+                            detail=(
+                                f"it could not be moved to the recycle bin "
+                                f"({error_text}), so it is still on disk"
+                            ),
+                        )
+                    )
+                continue
+            # Record each confirmed move before the next one starts: an
+            # interruption partway through the batch never loses the report of
+            # the moves that really happened, and absence is never a move mark.
+            if self._note is not None:
+                self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
     def _fail_merge(
         self,
         person_name: str,
@@ -13837,15 +14099,20 @@ class DayCleanup:
         """
         if note is None:
             return ()
+        records = list(note.all_records())
         handled = note.handled_paths()
+        last_done: Dict[str, int] = {}
+        for index, record in enumerate(records):
+            if record.kind in _DONE_KINDS and record.path:
+                last_done[record.path.replace("\\", "/")] = index
         latest: Dict[str, NoteRecord] = {}
         order: List[str] = []
-        for record in note.all_records():
+        for index, record in enumerate(records):
             if record.kind not in (NOTE_SKIPPED, NOTE_UNREADABLE):
                 continue
             if record.path:
                 key = record.path.replace("\\", "/")
-                if key in handled:
+                if key in handled and last_done.get(key, -1) > index:
                     continue
                 name = os.path.basename(record.path)
                 if name.startswith(TEMP_PREFIX) and not os.path.exists(
@@ -13918,7 +14185,7 @@ class DayCleanup:
             if absolute in screen:
                 continue
             relative = self._relative(path).replace("\\", "/")
-            if relative in handled:
+            if relative in handled and relative not in reasons:
                 continue
             if relative in self._kept_paths():
                 continue
