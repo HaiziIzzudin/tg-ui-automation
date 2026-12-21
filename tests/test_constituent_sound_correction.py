@@ -31,6 +31,9 @@ from core.cleanup_engine import (
     TEMP_PREFIX,
 )
 
+from sound_correction_helpers import legacy_target_command as _legacy_target_command
+from sound_correction_helpers import is_correction_command as _is_correction_command
+
 from test_cleanup_engine import (
     DAY_FOLDER_NAME,
     FakeRecordingTool,
@@ -70,23 +73,6 @@ def _two_clip_day(tmp_path, tool):
     return day_folder, person, first, second
 
 
-def _legacy_target_command(command, target):
-    new = []
-    for part in command:
-        text = str(part)
-        if "apad=whole_dur=" in text or "atrim=end=" in text:
-            text = re.sub(
-                r"apad=whole_dur=[0-9.]+",
-                f"apad=whole_dur={target}",
-                text,
-            )
-            text = re.sub(
-                r"atrim=end=[0-9.]+", f"atrim=end={target}", text
-            )
-        new.append(text)
-    return new
-
-
 def _is_copy_command(command):
     return (
         "-filter_complex" in command
@@ -95,9 +81,6 @@ def _is_copy_command(command):
         and any("atrim=end=" in str(part) for part in command)
     )
 
-
-def _is_correction_command(command):
-    return any("atrim=start_sample=" in str(part) for part in command)
 
 
 def _is_concat_command(command):
@@ -673,8 +656,14 @@ class _ShortFirstCopyMedia:
         allowed_root=None,
         allowed_paths=None,
     ):
+        grouped = os.path.basename(output_path).startswith(
+            cleanup_engine.TEMP_PREFIX + "group-"
+        ) or any(
+            os.path.basename(path).startswith(cleanup_engine.TEMP_PREFIX + "group-")
+            for path in (allowed_paths or ())
+        )
         return clip_normalizer.build_group_join_command(
-            list_path, output_path, creation_time, "ffmpeg", copyts=True
+            list_path, output_path, creation_time, "ffmpeg", copyts=grouped
         )
 
 
@@ -792,15 +781,7 @@ def test_generated_constituent_correction_multi_group_clean_join_exact_final(
     # Exact presented joined endpoints pass at the final name, and the saved
     # staged join has the same natural ends.
     ends = _presented_ends(final)
-    exact = cleanup_checks.read_exact_endpoints(
-        FFMPEG,
-        str(final),
-        route=cleanup_checks.EXACT_ROUTE_JOINED,
-        decoded_picture_count=180,
-        decoded_picture_seconds=6.0,
-        decoded_sound_seconds=ends["audio"],
-        accepted_picture_count=180,
-    )
+    exact = cleanup_checks.read_exact_endpoints(FFMPEG, str(final), context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_JOINED, decoded_picture_count=180, decoded_picture_seconds=6.0, decoded_sound_seconds=ends["audio"], accepted_picture_count=180))
     assert exact.available, exact.problem
     ok, reason, _note = cleanup_checks.judge_exact_sound_end(
         exact, early_microseconds=33334

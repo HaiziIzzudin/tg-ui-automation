@@ -29,6 +29,8 @@ from core.cleanup_engine import (
     TEMP_PREFIX,
 )
 
+from sound_correction_helpers import run_tool as _run_tool
+
 from test_cleanup_engine import (
     DAY_FOLDER_NAME,
     FakeRecordingTool,
@@ -315,7 +317,6 @@ def test_a_constituent_sound_shortfall_is_refused_by_exact_proof_without_rewrite
     assert "joined day check" not in unfinished
     assert "exact joined sound-end proof" not in unfinished
     assert "rewritten once" not in caplog.text
-
 
 
 def _no_day_marks(day_folder):
@@ -923,15 +924,6 @@ FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 
 
-def _run_tool(command):
-    subprocess.run(
-        command,
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-
 
 def _generate_clip(path, frames, color):
     picture_only = str(path) + ".picture.mp4"
@@ -1024,8 +1016,14 @@ class _ShortFirstCopyMedia:
     def group_join_command(
         self, list_path, output_path, creation_time, *, allowed_root=None, allowed_paths=None
     ):
+        grouped = os.path.basename(output_path).startswith(
+            cleanup_engine.TEMP_PREFIX + "group-"
+        ) or any(
+            os.path.basename(path).startswith(cleanup_engine.TEMP_PREFIX + "group-")
+            for path in (allowed_paths or ())
+        )
         return clip_normalizer.build_group_join_command(
-            list_path, output_path, creation_time, "ffmpeg", copyts=True
+            list_path, output_path, creation_time, "ffmpeg", copyts=grouped
         )
 
 
@@ -1123,15 +1121,7 @@ def test_generated_two_clip_constituent_sound_corrects_then_joins_with_exact_fin
     assert first_pixel[0] > first_pixel[2]
     assert last_pixel[2] > last_pixel[0]
     ends = _presented_ends(final)
-    exact = cleanup_checks.read_exact_endpoints(
-        FFMPEG,
-        str(final),
-        route=cleanup_checks.EXACT_ROUTE_JOINED,
-        decoded_picture_count=total_frames,
-        decoded_picture_seconds=total_frames / 30,
-        decoded_sound_seconds=ends["audio"],
-        accepted_picture_count=total_frames,
-    )
+    exact = cleanup_checks.read_exact_endpoints(FFMPEG, str(final), context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_JOINED, decoded_picture_count=total_frames, decoded_picture_seconds=total_frames / 30, decoded_sound_seconds=ends["audio"], accepted_picture_count=total_frames))
     assert exact.available, exact.problem
     ok, reason, _note = cleanup_checks.judge_exact_sound_end(
         exact, early_microseconds=33334

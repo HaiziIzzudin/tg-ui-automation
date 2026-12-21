@@ -70,6 +70,26 @@ IDLE = object()
 ENDED = object()
 
 
+def _window_expired(
+    *,
+    now: float,
+    last_advance: Optional[float],
+    started: Optional[float],
+    window_seconds: float,
+    expect_progress: bool,
+) -> bool:
+    """Return True when the silence window has passed without new progress.
+
+    The advancing progress rule governs once any valid update arrived. Before
+    that, only a job that explicitly promised progress is measured from launch.
+    """
+    if last_advance is not None:
+        return now - last_advance >= window_seconds
+    if expect_progress and started is not None:
+        return now - started >= window_seconds
+    return False
+
+
 def reported_seconds(text: str) -> Optional[float]:
     """Return the time a progress report names, or ``None`` for any other text.
 
@@ -148,12 +168,13 @@ def watch_progress(
                 last_time = reported
                 last_advance = clock()
         now = clock()
-        if last_advance is not None:
-            expired = now - last_advance >= window_seconds
-        elif expect_progress and started is not None:
-            expired = now - started >= window_seconds
-        else:
-            expired = False
+        expired = _window_expired(
+            now=now,
+            last_advance=last_advance,
+            started=started,
+            window_seconds=window_seconds,
+            expect_progress=expect_progress,
+        )
         if expired:
             stop()
             raise ToolWentSilent(output=collector.diagnostic)
@@ -337,12 +358,13 @@ def _run_bounded_watched(
                 last_seen_generation = generation
                 last_advance = clock()
             now = clock()
-            if last_advance is not None:
-                expired = now - last_advance >= window_seconds
-            elif expect_progress and started is not None:
-                expired = now - started >= window_seconds
-            else:
-                expired = False
+            expired = _window_expired(
+                now=now,
+                last_advance=last_advance,
+                started=started,
+                window_seconds=window_seconds,
+                expect_progress=expect_progress,
+            )
             if expired:
                 # Completion is ordered before silence: a child that reached
                 # clean EOF at the boundary is a result, never a stop.
@@ -421,12 +443,13 @@ def _run_legacy_source(
                     last_time = reported
                     last_advance = clock()
             now = clock()
-            if last_advance is not None:
-                expired = now - last_advance >= window_seconds
-            elif expect_progress and started is not None:
-                expired = now - started >= window_seconds
-            else:
-                expired = False
+            expired = _window_expired(
+                now=now,
+                last_advance=last_advance,
+                started=started,
+                window_seconds=window_seconds,
+                expect_progress=expect_progress,
+            )
             if expired:
                 try:
                     process.terminate()
@@ -473,7 +496,7 @@ def run_watched_command(
     tick: Optional[Callable[[], None]] = None,
     reducer: Optional[Any] = None,
     limits: bounded_capture.CaptureLimits = bounded_capture.DEFAULT_LIMITS,
-    expect_progress: Optional[bool] = None,
+    expect_progress: bool = False,
 ) -> bounded_capture.CapturedOutcome:
     """Run one long tool job under the watchdog and return its bounded outcome.
 
@@ -483,17 +506,17 @@ def run_watched_command(
     time, the child and reader are closed with bounded cleanup, and
     :class:`ToolWentSilent` is raised with a bounded diagnostic excerpt.
 
-    A command that asks for ffmpeg's progress report promises progress, so its
-    silence window starts at launch and the first valid update must arrive in
-    time. A command without that promise keeps the old rule: its window starts
-    only after a valid update.
+    Progress expectation is always the caller's explicit opt-in. Only a long
+    job that promises progress passes ``expect_progress=True``; then its silence
+    window starts at launch and the first valid update must arrive in time.
+    Probes, short reads, the index rebuilder and ordinary callers keep the old
+    rule: their window starts only after a valid update, and a run that prints
+    no heartbeat is never stopped for silence.
 
     ``line_source`` is the injected event seam the existing watchdog tests use.
     Production Cleanup passes no line source and always uses the drain worker.
     """
     prepared = clip_normalizer.with_progress_report(command)
-    if expect_progress is None:
-        expect_progress = "-progress" in prepared
     process = (spawn or _start_process)(prepared)
     if line_source is not None:
         source = line_source(process)

@@ -259,6 +259,21 @@ _Avoid_: processing window (collides with windows on screen), cleanup gate, star
 The one person's whole day that the Daily Cleanup is building right now: their Clips of that Recording Day, every piece written for them, and the day file they end with. A person's day is built in one unbroken stretch of work, and the Processing Gate never holds inside one: when the gate turns hostile, the run finishes the Current Day File and only then does the processing hold. A person whose day is settled has a Current Day File too, and no file at the end.
 _Avoid_: current video (the user's own word for it), current Clip (that is the recorder's), job, work item
 
+**Exact Presented Endpoint**:
+The instant after the last presented picture interval or sound sample on one common movie timeline, kept as an exact Fraction from integer ticks, time bases, edit/discard flags and sample counts. Header durations, packet file order, decode progress and count divided by 30 are checks or leads, never proof of an endpoint; missing final duration or contradictory timing makes the proof unavailable.
+
+**Exact Sound-End Proof**:
+A read-only check of one artifact's exact presented endpoints on its own timeline. A native copied picture is proved against its actual native intervals; a re-timed 30-a-second picture is proved against the day grid plus the admitted input's independent native and converted counts and coverage; a joined picture must tile across its joins. The existing sound-end band judges the signed difference, and an unavailable or refused proof never authorises a rewrite or promotion.
+
+**Sound Correction**:
+At most one sample-addressed rewrite of a refused scratch artifact's kept sound to the proved picture endpoint, using the admitted Original's normalised sound once and the staged picture unchanged. It runs only after the baseline's real sound overlap is corroborated by decoded coverage and content, and when the new effective sample plan differs safely; an equivalent plan, missing proof or other failed required row holds without a write.
+
+**Baseline Corroboration**:
+Decoding both the admitted source sound over the overlap and the baseline artifact's sound over the same overlap, then checking their decoded sample coverage agrees with the overlap and their level and content agree within explained encoding tolerance. Positive overlap and the same start alone are not corroboration.
+
+**Unrecorded Adoption**:
+Recording a day file found at the top of a Day Folder that the note does not name, without moving or rebuilding it, only after its exact name, full picture/pending-set proof and fresh exact final-name sound-end proof pass. On Windows a single-Clip re-timed output uses the re-timed exact route with the admitted input's counts and coverage; Android keeps its receipt-backed contract.
+
 **Day Box**:
 The one picture size a person's day file is written in — wide (1280×720), portrait (720×1280), or square (1280×1280) — chosen once per person-day from the picture shapes surveyed before anything is written: a day that mixes portrait and landscape, or that holds a picture whose shape could not be read, takes the square, which never crushes either orientation. Every Fixed Copy and every Built Picture follows it, and it is never re-decided Clip by Clip.
 _Avoid_: output size, resolution, frame size, canvas

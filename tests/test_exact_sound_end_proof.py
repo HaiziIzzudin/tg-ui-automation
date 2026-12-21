@@ -204,15 +204,7 @@ def _exact_available(difference_microseconds=0, route="native"):
 def test_exact_builder_keeps_nonzero_and_negative_origins_exact(origin):
     header, video, audio = _native_facts(origin=origin)
 
-    exact = cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_NATIVE,
-        decoded_picture_count=300,
-        decoded_picture_seconds=10.0,
-        decoded_sound_seconds=10.0,
-    )
+    exact = cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_NATIVE, decoded_picture_count=300, decoded_picture_seconds=10.0, decoded_sound_seconds=10.0))
 
     assert exact.available, exact.problem
     # Both streams keep the same one clock origin, and the signed difference
@@ -244,15 +236,7 @@ def test_exact_builder_applies_discards_priming_and_origins_once():
     audio_intervals = [(-1024, 1024, "KD_")] + [(index * 1024, 1024) for index in range(45)]
     audio = _packets_from_ticks(audio_intervals, Fraction(1, 48_000))
 
-    exact = cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_NATIVE,
-        decoded_picture_count=29,
-        decoded_picture_seconds=14848 / 15_360,
-        decoded_sound_seconds=0.96,
-    )
+    exact = cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_NATIVE, decoded_picture_count=29, decoded_picture_seconds=14848 / 15_360, decoded_sound_seconds=0.96))
 
     assert exact.available, exact.problem
     # The origin is already in the packet ticks: adding the header start again
@@ -282,9 +266,7 @@ def test_exact_builder_rejects_missing_and_contradictory_evidence():
             "format|start_time=0|duration=N/A",
         ])
     )
-    assert not cleanup_checks.build_exact_endpoints(
-        missing_duration, video, audio, decoded_picture_count=300
-    ).available
+    assert not cleanup_checks.build_exact_endpoints(missing_duration, video, audio, context=cleanup_checks.ExactProofContext(decoded_picture_count=300)).available
 
     malformed = cleanup_engine.parse_source_packets(
         "packet|pts=0|duration=N/A\n"
@@ -313,37 +295,130 @@ def test_exact_builder_rejects_missing_and_contradictory_evidence():
         missing_stream_duration, video, audio
     ).problem
 
-    assert not cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        decoded_picture_count=299,
-        decoded_picture_seconds=10.0,
-        decoded_sound_seconds=10.0,
-    ).available
+    assert not cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(decoded_picture_count=299, decoded_picture_seconds=10.0, decoded_sound_seconds=10.0)).available
 
-    assert not cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        decoded_picture_count=300,
-        decoded_picture_seconds=10.0 + 0.001,
-        decoded_sound_seconds=10.0,
-    ).available
+    assert not cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(decoded_picture_count=300, decoded_picture_seconds=10.0 + 0.001, decoded_sound_seconds=10.0)).available
 
-    assert not cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        decoded_picture_count=300,
-        decoded_picture_seconds=10.0,
-        decoded_sound_seconds=9.999,
-    ).available
+    assert not cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(decoded_picture_count=300, decoded_picture_seconds=10.0, decoded_sound_seconds=9.999)).available
 
     sound_only_header = _header(audio=None)
     assert not cleanup_checks.build_exact_endpoints(
         sound_only_header, video, None
     ).available
+
+
+def test_adopted_retimed_proof_uses_admitted_counts_and_holds_without_them():
+    tool = FakeRecordingTool()
+    path = r"Z:\\adopted-retimed.mp4"
+    tool.media[path] = (300, 10.0)
+    tool.converted[path] = 300
+    admitted = cleanup_checks.AdmittedExactBasis(
+        native_count=250,
+        converted_count=300,
+        converted_count_proved=True,
+        coverage_seconds=10.0,
+    )
+    proof = cleanup_checks.prove_day_file(
+        "ffmpeg",
+        path,
+        (cleanup_checks.PieceVerdict(pictures=300),),
+        tool,
+        expected_name=os.path.basename(path),
+        merged=False,
+        require_exact=True,
+        admitted=admitted,
+    )
+    assert proof.passed, proof.reason
+    exact = proof.verdict.measurement.exact
+    assert exact.available, exact.problem
+    assert exact.route == cleanup_checks.EXACT_ROUTE_RETIMED
+
+    missing = cleanup_checks.AdmittedExactBasis(
+        native_count=250,
+        converted_count=None,
+        converted_count_proved=False,
+        coverage_seconds=10.0,
+    )
+    held = cleanup_checks.prove_day_file(
+        "ffmpeg",
+        path,
+        (cleanup_checks.PieceVerdict(pictures=300),),
+        tool,
+        expected_name=os.path.basename(path),
+        merged=False,
+        require_exact=True,
+        admitted=missing,
+    )
+    assert not held.passed
+    assert "admitted input" in held.reason
+
+
+def test_exact_builder_does_not_let_header_duration_shorten_sound_end_across_band_edge():
+    # The presented sound packets end at 10.050001 s, 50,001 us late (outside
+    # the accepted limit) while the header declares 10.050000 s, 1 us shorter.
+    # The header must not clamp the real endpoint onto the pass edge.
+    header = _header(
+        start=0,
+        duration=Fraction(10_050_001, 1_000_000),
+        video_start=0,
+        video_duration=10,
+        audio=(0, Fraction(10_050_000, 1_000_000)),
+        audio_tb=Fraction(1, 1_000_000),
+    )
+    video = _packets_from_ticks(
+        _grid_ticks(300, Fraction(1, 30_000)), Fraction(1, 30_000)
+    )
+    audio = _packets_from_ticks(
+        [(0, 10_050_001)], Fraction(1, 1_000_000)
+    )
+    exact = cleanup_checks.build_exact_endpoints(
+        header,
+        video,
+        audio,
+        context=cleanup_checks.ExactProofContext(
+            route=cleanup_checks.EXACT_ROUTE_NATIVE,
+            decoded_picture_count=300,
+            decoded_picture_seconds=10.0,
+            decoded_sound_seconds=Fraction(10_050_001, 1_000_000),
+        ),
+    )
+    assert exact.available, exact.problem
+    assert exact.picture_end == Fraction(10)
+    assert exact.sound_end == Fraction(10_050_001, 1_000_000)
+    assert exact.difference_microseconds == 50_001
+    ok, _reason, _note = cleanup_checks.judge_exact_sound_end(
+        exact, early_microseconds=0
+    )
+    assert not ok
+
+
+def test_exact_builder_does_not_let_header_duration_clamp_or_extend_picture_end():
+    header = _header(
+        start=0,
+        duration=10,
+        video_start=0,
+        video_duration=Fraction(9_975, 1_000),
+        video_tb=Fraction(1, 30_000),
+        audio=(0, 10),
+    )
+    video = _packets_from_ticks(
+        _grid_ticks(300, Fraction(1, 30_000)), Fraction(1, 30_000)
+    )
+    audio = _seconds_packets([(0, 10)], Fraction(1, 48_000))
+    exact = cleanup_checks.build_exact_endpoints(
+        header,
+        video,
+        audio,
+        context=cleanup_checks.ExactProofContext(
+            decoded_picture_count=300,
+            decoded_picture_seconds=10.0,
+            decoded_sound_seconds=10.0,
+        ),
+    )
+    assert exact.available, exact.problem
+    assert exact.picture_end == Fraction(10)
+    assert exact.sound_end == Fraction(10)
+    assert exact.difference_microseconds == 0
 
 
 def test_exact_retimed_grid_allows_quantization_and_retains_count_guard():
@@ -360,19 +435,7 @@ def test_exact_retimed_grid_allows_quantization_and_retains_count_guard():
     video = _packets_from_ticks(_grid_ticks(count, time_base), time_base)
     audio = _seconds_packets([(0, 10)], Fraction(1, 48_000))
 
-    exact = cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=count,
-        decoded_picture_seconds=10.0,
-        decoded_sound_seconds=10.0,
-        accepted_picture_count=count,
-        original_native_count=255,
-        original_converted_count=306,
-        original_coverage_seconds=10.2,
-    )
+    exact = cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=count, decoded_picture_seconds=10.0, decoded_sound_seconds=10.0, accepted_picture_count=count, original_native_count=255, original_converted_count=306, original_coverage_seconds=10.2))
 
     assert exact.available, exact.problem
     # Ticks at 1/1000 cannot spell 1/30 exactly; 33/34 tiling is accepted.
@@ -398,71 +461,20 @@ def test_exact_retimed_grid_allows_quantization_and_retains_count_guard():
     uneven_ticks[0] = (first_pts, 20)
     uneven_ticks[1] = (second_pts, second_dur + first_dur - 20)
     uneven = _packets_from_ticks(uneven_ticks, time_base)
-    assert not cleanup_checks.build_exact_endpoints(
-        uneven_header,
-        uneven,
-        uneven_audio,
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=uneven_count,
-        decoded_picture_seconds=2.0,
-        decoded_sound_seconds=2.0,
-        accepted_picture_count=uneven_count,
-        original_native_count=50,
-        original_converted_count=60,
-        original_coverage_seconds=2.0,
-    ).available
+    assert not cleanup_checks.build_exact_endpoints(uneven_header, uneven, uneven_audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=uneven_count, decoded_picture_seconds=2.0, decoded_sound_seconds=2.0, accepted_picture_count=uneven_count, original_native_count=50, original_converted_count=60, original_coverage_seconds=2.0)).available
 
     # A short last interval is not a complete final picture period.
     short_last = _grid_ticks(count, time_base)
     pts, duration = short_last[-1]
     short_last[-1] = (pts, duration - 10)
     short_video = _packets_from_ticks(short_last, time_base)
-    assert not cleanup_checks.build_exact_endpoints(
-        header,
-        short_video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=count,
-        decoded_picture_seconds=10.0,
-        decoded_sound_seconds=10.0,
-        accepted_picture_count=count,
-        original_native_count=255,
-        original_converted_count=306,
-        original_coverage_seconds=10.2,
-    ).available
+    assert not cleanup_checks.build_exact_endpoints(header, short_video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=count, decoded_picture_seconds=10.0, decoded_sound_seconds=10.0, accepted_picture_count=count, original_native_count=255, original_converted_count=306, original_coverage_seconds=10.2)).available
 
     # Missing admitted-input counts, missing copy count, and an unexplained
     # copy count all hold the proof.
-    assert not cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=count,
-        accepted_picture_count=count,
-    ).available
-    assert not cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=count,
-        accepted_picture_count=None,
-        original_native_count=255,
-        original_converted_count=306,
-        original_coverage_seconds=10.2,
-    ).available
-    assert not cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=count,
-        accepted_picture_count=count,
-        original_native_count=400,
-        original_converted_count=450,
-        original_coverage_seconds=15.0,
-    ).available
+    assert not cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=count, accepted_picture_count=count)).available
+    assert not cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=count, accepted_picture_count=None, original_native_count=255, original_converted_count=306, original_coverage_seconds=10.2)).available
+    assert not cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=count, accepted_picture_count=count, original_native_count=400, original_converted_count=450, original_coverage_seconds=15.0)).available
 
 
 def test_exact_signed_bands_and_half_microsecond_ties_to_even():
@@ -547,19 +559,7 @@ def test_24ms_early_retimed_copy_passes_f4_but_fails_single_d4():
         _grid_ticks(count, Fraction(1, 15_360)), Fraction(1, 15_360)
     )
     audio = _seconds_packets([(0, sound_seconds)], Fraction(1, 48_000))
-    exact = cleanup_checks.build_exact_endpoints(
-        header,
-        video,
-        audio,
-        route=cleanup_checks.EXACT_ROUTE_RETIMED,
-        decoded_picture_count=count,
-        decoded_picture_seconds=float(seconds),
-        decoded_sound_seconds=float(sound_seconds),
-        accepted_picture_count=count,
-        original_native_count=count,
-        original_converted_count=count,
-        original_coverage_seconds=float(seconds),
-    )
+    exact = cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=count, decoded_picture_seconds=float(seconds), decoded_sound_seconds=float(sound_seconds), accepted_picture_count=count, original_native_count=count, original_converted_count=count, original_coverage_seconds=float(seconds)))
     assert exact.available, exact.problem
     assert exact.difference_microseconds == -24_000
 
@@ -687,7 +687,7 @@ def test_joined_exact_builder_holds_internal_gap_and_overlap_with_equal_counts_a
     grid = _grid_ticks(count, time_base)
     clean_video = _packets_from_ticks(grid, time_base)
     clean_audio = _seconds_packets([(0, 2)], Fraction(1, 48_000))
-    common = dict(
+    common = cleanup_checks.ExactProofContext(
         route=cleanup_checks.EXACT_ROUTE_JOINED,
         decoded_picture_count=count,
         decoded_picture_seconds=2.0,
@@ -695,7 +695,7 @@ def test_joined_exact_builder_holds_internal_gap_and_overlap_with_equal_counts_a
         accepted_picture_count=count,
     )
     clean = cleanup_checks.build_exact_endpoints(
-        header, clean_video, clean_audio, **common
+        header, clean_video, clean_audio, context=common
     )
     assert clean.available, clean.problem
 
@@ -707,7 +707,7 @@ def test_joined_exact_builder_holds_internal_gap_and_overlap_with_equal_counts_a
     bad_picture[20] = (pts - 500, duration)
     damaged_video = _packets_from_ticks(bad_picture, time_base)
     picture_exact = cleanup_checks.build_exact_endpoints(
-        header, damaged_video, clean_audio, **common
+        header, damaged_video, clean_audio, context=common
     )
     assert not picture_exact.available
     assert "gap" in picture_exact.problem or "overlap" in picture_exact.problem
@@ -717,7 +717,7 @@ def test_joined_exact_builder_holds_internal_gap_and_overlap_with_equal_counts_a
     audio_ticks = [(index * 24_000, 24_000) for index in range(4)]
     clean_audio_ticks = _packets_from_ticks(audio_ticks, Fraction(1, 48_000))
     good_audio = cleanup_checks.build_exact_endpoints(
-        header, clean_video, clean_audio_ticks, **common
+        header, clean_video, clean_audio_ticks, context=common
     )
     assert good_audio.available, good_audio.problem
     bad_audio_ticks = list(audio_ticks)
@@ -727,7 +727,7 @@ def test_joined_exact_builder_holds_internal_gap_and_overlap_with_equal_counts_a
         bad_audio_ticks, Fraction(1, 48_000)
     )
     sound_exact = cleanup_checks.build_exact_endpoints(
-        header, clean_video, damaged_audio, **common
+        header, clean_video, damaged_audio, context=common
     )
     assert not sound_exact.available
     assert "gap" in sound_exact.problem or "overlap" in sound_exact.problem

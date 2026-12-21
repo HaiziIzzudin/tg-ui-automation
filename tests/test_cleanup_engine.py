@@ -185,6 +185,9 @@ class FakeRecordingTool:
         # 48,000 samples a second.
         self.normalized_samples = {}
         self.normalized_failures = set()
+        # Decoded sound profile for the overlap corroboration probe, keyed by
+        # path (inherited through writes like picture_ids). Missing = "tone".
+        self.sound_profiles = {}
 
     def shape(self, tool_path, path):
         """Answer the picture's size the way one written frame would.
@@ -278,9 +281,11 @@ class FakeRecordingTool:
         if index_rebuild.QUIET_FLAG in command and "-dst" in command:
             return self._rebuild(command)
 
-        # The read-only normalized sound observation prints one final sample
-        # count from astats.
+        # The decoded overlap corroboration probe asks astats for metrics over
+        # a trimmed window; the normalized count probe asks only for a count.
         if any("astats=metadata=1:reset=0" in str(part) for part in command):
+            if "-ac" in command:
+                return self._sound_overlap_answer(command)
             return self._normalized_sound_answer(command)
 
         # The source timing probes are ffprobe commands with compact output.
@@ -400,6 +405,10 @@ class FakeRecordingTool:
         if output not in self.picture_ids:
             inherited = self._lookup(self.picture_ids, sources[0])
             self.picture_ids[output] = inherited or str(sources[0])
+        if output not in self.sound_profiles:
+            inherited_profile = self._lookup(self.sound_profiles, sources[0])
+            if inherited_profile is not None:
+                self.sound_profiles[output] = inherited_profile
         if "-vn" in command:
             # The sound-only day writes no picture stream at all.
             self.pictureless.add(str(output))
@@ -420,6 +429,39 @@ class FakeRecordingTool:
         knob_origin = Fraction(0)
         end = self._correction_sound_end_spans(command, knob_origin)
         return float(end)
+
+    def _sound_overlap_answer(self, command):
+        source = command[command.index("-i") + 1]
+        samples = 0
+        for part in command:
+            text = str(part)
+            if "atrim=start=" in text:
+                body = text.split("atrim=start=", 1)[1]
+                start_text, _, end_text = body.partition(":end=")
+                end_text = end_text.split(",", 1)[0]
+                samples = max(
+                    0,
+                    int(round((float(end_text) - float(start_text)) * 48_000)),
+                )
+        samples = int(samples)
+        profile = self._lookup(self.sound_profiles, source) or "tone"
+        if profile == "tone":
+            rms, peak, rate = -20.0, -16.0, 0.018333
+        elif profile == "other_content":
+            rms, peak, rate = -20.0, -16.0, 0.036667
+        elif profile == "silent":
+            rms, peak, rate = -100.0, -100.0, 0.0
+        elif profile == "different_level":
+            rms, peak, rate = -30.0, -26.0, 0.018333
+        else:
+            rms, peak, rate = -20.0, -16.0, 0.018333
+        return test_seam.LegacyCommandOutcome(
+            0,
+            f"RMS level dB: {rms:.6f}\n"
+            f"Peak level dB: {peak:.6f}\n"
+            f"Zero crossings rate: {rate:.6f}\n"
+            f"Number of samples: {samples}\n",
+        )
 
     def _normalized_sound_answer(self, command):
         source = command[command.index("-i") + 1]

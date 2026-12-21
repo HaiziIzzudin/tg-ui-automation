@@ -1007,8 +1007,9 @@ class TestPromotionRetries:
             if writes_the_day_build(command):
                 builds.append(list(command))
                 if len(builds) == 1:
-                    recording(command)
-                    return test_seam.LegacyCommandOutcome(1, "encoder failed")
+                    outcome = recording(command)
+                    tool.converted[command[-1]] -= 1
+                    return outcome
             return recording(command)
 
         result = make_engine(
@@ -1058,8 +1059,9 @@ class TestPromotionRetries:
         def fail_every_build(command):
             if writes_the_day_build(command):
                 builds.append(list(command))
-                real(command)
-                return test_seam.LegacyCommandOutcome(1, "encoder failed")
+                outcome = real(command)
+                tool.converted[command[-1]] -= 1
+                return outcome
             return real(command)
 
         result = make_engine(

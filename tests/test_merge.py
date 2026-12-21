@@ -1364,6 +1364,32 @@ class TestLongDays:
         )
 
 
+    def test_only_multi_group_joins_opt_into_copyts(
+        self, day_folder, person, tool, bin_box, clock
+    ):
+        # An ordinary single-step join keeps the unchanged command.
+        write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
+        write_clip(person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0)
+        make_engine(day_folder, tool, bin_box, clock).run()
+        assert tool.joins()
+        assert all("-copyts" not in command for command in tool.joins())
+
+        # A multi-group day opts every one of its group joins and its final
+        # group join into -copyts so nested group timelines tile.
+        multi_day = day_folder.parent / "Clips-20260106"
+        multi_day.mkdir()
+        multi_person = multi_day / "Alif"
+        multi_person.mkdir()
+        multi_tool = type(tool)()
+        make_day_clips(multi_person, multi_tool, MERGE_GROUP_MAX_CLIPS + 1)
+        multi_bin = day_folder.parent / "recycle-bin-multi"
+        multi_bin.mkdir()
+        make_engine(multi_day, multi_tool, multi_bin, type(clock)()).run()
+        multi_joins = multi_tool.joins()
+        assert len(multi_joins) >= 3
+        assert all("-copyts" in command for command in multi_joins)
+
+
 # ---------------------------------------------------------------------------
 # The join places the pictures back to back
 # ---------------------------------------------------------------------------
