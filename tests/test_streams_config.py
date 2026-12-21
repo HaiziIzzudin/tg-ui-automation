@@ -310,33 +310,49 @@ class TestCleanNameWorkedExamples:
     def test_the_table_rows(self, display_name, expected):
         assert clean_name(display_name, set()) == expected
 
-    def test_a_case_insensitive_clash_suffixes_the_second_person(self):
-        taken = set()
+    def test_a_case_variant_alone_never_gets_a_suffix(self):
+        # Different written bases are not a sanitation collision: a case
+        # difference is a physical path question, not a reason to mint "_2".
+        taken = {"Qiqi"}
 
-        first = clean_name("Qiqi", taken)
-        taken.add(first.lower())
-        second = clean_name("qiqi", taken)
+        assert clean_name("qiqi", taken) == "qiqi"
+        assert clean_name("QIQI", taken) == "QIQI"
 
-        assert first == "Qiqi"
-        assert second == "qiqi_2"
-
-    def test_names_are_unique_in_arrival_order(self):
+    def test_same_sanitized_base_suffixes_in_arrival_order(self):
         taken = set()
         results = []
-        for display_name in ["Qiqi", "qiqi", "QIQI", "QıQı"]:
+        for display_name in ["a b", "a_b", "QIQI", "qiqi"]:
             name = clean_name(display_name, taken)
-            taken.add(name.lower())
+            taken.add(name)
             results.append(name)
 
-        assert results == ["Qiqi", "qiqi_2", "QIQI_3", "QıQı"]
+        assert results == ["a_b", "a_b_2", "QIQI", "qiqi"]
+
+    def test_a_literal_suffix_is_part_of_the_full_base(self):
+        taken = {"a_b", "a_b_2"}
+
+        assert clean_name("a_b", taken) == "a_b_3"
+
+    def test_a_literal_suffix_collides_with_its_own_full_base(self):
+        assert clean_name("a_b_2", {"a_b_2"}) == "a_b_2_2"
+
+    def test_suffix_keeps_the_full_length_base_and_its_letters(self):
+        base = "A" * NAME_MAX_LENGTH
+        name = clean_name("A" * 80, {base, base + "_2"})
+
+        assert name == base + "_3"
+
+    def test_a_suffix_preserves_written_letters(self):
+        assert clean_name("a/b", {"a_b"}) == "a_b_2"
+        assert clean_name("A:B", {"A_B"}) == "A_B_2"
 
     def test_the_function_does_not_change_the_taken_set(self):
-        taken = {"alif_naim"}
+        taken = {"Alif_Naim"}
 
         name = clean_name("Alif Naim", taken)
 
         assert name == "Alif_Naim_2"
-        assert taken == {"alif_naim"}
+        assert taken == {"Alif_Naim"}
 
 
 class TestCleanNameRules:
@@ -397,7 +413,7 @@ class TestCleanNameRules:
         assert clean_name(once, set()) == once
 
     def test_a_suffixed_name_is_stable_when_cleaned_again(self):
-        once = clean_name("Qiqi", {"qiqi"})
+        once = clean_name("Qiqi", {"Qiqi"})
 
         assert once == "Qiqi_2"
         assert clean_name(once, set()) == once
@@ -437,11 +453,13 @@ class TestCleanNameRules:
     def test_a_bare_taken_device_word_does_not_block_the_safe_name(self):
         assert clean_name("con", {"con"}) == "con_"
 
-    def test_the_trailing_underscore_does_not_break_uniqueness(self):
+    def test_the_trailing_underscore_does_not_break_exact_uniqueness(self):
         taken = set()
         first = clean_name("con", taken)
-        taken.add(first.lower())
-        second = clean_name("CON", taken)
+        taken.add(first)
+        second = clean_name("con", taken)
 
         assert first == "con_"
-        assert second == "CON_2"
+        assert second == "con_2"
+        # A case variant is not a sanitation collision by itself.
+        assert clean_name("CON", {"con_"}) == "CON_"

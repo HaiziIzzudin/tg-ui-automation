@@ -72,9 +72,10 @@ def parse_stream_list_reply(text: str) -> StreamListParse:
     and exactly one problem saying what arrived instead. Items are kept in
     reply order and trimmed. An item is skipped, with a problem naming its
     position, when it is not an object, lacks a field, holds a non-string
-    value, or is blank. A duplicate username (compared without case) keeps the
-    first entry and reports each later one; nothing is merged or renamed. An
-    empty array means nobody is streaming and gives no problems.
+    value, or is blank. An exact repeat of a username (after trimming) keeps
+    the first entry and reports each later one; case variants are separate
+    people and stay separate. Nothing is merged or renamed. An empty array
+    means nobody is streaming and gives no problems.
 
     This function never raises for bad content, and it does not log: the
     problems are returned so the caller can log them at the level it chooses.
@@ -99,10 +100,9 @@ def parse_stream_list_reply(text: str) -> StreamListParse:
             problems.append(problem)
             continue
 
-        # Identity is the display name, so a repeat must not become a second
-        # entry: the first one is already the person being recorded. Comparing
-        # without case stops "Qiqi" and "qiqi" opening two recordings.
-        username_key = entry.username.casefold()
+        # Identity is the exact trimmed username, so only an exact repeat is
+        # dropped. "Qiqi" and "qiqi" are different people and both stay listed.
+        username_key = entry.username
         if username_key in seen_usernames:
             problems.append(
                 "Stream List item %d was skipped: username %r is already listed."

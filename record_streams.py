@@ -60,6 +60,7 @@ from core.schedule import (
     load_schedule,
     recording_day,
 )
+from core.recording_claims import RecordingClaimBook
 from core.stream_list import (
     ListedStream,
     fetch_stream_list_text,
@@ -102,6 +103,7 @@ def build_engine_settings(
     stream_url: str,
     person_name: str = "",
     recording_day_rule=None,
+    stream_username: str = "",
 ) -> RecorderSettings:
     """Return the engine settings for one Listed Person.
 
@@ -114,6 +116,7 @@ def build_engine_settings(
     *recording_day_rule* answers "which Recording Day does this moment belong
     to?". The List Recorder passes the Schedule's own answer once it holds a
     Schedule; with none, the engine falls back to the plain calendar date.
+    *stream_username* is the exact Stream List username that owns the folder.
     """
     prefix = person_name + "_" if person_name else ""
     return RecorderSettings(
@@ -128,6 +131,7 @@ def build_engine_settings(
         recording_day_rule=recording_day_rule,
         retry_limit=settings.retry_limit,
         retry_reset_seconds=settings.retry_reset_seconds,
+        stream_username=stream_username,
     )
 
 
@@ -165,12 +169,15 @@ class _Person:
     """One Listed Person and the state the farm keeps for them.
 
     ``next_attempt`` is the earliest moment a first start may be retried;
-    ``None`` means "due now". A person is identified by their display name,
-    compared without case, but everything logged and written uses the Clean
-    Name computed once when they first appeared.
+    ``None`` means "due now". A person is identified by their exact trimmed
+    username; everything logged and written uses the Clean Name claimed for
+    them and their own letter case is preserved.
     """
 
-    def __init__(self, person_name: str, stream_url: str, recorder) -> None:
+    def __init__(
+        self, username: str, person_name: str, stream_url: str, recorder
+    ) -> None:
+        self.username = username
         self.clean_name = person_name
         self.stream_url = stream_url
         self.recorder = recorder
@@ -199,6 +206,7 @@ class ListRecorderFarm:
         recorder_factory=None,
         free_space_bytes=None,
         recording_day_rule=None,
+        claim_book=None,
     ):
         self._settings: StreamsSettings = settings
         if recorder_factory is None:
@@ -213,12 +221,22 @@ class ListRecorderFarm:
         # recorder asks it once per start, never inside a Clip, and a Clip that
         # is already open keeps the day it began with.
         self._recording_day_rule = recording_day_rule
+        if claim_book is None:
+            self._claim_book = RecordingClaimBook(
+                settings.output_dir, settings.folder_prefix
+            )
+        else:
+            self._claim_book = claim_book
 
-        # People keyed by their display name without case, so a rename that
-        # only changes letter case is still the same person.
+        # People keyed by their exact trimmed username: case variants are
+        # separate people with their own recording and retry state.
         self._people = {}
-        # Lowercase Clean Names in use, so a clash gets its _2, _3, ...
+        # Exact Clean Names in use by live people, so a genuine sanitation
+        # clash gets its _2, _3, ... in arrival order.
         self._taken_names = set()
+        # People currently held by disk ownership or a claim conflict, keyed
+        # by exact username, with the last reason reported.
+        self._held = {}
         # Replies in a row that could not be read, for the log noise control.
         self._list_failures = 0
         # Disk guard memory: the latch that blocks starts, and the last level
@@ -384,14 +402,27 @@ class ListRecorderFarm:
     # Reconciling people against the reply
     # ------------------------------------------------------------------
 
+    def _recording_day_for(self, moment) -> datetime.date:
+        if self._recording_day_rule is None:
+            return moment.date()
+        return self._recording_day_rule(moment)
+
+    def _hold_person(self, username: str, reason: str) -> None:
+        reason = reason or f"Recording for {username!r} is held by a recording conflict."
+        if self._held.get(username) == reason:
+            return
+        self._held[username] = reason
+        logger.warning(reason)
+
     def _reconcile(self, moment, entries) -> None:
         """Start, update, and forget people so they match one reply."""
         present = set()
         for entry in entries:
-            key = entry.username.casefold()
+            key = entry.username
             if key in present:
-                # The parser drops duplicates already; a hand-built list might
-                # still carry one, and the first entry is the person.
+                # The parser drops exact duplicates already; a hand-built list
+                # might still carry one, and the first entry is the person.
+                # Case variants are different people and both stay.
                 logger.debug(
                     f"Duplicate Stream List entry for {entry.username!r} ignored."
                 )
@@ -407,20 +438,58 @@ class ListRecorderFarm:
         missing = [key for key in self._people if key not in present]
         for key in missing:
             self._miss_person(key)
+        for username in list(self._held):
+            if username not in present:
+                self._held.pop(username, None)
 
     def _add_person(self, key: str, entry: ListedStream, moment) -> None:
-        """Create one person's recorder and try to start it at once."""
-        person_name = clean_name(entry.username, self._taken_names)
+        """Claim one person's folder/name, create their recorder and start it."""
+        recording_day = self._recording_day_for(moment)
+        try:
+            lookup = self._claim_book.lookup(recording_day, entry.username)
+            if getattr(lookup, "status", None) == "incomplete":
+                self._hold_person(
+                    entry.username,
+                    getattr(lookup, "reason", "")
+                    or f"The recording claim for {entry.username!r} is incomplete; held.",
+                )
+                return
+            if getattr(lookup, "status", None) == "valid" and lookup.claim is not None:
+                person_name = lookup.claim.clean_name
+            else:
+                taken = set(self._taken_names)
+                taken.update(self._claim_book.claimed_clean_names(recording_day))
+                person_name = clean_name(entry.username, taken)
+            prepared = self._claim_book.prepare(
+                recording_day, entry.username, person_name
+            )
+            if not prepared.ok or prepared.claim is None:
+                self._hold_person(
+                    entry.username,
+                    prepared.reason
+                    or f"The recording path for {entry.username!r} is held.",
+                )
+                return
+            person_name = prepared.claim.clean_name
+        except Exception as error:
+            self._hold_person(
+                entry.username,
+                f"Could not check recording claims for {entry.username!r}: {error}",
+            )
+            return
+
+        self._held.pop(entry.username, None)
         engine = self._recorder_factory(
             build_engine_settings(
                 self._settings,
                 entry.stream,
                 person_name,
                 self._recording_day_rule,
+                entry.username,
             )
         )
-        self._taken_names.add(person_name.lower())
-        person = _Person(person_name, entry.stream, engine)
+        self._taken_names.add(person_name)
+        person = _Person(entry.username, person_name, entry.stream, engine)
         self._people[key] = person
         self._start_person(person, moment)
 
@@ -447,6 +516,7 @@ class ListRecorderFarm:
                 stream_url,
                 person.clean_name,
                 self._recording_day_rule,
+                person.username,
             )
         )
         person.stream_url = stream_url
@@ -471,9 +541,10 @@ class ListRecorderFarm:
             f"{person.clean_name} left the Stream List; closing their List Recording."
         )
         self._stop_person(person)
-        # Forget them so a return later starts a fresh recording.
+        # Forget them so a return later starts a fresh recording. Their durable
+        # claim for the day stays in the bookkeeping and is never transferred.
         self._people.pop(key, None)
-        self._taken_names.discard(person.clean_name.lower())
+        self._taken_names.discard(person.clean_name)
 
     def _stop_person(self, person: _Person) -> None:
         """Stop one recording, keeping a broken engine from escaping."""
