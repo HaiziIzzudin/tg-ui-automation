@@ -906,7 +906,7 @@ def test_successful_targeted_repair_is_named_through_real_entry(
     real = tool.__call__
     writes = []
 
-    def shorten_first_close(command):
+    def clock_artifact_first_close(command):
         outcome = real(command)
         if (
             outcome.return_code == 0
@@ -915,24 +915,37 @@ def test_successful_targeted_repair_is_named_through_real_entry(
             and "-y" in command
         ):
             writes.append(list(command))
-            if len(writes) == 1:
-                tool.sound_ends[command[-1]] = 9.988
+            # The legacy offset read sees a negative sound start and refuses the
+            # copy 12 ms early. Exact packet presentation clips the priming once
+            # and proves both presented ends at 10.0 s, so the same bytes pass.
+            tool.source_timings[command[-1]] = {
+                "start_time": 0,
+                "duration": 10,
+                "video_start_time": 0,
+                "video_duration": 10,
+                "audio": (-0.012, 10.012),
+            }
         return outcome
 
-    drive_entry(monkeypatch, tool, bin_folder, clock, runner=shorten_first_close)
+    drive_entry(
+        monkeypatch, tool, bin_folder, clock, runner=clock_artifact_first_close
+    )
     capsys.readouterr()
     code = daily_cleanup.main([str(day_folder)])
     printed = capsys.readouterr().out
     assert code == EXIT_COMPLETE, printed
-    assert len(writes) == 2
-    assert "atrim=end=10.000000" in " ".join(writes[1])
+    assert len(writes) == 1
     final = day_folder / ALIF_DAY_FILE
     assert final.is_file()
     assert not source.exists()
     fixed = [l for l in note_lines(day_folder) if l.startswith("FIXED")]
     assert len(fixed) == 1
-    assert "sound rewritten once to the proved picture end" in fixed[0]
-    assert "rewritten once" in printed
+    assert (
+        "sound end proved on the exact native presentation timeline without a rewrite"
+        in fixed[0]
+    )
+    assert "without a rewrite" in printed
+    assert "old refusal was not confirmed" in printed
     merged = cleanup_checks.measure_file("ffmpeg", str(final), tool, shape_reader=tool.shape)
     assert merged is not None
     assert merged.pictures == 300

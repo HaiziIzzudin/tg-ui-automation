@@ -2032,7 +2032,8 @@ def build_source_header_command(tool_path: str, path: str) -> List[str]:
         "-v", "error",
         "-show_entries",
         "format=start_time,duration:"
-        "stream=index,codec_type,time_base,start_pts,start_time,duration_ts,duration",
+        "stream=index,codec_type,time_base,start_pts,start_time,duration_ts,duration,"
+        "sample_rate",
         "-of", "compact",
         path,
     ]
@@ -2366,6 +2367,7 @@ class SourceHeaderEvidence(_FailureMarkers):
     audio_time_base: Optional[Fraction] = None
     audio_start: Optional[Fraction] = None
     audio_duration: Optional[Fraction] = None
+    audio_sample_rate: Optional[int] = None
     truncated: bool = False
     malformed: bool = False
     unsafe: bool = False
@@ -2389,6 +2391,9 @@ class SourcePacketsEvidence(_FailureMarkers):
     min_start_ticks: Optional[int] = None
     max_end_ticks: Optional[int] = None
     total_duration_ticks: Optional[int] = None
+    min_duration_ticks: Optional[int] = None
+    max_duration_ticks: Optional[int] = None
+    max_end_duration_ticks: Optional[int] = None
     gap_ticks: int = 0
     overlap_ticks: int = 0
     endpoint_hash_a: int = 0
@@ -2801,6 +2806,7 @@ class SourceHeaderReducer(_ToolEvidenceReducer):
         self._audio_time_base: Optional[Fraction] = None
         self._audio_start: Optional[Fraction] = None
         self._audio_duration: Optional[Fraction] = None
+        self._audio_sample_rate: Optional[int] = None
         self._truncated = False
         self._malformed = False
 
@@ -2888,6 +2894,13 @@ class SourceHeaderReducer(_ToolEvidenceReducer):
             self._audio_time_base = tb
             self._audio_start = start
             self._audio_duration = duration
+            raw_rate = fields.get("sample_rate")
+            if raw_rate is not None and raw_rate != "N/A":
+                rate = _parse_exact_integer(raw_rate)
+                if rate is None or rate <= 0:
+                    self._malformed = True
+                else:
+                    self._audio_sample_rate = rate
             self._malformed = self._malformed or bad
 
     def facts(self) -> SourceHeaderEvidence:
@@ -2903,6 +2916,7 @@ class SourceHeaderReducer(_ToolEvidenceReducer):
             audio_time_base=self._audio_time_base,
             audio_start=self._audio_start,
             audio_duration=self._audio_duration,
+            audio_sample_rate=self._audio_sample_rate,
             truncated=self._truncated,
             malformed=self._malformed,
             unsafe=self._truncated or self._malformed,
@@ -2945,6 +2959,9 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         self._count = 0
         self._min_start: Optional[int] = None
         self._max_end: Optional[int] = None
+        self._min_duration: Optional[int] = None
+        self._max_duration: Optional[int] = None
+        self._max_end_duration: Optional[int] = None
         self._total_duration = 0
         self._endpoint_diff_a = 0
         self._endpoint_diff_b = 0
@@ -2976,6 +2993,14 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
             self._min_start = pts
         if self._max_end is None or end > self._max_end:
             self._max_end = end
+            self._max_end_duration = duration
+        elif end == self._max_end:
+            if self._max_end_duration is not None and duration > self._max_end_duration:
+                self._max_end_duration = duration
+        if self._min_duration is None or duration < self._min_duration:
+            self._min_duration = duration
+        if self._max_duration is None or duration > self._max_duration:
+            self._max_duration = duration
         self._total_duration += duration
         seed_a, seed_b = _ENDPOINT_HASH_SEEDS
         self._endpoint_diff_a = (
@@ -3019,6 +3044,9 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
             min_start_ticks=self._min_start,
             max_end_ticks=self._max_end,
             total_duration_ticks=self._total_duration if self._seen else None,
+            min_duration_ticks=self._min_duration,
+            max_duration_ticks=self._max_duration,
+            max_end_duration_ticks=self._max_end_duration,
             gap_ticks=gap,
             overlap_ticks=overlap,
             endpoint_hash_a=self._endpoint_diff_a,
@@ -3489,6 +3517,7 @@ class ScratchAttemptOutcome:
     rewrite_problem: Optional["Failure"] = None
     write_failed: bool = False
     used_unchanged_retry: bool = False
+    exact_review: object = None
 
 
 @dataclass(frozen=True)
@@ -3507,6 +3536,28 @@ class ProofProblem:
     measurement: object = None
     unavailable: bool = False
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class ExactReview:
+    """The read-only exact proof taken after an ordinary sound-end refusal.
+
+    ``stage`` is the original refusing check, ``route`` is the proved picture
+    basis (native, re-timed or joined), ``original_refusal`` is that check's
+    sentence, and ``deciding`` says which stage/fact decided this read-only
+    review. ``problem`` is None only when every required check passed on the
+    same bytes, in which case no rewrite is spent.
+    """
+
+    stage: str
+    route: str
+    original_refusal: str
+    passed: bool
+    unavailable: bool = False
+    deciding: str = ""
+    exact_sound_passed: bool = False
+    exact: object = None
+    problem: Optional[ProofProblem] = None
 
 
 class ClipSteps:
@@ -8124,6 +8175,10 @@ class DayCleanup:
                 # frame. The Clips are the only bound this proof has without the
                 # build's own measurements, so the same grouping cap applies.
                 groups_joined=self._groups_joined(len(expectation.pieces)),
+                # Windows adoption of an unrecorded output must repeat exact D4
+                # at the file's final name in addition to the full name/count
+                # proof. Android keeps its existing receipt-backed contract.
+                require_exact=not self._android_policy(),
             )
         except MachineToolFault:
             raise
@@ -11526,6 +11581,10 @@ class DayCleanup:
 
         problem: Optional[Failure] = None
         repaired = False
+        exact_required = False
+        proof_only = False
+        exact_review = None
+        last_refusal: List[ProofProblem] = []
 
         def warn_retry(plain_so_far: str) -> None:
             logger.warning(
@@ -11533,15 +11592,118 @@ class DayCleanup:
                 f"({plain_so_far}); it is built once more from the same pieces."
             )
 
+        def inspect_ordinary():
+            refusal = proof()
+            if refusal is not None:
+                last_refusal.append(refusal)
+            return (refusal, None)
+
+        def inspect_exact() -> ExactReview:
+            original = last_refusal[-1] if last_refusal else None
+            route_hint = cleanup_checks.EXACT_ROUTE_NATIVE
+            if original is not None:
+                original_measurement = getattr(original, "measurement", None)
+                if original.stage == STAGE_FIXED_COPY:
+                    copied = getattr(original_measurement, "copy", original_measurement)
+                else:
+                    copied = original_measurement
+                sound_shape = getattr(copied, "sound", cleanup_checks.SOUND_KEPT)
+                if sound_shape != cleanup_checks.SOUND_KEPT:
+                    return ExactReview(
+                        stage=original.stage,
+                        route=route_hint,
+                        original_refusal=original.sentence,
+                        passed=False,
+                        unavailable=False,
+                        deciding=(
+                            f"the sound was measured as '{sound_shape}', so this "
+                            f"kept-sound escalation did not apply"
+                        ),
+                        exact=None,
+                        problem=original,
+                    )
+            capture = {}
+            exact_problem = self._check_against_original(
+                unit.path,
+                temporary_path,
+                facts,
+                accounting,
+                box=day_box,
+                require_exact=True,
+                capture=capture,
+            )
+            route = capture.get("route") or cleanup_checks.EXACT_ROUTE_NATIVE
+            exact = capture.get("exact")
+            if exact is None and exact_problem is not None:
+                measured_exact = getattr(
+                    getattr(exact_problem, "measurement", None), "exact", None
+                )
+                if measured_exact is not None:
+                    exact = measured_exact
+                else:
+                    copy_measurement = getattr(
+                        getattr(exact_problem, "measurement", None), "copy", None
+                    )
+                    exact = getattr(copy_measurement, "exact", None)
+            original_stage = original.stage if original is not None else STAGE_FIXED_COPY
+            original_sentence = (
+                original.sentence if original is not None else "the first check refused it"
+            )
+            if exact_problem is None:
+                return ExactReview(
+                    stage=original_stage,
+                    route=route,
+                    original_refusal=original_sentence,
+                    passed=True,
+                    deciding=(
+                        "exact proof passed every required check on the same bytes; "
+                        "the old refusal was not confirmed by the exact timing"
+                    ),
+                    exact=exact,
+                )
+            unavailable = bool(
+                exact_problem.unavailable
+                or (exact is not None and not getattr(exact, "available", False))
+            )
+            failures = tuple(
+                getattr(getattr(exact_problem, "verdict", None), "failures", ()) or ()
+            )
+            sound_refused = any(
+                row in (cleanup_checks.ROW_F4, cleanup_checks.ROW_D4)
+                for row in failures
+            )
+            sound_passed = bool(
+                exact is not None
+                and getattr(exact, "available", False)
+                and not sound_refused
+            )
+            return ExactReview(
+                stage=original_stage,
+                route=route,
+                original_refusal=original_sentence,
+                passed=False,
+                unavailable=unavailable and not sound_passed,
+                deciding=(
+                    f"the exact proof decided at the {exact_problem.stage}: "
+                    f"{exact_problem.sentence}"
+                ),
+                exact_sound_passed=sound_passed,
+                exact=exact,
+                problem=exact_problem,
+            )
+
         attempt = self._run_scratch_attempts(
             person_name,
             temporary_path,
             build_command=build_command,
             write=write,
-            inspect=lambda: (proof(), None),
+            inspect=inspect_ordinary,
             discard_failed=lambda: self._remove_quietly(temporary_path),
             rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
             on_retry=warn_retry,
+            exact_inspect=(
+                None if self._android_policy() else inspect_exact
+            ),
         )
         if attempt.stop == "passed":
             if attempt.used_unchanged_retry:
@@ -11549,6 +11711,63 @@ class DayCleanup:
                     f"{person_name}: the second build of the day's file passed "
                     f"every check."
                 )
+        elif attempt.stop == "exact_passed":
+            exact_required = True
+            proof_only = True
+            exact_review = attempt.exact_review
+            message = (
+                f"{person_name}: the {exact_review.stage} refused the single-Clip "
+                f"day, but the exact {exact_review.route} presentation proof "
+                f"passed on the same bytes without a rewrite; the old refusal "
+                f"was not confirmed by the exact timing, and the day file will "
+                f"be proved again at its final name."
+            )
+            logger.info(message)
+            self._run_messages.append(message)
+        elif attempt.stop == "exact_failed":
+            exact_review = attempt.exact_review
+            checked = attempt.checked
+            deciding_stage = (
+                exact_review.problem.stage
+                if exact_review.problem is not None
+                else checked.stage
+            )
+            if exact_review.unavailable:
+                exact_words = (
+                    f"the exact {exact_review.route} sound-end proof was "
+                    f"unavailable at the {deciding_stage}"
+                )
+            elif exact_review.exact is None:
+                exact_words = exact_review.deciding
+            elif exact_review.exact_sound_passed:
+                exact_words = (
+                    f"its exact {exact_review.route} sound-end proof passed in "
+                    f"band, but the {deciding_stage} still refused another "
+                    f"required row"
+                )
+            else:
+                exact_words = (
+                    f"the exact {exact_review.route} proof refused it at the "
+                    f"{deciding_stage}"
+                )
+            problem = Failure(
+                plain=(
+                    f"{exact_review.stage} refused it: "
+                    f"{exact_review.original_refusal}; {exact_words}, so no "
+                    f"sound rewrite was attempted"
+                ),
+                detail=(
+                    exact_review.problem.detail
+                    if exact_review.problem is not None and exact_review.problem.detail
+                    else exact_review.deciding
+                ),
+            )
+            logger.error(
+                f"{person_name}: the single-Clip day was left unfinished "
+                f"({problem.plain}), so every Original stays where it lies and "
+                f"nothing was marked."
+                + (f" ({problem.detail})" if problem.detail else "")
+            )
         elif attempt.stop == "rewritten":
             repaired = True
             message = (
@@ -11626,6 +11845,11 @@ class DayCleanup:
         )
         if repaired:
             day_detail += ", sound rewritten once to the proved picture end"
+        elif proof_only and exact_review is not None:
+            day_detail += (
+                f", sound end proved on the exact {exact_review.route} "
+                f"presentation timeline without a rewrite"
+            )
         outcome = self._promote_day_file(
             person_name,
             healed,
@@ -11637,7 +11861,12 @@ class DayCleanup:
             # finished file's, which may carry one extra sound frame.
             day_detail,
             lambda path: self._verify_against_original(
-                unit.path, path, facts, accounting, box=day_box
+                unit.path,
+                path,
+                facts,
+                accounting,
+                box=day_box,
+                require_exact=exact_required,
             ),
             silenced=(
                 [unit.original]
@@ -11731,6 +11960,19 @@ class DayCleanup:
                         f"Original picture end {original.picture_end_on_clock:.6f} s "
                         f"and sound end {original.sound_end_on_clock:.6f} s"
                     )
+            exact = getattr(copy, "exact", None)
+            if exact is not None:
+                if exact.available:
+                    parts.append(
+                        f"exact {exact.route} proof: picture end "
+                        f"{float(exact.picture_end):.6f} s and sound end "
+                        f"{float(exact.sound_end):.6f} s ("
+                        f"{exact.difference_microseconds} us signed sound minus picture)"
+                    )
+                else:
+                    parts.append(
+                        f"exact {exact.route} proof unavailable: {exact.problem}"
+                    )
             return "; ".join(parts)
         if hasattr(measured, "pieces"):
             expected = sum(piece.pictures for piece in measured.pieces)
@@ -11743,6 +11985,19 @@ class DayCleanup:
             problem = getattr(measured, "clock_problem", "")
             if problem:
                 parts.append(f"presentation clock unavailable: {problem}")
+            exact = getattr(measured, "exact", None)
+            if exact is not None:
+                if exact.available:
+                    parts.append(
+                        f"exact {exact.route} proof: picture end "
+                        f"{float(exact.picture_end):.6f} s and sound end "
+                        f"{float(exact.sound_end):.6f} s ("
+                        f"{exact.difference_microseconds} us signed sound minus picture)"
+                    )
+                else:
+                    parts.append(
+                        f"exact {exact.route} proof unavailable: {exact.problem}"
+                    )
             return "; ".join(parts)
         parts.append(
             f"pictures {measured.pictures} (native "
@@ -11754,6 +12009,19 @@ class DayCleanup:
         problem = getattr(measured, "clock_problem", "")
         if problem:
             parts.append(f"presentation clock unavailable: {problem}")
+        exact = getattr(measured, "exact", None)
+        if exact is not None:
+            if exact.available:
+                parts.append(
+                    f"exact {exact.route} proof: picture end "
+                    f"{float(exact.picture_end):.6f} s and sound end "
+                    f"{float(exact.sound_end):.6f} s ("
+                    f"{exact.difference_microseconds} us signed sound minus picture)"
+                )
+            else:
+                parts.append(
+                    f"exact {exact.route} proof unavailable: {exact.problem}"
+                )
         return "; ".join(parts)
 
     def _verify_against_original(
@@ -11763,6 +12031,7 @@ class DayCleanup:
         before: Optional[DecodedFacts] = None,
         accounting: Optional[object] = None,
         box: Optional[object] = None,
+        require_exact: bool = False,
     ) -> Optional[str]:
         """Return a plain sentence when *output_path* is not a good day file.
 
@@ -11791,7 +12060,12 @@ class DayCleanup:
         P3 requires.
         """
         problem = self._check_against_original(
-            source_path, output_path, before, accounting, box=box
+            source_path,
+            output_path,
+            before,
+            accounting,
+            box=box,
+            require_exact=require_exact,
         )
         if problem is None:
             return None
@@ -11805,15 +12079,17 @@ class DayCleanup:
         before: Optional[DecodedFacts] = None,
         accounting: Optional[object] = None,
         box: Optional[object] = None,
+        require_exact: bool = False,
+        capture: Optional[dict] = None,
     ) -> Optional[ProofProblem]:
         """Return the structured reason *output_path* failed, or ``None``.
 
         This is the shared work under :meth:`_verify_against_original` and the
-        single-Clip rewrite route: it keeps which stage stopped the file, its
+        single-Clip exact route: it keeps which stage stopped the file, its
         verdict and measurement, and whether the proof was unavailable rather
-        than merely refused. Promotion's callback reads only the sentence; the
-        route that owns a scratch artifact reads the rest to plan at most one
-        measured rewrite.
+        than merely refused. With *require_exact* the same bytes are read once
+        with exact presented endpoints and those endpoints feed F4/D4 only; an
+        unavailable exact proof refuses the artifact instead of guessing.
         """
         from . import cleanup_checks
 
@@ -11858,14 +12134,33 @@ class DayCleanup:
                 stage=STAGE_FIXED_COPY,
                 unavailable=True,
             )
+        if require_exact:
+            exact = cleanup_checks.read_exact_for_copy(
+                self._tool_path, output_path, measured, self._watch
+            )
+            measured = cleanup_checks.attach_exact_copy(measured, exact)
+            if capture is not None:
+                capture["exact"] = exact
+                capture["copy_measurement"] = measured
+                capture["route"] = exact.route
 
         verdict = cleanup_checks.check_fixed_copy(measured)
+        if capture is not None:
+            capture["fixed_verdict"] = verdict
         if not verdict.passed:
-            unavailable = bool(
-                getattr(measured.copy, "clock_problem", "")
+            exact_unavailable = bool(
+                getattr(measured.copy, "exact", None) is not None
+                and not measured.copy.exact.available
                 and verdict.failed == cleanup_checks.ROW_F4
             )
-            return ProofProblem(
+            unavailable = bool(
+                (
+                    getattr(measured.copy, "clock_problem", "")
+                    and getattr(measured.copy, "exact", None) is None
+                )
+                and verdict.failed == cleanup_checks.ROW_F4
+            ) or exact_unavailable
+            problem = ProofProblem(
                 sentence=self._copy_problem(verdict),
                 stage=STAGE_FIXED_COPY,
                 verdict=verdict,
@@ -11875,19 +12170,42 @@ class DayCleanup:
                     verdict, STAGE_FIXED_COPY, measured
                 ),
             )
+            if require_exact:
+                # A leading F4 refusal can hide the single-file D rows. Evaluate
+                # them on the same exact bundle so a write can never be planned
+                # while another required row already fails.
+                day = self._day_measurement_from_copy(measured, accounting, box=box)
+                day_verdict = cleanup_checks.check_day_file(
+                    day, coverage_floor=self._coverage_floor()
+                )
+                if capture is not None:
+                    capture["day"] = day
+                    capture["day_verdict"] = day_verdict
+            return problem
 
         day = self._day_measurement_from_copy(measured, accounting, box=box)
         day_verdict = cleanup_checks.check_day_file(
             day, coverage_floor=self._coverage_floor()
         )
+        if capture is not None:
+            capture["day"] = day
+            capture["day_verdict"] = day_verdict
         if day_verdict.passed:
             self._note_accepted_band(day_verdict, output_path)
             return None
         problem = self._day_problem(day_verdict)
-        unavailable = bool(
-            getattr(day, "clock_problem", "")
+        exact_unavailable = bool(
+            getattr(day, "exact", None) is not None
+            and not day.exact.available
             and day_verdict.failed == cleanup_checks.ROW_D4
         )
+        unavailable = bool(
+            (
+                getattr(day, "clock_problem", "")
+                and getattr(day, "exact", None) is None
+            )
+            and day_verdict.failed == cleanup_checks.ROW_D4
+        ) or exact_unavailable
         diagnostic = self._check_diagnostic(
             day_verdict, STAGE_SINGLE_FILE, day
         )
@@ -11916,15 +12234,17 @@ class DayCleanup:
         allow_unchanged_retry: bool = True,
         retry_write_failures: bool = True,
         on_retry: Optional[Callable[[str], None]] = None,
+        exact_inspect: Optional[Callable[[], "ExactReview"]] = None,
     ) -> ScratchAttemptOutcome:
-        """Write, check, rewrite once or retry unchanged for one scratch file.
+        """Write, check, prove exactly, rewrite once or retry for one scratch file.
 
         One driver for the single-Clip day file, one unit copy and one Built
-        Picture: a write is checked, a proved sound-end refusal spends the one
-        targeted rewrite and is re-read in full, an unavailable proof or
-        trustless target stops without another write, and any other failure gets
-        the route's unchanged retry when it allows one. The route keeps only its
-        own command, write, read and report wording.
+        Picture. When a sound-end row refuses and *exact_inspect* is given, the
+        same owned bytes are read with exact presented endpoints before any
+        deletion or rewrite: a full exact pass keeps those bytes, and any failed
+        or unavailable exact proof stops without a write or unchanged retry.
+        Routes without exact proof keep the existing one-rewrite contract; any
+        other failure gets the route's unchanged retry when allowed.
         """
         from . import cleanup_checks
 
@@ -11942,14 +12262,38 @@ class DayCleanup:
                         measured=measured,
                         used_unchanged_retry=retried,
                     )
-                discard_failed()
 
             if checked is not None:
                 row = getattr(checked.verdict, "failed", "")
+                failures = getattr(checked.verdict, "failures", ()) or ()
+                endpoint_refusal = bool(
+                    row in rewrite_rows
+                    or any(item in rewrite_rows for item in failures)
+                )
                 if checked.unavailable and row not in rewrite_rows:
+                    discard_failed()
                     return ScratchAttemptOutcome(
                         "unavailable", checked=checked, used_unchanged_retry=retried
                     )
+                if exact_inspect is not None and endpoint_refusal:
+                    review = exact_inspect()
+                    if review.problem is None:
+                        return ScratchAttemptOutcome(
+                            "exact_passed",
+                            measured=review,
+                            checked=checked,
+                            used_unchanged_retry=retried,
+                            exact_review=review,
+                        )
+                    discard_failed()
+                    return ScratchAttemptOutcome(
+                        "exact_failed",
+                        measured=review,
+                        checked=checked,
+                        used_unchanged_retry=retried,
+                        exact_review=review,
+                    )
+                discard_failed()
                 if row in rewrite_rows:
                     decision = cleanup_checks.sound_rewrite_decision(
                         checked.verdict, stage=checked.stage
@@ -12145,7 +12489,13 @@ class DayCleanup:
                 f"Original is {original_time:.2f}"
             )
         if row == cleanup_checks.ROW_F4:
-            if getattr(copy, "clock_problem", ""):
+            exact = getattr(copy, "exact", None)
+            if exact is not None and not exact.available:
+                return (
+                    "the fixed copy's exact sound-end proof was unavailable at "
+                    f"the Fixed Copy check: {verdict.reason}"
+                )
+            if getattr(copy, "clock_problem", "") and exact is None:
                 return (
                     "the fixed copy's sound-end proof was unavailable at the "
                     f"Fixed Copy check: {verdict.reason}"
@@ -12212,6 +12562,10 @@ class DayCleanup:
             picture_start_seconds=copy.picture_start_seconds,
             sound_start_seconds=copy.sound_start_seconds,
             clock_problem=copy.clock_problem,
+            native_pictures=(
+                copy.native_pictures if copy.own_pictures is not None else 0
+            ),
+            exact=getattr(copy, "exact", None),
         )
 
     @staticmethod
@@ -12262,11 +12616,14 @@ class DayCleanup:
         from . import cleanup_checks
 
         if row == cleanup_checks.ROW_D4:
-            if getattr(measured, "clock_problem", ""):
+            exact = getattr(measured, "exact", None)
+            if (exact is not None and not exact.available) or (
+                getattr(measured, "clock_problem", "") and exact is None
+            ):
                 return Failure(
                     plain=(
-                        "the day file's sound-end proof was unavailable at the "
-                        "final single-file check, so it is not a complete copy "
+                        "the day file's exact sound-end proof was unavailable at "
+                        "the final single-file check, so it is not a complete copy "
                         "of the day"
                     ),
                     detail=verdict.reason,
