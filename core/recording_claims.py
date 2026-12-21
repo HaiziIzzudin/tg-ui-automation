@@ -780,6 +780,21 @@ class RecordingClaimBook:
     # First-Clip filename reservation
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _clip_reservation_key(folder: str, filename: str) -> str:
+        """Return the key for one exact physical Clip slot.
+
+        The parent path keeps its letter case so case-variant sibling Person
+        Folders that the storage can keep apart do not share reservations. Only
+        the drive letter (which Windows never treats as case-sensitive) and
+        the leaf filename (within one already-owned folder) are normalized.
+        """
+        absolute_folder = os.path.normpath(os.path.abspath(folder))
+        drive, rest = os.path.splitdrive(absolute_folder)
+        if os.name == "nt":
+            drive = drive.upper()
+        return _sha256(drive + rest + "\0" + filename.casefold())
+
     def reserve_clip(
         self,
         recording_day: datetime.date,
@@ -802,7 +817,7 @@ class RecordingClaimBook:
                 reason=f"Could not create the recording claim bookkeeping under '{self._root}': {exc}",
             )
 
-        key = _sha256(os.path.normcase(os.path.abspath(clip_path)))
+        key = self._clip_reservation_key(folder, filename)
         reservation_path = os.path.join(self._clips_dir(recording_day), key + ".json")
         with self._day_lock(recording_day) as acquired:
             if not acquired:
