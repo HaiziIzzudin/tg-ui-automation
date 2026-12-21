@@ -3360,6 +3360,76 @@ def describe_tool_failure_outcome(outcome, doing: str = "") -> Failure:
     )
 
 
+# Phrases ffmpeg/ffprobe use when they complete a run and refuse the media
+# itself. A nonzero exit with none of these markers is an unclassified exit:
+# unavailable work, never a verdict that a Clip is damaged or lost.
+MEDIA_REFUSAL_MARKERS = (
+    "cannot open",
+    "could not open",
+    "error opening input",
+    "failed to open",
+    "no such file",
+    "moov atom",
+    "no moov",
+    "invalid data",
+    "unrecognized file format",
+    "matches no streams",
+    "does not contain any stream",
+    "does not contain any video",
+    "does not contain any audio",
+    "could not find codec",
+    "error while decoding",
+    "end of file",
+    "header missing",
+    "no header",
+    "invalid argument",
+    "option not found",
+    "no video",
+    "no audio",
+    "corrupt",
+)
+
+
+def outcome_is_recognized_media_refusal(outcome) -> bool:
+    """Return True when a complete tool outcome is a recognized media answer.
+
+    Status 0 and ffmpeg's damage-detector status are valid complete results. A
+    nonzero status is a complete media refusal only when its diagnostic carries
+    a documented refusal phrase or a real header dump (the header command
+    deliberately exits with status 1 after printing the file's facts). Disk-full
+    and interrupted captures are never media refusals.
+    """
+    from . import cleanup_checks
+
+    status = outcome_return_code(outcome)
+    if status in (0, cleanup_checks.DAMAGE_STATUS):
+        return True
+    disk_full, _empty_sound = _outcome_failure_markers(outcome)
+    if disk_full:
+        return False
+    text = outcome_diagnostic(outcome).casefold()
+    if any(marker in text for marker in MEDIA_REFUSAL_MARKERS):
+        return True
+    if "input #0" in text and ("duration:" in text or "stream #" in text):
+        return True
+    return False
+
+
+def _guard_tool_runner(runner: Callable) -> Callable:
+    """Turn a raw launch OSError into a typed machine fault at the boundary."""
+
+    def guarded(command):
+        try:
+            return runner(command)
+        except OSError as error:
+            raise MachineToolFault(
+                "the recording tool could not be started or run: "
+                f"{_one_line(str(error))}"
+            ) from error
+
+    return guarded
+
+
 # The rungs of one Clip's ladder, named exactly as the design names them.
 RUNG_HEALTH_READ = "R0"
 RUNG_TOLERANT_READ = "R1"
@@ -4907,12 +4977,13 @@ class DayCleanup:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
-        self._run = runner or run_bounded_cleanup_command
+        raw_run = runner or run_bounded_cleanup_command
+        self._run = _guard_tool_runner(raw_run)
         # The index-rebuild program prints no progress at all, so the watchdog has
         # no heartbeat to listen to and must never judge it. It stays on the
         # ordinary bounded boundary, deliberately, while every video-tool run is
-        # watched.
-        self._rebuild_run = rebuild_runner or self._run
+        # watched. Its own rebuild wrapper keeps its typed launch answer.
+        self._rebuild_run = rebuild_runner or raw_run
         self._watchdog_seconds = watchdog_seconds
         # The seam every long tool run goes through. When no runner was supplied,
         # the real one watches the tool's own progress lines, so a run that falls
@@ -4921,7 +4992,7 @@ class DayCleanup:
         # process left to read a heartbeat from. The delegation stays late-bound,
         # so a test that swaps the runner after construction is still honoured.
         if watch_runner is not None:
-            self._watch_run = watch_runner
+            self._watch_run = _guard_tool_runner(watch_runner)
         elif runner is None:
             self._watch_run = self._run_watched
         else:
@@ -5397,13 +5468,153 @@ class DayCleanup:
 
     def _run_watched(self, command: Sequence[str]):
         """Run one long tool job with its progress lines watched."""
-        return tool_watchdog.run_watched_command(
-            command,
-            window_seconds=self._watchdog_seconds,
-            clock=self._clock,
-            tick=self._gate_beat,
-            reducer=reducer_for_command(command),
+        try:
+            return tool_watchdog.run_watched_command(
+                command,
+                window_seconds=self._watchdog_seconds,
+                clock=self._clock,
+                tick=self._gate_beat,
+                reducer=reducer_for_command(command),
+            )
+        except OSError as error:
+            raise MachineToolFault(
+                "the recording tool could not be started or run: "
+                f"{_one_line(str(error))}"
+            ) from error
+
+    @staticmethod
+    def _read_kind(command: Sequence[str]) -> Tuple[str, str]:
+        """Return the read operation's kind and a plain description of it."""
+        arguments = [str(part) for part in command]
+        path = ""
+        if "-i" in arguments:
+            index = arguments.index("-i")
+            if index + 1 < len(arguments):
+                path = arguments[index + 1]
+        elif arguments:
+            path = arguments[-1]
+        base = os.path.basename(path) if path and path != "-" else "the file"
+        joined = " ".join(arguments)
+        if "-err_detect" in arguments:
+            kind = "tolerant"
+        elif "-show_entries" in arguments:
+            kind = "timing"
+        elif "blackdetect" in joined:
+            kind = "content"
+        elif "volumedetect" in joined:
+            kind = "peak"
+        elif "-vf" in arguments:
+            kind = "converted"
+        elif "-vn" in arguments:
+            kind = "sound"
+        elif "-progress" in arguments and "-map" in arguments:
+            kind = "picture"
+        elif "-i" in arguments and "-progress" not in arguments and arguments[-1] != "-":
+            kind = "header"
+        else:
+            return "other", f"the read of '{base}'"
+        words = {
+            "tolerant": "tolerant read",
+            "timing": "timing read",
+            "converted": "converted picture count",
+            "sound": "sound decode",
+            "content": "picture content read",
+            "peak": "loudness read",
+            "picture": "picture decode",
+            "header": "header read",
+        }
+        return kind, f"the {words[kind]} of '{base}'"
+
+    @staticmethod
+    def _is_read_command(command: Sequence[str]) -> bool:
+        arguments = [str(part) for part in command]
+        if not arguments:
+            return False
+        return "-" in arguments[1:] or "-show_entries" in arguments
+
+    def _classify_read_outcome(self, command: Sequence[str], outcome):
+        """Refuse an incomplete or unclassified read before absent counts count.
+
+        A complete result (status 0, the damage status, or a recognized media
+        refusal) passes through unchanged. A broken feed or an unrecognized exit
+        is a machine fault, never zero pictures, corrupt sound or no stream.
+        Android keeps its existing adapter contracts.
+        """
+        if self._android_policy():
+            return outcome
+        kind, what = self._read_kind(command)
+        if kind == "other":
+            return outcome
+        if kind in ("timing", "converted", "peak"):
+            # These reads already have an explicit unavailable-proof contract:
+            # timing reports its own problem, a failed conversion falls back to
+            # the native count, and a missing loudness answer is never silence.
+            # Only an interrupted capture below is a machine fault.
+            pass
+        if not outcome_feed_complete(outcome):
+            detail = outcome_read_error(outcome)
+            suffix = f": {_one_line(detail)}" if detail else ""
+            raise EvidenceUnavailable(
+                f"{what} was not complete (its output ended early{suffix})"
+            )
+        if kind in ("timing", "converted", "peak"):
+            return outcome
+        from . import cleanup_checks
+
+        status = outcome_return_code(outcome)
+        if kind == "sound":
+            accepted = (
+                0,
+                cleanup_checks.DAMAGE_STATUS,
+                INVALID_ARGUMENT_STATUS,
+                -22,
+            )
+        elif kind == "header":
+            accepted = (0,)
+        else:
+            accepted = (0, cleanup_checks.DAMAGE_STATUS)
+        if status in accepted:
+            if kind == "picture" and status == 0:
+                facts = decoded_facts_from_outcome(outcome)
+                if facts is None:
+                    raise EvidenceUnavailable(
+                        f"{what} printed no picture count, so nothing was decided"
+                    )
+            return outcome
+        if outcome_is_recognized_media_refusal(outcome):
+            return outcome
+        # A complete report that still carries usable decision-bearing evidence
+        # is an unavailable-or-failing measurement, decided by the existing
+        # parsers and checks. Only an exit with no usable answer at all is an
+        # unclassified tool fault.
+        if self._outcome_carries_read_evidence(kind, outcome):
+            return outcome
+        detail = _one_line(outcome_diagnostic(outcome))
+        suffix = f' (the tool said "{detail}")' if detail else ""
+        raise MachineToolFault(
+            f"{what} ended with an unrecognized status {status}{suffix}; "
+            "nothing was decided about the Clip"
         )
+
+    @staticmethod
+    def _outcome_carries_read_evidence(kind: str, outcome) -> bool:
+        """True when a nonzero read still printed a usable measurement."""
+        try:
+            if kind in ("picture", "tolerant", "converted"):
+                facts = decoded_facts_from_outcome(outcome)
+                return facts is not None
+            if kind == "sound":
+                reading = sound_reading_from_outcome(outcome)
+                return reading.seconds > 0.0 or reading.decodes
+            if kind == "content":
+                return picture_content_from_outcome(outcome, 0.0) is not None
+            if kind == "peak":
+                return sound_peak_from_outcome(outcome) is not None
+        except ClipUnreadable:
+            raise
+        except Exception:
+            return False
+        return False
 
     def _watch(
         self, command: Sequence[str], *, discard: Sequence[str] = ()
@@ -5413,17 +5624,34 @@ class DayCleanup:
         A job stopped for silence wrote nothing that may stay: whatever
         half-written file it left under its temporary name is removed here,
         before the machine fault travels up to the person's step. Every file the
-        person had before the run is untouched.
+        person had before the run is untouched. A read command is classified
+        before its missing counts or results can be read as damage or loss.
         """
         self._gate_beat()
         try:
             return self._watch_run(command)
+        except OSError as error:
+            for path in discard:
+                self._remove_quietly(path)
+            raise MachineToolFault(
+                "the recording tool could not be started or run: "
+                f"{_one_line(str(error))}"
+            ) from error
         except (tool_watchdog.ToolWentSilent, MachineToolFault):
             for path in discard:
                 self._remove_quietly(path)
             raise
         finally:
             self._gate_beat()
+
+    def _checked_watch(
+        self, command: Sequence[str], *, discard: Sequence[str] = ()
+    ):
+        """Run a ladder read under the watch and classify its answer first."""
+        outcome = self._watch(command, discard=discard)
+        if self._is_read_command(command):
+            self._classify_read_outcome(command, outcome)
+        return outcome
 
     # ------------------------------------------------------------------
     # The Processing Gate's seam (injected; the engine stays clock-free)
@@ -6823,6 +7051,7 @@ class DayCleanup:
             spends_attempts = False
             kind = getattr(error, "kind", "refused")
             if kind == "write":
+                self._note_attempts(person_name, pending)
                 reason = (
                     "the Built Picture a rescued Clip needs could not be written, "
                     f"so {person_name}'s day was left unfinished and everything is "
@@ -9316,9 +9545,16 @@ class DayCleanup:
             rebuilt = self._index_rebuild_rung(
                 person_name, path, name, relative, readable, scratch, survey
             )
-        except (IndexRebuildToolGone, LadderExhausted, RepairUnavailable):
-            # A machine fault, an unavailable repair capability, and a ladder
-            # that must not go further all reach the person's step.
+        except (
+            IndexRebuildToolGone,
+            LadderExhausted,
+            RepairUnavailable,
+            ClipUnreadable,
+            tool_watchdog.ToolWentSilent,
+        ):
+            # A machine fault, an unavailable repair capability, an unanswered
+            # read and a ladder that must not go further all reach the person's
+            # step. None of them becomes "nothing could be rebuilt".
             raise
         except Exception as error:  # a rung that fails is a fact, not a crash
             logger.warning(
@@ -9494,7 +9730,7 @@ class DayCleanup:
             """Write the Built Picture with the command it was given."""
             try:
                 outcome = self._watch(command_to_run, discard=(built_path,))
-            except OSError as error:
+            except (OSError, MachineToolFault) as error:
                 self._remove_quietly(built_path)
                 return Failure(plain=_one_line(str(error)))
             if not outcome_succeeded(outcome) or not self._has_content(built_path):
@@ -9508,7 +9744,7 @@ class DayCleanup:
                 lambda: cleanup_checks.measure_file(
                     self._tool_path,
                     built_path,
-                    self._watch,
+                    self._checked_watch,
                     shape_reader=self._read_shape,
                     sound_reader=self._sound_reader,
                 ),
@@ -9668,7 +9904,9 @@ class DayCleanup:
         def watched(command):
             """Run one read; remember a tool that could not answer it."""
             try:
-                return self._watch_run(command)
+                outcome = self._watch_run(command)
+                self._classify_read_outcome(command, outcome)
+                return outcome
             except tool_watchdog.ToolWentSilent:
                 raise
             except Exception as error:  # a machine fault, remembered below
@@ -9839,11 +10077,10 @@ class DayCleanup:
         self, path: str, length_seconds: float
     ) -> Optional[PictureContent]:
         """Return what *path*'s picture shows, or ``None`` when it could not be read."""
+        command = build_picture_content_command(self._tool_path, path)
         outcome = self._attempt(
             f"looking at what '{self._relative(path)}' shows",
-            lambda: self._watch_run(
-                build_picture_content_command(self._tool_path, path)
-            ),
+            lambda: self._watch_run(command),
             None,
         )
         if outcome is None:
@@ -9851,6 +10088,7 @@ class DayCleanup:
                 f"'{self._relative(path)}' could not be decoded for what its "
                 f"picture shows, so the run could not tell black from a fault"
             )
+        self._classify_read_outcome(command, outcome)
         content = picture_content_from_outcome(outcome, length_seconds)
         return_code = outcome_return_code(outcome)
         if return_code != 0 and (_is_bounded(outcome) or content is not None):
@@ -9863,21 +10101,30 @@ class DayCleanup:
     def _sound_reading(self, path: str) -> Optional[SoundReading]:
         """Return what *path*'s sound-only decode proves, or ``None`` on a fault."""
         if self._sound_reader is not None:
-            return self._sound_reader(self._tool_path, path)
+            try:
+                return self._sound_reader(self._tool_path, path)
+            except OSError as error:
+                raise MachineToolFault(
+                    f"the sound decode of '{os.path.basename(path)}' could not "
+                    f"be started or run: {_one_line(str(error))}"
+                ) from error
+        command = build_sound_facts_command(self._tool_path, path)
         outcome = self._attempt(
             f"reading '{self._relative(path)}' to hear whether it holds anything",
-            lambda: self._watch_run(build_sound_facts_command(self._tool_path, path)),
+            lambda: self._watch_run(command),
             None,
         )
         if outcome is None:
             return None
+        self._classify_read_outcome(command, outcome)
         return sound_reading_from_outcome(outcome)
 
     def _sound_peak(self, path: str) -> Optional[float]:
         """Return the loudest moment of *path*'s sound in dB, or ``None``."""
+        command = build_sound_peak_command(self._tool_path, path)
         outcome = self._attempt(
             f"measuring how loud '{self._relative(path)}' gets",
-            lambda: self._watch_run(build_sound_peak_command(self._tool_path, path)),
+            lambda: self._watch_run(command),
             None,
         )
         if outcome is None:
@@ -9885,6 +10132,7 @@ class DayCleanup:
                 f"'{self._relative(path)}' could not be decoded for how loud it "
                 f"gets, so the run could not tell silence from a fault"
             )
+        self._classify_read_outcome(command, outcome)
         peak = sound_peak_from_outcome(outcome)
         return_code = outcome_return_code(outcome)
         if return_code != 0 and (_is_bounded(outcome) or peak is not None):
@@ -9903,13 +10151,15 @@ class DayCleanup:
         An empty set is a real answer — the tool opened the file and named no
         streams — and the ladder owns such a Clip.
         """
+        command = build_declared_span_command(self._tool_path, path)
         outcome = self._attempt(
             f"asking '{self._relative(path)}' what streams it holds",
-            lambda: self._run(build_declared_span_command(self._tool_path, path)),
+            lambda: self._run(command),
             None,
         )
         if outcome is None:
             return None
+        self._classify_read_outcome(command, outcome)
         return stream_kinds_from_outcome(outcome)
 
     def _remember_unit(self, path: str, measured) -> None:
@@ -9950,18 +10200,45 @@ class DayCleanup:
 
         ``None`` is the "does not open at all" disease: the tolerant read printed
         no picture count, so there is no stretch to cut and nothing to salvage
-        without an index rebuild.
+        without an index rebuild. A complete media refusal answers ``None``; a
+        launch fault, broken feed or unclassified exit raises instead.
         """
-        outcome = self._run(build_tolerant_read_command(self._tool_path, path))
+        command = build_tolerant_read_command(self._tool_path, path)
+        try:
+            outcome = self._run(command)
+        except MachineToolFault as error:
+            raise MachineToolFault(
+                f"the tolerant read of '{os.path.basename(path)}' could not be "
+                f"run: {error}"
+            ) from error
+        if self._android_policy():
+            facts = decoded_facts_from_outcome(outcome)
+            if facts is None or facts.frame_count <= 0:
+                return None
+            return_code = outcome_return_code(outcome)
+            if return_code not in (0, 69):
+                raise EvidenceUnavailable(
+                    f"the tolerant read of '{os.path.basename(path)}' ended with an "
+                    f"error (status {return_code})"
+                )
+            return facts.seconds
+        self._classify_read_outcome(command, outcome)
         facts = decoded_facts_from_outcome(outcome)
-        if facts is None or facts.frame_count <= 0:
-            return None
         return_code = outcome_return_code(outcome)
+        if facts is None:
+            if return_code == 0:
+                raise EvidenceUnavailable(
+                    f"the tolerant read of '{os.path.basename(path)}' printed no "
+                    "picture count, so nothing was decided about the Clip"
+                )
+            return None
         if return_code not in (0, 69):
             raise EvidenceUnavailable(
                 f"the tolerant read of '{os.path.basename(path)}' ended with an "
                 f"error (status {return_code})"
             )
+        if facts.frame_count <= 0:
+            return None
         return facts.seconds
 
     def _declared_span(self, path: str) -> Optional[float]:
@@ -9973,7 +10250,9 @@ class DayCleanup:
         key = exact_path_key(path)
         if key in self._declared_spans:
             return self._declared_spans[key]
-        outcome = self._run(build_declared_span_command(self._tool_path, path))
+        command = build_declared_span_command(self._tool_path, path)
+        outcome = self._run(command)
+        self._classify_read_outcome(command, outcome)
         span = declared_span_from_outcome(outcome)
         self._declared_spans[key] = span
         return span
@@ -10178,11 +10457,16 @@ class DayCleanup:
             outcome = self._watch(
                 self._build_piece_cut_command(path, pattern)
             )
-        except (tool_watchdog.ToolWentSilent, MachineToolFault):
+        except (tool_watchdog.ToolWentSilent, MachineToolFault) as error:
             # A stopped cut is not a result: any piece it left goes now, so the
             # Original is the only file of this Clip that stays.
             for partial in glob.glob(pattern.replace("%03d", "*")):
                 self._remove_quietly(partial)
+            if isinstance(error, MachineToolFault):
+                raise MachineToolFault(
+                    f"the cut of '{os.path.basename(path)}' could not run: "
+                    f"{error}"
+                ) from error
             raise
         if not outcome_feed_complete(outcome):
             for partial in glob.glob(pattern.replace("%03d", "*")):
@@ -10191,6 +10475,18 @@ class DayCleanup:
                 f"the cut of '{os.path.basename(path)}' ended before its output "
                 f"was drained"
             )
+        status = outcome_return_code(outcome)
+        if not self._android_policy():
+            if status != 0 and not outcome_is_recognized_media_refusal(outcome):
+                for partial in glob.glob(pattern.replace("%03d", "*")):
+                    self._remove_quietly(partial)
+                detail = _one_line(outcome_diagnostic(outcome))
+                suffix = f' (the tool said "{detail}")' if detail else ""
+                raise MachineToolFault(
+                    f"the cut of '{os.path.basename(path)}' ended with an "
+                    f"unrecognized status {status}{suffix}; nothing was decided "
+                    "about the Clip"
+                )
         written = [
             piece
             for piece in sorted(glob.glob(pattern.replace("%03d", "*")))
@@ -10198,7 +10494,16 @@ class DayCleanup:
         ]
         for piece in written:
             self._register_owned_scratch(piece)
-        if outcome_return_code(outcome) != 0 and not written:
+        if not self._android_policy() and not written:
+            # The cut was commanded to write pieces and produced none. That is
+            # a failed write/tool operation, never proof that the Clip is lost.
+            detail = _one_line(outcome_diagnostic(outcome))
+            suffix = f' (the tool said "{detail}")' if detail else ""
+            raise MachineToolFault(
+                f"the cut of '{os.path.basename(path)}' produced no pieces "
+                f"(status {status}){suffix}; nothing was decided about the Clip"
+            )
+        if status != 0 and not written:
             logger.warning(
                 f"The cut of '{os.path.basename(path)}' wrote nothing: "
                 f"{_one_line(outcome_diagnostic(outcome))}"
@@ -10273,7 +10578,7 @@ class DayCleanup:
         measured = cleanup_checks.measure_file(
             self._tool_path,
             piece_path,
-            self._watch,
+            self._checked_watch,
             shape_reader=self._read_shape,
             sound_reader=self._sound_reader,
         )
@@ -10325,14 +10630,20 @@ class DayCleanup:
         built_path = os.path.join(folder, f"{TEMP_PREFIX}silent-{base}")
         self._remove_quietly(built_path)
         self._register_owned_scratch(built_path)
-        outcome = self._watch(
-            self._build_silent_piece_command(
-                piece_path,
-                built_path,
-                numbers.recording_seconds,
-            ),
-            discard=(built_path,),
-        )
+        try:
+            outcome = self._watch(
+                self._build_silent_piece_command(
+                    piece_path,
+                    built_path,
+                    numbers.recording_seconds,
+                ),
+                discard=(built_path,),
+            )
+        except MachineToolFault as error:
+            raise MachineToolFault(
+                f"the sound rescue of '{os.path.basename(piece_path)}' could not "
+                f"run: {error}"
+            ) from error
         if not outcome_feed_complete(outcome):
             self._remove_quietly(built_path)
             raise EvidenceUnavailable(
@@ -10341,6 +10652,15 @@ class DayCleanup:
             )
         if outcome_return_code(outcome) != 0 or not self._has_content(built_path):
             self._remove_quietly(built_path)
+            if not self._android_policy():
+                detail = _one_line(outcome_diagnostic(outcome))
+                suffix = f' (the tool said "{detail}")' if detail else ""
+                raise MachineToolFault(
+                    f"the sound rescue of '{os.path.basename(piece_path)}' could "
+                    f"not write the commanded scratch file (status "
+                    f"{outcome_return_code(outcome)}){suffix}; nothing was "
+                    "decided about the Clip"
+                )
             logger.warning(
                 f"The sound rescue of '{os.path.basename(piece_path)}' wrote "
                 f"nothing: {_one_line(outcome_diagnostic(outcome))}"
@@ -10369,7 +10689,7 @@ class DayCleanup:
         measured = cleanup_checks.measure_file(
             self._tool_path,
             piece_path,
-            self._watch,
+            self._checked_watch,
             shape_reader=self._read_shape,
             sound_reader=self._sound_reader,
         )
@@ -10507,15 +10827,39 @@ class DayCleanup:
         self._remove_quietly(output)
         self._register_owned_scratch(output)
         rebuild_with = getattr(self._repair, "rebuild", None) if self._repair is not None else None
-        if callable(rebuild_with):
-            attempt = rebuild_with(reference, path, output)
-        else:
-            attempt = index_rebuild.rebuild(
-                reference,
-                path,
-                output,
-                tool_path=self._untrunc_path,
-                runner=self._rebuild_run,
+        try:
+            if callable(rebuild_with):
+                attempt = rebuild_with(reference, path, output)
+            else:
+                attempt = index_rebuild.rebuild(
+                    reference,
+                    path,
+                    output,
+                    tool_path=self._untrunc_path,
+                    runner=self._rebuild_run,
+                )
+        except (
+            IndexRebuildToolGone,
+            LadderExhausted,
+            RepairUnavailable,
+            ClipUnreadable,
+            tool_watchdog.ToolWentSilent,
+        ):
+            raise
+        except OSError as error:
+            raise MachineToolFault(
+                f"the index rebuild of '{relative}' could not be run "
+                f"({_one_line(str(error))}); nothing was decided about the Clip"
+            ) from error
+        except Exception as error:
+            raise MachineToolFault(
+                f"the index rebuild of '{relative}' failed without an answer "
+                f"({_one_line(str(error))}); nothing was decided about the Clip"
+            ) from error
+        if attempt is None or not hasattr(attempt, "started"):
+            raise EvidenceUnavailable(
+                f"the index rebuild of '{relative}' gave no usable answer, so "
+                "nothing was decided about the Clip"
             )
         if not attempt.started:
             # It answered the startup check at the beginning of this run and
@@ -10523,6 +10867,20 @@ class DayCleanup:
             # would be a lie, so the person's day stops here.
             logger.error(f"{spoken} {REBUILD_TOOL_GONE_TAIL}")
             raise IndexRebuildToolGone(person_name)
+        if not bool(getattr(attempt, "feed_complete", True)):
+            # The rebuild's output was cut short, so what it left is not a
+            # completed negative answer: leave the Clip undecided.
+            self._remove_quietly(output)
+            raise EvidenceUnavailable(
+                f"the index rebuild of '{relative}' ended before its output was "
+                "complete, so nothing was decided about the Clip"
+            )
+        if attempt.wrote and not self._has_content(output):
+            self._remove_quietly(output)
+            raise MachineToolFault(
+                f"the index rebuild of '{relative}' reported a write but "
+                "produced no scratch file; nothing was decided about the Clip"
+            )
 
         scratch.append(output)
         measured = None
@@ -10532,7 +10890,7 @@ class DayCleanup:
                 lambda: cleanup_checks.measure_file(
                     self._tool_path,
                     output,
-                    self._watch,
+                    self._checked_watch,
                     shape_reader=self._read_shape,
                     sound_reader=self._sound_reader,
                 ),
@@ -10632,8 +10990,14 @@ class DayCleanup:
                         continue
                     for found in self._clips_in(folder):
                         others.append((clip_moment(found.name), found.path))
-        except OSError:
-            return None
+        except OSError as error:
+            if self._android_policy():
+                return None
+            raise EvidenceUnavailable(
+                "the Day Folder could not be checked for a healthy reference "
+                f"Clip ({_one_line(str(error))}), so the index rebuild rung "
+                "was not decided"
+            ) from error
 
         others.sort(reverse=True)
         for _moment, candidate in others:
@@ -10870,6 +11234,14 @@ class DayCleanup:
             tool_watchdog.ToolWentSilent,
         ):
             raise
+        except OSError as error:
+            # A launch failure is a machine fault, never a rung result that
+            # moves the ladder on toward "no readable prefix" or "no pieces".
+            raise MachineToolFault(
+                f"{what} could not be completed because the recording tool could "
+                f"not be started or run ({_one_line(str(error))}); nothing was "
+                "decided about the Clip"
+            ) from error
         except Exception as error:  # a broken tool is a fact, never a crash
             logger.warning(f"{what} failed ({error}); the ladder moves on.")
             return fallback

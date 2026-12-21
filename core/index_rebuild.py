@@ -113,6 +113,7 @@ class RebuildAttempt:
 
     started: bool
     wrote: bool
+    feed_complete: bool = True
 
 
 def program_folder() -> str:
@@ -361,6 +362,7 @@ def rebuild(
     return RebuildAttempt(
         started=True,
         wrote=feed_complete and clip_normalizer.has_content(output_path),
+        feed_complete=feed_complete,
     )
 
 

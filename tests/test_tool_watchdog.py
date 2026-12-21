@@ -177,6 +177,120 @@ def test_a_run_that_never_reports_a_progress_line_is_never_stopped():
     assert "another log line" in output
 
 
+def test_an_opted_in_run_without_first_progress_is_stopped_at_the_window():
+    clock = FakeClock()
+    run = ScriptedRun(
+        clock,
+        ["some log line\n", "malformed out_time_us=n/a\n", tool_watchdog.IDLE,
+         tool_watchdog.IDLE, tool_watchdog.IDLE],
+        step=30.0,
+    )
+
+    with pytest.raises(tool_watchdog.ToolWentSilent):
+        tool_watchdog.watch_progress(
+            run.read_event,
+            window_seconds=120.0,
+            clock=clock.monotonic,
+            stop=run.stop,
+            expect_progress=True,
+        )
+
+    assert run.stopped is True
+
+
+def test_watched_bounded_progress_job_with_only_chatter_is_stopped():
+    process = FakeProcess(
+        ["chatter line\n", "out_time_us=n/a\n", tool_watchdog.IDLE,
+         tool_watchdog.IDLE, tool_watchdog.IDLE],
+        step=30.0,
+    )
+
+    with pytest.raises(tool_watchdog.ToolWentSilent):
+        tool_watchdog.run_watched_command(
+            ["ffmpeg", "-i", "in.mp4", "out.mp4"],
+            spawn=lambda command: process,
+            line_source=lambda spawned: spawned.read_event,
+            clock=lambda: process.clock.now,
+            window_seconds=120.0,
+        )
+
+    assert process.terminated is True
+
+
+def test_watched_legacy_progress_job_with_only_chatter_is_stopped():
+    clock = FakeClock()
+    run = ScriptedRun(
+        clock,
+        ["chatter line\n", "out_time_us=n/a\n", tool_watchdog.IDLE,
+         tool_watchdog.IDLE, tool_watchdog.IDLE],
+        step=30.0,
+    )
+    process = FakeProcess([])
+
+    def line_source(_process):
+        def read_event(timeout):
+            event = run.read_event(timeout)
+            clock.now = run.clock.now
+            return event
+        return read_event
+
+    with pytest.raises(tool_watchdog.ToolWentSilent):
+        tool_watchdog.run_watched_command(
+            ["ffmpeg", "-i", "in.mp4", "out.mp4"],
+            spawn=lambda command: process,
+            line_source=line_source,
+            clock=lambda: clock.now,
+            window_seconds=120.0,
+        )
+
+    assert process.terminated is True
+
+
+def test_a_short_complete_refusal_within_the_window_is_a_result():
+    process = FakeProcess(["cannot open the input\n"], step=30.0, return_code=1)
+
+    outcome = tool_watchdog.run_watched_command(
+        ["ffmpeg", "-i", "in.mp4", "out.mp4"],
+        spawn=lambda command: process,
+        line_source=lambda spawned: spawned.read_event,
+        clock=lambda: process.clock.now,
+        window_seconds=120.0,
+    )
+
+    assert process.terminated is False
+    assert outcome.return_code == 1
+    assert "cannot open the input" in outcome.diagnostic
+
+
+def test_a_command_without_progress_is_not_given_a_first_progress_deadline():
+    clock = FakeClock()
+    run = ScriptedRun(
+        clock,
+        ["chatter\n", tool_watchdog.IDLE, tool_watchdog.IDLE,
+         tool_watchdog.IDLE, tool_watchdog.IDLE],
+        step=200.0,
+    )
+    process = FakeProcess([])
+
+    def line_source(_process):
+        def read_event(timeout):
+            event = run.read_event(timeout)
+            clock.now = run.clock.now
+            return event
+        return read_event
+
+    outcome = tool_watchdog.run_watched_command(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "a.mp4"],
+        spawn=lambda command: process,
+        line_source=line_source,
+        clock=lambda: clock.now,
+        window_seconds=120.0,
+    )
+
+    assert process.terminated is False
+    assert outcome.return_code == 0
+
+
 class FakeProcess:
     """A process that answers with a scripted stream of lines."""
 

@@ -605,6 +605,51 @@ def test_watched_worker_cancellation_and_reader_failure_are_separate():
     assert broken_stream.closed is True
 
 
+def test_watched_worker_progress_job_with_only_chatter_stops_at_the_window():
+    stream = BlockingStream([b"chatter line\n", b"out_time_us=n/a\n"])
+    process = WorkerProcess(stream=stream)
+    clock = {"now": 0.0}
+
+    def tick():
+        clock["now"] += 30.0
+
+    with pytest.raises(tool_watchdog.ToolWentSilent):
+        tool_watchdog.run_watched_command(
+            ["ffmpeg", "-i", "in.mp4", "out.mp4"],
+            spawn=lambda command: process,
+            clock=lambda: clock["now"],
+            poll_seconds=0.002,
+            tick=tick,
+            window_seconds=120.0,
+            reducer=cleanup_engine.FailureFactsReducer(),
+        )
+    assert process.terminated is True
+    assert process.waited is True
+    assert stream.closed is True
+
+
+def test_watched_worker_short_complete_refusal_is_a_result():
+    stream = FakeStream([b"cannot open the input\n"])
+    process = WorkerProcess(stream=stream, return_code=1)
+    clock = {"now": 0.0}
+
+    def tick():
+        clock["now"] += 30.0
+
+    outcome = tool_watchdog.run_watched_command(
+        ["ffmpeg", "-i", "in.mp4", "out.mp4"],
+        spawn=lambda command: process,
+        clock=lambda: clock["now"],
+        poll_seconds=0.002,
+        tick=tick,
+        window_seconds=120.0,
+        reducer=cleanup_engine.FailureFactsReducer(),
+    )
+    assert process.terminated is False
+    assert outcome.return_code == 1
+    assert "cannot open the input" in outcome.diagnostic
+
+
 def test_watched_worker_returns_purpose_facts_and_rejects_incomplete_evidence():
     command = cleanup_engine.build_decoded_facts_command("ffmpeg", "a.mp4")
     answer = (
