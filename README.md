@@ -19,6 +19,7 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
 - **Time Ranges (Schedule)**: Optionally limit when Telegram runs to day/time ranges defined in a `schedule.json` file (see "Schedule" below).
 - **Stream Recording (optional)**: Records a live stream straight to disk while the automator runs — plus around the clock for the "long-living" mode or only during the schedule's hours (see "Recording" below).
 - **Daily Folders and Cleanup (optional)**: Every recording lands in a folder named for its day, and an end-of-day program closes that day's files, turns each person's Clips into one uniform file at the top of the day's folder, and reports what it did (see "Daily Cleanup" below).
+- **Legacy Archive Sorting (optional)**: A review-first standalone tool files old participant recordings into appearance-day folders using filename timing only, with safe preview, approval, and recycling of emptied person folders (see "Daily Cleanup" below).
 - **Broadcasting (optional)**: Sends this whole screen live through OBS Studio, starting and stopping the stream itself and following the Schedule (see "Broadcasting" below).
 
 ## Prerequisites
@@ -306,6 +307,22 @@ python move_old_recordings.py "D:\Recordings"
 ```
 
 Each file's day comes from the date in its name alone — no past Schedule is replayed, and two-digit years mean 20xx. Screen files and nameless files go to their date's Day Folder top level; an old person folder is split per date. Names are never changed, and a file that is not a recording — the marker file, logs, anything unrelated — stays exactly where it is and is listed in the report. A file is removed from the old folder only after a copy with the same name and size exists in the new one, so running it twice is safe. It refuses to run while a recording is still growing. Afterwards the old folder is kept with a short report note.
+
+**Sorting a shared legacy archive by appearance day.** A second, standalone program files participant recordings that were saved together across several days. It works from filenames and folder metadata only, never opens or copies media, and always previews before moving:
+
+```powershell
+python sort_legacy_participant_recordings.py "D:\Old Recordings" --preview
+python sort_legacy_participant_recordings.py "D:\Old Recordings" --preview --show-files
+python sort_legacy_participant_recordings.py --person-folder "D:\Old Recordings\Example" --output-root "D:\Old Recordings" --preview
+```
+
+- Files land in `Recordings-YYYYMMDD\<username>\<original filename>` under the archive root (or the chosen output root for one person). Screen and unnamed files stay where they are.
+- Clips are grouped per exact username using the gaps between filenames' start times. Default cutoff is 360 minutes; `--gap-minutes 240` splits after 4 hours instead. Each appearance uses the first Clip's date, so a short overnight gap stays on the earlier date. Appearances spanning 24 hours or more are flagged.
+- Accepted filename shapes are `<username>_YYMMDD_HHMMSS.mp4` and `<username>_YYYYMMDD_HHMMSS.mp4` (years 2000–2099). Inside a person folder, the folder's name wins over a different username written in the filename.
+- Preview is read-only and prints counts, dates, exclusions and blockers. Without a folder argument it asks for one; empty input cancels. `--show-files` adds every planned move and exclusion reason.
+- To move, run the same command without `--preview`, read the preview, stop any recorder or cleanup using the folder, then type `MOVE`. Anything else cancels.
+- Before moving it checks every destination, refuses links, junctions, cross-volume moves, wrong-case or occupied targets, and invalid Windows names. It moves serially, newest first per person, stops on the first failure, and leaves completed moves in place for a fresh retry with the same options.
+- After every move succeeds, emptied legacy person folders are sent to the Windows recycle bin. A folder with other files left inside stays and is reported.
 
 ## Broadcasting (optional)
 The automator can send **this whole screen** out to a stream site through OBS Studio while it keeps looking after the windows. Nobody presses *Start Streaming* or *Stop Streaming*: the automator presses both, at the right moments, and keeps an eye on the stream in between.
