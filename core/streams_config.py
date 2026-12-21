@@ -127,10 +127,12 @@ def clean_name(raw: str, taken: set[str]) -> str:
     nothing usable left becomes ``user``. A name Windows reserves for one of
     its devices gets a trailing underscore.
 
-    *taken* holds the lowercase Clean Names already given out in this run;
-    when *raw* would clash with one of them, ``_2``, ``_3``, and so on are
-    appended until it does not. The returned name keeps the person's own
-    letter case; the caller adds its lowercase form to *taken*.
+    *taken* holds the exact Clean Names already given out in this run or
+    already claimed for the day; when *raw* would produce the same sanitized
+    base as one of them, ``_2``, ``_3``, and so on are appended to the full
+    base until it does not clash. A difference in letter case alone is not a
+    sanitation clash: the returned name keeps the person's own written spelling
+    and the caller tracks the exact name in *taken*.
     """
     text = raw.strip()
     text = _SPACE_RUN.sub("_", text)
@@ -147,7 +149,7 @@ def clean_name(raw: str, taken: set[str]) -> str:
 
     name = _device_safe(text)
     number = 2
-    while name.lower() in taken:
+    while name in taken:
         name = f"{text}_{number}"
         number += 1
     return name

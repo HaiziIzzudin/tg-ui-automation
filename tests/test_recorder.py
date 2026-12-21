@@ -1956,7 +1956,7 @@ class TestAnnounceCurrentClip:
         assert rec.current_clip() is None
 
         caplog.clear()
-        rec.start(at(60))
+        rec.start(at(61))
         # The file from the first run is old now: no line for it.
         rec.supervise(at(61))
         assert clip_names_in(caplog) == []
@@ -2531,7 +2531,7 @@ class TestCurrentClipFolderScan:
     ):
         def peak_for(count):
             install_spawner(monkeypatch, FakeChild())
-            rec = Recorder(make_settings(tmp_path))
+            rec = Recorder(make_settings(tmp_path / str(count)))
             rec.start(at())
             with monkeypatch.context() as patch:
                 patch.setattr(recorder.os, "scandir", bulk_scandir(count))
@@ -2570,7 +2570,7 @@ class TestCurrentClipFolderScan:
     def test_supervision_scan_time_stays_linear(self, tmp_path, monkeypatch):
         def elapsed_for(count):
             install_spawner(monkeypatch, FakeChild())
-            rec = Recorder(make_settings(tmp_path))
+            rec = Recorder(make_settings(tmp_path / str(count)))
             rec.start(at())
             with monkeypatch.context() as patch:
                 patch.setattr(recorder.os, "scandir", bulk_scandir(count))

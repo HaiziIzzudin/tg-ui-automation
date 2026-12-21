@@ -215,20 +215,25 @@ def test_duplicate_name_keeps_first_and_reports_the_rest():
     assert "2" in problems[0]
 
 
-def test_duplicate_name_is_compared_without_case():
+def test_duplicate_name_is_compared_exactly_and_case_variants_stay_separate():
     entries, problems = parse_stream_list(
         """
         [
-          {"username": "Qiqi", "stream": "http://example.test/first.m3u8"},
+          {"username": "  Qiqi  ", "stream": "http://example.test/first.m3u8"},
           {"username": "qiqi", "stream": "http://example.test/second.m3u8"},
-          {"username": "QI QI", "stream": "http://example.test/third.m3u8"}
+          {"username": "Qiqi", "stream": "http://example.test/third.m3u8"},
+          {"username": "QI QI", "stream": "http://example.test/fourth.m3u8"}
         ]
         """
     )
 
-    assert [entry.username for entry in entries] == ["Qiqi", "QI QI"]
+    assert entries == [
+        ListedStream("Qiqi", "http://example.test/first.m3u8"),
+        ListedStream("qiqi", "http://example.test/second.m3u8"),
+        ListedStream("QI QI", "http://example.test/fourth.m3u8"),
+    ]
     assert len(problems) == 1
-    assert "2" in problems[0]
+    assert "3" in problems[0]
 
 
 # ---------------------------------------------------------------------------
@@ -304,13 +309,14 @@ def test_reply_parse_reports_a_broken_or_non_array_reply(text):
     assert len(parsed.problems) == 1
 
 
-def test_reply_parse_reports_duplicates_keeping_first_without_case():
+def test_reply_parse_keeps_case_variants_and_drops_only_exact_repeats():
     parsed = parse_stream_list_reply(
         """
         [
           {"username": "Qiqi", "stream": "http://example.test/first.m3u8"},
           {"username": "qiqi", "stream": "http://example.test/second.m3u8"},
-          {"username": "noww", "stream": "http://example.test/third.m3u8"}
+          {"username": "Qiqi", "stream": "http://example.test/third.m3u8"},
+          {"username": "noww", "stream": "http://example.test/fourth.m3u8"}
         ]
         """
     )
@@ -318,10 +324,11 @@ def test_reply_parse_reports_duplicates_keeping_first_without_case():
     assert parsed.is_array is True
     assert parsed.entries == [
         ListedStream("Qiqi", "http://example.test/first.m3u8"),
-        ListedStream("noww", "http://example.test/third.m3u8"),
+        ListedStream("qiqi", "http://example.test/second.m3u8"),
+        ListedStream("noww", "http://example.test/fourth.m3u8"),
     ]
     assert len(parsed.problems) == 1
-    assert "2" in parsed.problems[0]
+    assert "3" in parsed.problems[0]
 
 
 def test_existing_parser_wrapper_returns_the_same_results_and_problems():
