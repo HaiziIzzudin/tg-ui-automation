@@ -508,11 +508,17 @@ def clip_moment(clip: ClipName) -> datetime.datetime:
     return datetime.datetime.combine(clip.date, clip.time)
 
 
+def _path_token(path: str) -> str:
+    """Return an absolute path with forward slashes, keeping exact letter case."""
+    return os.path.abspath(path).replace("\\", "/")
+
+
 def persons_named_in(paths: Sequence[str]) -> Tuple[str, ...]:
-    """Return the person each file name speaks for, once each and in order.
+    """Return the exact person each file name speaks for, once each and in order.
 
     A Clip-shaped name with no person part speaks for nobody, so it is skipped:
-    that is the screen Clip, which no person's day ever belongs to.
+    that is the screen Clip, which no person's day ever belongs to. Spelling is
+    kept exactly: ``Adam`` and ``adam`` are two different people.
     """
     found: List[str] = []
     seen: set = set()
@@ -520,10 +526,9 @@ def persons_named_in(paths: Sequence[str]) -> Tuple[str, ...]:
         name = parse_clip_name(os.path.basename(path))
         if name is None or not name.person:
             continue
-        folded = name.person.casefold()
-        if folded in seen:
+        if name.person in seen:
             continue
-        seen.add(folded)
+        seen.add(name.person)
         found.append(name.person)
     return tuple(found)
 
@@ -588,6 +593,27 @@ def free_bytes(folder: str) -> int:
     return shutil.disk_usage(nearest_existing_folder(folder)).free
 
 
+def _rename_without_replacing(source: str, target: str) -> None:
+    """Move *source* to *target* and fail if anything occupies *target*.
+
+    Windows ``os.rename`` refuses an occupied slot, including a differently
+    cased alias of it. Elsewhere a hard link claims the new name exclusively
+    before the old name is removed.
+    """
+    if os.name == "nt":
+        os.rename(source, target)
+        return
+    os.link(source, target)
+    try:
+        os.unlink(source)
+    except OSError:
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+        raise
+
+
 def move_into_place(
     source: str,
     target: str,
@@ -596,7 +622,7 @@ def move_into_place(
     pause: float = PROMOTE_RETRY_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Optional[OSError]:
-    """Move *source* onto *target*, waiting out a file another program holds.
+    """Move *source* onto *target* without replacing any occupant.
 
     Windows refuses the move while any handle is open on either file, and the
     handle is often a virus scanner reading the file that was just written or an
@@ -605,15 +631,17 @@ def move_into_place(
     of that wait is a real fault, and the last error is returned for the caller
     to report. ``None`` means the move happened.
 
-    One file is never overwritten by this helper: the caller has already checked
-    that the target name is free, and the share mode of ``os.replace`` keeps a
-    file that appears in the meantime from being lost.
+    An occupied target - including a different-case alias that resolves to the
+    same entry - is returned at once as ``FileExistsError``: the occupying file
+    is never overwritten.
     """
     last_error: Optional[OSError] = None
     for attempt in range(max(1, attempts)):
         try:
-            os.replace(source, target)
+            _rename_without_replacing(source, target)
             return None
+        except FileExistsError as error:
+            return error
         except OSError as error:
             last_error = error
             if attempt + 1 < attempts:
@@ -3570,7 +3598,7 @@ class DayNote:
 
     @staticmethod
     def _path_key(path: str) -> str:
-        return path.replace("\\", "/").casefold()
+        return path.replace("\\", "/")
 
     def has(self, record: NoteRecord) -> bool:
         """Return True when this exact record is already in the note."""
@@ -3582,9 +3610,10 @@ class DayNote:
         )
 
     def handled_paths(self) -> set:
-        """Return the lower-case relative paths of every file already handled.
+        """Return the exact relative paths of every file already handled.
 
-        The set holds only file records. A person the run skipped as a whole
+        Separators are normalized to forward slashes; letter case is kept. The
+        set holds only file records. A person the run skipped as a whole
         (several Clips, no merge yet) does not appear here, so the merge ticket
         is free to handle that person later.
         """
@@ -3771,7 +3800,9 @@ class DayLayout:
       the day note names: finished days, never touched;
     * ``unrecorded_day_files`` are the Clip-shaped names **with** a person part
       that the note does not name: files this run did not write, never touched and
-      never trusted as done.
+      never trusted as done;
+    * ``mismatched`` are named Clips inside a Person Folder whose prefix does not
+      exactly match that folder's spelling: kept where they are and reported.
 
     ``person_names`` is the one reading of "how many people does this folder speak
     for", so the report and the finished count cannot disagree.
@@ -3784,6 +3815,7 @@ class DayLayout:
     strays: Tuple[str, ...]
     promoted_day_files: Tuple[str, ...] = ()
     unrecorded_day_files: Tuple[str, ...] = ()
+    mismatched: Tuple[str, ...] = ()
 
     @property
     def person_names(self) -> Tuple[str, ...]:
@@ -3792,17 +3824,18 @@ class DayLayout:
         A Person Folder, a promoted day file at the top, and a person-part file
         the note does not name can all speak for the same person; that is still
         one person, which is what makes a day cleaned twice report every person
-        it had instead of nobody. The order is the folders first (what a run
-        walks), then whoever only a top-level file speaks for.
+        it had instead of nobody. The spelling is exact, so ``Adam`` and ``adam``
+        are two people. The order is the folders first (what a run walks), then
+        whoever only a top-level file speaks for.
         """
         found: List[str] = list(self.people)
-        seen = {person.casefold() for person in found}
+        seen = set(found)
         for person in persons_named_in(
             self.promoted_day_files + self.unrecorded_day_files
         ):
-            if person.casefold() in seen:
+            if person in seen:
                 continue
-            seen.add(person.casefold())
+            seen.add(person)
             found.append(person)
         return tuple(found)
 
@@ -5095,7 +5128,7 @@ class DayCleanup:
         if self._note is None:
             return set(self._intentionally_kept)
         kept = {
-            record.path.casefold()
+            record.path.replace("\\", "/")
             for record in self._note.records(NOTE_SKIPPED)
             if record.path and record.detail in _KEPT_DETAILS
         }
@@ -5496,9 +5529,9 @@ class DayCleanup:
         if recovery.changed:
             layout = self._discover()
         for person, reason in recovery.failed:
-            self._recovery_failed[person.casefold()] = (person, reason)
+            self._recovery_failed[person] = (person, reason)
         for person in recovery.handled_persons:
-            self._recovery_handled.add(person.casefold())
+            self._recovery_handled.add(person)
         if note.complete and self._recovery_failed:
             note.reopen()
             self._note_start_count = note.record_count
@@ -5638,13 +5671,12 @@ class DayCleanup:
             PersonResult.failed(person, reason, machine_fault=True)
             for person, reason in recovery.failed
         ]
-        failed_key = {item.person.casefold() for item in left}
+        failed_key = {item.person for item in left}
 
         for person in layout.people:
-            folded_person = person.casefold()
-            if folded_person in failed_key:
+            if person in failed_key:
                 continue
-            if folded_person in self._recovery_handled:
+            if person in self._recovery_handled:
                 continue
             clip_paths = [clip.path for clip in layout.clips.get(person, ())]
             pending_paths = [
@@ -5830,6 +5862,20 @@ class DayCleanup:
                     machine_fault=True,
                 )
 
+        for person in layout.people:
+            mismatches = self._mismatched_for(layout, person)
+            if not mismatches:
+                continue
+            if any(item.person == person for item in left):
+                continue
+            names = ", ".join(self._relative(path) for path in mismatches)
+            reason = (
+                f"these named Clip(s) do not carry this folder's exact name "
+                f"'{person}', so they were left where they are: {names}"
+            )
+            logger.error(f"{person}: {reason}")
+            left.append(PersonResult.failed(person, reason))
+
         if left:
             # Every person was given their turn, so the day is still unfinished
             # but nothing halted it: the report names each person left behind and
@@ -5915,7 +5961,7 @@ class DayCleanup:
             else:
                 normalized.append(record)
             if record.kind in (NOTE_FIXED, NOTE_MERGED):
-                key = clean.casefold()
+                key = clean
                 if key in done_by_path:
                     raise ValueError(
                         f"the day note has more than one finished-day record for "
@@ -5925,7 +5971,7 @@ class DayCleanup:
                 if "/" not in clean:
                     parsed = parse_clip_name(clean)
                     if parsed is not None and parsed.person:
-                        person_key = parsed.person.casefold()
+                        person_key = parsed.person
                         previous = top_done_by_person.get(person_key)
                         if previous is not None and previous != key:
                             raise ValueError(
@@ -6027,10 +6073,31 @@ class DayCleanup:
             or self._stale_handled_originals(person)
         )
 
+    def _mismatched_for(self, layout: DayLayout, person: str) -> Tuple[str, ...]:
+        """Return this person's named Clips whose prefix disagrees exactly."""
+        return tuple(
+            path
+            for path in layout.mismatched
+            if self._relative(path).split("/", 1)[0] == person
+        )
+
+    def _top_level_file_names(self) -> set:
+        """Return the exact names of files directly inside the Day Folder."""
+        names: set = set()
+        try:
+            with os.scandir(self._day_folder) as entries:
+                for entry in entries:
+                    if entry.is_file():
+                        names.add(entry.name)
+        except OSError:
+            return names
+        return names
+
     def _strict_prior_note_problem(self, layout: DayLayout) -> Optional[str]:
         """Fail closed when a done mark names a finished file that is missing."""
         if self._note is None:
             return None
+        present = self._top_level_file_names()
         for kind in (NOTE_FIXED, NOTE_MERGED):
             for record in self._note.records(kind):
                 path = record.path or ""
@@ -6042,11 +6109,10 @@ class DayCleanup:
                 if (
                     parsed is not None
                     and parsed.person
-                    and parsed.person.casefold() in self._recovery_handled
+                    and parsed.person in self._recovery_handled
                 ):
                     continue
-                full = os.path.join(self._day_folder, path)
-                if not os.path.isfile(full):
+                if path not in present:
                     return (
                         f"the day note records the finished file '{path}', but "
                         "it is not at the top of the Day Folder any more. Until "
@@ -6115,7 +6181,7 @@ class DayCleanup:
         self, person: str, pending_paths: Sequence[str]
     ) -> Optional[str]:
         """Fail closed on an ambiguous earlier result until receipts land."""
-        if person.casefold() in self._recovery_handled:
+        if person in self._recovery_handled:
             return None
         if self._android_policy():
             return None
@@ -6308,15 +6374,14 @@ class DayCleanup:
         """
         # One pass, enforced rather than assumed: a Person Folder is walked once
         # per run, so nothing can re-enter it and restart a ladder inside a run.
-        folded = person_name.casefold()
-        if folded in self._people_visited:
+        if person_name in self._people_visited:
             reason = (
                 "their folder was already walked once in this run, so it is left "
                 "as it is"
             )
             logger.error(f"{person_name}: {reason}.")
             return PersonResult.failed(person_name, reason)
-        self._people_visited.add(folded)
+        self._people_visited.add(person_name)
         logger.debug(f"{person_name}: the one pass over their folder begins.")
 
         pending = [path for path in clip_paths if not self._is_handled(path)]
@@ -6351,7 +6416,7 @@ class DayCleanup:
             return closed
 
         unsettled = [
-            path for path in pending if path.casefold() not in self._settled
+            path for path in pending if _path_token(path) not in self._settled
         ]
         if unsettled:
             outcome = self._wait_until_stable(unsettled)
@@ -6598,36 +6663,36 @@ class DayCleanup:
         Only the two records a finished day gets count (``FIXED`` for a one-Clip
         day, ``MERGED`` for a several-Clip day), and only when the name is written
         with no folder in front of it: a record naming a file inside a Person
-        Folder is not a finished day (3.2). The comparison is casefolded, because
-        Windows would open either spelling.
+        Folder is not a finished day (3.2). The spelling is exact; separators are
+        normalized to forward slashes.
         """
         if self._note is None:
             return set()
-        return {
-            record.path.casefold()
-            for kind in (NOTE_FIXED, NOTE_MERGED)
-            for record in self._note.records(kind)
-            if record.path
-            and "/" not in record.path
-            and "\\" not in record.path
-        }
+        recorded: set = set()
+        for kind in (NOTE_FIXED, NOTE_MERGED):
+            for record in self._note.records(kind):
+                if not record.path:
+                    continue
+                relative = record.path.replace("\\", "/")
+                if "/" not in relative:
+                    recorded.add(relative)
+        return recorded
 
     def _named_day_file_for(self, person_name: str) -> Optional[str]:
         """Return the person's day file at the top that the day note names.
 
         A file merely shaped like a day file is not one until the note's own
         record says so (3.2). So this answer needs both facts: a Clip-shaped file
-        at the top with this person's Clean Name in it, and a ``FIXED`` or
-        ``MERGED`` record whose path is exactly that file's name. Names are
-        compared casefolded, because Windows would open either spelling.
+        at the top with this person's exact Clean Name in it, and a ``FIXED`` or
+        ``MERGED`` record whose path is exactly that file's name. A differently
+        cased file stays another person's file.
         """
-        wanted = person_name.casefold()
         named = self._recorded_day_file_names()
         for path in self._top_level_clip_files():
             name = parse_clip_name(os.path.basename(path))
-            if name is None or name.person.casefold() != wanted:
+            if name is None or name.person != person_name:
                 continue
-            if self._relative(path).casefold() in named:
+            if self._relative(path).replace("\\", "/") in named:
                 return path
         return None
 
@@ -6637,16 +6702,15 @@ class DayCleanup:
         Such a file is one this run did not write, so it is never trusted as a
         finished day and it blocks a second day file for that person (3.4): the
         guard that stops a crash between the move and its record from ever
-        producing two day files, and the reason a human must move it away. The
-        person is compared casefolded, because Windows would open either spelling.
+        producing two day files, and the reason a human must move it away. Only a
+        file with this person's exact spelling is that person's file.
         """
-        wanted = person_name.casefold()
         named = self._recorded_day_file_names()
         for path in self._top_level_clip_files():
             name = parse_clip_name(os.path.basename(path))
-            if name is None or not name.person or name.person.casefold() != wanted:
+            if name is None or not name.person or name.person != person_name:
                 continue
-            if self._relative(path).casefold() not in named:
+            if self._relative(path).replace("\\", "/") not in named:
                 return path
         return None
 
@@ -6658,12 +6722,13 @@ class DayCleanup:
         a day cleaned once says how many day files it put at the top. Both facts
         are needed — a Clip-shaped file at the top and the note's own record for
         it (3.2) — so a file merely shaped like a day file is never counted.
+        Names compare exactly.
         """
         named = self._recorded_day_file_names()
         return [
             path
             for path in self._top_level_clip_files()
-            if self._relative(path).casefold() in named
+            if self._relative(path).replace("\\", "/") in named
         ]
 
     def _say_already_at_the_top(
@@ -6905,7 +6970,7 @@ class DayCleanup:
         if self._note is None:
             return []
         handled = {
-            record.path.casefold()
+            record.path.replace("\\", "/")
             for kind in _STALE_HANDLED_KINDS
             for record in self._note.records(kind)
             if record.path
@@ -6922,7 +6987,10 @@ class DayCleanup:
                 for entry in sorted(entries, key=lambda item: item.name.casefold()):
                     if not entry.is_file() or not is_clip_file_name(entry.name):
                         continue
-                    relative = self._relative(entry.path).casefold()
+                    parsed = parse_clip_name(entry.name)
+                    if parsed is not None and parsed.person and parsed.person != person_name:
+                        continue
+                    relative = self._relative(entry.path).replace("\\", "/")
                     if relative in handled and relative not in finished:
                         stale.append(entry.path)
         except OSError as error:
@@ -6938,7 +7006,7 @@ class DayCleanup:
         if self._note is None:
             return set()
         return {
-            record.path.casefold()
+            record.path.replace("\\", "/")
             for kind in (NOTE_FIXED, NOTE_MERGED)
             for record in self._note.records(kind)
             if record.path
@@ -6956,7 +7024,6 @@ class DayCleanup:
             return ()
         if self.leftover_originals == LEFTOVER_ORIGINALS_REPORT:
             return ()
-        wanted = person_name.casefold()
         found: List[NoteRecord] = []
         for kind in (NOTE_FIXED, NOTE_MERGED):
             for record in self._note.records(kind):
@@ -6964,21 +7031,37 @@ class DayCleanup:
                     continue
                 relative = record.path.replace("\\", "/")
                 parts = relative.split("/")
-                if len(parts) != 2 or parts[0].casefold() != wanted:
+                if len(parts) != 2 or parts[0] != person_name:
                     continue
                 if not is_clip_file_name(parts[1]):
                     continue
+                parsed = parse_clip_name(parts[1])
+                if parsed is None or parsed.person != person_name:
+                    continue
                 found.append(record)
         return tuple(found)
+
+    def _actual_file_in_folder(self, folder: str, name: str) -> Optional[str]:
+        """Return *folder*/*name* only when its exact spelling is on disk."""
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name == name and entry.is_file():
+                        return entry.path
+        except OSError:
+            return None
+        return None
 
     def _legacy_day_file_for(
         self, person_name: str
     ) -> Optional[Tuple[NoteRecord, str]]:
         """Return one old-style finished day file still inside her folder."""
+        folder = day_folders.person_folder_path(self._day_folder, person_name)
         for record in reversed(self._legacy_day_records(person_name)):
             relative = record.path.replace("\\", "/")
-            path = self._path_of(relative)
-            if os.path.isfile(path):
+            name = relative.split("/", 1)[1]
+            path = self._actual_file_in_folder(folder, name)
+            if path is not None:
                 return record, path
         return None
 
@@ -6986,11 +7069,15 @@ class DayCleanup:
         """Return every old-style finished day file still inside her folder."""
         found: List[str] = []
         seen: set = set()
+        folder = day_folders.person_folder_path(self._day_folder, person_name)
         for record in self._legacy_day_records(person_name):
             relative = record.path.replace("\\", "/")
-            path = self._path_of(relative)
-            key = os.path.abspath(path).casefold()
-            if key in seen or not os.path.isfile(path):
+            name = relative.split("/", 1)[1]
+            path = self._actual_file_in_folder(folder, name)
+            if path is None:
+                continue
+            key = _path_token(path)
+            if key in seen:
                 continue
             seen.add(key)
             found.append(path)
@@ -7023,6 +7110,12 @@ class DayCleanup:
                 relative_source,
             )
         problem = move_into_place(source_path, target, sleep=self._sleep)
+        if isinstance(problem, FileExistsError):
+            return self._promotion_failed(
+                person_name,
+                LEGACY_DAY_FILE_TARGET_TAKEN_SAID.format(name=name),
+                relative_source,
+            )
         if problem is not None:
             return self._promotion_failed(
                 person_name,
@@ -7234,7 +7327,7 @@ class DayCleanup:
         """Verify an imported old day file as readable and whole under one name."""
         from . import cleanup_checks
 
-        if os.path.basename(path).casefold() != expected_name.casefold():
+        if os.path.basename(path) != expected_name:
             return f'its name is not the intended "{expected_name}"'
         merged = record.kind == NOTE_MERGED
         groups = 1
@@ -7453,13 +7546,13 @@ class DayCleanup:
 
         found = os.path.basename(stray)
         plausible = {
-            day_file_name(person_name, name).casefold()
+            day_file_name(person_name, name)
             for name in (
                 parse_clip_name(os.path.basename(path)) for path in pending
             )
             if name is not None
         }
-        if found.casefold() not in plausible:
+        if found not in plausible:
             return self._block_stray_day_file(
                 person_name,
                 stray,
@@ -7476,7 +7569,7 @@ class DayCleanup:
         # The name the build really writes is its first unit's, so an Empty Clip
         # at the front can never have given the day its name. The cheap answer
         # above only proved the name fits some Clip; this is the exact rule.
-        if found.casefold() != expectation.name.casefold():
+        if found != expectation.name:
             return self._block_stray_day_file(
                 person_name,
                 stray,
@@ -7714,12 +7807,11 @@ class DayCleanup:
             self._day_folder, TEMP_PREFIX + os.path.basename(stray)
         )
         self._register_owned_scratch(parked)
-        try:
-            os.replace(stray, parked)
-        except OSError as error:
+        problem = move_into_place(stray, parked, sleep=self._sleep)
+        if problem is not None:
             logger.error(
                 f'{person_name}: the file "{os.path.basename(stray)}" could not '
-                f"be moved aside ({_one_line(str(error))})."
+                f"be moved aside ({_one_line(str(problem))})."
             )
             return False
         logger.info(
@@ -7945,6 +8037,14 @@ class DayCleanup:
             problem = move_into_place(
                 temporary_path, final_path, sleep=self._sleep
             )
+            if isinstance(problem, FileExistsError):
+                return self._promotion_failed(
+                    person_name,
+                    DAY_FILE_APPEARED_SAID.format(
+                        person=person_name, name=os.path.basename(final_path)
+                    ),
+                    self._relative(final_path),
+                )
             if problem is not None:
                 return self._promotion_failed(
                     person_name,
@@ -8055,16 +8155,23 @@ class DayCleanup:
     ) -> Optional[str]:
         """Move a failed or uncommitted result back only when it is ours."""
         if self._file_ops is None:
-            try:
-                os.replace(final_path, temporary_path)
-                return None
-            except OSError as error:
+            if os.path.lexists(temporary_path):
                 logger.error(
-                    f"The doubtful day file could not be put back inside her "
-                    f"folder ({_one_line(str(error))}); it stays at the top and "
-                    f"is named in the day note."
+                    "The temporary name is occupied, so the failed day file was "
+                    "left where it is."
                 )
-                return _one_line(str(error))
+                return "the temporary name was occupied"
+            problem = move_into_place(
+                final_path, temporary_path, sleep=self._sleep
+            )
+            if problem is None:
+                return None
+            logger.error(
+                f"The doubtful day file could not be put back inside her "
+                f"folder ({_one_line(str(problem))}); it stays at the top and "
+                f"is named in the day note."
+            )
+            return _one_line(str(problem))
         if not self._same_identity(final_path, identity):
             logger.error(
                 "The failed day file is no longer this run's own result, so it "
@@ -8154,8 +8261,8 @@ class DayCleanup:
     def _record_kept_intentionally(
         self, path: str, detail: str = KEPT_INTENTIONALLY_DETAIL
     ) -> None:
-        relative = self._relative(path)
-        self._intentionally_kept.add(relative.casefold())
+        relative = self._relative(path).replace("\\", "/")
+        self._intentionally_kept.add(relative)
         if self._note is not None:
             self._note.append_once(
                 NoteRecord(
@@ -8219,7 +8326,7 @@ class DayCleanup:
             (
                 item
                 for item in healed.clips
-                if item.relative.casefold() == relative.casefold()
+                if item.relative.replace("\\", "/") == relative
             ),
             None,
         )
@@ -8393,7 +8500,7 @@ class DayCleanup:
 
     def _steps_for(self, path: str, person_name: str = "") -> "ClipSteps":
         """Return the step counter of one Clip, made on first use."""
-        key = os.path.abspath(path).casefold()
+        key = _path_token(path)
         found = self._ladder_steps.get(key)
         if found is None:
             found = ClipSteps(person_name, os.path.basename(path))
@@ -8406,7 +8513,7 @@ class DayCleanup:
         This is the counter the seven-step rule is enforced by, read back: an
         empty answer means the Clip has not been through the ladder in this run.
         """
-        found = self._ladder_steps.get(os.path.abspath(str(path)).casefold())
+        found = self._ladder_steps.get(_path_token(str(path)))
         return found.rungs if found is not None else ()
 
     def _build_day(
@@ -8667,7 +8774,7 @@ class DayCleanup:
         survey found a picture whose proportions really changed. A day the run
         only read has no entry here, and so gets its measured facts with no story.
         """
-        self._day_looks[person_name.casefold()] = DayLook(
+        self._day_looks[person_name] = DayLook(
             box=box,
             stretched=bool(stretched),
             copied=bool(copied),
@@ -9428,7 +9535,7 @@ class DayCleanup:
 
     def _remember_unit(self, path: str, measured) -> None:
         """Keep the numbers *path*'s own decode just reported, for this run."""
-        self._measured_units[os.path.abspath(path).casefold()] = measured
+        self._measured_units[_path_token(path)] = measured
 
     def _measured_unit(self, path: str):
         """Return *path*'s measured numbers, decoding it only the first time.
@@ -9440,7 +9547,7 @@ class DayCleanup:
         """
         from . import cleanup_checks
 
-        key = os.path.abspath(path).casefold()
+        key = _path_token(path)
         found = self._measured_units.get(key)
         if found is not None:
             return found
@@ -9484,7 +9591,7 @@ class DayCleanup:
         Read once per file per run: the header of a settled Clip does not change,
         and the day's own accounting asks every Clip for it.
         """
-        key = os.path.abspath(path).casefold()
+        key = _path_token(path)
         if key in self._declared_spans:
             return self._declared_spans[key]
         outcome = self._run(build_declared_span_command(self._tool_path, path))
@@ -9495,7 +9602,7 @@ class DayCleanup:
     @staticmethod
     def _stable_file_key(path: str) -> tuple:
         """Return the stable identity a valid source-time cache is keyed by."""
-        absolute = os.path.abspath(path).casefold()
+        absolute = _path_token(path)
         try:
             stat = os.stat(path)
         except OSError:
@@ -10120,15 +10227,14 @@ class DayCleanup:
         3. ``None``, and then the rung says plainly that this day had no healthy
            Clip to rebuild from.
         """
-        current = os.path.dirname(os.path.abspath(path))
+        current = _path_token(os.path.dirname(path))
         same = sorted(
             (
                 entry
                 for entry in survey
                 if entry.healthy is not None
-                and os.path.dirname(os.path.abspath(entry.path)).casefold()
-                == current.casefold()
-                and os.path.abspath(entry.path).casefold() != os.path.abspath(path).casefold()
+                and _path_token(os.path.dirname(entry.path)) == current
+                and _path_token(entry.path) != _path_token(path)
             ),
             key=lambda entry: clip_moment(entry.name),
             reverse=True,
@@ -10143,7 +10249,7 @@ class DayCleanup:
                     if not entry.is_dir():
                         continue
                     folder = os.path.join(self._day_folder, entry.name)
-                    if os.path.abspath(folder).casefold() == current.casefold():
+                    if _path_token(folder) == current:
                         continue
                     for found in self._clips_in(folder):
                         others.append((clip_moment(found.name), found.path))
@@ -10156,7 +10262,7 @@ class DayCleanup:
                 # A file this day already produced — a day file, a Fixed Copy —
                 # is not a recording the recorder wrote, so it is no reference.
                 continue
-            if candidate.casefold() not in self._settled:
+            if _path_token(candidate) not in self._settled:
                 # Still being written: never a reference, never waited for here.
                 continue
             if self._health_read(candidate) is not None:
@@ -10318,7 +10424,7 @@ class DayCleanup:
         a real Clip builds a real day, and a note mark could never be taken back.
         """
         logger.info(f"{person_name}: {SETTLED_DAY_NOTE}.")
-        self._settled_people.add(person_name.casefold())
+        self._settled_people.add(person_name)
         return PersonResult(person=person_name, settled=True)
 
     def _note_attempts(
@@ -10340,10 +10446,10 @@ class DayCleanup:
             return
         handled = self._note.handled_paths()
         for path in pending:
-            relative = self._relative(path)
-            if relative.casefold() in handled:
+            relative = self._relative(path).replace("\\", "/")
+            if relative in handled:
                 continue
-            if relative.casefold() in self._kept_paths():
+            if relative in self._kept_paths():
                 continue
             self._note.append_once(
                 NoteRecord(
@@ -12473,12 +12579,13 @@ class DayCleanup:
         """
         if self._note is None:
             return ()
-        prefix = person_name.casefold() + "/"
+        prefix = person_name + "/"
         found: List[str] = []
         for record in self._note.records(NOTE_EMPTY):
-            if not record.path or not record.path.casefold().startswith(prefix):
+            relative = record.path.replace("\\", "/") if record.path else ""
+            if not relative or not relative.startswith(prefix):
                 continue
-            path = self._path_of(record.path)
+            path = self._path_of(relative)
             if os.path.isfile(path):
                 found.append(path)
         return tuple(found)
@@ -12529,7 +12636,7 @@ class DayCleanup:
         seen = set()
         unique: List[str] = []
         for original in originals:
-            key = os.path.abspath(original).casefold()
+            key = _path_token(original)
             if key in seen:
                 continue
             seen.add(key)
@@ -12676,13 +12783,14 @@ class DayCleanup:
                     name = parse_clip_name(entry.name)
                     if name is None or not name.person:
                         screen_clips.append(entry.path)
-                    elif self._relative(entry.path).casefold() in recorded:
+                    elif self._relative(entry.path).replace("\\", "/") in recorded:
                         promoted_day_files.append(entry.path)
                     else:
                         unrecorded_day_files.append(entry.path)
 
         clips: Dict[str, Tuple[ClipFile, ...]] = {}
         strays: List[str] = []
+        mismatched: List[str] = []
         for person in people:
             folder = day_folders.person_folder_path(self._day_folder, person)
             found: List[ClipFile] = []
@@ -12696,6 +12804,9 @@ class DayCleanup:
                     if name is None:
                         strays.append(entry.path)
                         continue
+                    if name.person and name.person != person:
+                        mismatched.append(entry.path)
+                        continue
                     found.append(ClipFile(path=entry.path, name=name))
             found.sort(key=lambda clip: clip_moment(clip.name))
             clips[person] = tuple(found)
@@ -12708,16 +12819,21 @@ class DayCleanup:
             strays=tuple(strays),
             promoted_day_files=tuple(promoted_day_files),
             unrecorded_day_files=tuple(unrecorded_day_files),
+            mismatched=tuple(mismatched),
         )
 
     def _has_pending_work(self, layout: DayLayout) -> bool:
         """Return True when any person's Clip is not yet in the note.
 
-        A stale Clip the note already records as handled also reopens a finished
+        A named Clip whose spelling disagrees with its folder is an unresolved
+        conflict, so it keeps a finished day open until a human resolves it. A
+        stale Clip the note already records as handled also reopens a finished
         day when the recorded day file is at the top and the setting allows
         finishing leftovers: the day was done, but the folder still holds a copy
         that belongs in the bin.
         """
+        if layout.mismatched:
+            return True
         for person in layout.people:
             if self._legacy_day_file_for(person) is not None:
                 return True
@@ -12732,7 +12848,7 @@ class DayCleanup:
         return False
 
     def _report_strays(self, layout: DayLayout) -> None:
-        """Name the files inside Person Folders whose names are not Clips."""
+        """Name files inside Person Folders that cannot belong to that folder."""
         for path in layout.strays:
             relative = self._relative(path)
             self._note.append_once(
@@ -12744,6 +12860,22 @@ class DayCleanup:
             )
             logger.warning(
                 f"'{relative}' is not a Clip name; it was left untouched."
+            )
+        for path in layout.mismatched:
+            relative = self._relative(path)
+            folder = relative.split("/", 1)[0]
+            parsed = parse_clip_name(os.path.basename(path))
+            said = parsed.person if parsed is not None else ""
+            detail = (
+                f'the Clip name says person "{said}", not this folder\'s exact '
+                f'name "{folder}", so it was left untouched'
+            )
+            self._note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
+            )
+            logger.warning(
+                f"'{relative}' is not this folder's exact person; it was left "
+                f"untouched."
             )
 
     # ------------------------------------------------------------------
@@ -12765,7 +12897,7 @@ class DayCleanup:
         self._sleep(self._growth_check_seconds)
 
         person_folders = {
-            day_folders.person_folder_path(self._day_folder, person).casefold()
+            _path_token(day_folders.person_folder_path(self._day_folder, person))
             for person in layout.people
         }
         waiting: List[str] = []
@@ -12773,9 +12905,9 @@ class DayCleanup:
         for path, old_size in before.items():
             new_size = self._size_of(path)
             if old_size is None or new_size is None or new_size == old_size:
-                self._settled.add(path.casefold())
+                self._settled.add(_path_token(path))
                 continue
-            parent = os.path.dirname(path).casefold()
+            parent = _path_token(os.path.dirname(path))
             if parent in person_folders and is_clip_file_name(os.path.basename(path)):
                 waiting.append(path)
             else:
@@ -13003,7 +13135,7 @@ class DayCleanup:
         order: List[str] = []
 
         def entry_for(person: str) -> "PersonDay":
-            key = person.casefold()
+            key = person
             found = people.get(key)
             if found is None:
                 found = PersonDay(person=person)
@@ -13070,7 +13202,7 @@ class DayCleanup:
         # read. Those people still get their Picture line, after the healed
         # block's order, so one line per person whose day file exists.
         for person in layout.person_names:
-            key = person.casefold()
+            key = person
             if key in seen:
                 continue
             if self._named_day_file_for(person) is not None:
@@ -13101,7 +13233,7 @@ class DayCleanup:
             if path is None:
                 continue
             identity = self._media_identity(path)
-            look = self._day_looks.get(person.casefold()) or DayLook()
+            look = self._day_looks.get(person) or DayLook()
             # A square frame says the day was written square. That is enough to
             # fire the bars sentence on a day this run only read: before these
             # settings no day file was square at all, so a square one was written
@@ -13138,7 +13270,7 @@ class DayCleanup:
         carry a byte verdict and none of which is still waiting. A day file
         always wins: a day that has one is never called settled.
         """
-        if entry.person.casefold() in self._settled_people:
+        if entry.person in self._settled_people:
             return True
         if entry.verdicts == 0:
             return False
@@ -13168,7 +13300,7 @@ class DayCleanup:
             if record.kind not in (NOTE_SKIPPED, NOTE_UNREADABLE):
                 continue
             if record.path:
-                key = record.path.casefold()
+                key = record.path.replace("\\", "/")
                 if key in handled:
                     continue
                 name = os.path.basename(record.path)
@@ -13228,28 +13360,26 @@ class DayCleanup:
         if self._note is not None:
             for record in self._current_skip_records(self._note):
                 if record.path:
-                    reasons[record.path.casefold()] = (
+                    reasons[record.path.replace("\\", "/")] = (
                         record.detail or "left untouched"
                     )
 
         handled = self._note.handled_paths() if self._note else set()
-        screen = {
-            os.path.abspath(path).casefold() for path in layout.screen_clips
-        }
+        screen = {_path_token(path) for path in layout.screen_clips}
         items: List[str] = []
         for path in sorted(self._all_files(), key=str.casefold):
             if self._is_bookkeeping(path):
                 continue
-            absolute = os.path.abspath(path)
-            if absolute.casefold() in screen:
+            absolute = _path_token(path)
+            if absolute in screen:
                 continue
-            relative = self._relative(path)
-            if relative.casefold() in handled:
+            relative = self._relative(path).replace("\\", "/")
+            if relative in handled:
                 continue
-            if relative.casefold() in self._kept_paths():
+            if relative in self._kept_paths():
                 continue
             reason = reasons.get(
-                relative.casefold(), "not finished by this run, so it was left as it was"
+                relative, "not finished by this run, so it was left as it was"
             )
             items.append(f"{relative} - {reason}")
         return tuple(items)
@@ -13263,19 +13393,23 @@ class DayCleanup:
         person only a file the note does not name speaks for is never counted as
         finished, because that file is not trusted as a day file at all.
         """
-        unrecorded = {person.casefold() for person in layout.unrecorded_persons}
-        promoted = {person.casefold() for person in layout.promoted_persons}
+        unrecorded = set(layout.unrecorded_persons)
+        promoted = set(layout.promoted_persons)
+        mismatched_people = {
+            self._relative(path).split("/", 1)[0] for path in layout.mismatched
+        }
         finished = 0
         for person in layout.person_names:
-            folded = person.casefold()
-            if folded in unrecorded:
+            if person in unrecorded:
+                continue
+            if person in mismatched_people:
                 continue
             waiting = [
                 clip
                 for clip in layout.clips.get(person, ())
                 if not self._is_handled(clip.path) and os.path.exists(clip.path)
             ]
-            if not waiting or folded in promoted:
+            if not waiting or person in promoted:
                 finished += 1
         return finished
 
@@ -13396,7 +13530,7 @@ class DayCleanup:
 
     def _is_handled(self, path: str) -> bool:
         """Return True when the note already names this file."""
-        relative = self._relative(path).casefold()
+        relative = self._relative(path).replace("\\", "/")
         if relative in self._note.handled_paths():
             return True
         return self._disposition is not None and relative in self._kept_paths()

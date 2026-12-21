@@ -929,7 +929,9 @@ def test_recycle_failure_is_reported_and_completed_moves_stay(tmp_path):
     assert "recycle bin refused" in out
 
 
-def test_named_folder_and_four_digit_filename_file_under_folder_username(tmp_path):
+def test_named_clip_with_different_prefix_in_folder_stays_and_is_reported(
+    tmp_path,
+):
     archive = tmp_path / "archive"
     _empty(archive, "Alice/Bob_20240601_120000.mp4")
     recycled = []
@@ -944,12 +946,13 @@ def test_named_folder_and_four_digit_filename_file_under_folder_username(tmp_pat
         recycle_folder=fake_recycle,
     )
     assert code == 0, out + err
+    assert "username 'Bob' does not match folder 'Alice': 1" in out
     expected = (
         archive / "Recordings-20240601" / "Alice" / "Bob_20240601_120000.mp4"
     )
-    assert expected.exists()
-    assert recycled == [str(archive / "Alice")]
-    assert not (archive / "Alice").exists()
+    assert not expected.exists()
+    assert (archive / "Alice" / "Bob_20240601_120000.mp4").exists()
+    assert recycled == []
 
 
 def test_preview_and_cancel_never_recycle_person_folders(tmp_path):

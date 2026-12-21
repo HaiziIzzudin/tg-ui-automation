@@ -30,6 +30,20 @@ def _format_cutoff(minutes: int) -> str:
     return f"{minutes} minutes"
 
 
+def _appearance_line(appearance) -> str:
+    line = (
+        f"  {safe_display(appearance.username)} - "
+        f"{appearance.assigned_date.isoformat()} - "
+        f"{len(appearance.clips)} clip(s) - first "
+        f"{appearance.first_start:%Y-%m-%d %H:%M:%S}, last "
+        f"{appearance.last_start:%Y-%m-%d %H:%M:%S} - span "
+        f"{format_span(appearance.span)}"
+    )
+    if appearance.spans_24_hours:
+        line += " *** SPANS 24 HOURS OR MORE - REVIEW ***"
+    return line
+
+
 def render_summary(plan: LegacyPlan, show_files: bool = False) -> str:
     """Render shared summary, exclusion counts and every blocker generically.
 
@@ -45,30 +59,72 @@ def render_summary(plan: LegacyPlan, show_files: bool = False) -> str:
     ]
 
     filing_dates = {appearance.assigned_date for appearance in plan.appearances}
+    eligible_appearances = plan.eligible_appearances
+    held_appearances = plan.held_appearances
+    has_held = plan.has_held_work
     if plan.appearances:
-        lines.append(
-            f"Accepted clips: {len(plan.clips)} clip(s) in "
-            f"{len(plan.appearances)} appearance(s) across "
-            f"{len(filing_dates)} filing date(s):"
-        )
-        for appearance in plan.appearances:
-            line = (
-                f"  {safe_display(appearance.username)} - "
-                f"{appearance.assigned_date.isoformat()} - "
-                f"{len(appearance.clips)} clip(s) - first "
-                f"{appearance.first_start:%Y-%m-%d %H:%M:%S}, last "
-                f"{appearance.last_start:%Y-%m-%d %H:%M:%S} - span "
-                f"{format_span(appearance.span)}"
+        if not has_held:
+            lines.append(
+                f"Accepted clips: {len(plan.clips)} clip(s) in "
+                f"{len(plan.appearances)} appearance(s) across "
+                f"{len(filing_dates)} filing date(s):"
             )
-            if appearance.spans_24_hours:
-                line += " *** SPANS 24 HOURS OR MORE - REVIEW ***"
-            lines.append(line)
-        longest = max(plan.appearances, key=lambda item: item.span)
-        lines.append(
-            f"Longest span: {format_span(longest.span)} "
-            f"({safe_display(longest.username)}, "
-            f"{longest.assigned_date.isoformat()})"
-        )
+            for appearance in plan.appearances:
+                lines.append(_appearance_line(appearance))
+            longest = max(plan.appearances, key=lambda item: item.span)
+            lines.append(
+                f"Longest span: {format_span(longest.span)} "
+                f"({safe_display(longest.username)}, "
+                f"{longest.assigned_date.isoformat()})"
+            )
+        else:
+            lines.append(
+                f"Accepted clips: {len(plan.clips)} clip(s) in "
+                f"{len(plan.appearances)} appearance(s) across "
+                f"{len(filing_dates)} filing date(s):"
+            )
+            if eligible_appearances:
+                lines.append(
+                    "Eligible appearances (MOVE approves only these):"
+                )
+                for appearance in eligible_appearances:
+                    lines.append(_appearance_line(appearance))
+                longest = max(eligible_appearances, key=lambda item: item.span)
+                lines.append(
+                    f"Longest span: {format_span(longest.span)} "
+                    f"({safe_display(longest.username)}, "
+                    f"{longest.assigned_date.isoformat()})"
+                )
+            else:
+                lines.append("Eligible appearances: 0")
+            if held_appearances:
+                held_clip_count = sum(
+                    len(item.appearance.clips) for item in held_appearances
+                )
+                lines.append("")
+                lines.append(
+                    f"Held appearances: {len(held_appearances)} appearance(s), "
+                    f"{held_clip_count} clip(s) - not moved until fixed:"
+                )
+                for item in held_appearances:
+                    lines.append(_appearance_line(item.appearance) + " - HELD")
+                    for blocker in item.blockers:
+                        lines.append(
+                            f"    held: {safe_display(blocker.path)}: "
+                            f"{safe_display(blocker.reason)}"
+                        )
+            if plan.global_blockers:
+                lines.append("")
+                lines.append(
+                    "Held: all work is blocked by the problems listed below."
+                )
+            if eligible_appearances and has_held:
+                lines.append("")
+                lines.append(
+                    f"Partial preview: {len(plan.eligible_clips)} clip(s) can "
+                    "move after approval; held work stays in place. This is "
+                    "not an all-clear."
+                )
     else:
         lines.append("No eligible legacy Clips found.")
 
@@ -83,15 +139,27 @@ def render_summary(plan: LegacyPlan, show_files: bool = False) -> str:
 
     if show_files:
         lines.append("")
-        if plan.clips:
-            lines.append(f"Planned moves: {len(plan.clips)}")
-            for clip in plan.clips:
+        eligible_clips = plan.eligible_clips
+        if eligible_clips:
+            lines.append(f"Planned moves: {len(eligible_clips)}")
+            for clip in eligible_clips:
                 lines.append(
                     f"  {safe_display(clip.source_path)} -> "
                     f"{safe_display(clip.destination_path)}"
                 )
         else:
             lines.append("Planned moves: 0")
+        if held_appearances:
+            held_clips = plan.held_clips
+            lines.append("")
+            lines.append(
+                f"Held moves (not approved, left in place): {len(held_clips)}"
+            )
+            for clip in held_clips:
+                lines.append(
+                    f"  {safe_display(clip.source_path)} -> "
+                    f"{safe_display(clip.destination_path)} [held]"
+                )
         lines.append("")
         if plan.exclusions:
             lines.append(f"Excluded entries: {len(plan.exclusions)}")

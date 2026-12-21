@@ -675,7 +675,8 @@ class TestTheEmptyKindAndTheSetting:
         loaded = DayNote.load(str(tmp_path))
 
         assert loaded.count(NOTE_EMPTY) == 1
-        assert "alif/alif_260105_232000.mp4" in loaded.handled_paths()
+        assert "Alif/Alif_260105_232000.mp4" in loaded.handled_paths()
+        assert "alif/alif_260105_232000.mp4" not in loaded.handled_paths()
 
     def test_the_empty_kind_is_registered_wherever_kinds_are_listed(self):
         assert NOTE_EMPTY in cleanup_engine.NOTE_KINDS

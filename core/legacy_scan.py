@@ -20,6 +20,7 @@ from core.legacy_fs import (
     file_observation,
     is_reparse,
     matching_names,
+    names_alias,
     reject_path_text,
     windows_key,
 )
@@ -165,11 +166,27 @@ def validate_output_folder(raw_path: str) -> Tuple[str, DirectoryObservation]:
 
 
 def _is_same_or_inside(path: str, folder: str) -> bool:
-    path_key = windows_key(os.path.abspath(path).rstrip("\\/"))
-    folder_key = windows_key(os.path.abspath(folder).rstrip("\\/"))
-    if path_key == folder_key:
-        return True
-    return path_key.startswith(folder_key + os.sep)
+    path_parts = [
+        part
+        for part in os.path.abspath(path).replace("/", "\\").split("\\")
+        if part
+    ]
+    folder_parts = [
+        part
+        for part in os.path.abspath(folder).replace("/", "\\").split("\\")
+        if part
+    ]
+    if len(path_parts) < len(folder_parts):
+        return False
+    try:
+        return all(
+            names_alias(first, second)
+            for first, second in zip(path_parts, folder_parts)
+        )
+    except OSError as exc:
+        raise InvalidInputError(
+            f"could not compare the person and output folder paths: {exc}"
+        ) from exc
 
 
 def validate_person_mode(
@@ -327,11 +344,24 @@ def _consider_file(
     if reading is None:
         exclusions.append(Exclusion(path=path, reason=REASON_NOT_LEGACY_NAME))
         return
-    # Inside a legacy person folder the folder's own name wins over the written
-    # prefix, even when the filename carries a different username.
-    username = (
-        containing_folder if containing_folder is not None else reading.username
-    )
+    # A Clip inside a legacy person folder must carry that folder's exact
+    # username. A named mismatch stays where it is and is reported; it is
+    # never reassigned to the folder owner or another person.
+    if containing_folder is not None:
+        if reading.username != containing_folder:
+            exclusions.append(
+                Exclusion(
+                    path=path,
+                    reason=(
+                        f"username '{reading.username}' does not match folder "
+                        f"'{containing_folder}'"
+                    ),
+                )
+            )
+            return
+        username = containing_folder
+    else:
+        username = reading.username
     try:
         st = os.lstat(path)
     except OSError as exc:
