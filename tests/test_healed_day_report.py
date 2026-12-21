@@ -293,7 +293,8 @@ class TestTheNoteReader:
         assert note.count(SALVAGED_LINE) == 1
         assert note.count(LOST_LINE) == 1
         # All three are done marks: a later run never retries those Clips.
-        assert {"alif/a.mp4", "alif/b.mp4", "alif/c.mp4"} <= note.handled_paths()
+        assert {"Alif/a.mp4", "Alif/b.mp4", "Alif/c.mp4"} <= note.handled_paths()
+        assert "alif/a.mp4" not in note.handled_paths()
 
     def test_an_unknown_kind_still_makes_the_note_unreadable(self, tmp_path):
         folder = tmp_path / DAY_FOLDER_NAME

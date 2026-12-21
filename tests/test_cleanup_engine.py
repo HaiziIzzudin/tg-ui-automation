@@ -1351,10 +1351,17 @@ class TestDayNote:
         with pytest.raises(NoteError):
             DayNote.load(str(tmp_path))
 
-    def test_a_handled_file_is_remembered_without_case(self, tmp_path):
+    def test_a_handled_file_is_remembered_with_its_exact_case(self, tmp_path):
         note = DayNote(str(tmp_path / DAY_NOTE_NAME))
         note.append(NoteRecord(cleanup_engine.NOTE_FIXED, "Alif/X.mp4"))
-        assert "alif/x.mp4" in note.handled_paths()
+        assert "Alif/X.mp4" in note.handled_paths()
+        assert "alif/x.mp4" not in note.handled_paths()
+
+    def test_a_handled_file_normalizes_separators_without_folding_case(self, tmp_path):
+        note = DayNote(str(tmp_path / DAY_NOTE_NAME))
+        note.append(NoteRecord(cleanup_engine.NOTE_FIXED, "Alif\\X.mp4"))
+        assert "Alif/X.mp4" in note.handled_paths()
+        assert "alif/X.mp4" not in note.handled_paths()
 
 
 # ---------------------------------------------------------------------------
@@ -2219,11 +2226,11 @@ class TestRepeatSafety:
 
         note = cleanup_engine.DayNote.load(str(day_folder))
         handled = note.handled_paths()
-        assert "alif/alif_260105_230000.mp4" in handled
-        assert "alif/alif_260105_233000.mp4" in handled
+        assert "Alif/Alif_260105_230000.mp4" in handled
+        assert "Alif/Alif_260105_233000.mp4" in handled
         # The day file's own record names the file where it sits: at the top, so
         # no folder is in front of it.
-        assert "alif_20260105_230000.mp4" in handled
+        assert "Alif_20260105_230000.mp4" in handled
         assert note.count(cleanup_engine.NOTE_MERGED) == 1
         assert note.count(cleanup_engine.NOTE_RECYCLED) == 2
         assert note.count(cleanup_engine.NOTE_SKIPPED) == 0
