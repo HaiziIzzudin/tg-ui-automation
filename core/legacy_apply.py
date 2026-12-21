@@ -20,7 +20,6 @@ from core.legacy_destination_checks import (
 from core.legacy_fs import (
     file_observation,
     is_reparse,
-    matching_names,
     path_spelling_matches,
     windows_key,
 )
@@ -51,6 +50,13 @@ NO_WORK_LINE = "Nothing to move: nothing was moved."
 NONINTERACTIVE_LINE = (
     "Nothing was moved. Run again in an interactive terminal to approve moving."
 )
+PARTIAL_PREVIEW_LINE = (
+    "Partial preview: nothing was moved; held work stays in place."
+)
+PARTIAL_NONINTERACTIVE_LINE = (
+    "Partial: held work remains and nothing was moved. Run again in an "
+    "interactive terminal to approve moving the eligible clips."
+)
 
 
 def move_prompt(count: int) -> str:
@@ -67,7 +73,7 @@ def ask_for_approval(plan: LegacyPlan, stdin, stdout) -> bool:
     and Ctrl+C return False without writing anything.
     """
     stdout.write(OFFLINE_WARNING + "\n")
-    stdout.write(move_prompt(len(plan.clips)) + " ")
+    stdout.write(move_prompt(len(plan.eligible_clips)) + " ")
     try:
         stdout.flush()
     except Exception:
@@ -195,9 +201,14 @@ class MoveResult:
     succeeded: bool = False
     trashed_folders: Tuple[str, ...] = ()
     trash_notes: Tuple[str, ...] = ()
+    held: int = 0
+    partial: bool = False
 
     def lines(self) -> Tuple[str, ...]:
-        lines = [f"Moved: {self.moved} clip(s). Pending: {self.pending} clip(s)."]
+        first = f"Moved: {self.moved} clip(s). Pending: {self.pending} clip(s)."
+        if self.held:
+            first += f" Held: {self.held} clip(s) not moved."
+        lines = [first]
         if self.first_problem_path is not None:
             lines.append(
                 "First affected path: "
@@ -211,6 +222,10 @@ class MoveResult:
             )
         for note in self.trash_notes:
             lines.append(_safe_display(note))
+        if self.partial:
+            lines.append(
+                "Partial: held work remains; this run is not an all-clear."
+            )
         if self.succeeded:
             lines.append("Done: all moves finished.")
         return tuple(lines)
@@ -230,19 +245,25 @@ def user_source_folders(plan: LegacyPlan) -> Tuple[str, ...]:
     child person folders that held accepted Clips, never the archive root
     itself, so loose Clips at the top level never cause the archive to go.
     """
-    if not plan.clips:
+    clips = plan.eligible_clips
+    if not clips:
         return ()
     if plan.single_person:
         return (plan.source_root,)
-    root_key = windows_key(os.path.abspath(plan.source_root))
+    root_key = os.path.normpath(os.path.abspath(plan.source_root))
     folders: Dict[str, str] = {}
-    for clip in plan.clips:
+    for clip in clips:
         parent = os.path.dirname(clip.source_path)
-        key = windows_key(os.path.abspath(parent))
+        key = os.path.normpath(os.path.abspath(parent))
         if key == root_key:
             continue
         folders.setdefault(key, parent)
     return tuple(folders[key] for key in sorted(folders))
+
+
+def _real_scandir_names(path: str) -> Tuple[str, ...]:
+    with os.scandir(path) as entries:
+        return tuple(entry.name for entry in entries)
 
 
 def _recycle_user_folders(
@@ -258,6 +279,18 @@ def _recycle_user_folders(
     trashed: List[str] = []
     notes: List[str] = []
     for folder in user_source_folders(plan):
+        spelling_ok, spelling_why = path_spelling_matches(
+            folder, _real_scandir_names
+        )
+        if not spelling_ok:
+            notes.append(
+                "Original folder was not recycled because its exact path "
+                "spelling changed or is no longer reachable: "
+                + _safe_display(folder)
+                + "; "
+                + spelling_why
+            )
+            continue
         try:
             st = os.lstat(folder)
         except FileNotFoundError:
@@ -344,6 +377,21 @@ def _path_spelling_matches(path: str, probe: DestinationProbe) -> Tuple[bool, st
     return path_spelling_matches(path, probe.scandir_names)
 
 
+def _probe_matching_names(
+    probe: DestinationProbe,
+    parent_path: str,
+    names,
+    name: str,
+) -> Tuple[str, ...]:
+    matches = []
+    for existing in names:
+        if existing == name or probe.child_names_alias(
+            parent_path, existing, name
+        ):
+            matches.append(existing)
+    return tuple(matches)
+
+
 def _directory_state(path: str, probe: DestinationProbe):
     try:
         st = probe.lstat(path)
@@ -366,9 +414,9 @@ def _directory_spelling_ok(
 ) -> Tuple[bool, str]:
     try:
         names = probe.scandir_names(parent_path)
+        matches = _probe_matching_names(probe, parent_path, names, name)
     except OSError as exc:
         return False, f"could not check destination folder: {exc}"
-    matches = matching_names(names, name)
     if matches == (name,):
         return True, ""
     if matches:
@@ -407,13 +455,25 @@ def revalidate_plan(
             raise _Stop(root, why + "; run a fresh preview")
 
     report = inspect_destinations(plan, probe=probe)
-    if report.blockers:
-        first = report.blockers[0]
+    if report.global_blockers:
+        first = report.global_blockers[0]
         raise _Stop(
             first.path,
             f"destination check no longer passes: {first.reason}; "
             "run a fresh preview",
         )
+    fresh_held = {
+        item.appearance: item.blockers for item in report.held_appearances
+    }
+    for appearance in plan.eligible_appearances:
+        blockers = fresh_held.get(appearance)
+        if blockers:
+            first = blockers[0]
+            raise _Stop(
+                first.path,
+                f"destination check no longer passes: {first.reason}; "
+                "run a fresh preview",
+            )
     if not _same_directory_identity(
         report.source_root_observation, plan.source_root_observation
     ):
@@ -456,7 +516,7 @@ def revalidate_plan(
             "the list of planned destinations changed since the preview; "
             "run a fresh preview",
         )
-    for clip in plan.clips:
+    for clip in plan.eligible_clips:
         expected_destination = destination_layout(
             plan.output_root,
             clip.username,
@@ -635,12 +695,14 @@ def _source_check(clip, probe: DestinationProbe) -> Tuple[FileObservation, objec
     parent = os.path.dirname(clip.source_path)
     try:
         names = probe.scandir_names(parent)
+        matches = _probe_matching_names(
+            probe, parent, names, clip.filename
+        )
     except OSError as exc:
         raise _Stop(
             clip.source_path,
             f"could not check source folder before its move: {exc}",
         )
-    matches = matching_names(names, clip.filename)
     if matches != (clip.filename,):
         raise _Stop(
             clip.source_path,
@@ -657,7 +719,7 @@ def _ensure_directory(
     created: Dict[str, DirectoryObservation],
     probe: DestinationProbe,
 ):
-    key = os.path.normcase(os.path.abspath(path))
+    key = os.path.abspath(path)
     state, observation, st, problem = _directory_state(path, probe)
     if state == "missing":
         if reviewed_observation is not None:
@@ -719,12 +781,14 @@ def _check_target_vacant(
 ) -> None:
     try:
         names = probe.scandir_names(person_path)
+        matches = _probe_matching_names(
+            probe, person_path, names, filename
+        )
     except OSError as exc:
         raise _Stop(
             destination_path,
             f"could not check destination folder before moving: {exc}",
         )
-    matches = matching_names(names, filename)
     try:
         existing = probe.lstat(destination_path)
         lookup_exists = True
@@ -858,12 +922,13 @@ def _plain_rename_error(exc: OSError, destination_path: str) -> str:
 def move_order(plan: LegacyPlan) -> Tuple:
     """Stable username order, newest first within each person."""
     ordered = []
+    clips_planned = plan.eligible_clips
     usernames = sorted(
-        {clip.username for clip in plan.clips},
+        {clip.username for clip in clips_planned},
         key=lambda name: (windows_key(name), name),
     )
     for username in usernames:
-        clips = [clip for clip in plan.clips if clip.username == username]
+        clips = [clip for clip in clips_planned if clip.username == username]
         ordered.extend(reversed(clips))
     return tuple(ordered)
 
@@ -887,7 +952,10 @@ def apply_plan(
     lock_factory = lock_factory or (lambda: WindowsMoveLock())
     recycle_folder = recycle_folder or _send_folder_to_trash
 
-    total = len(plan.clips)
+    if plan.global_blockers:
+        first = plan.global_blockers[0]
+        return _failed_result(0, 0, first.path, first.reason)
+    total = len(plan.eligible_clips)
     moved = 0
     lock = None
     try:
@@ -1054,6 +1122,20 @@ def apply_plan(
                     f"could not prepare or check the move: {exc}",
                 )
         trashed, trash_notes = _recycle_user_folders(plan, recycle_folder)
+        if plan.held_appearances:
+            first_blocker = plan.held_appearances[0].blockers[0]
+            return MoveResult(
+                exit_code=1,
+                moved=moved,
+                pending=0,
+                first_problem_path=first_blocker.path,
+                reason="held work remains: " + first_blocker.reason,
+                succeeded=False,
+                trashed_folders=trashed,
+                trash_notes=trash_notes,
+                held=len(plan.held_clips),
+                partial=True,
+            )
         return MoveResult(
             exit_code=0,
             moved=moved,

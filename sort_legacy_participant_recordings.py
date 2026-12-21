@@ -17,6 +17,8 @@ from core.legacy_apply import (
     NO_WORK_LINE,
     NONINTERACTIVE_LINE,
     NOTHING_MOVED_LINE,
+    PARTIAL_NONINTERACTIVE_LINE,
+    PARTIAL_PREVIEW_LINE,
     apply_plan,
     ask_for_approval,
 )
@@ -246,18 +248,27 @@ def main(
 
     stdout.write(render_summary(plan, show_files=args.show_files) + "\n")
 
-    if plan.blockers:
+    has_eligible = bool(plan.eligible_clips)
+    if plan.global_blockers or (plan.held_appearances and not has_eligible):
         stdout.write(BLOCKED_LINE + "\n")
         return EXIT_PROBLEM
-    if args.preview:
-        stdout.write(NOTHING_MOVED_LINE + "\n")
-        return EXIT_OK
-    if not plan.clips:
-        stdout.write(NO_WORK_LINE + "\n")
-        return EXIT_OK
-    if not interactive:
-        stdout.write(NONINTERACTIVE_LINE + "\n")
-        return EXIT_PROBLEM
+    if plan.held_appearances:
+        if args.preview:
+            stdout.write(PARTIAL_PREVIEW_LINE + "\n")
+            return EXIT_OK
+        if not interactive:
+            stdout.write(PARTIAL_NONINTERACTIVE_LINE + "\n")
+            return EXIT_PROBLEM
+    else:
+        if args.preview:
+            stdout.write(NOTHING_MOVED_LINE + "\n")
+            return EXIT_OK
+        if not plan.clips:
+            stdout.write(NO_WORK_LINE + "\n")
+            return EXIT_OK
+        if not interactive:
+            stdout.write(NONINTERACTIVE_LINE + "\n")
+            return EXIT_PROBLEM
 
     if not ask_for_approval(plan, stdin, stdout):
         stdout.write(CANCELLED_LINE + "\n")

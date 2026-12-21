@@ -205,6 +205,14 @@ class DestinationTargetObservation:
 
 
 @dataclass(frozen=True)
+class HeldAppearance:
+    """An appearance kept in place by a local destination problem."""
+
+    appearance: Appearance
+    blockers: Tuple[Blocker, ...]
+
+
+@dataclass(frozen=True)
 class LegacyPlan:
     """The one concrete plan shared by preview and later approved apply."""
 
@@ -222,6 +230,43 @@ class LegacyPlan:
     destination_observations: Tuple[DestinationTargetObservation, ...] = ()
     source_observed_at: Optional[float] = None
     single_person: bool = False
+    held_appearances: Tuple[HeldAppearance, ...] = ()
+    global_blockers: Tuple[Blocker, ...] = ()
+
+    @property
+    def eligible_appearances(self) -> Tuple[Appearance, ...]:
+        if self.global_blockers:
+            return ()
+        held = {item.appearance for item in self.held_appearances}
+        return tuple(
+            appearance
+            for appearance in self.appearances
+            if appearance not in held
+        )
+
+    @property
+    def eligible_clips(self) -> Tuple[LegacyClip, ...]:
+        return tuple(
+            clip
+            for appearance in self.eligible_appearances
+            for clip in appearance.clips
+        )
+
+    @property
+    def held_clips(self) -> Tuple[LegacyClip, ...]:
+        return tuple(
+            clip
+            for item in self.held_appearances
+            for clip in item.appearance.clips
+        )
+
+    @property
+    def has_held_work(self) -> bool:
+        return bool(self.held_appearances or self.global_blockers)
+
+    @property
+    def is_partial(self) -> bool:
+        return bool(self.eligible_appearances and self.has_held_work)
 
 
 @dataclass(frozen=True)

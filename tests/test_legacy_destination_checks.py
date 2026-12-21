@@ -149,7 +149,7 @@ def test_occupied_target_same_name_and_size_is_blocked_exits_1_and_never_writes(
     assert obs.target_observation.mtime_ns > 0
 
 
-def test_two_planned_usernames_differing_only_by_case_are_blocked_even_on_different_dates(
+def test_two_planned_usernames_differing_only_by_case_are_accepted_on_distinct_dates(
     tmp_path,
 ):
     archive = tmp_path / "archive"
@@ -158,14 +158,14 @@ def test_two_planned_usernames_differing_only_by_case_are_blocked_even_on_differ
         "Alice_240101_120000.mp4",
         "alice/alice_240102_120000.mp4",
     )
-    code, out, _ = _run(["--preview", str(archive)], interactive=False)
-    assert code == 1
-    assert "Blocked" in out
+    code, out, _ = _run(
+        ["--preview", "--show-files", str(archive)], interactive=False
+    )
+    assert code == 0
+    assert "Blocked" not in out
     assert "Alice" in out and "alice" in out
-    assert "case" in out
-    assert "Windows-equivalent" not in out
-    person_one = archive / "Recordings-20240101" / "Alice"
-    person_two = archive / "Recordings-20240102" / "alice"
+    person_one = archive / "Recordings-20240101" / "Alice" / "Alice_240101_120000.mp4"
+    person_two = archive / "Recordings-20240102" / "alice" / "alice_240102_120000.mp4"
     assert str(person_one) in out
     assert str(person_two) in out
 
