@@ -412,6 +412,16 @@ class TestAdmission:
 
         termux_storage.validate_day_tree(str(day), os_adapter=DistinguishableOS())
 
+    def test_admits_distinguishable_straße_and_strasse_siblings(self, private_setup):
+        home, staging, settings, adapter, admission = private_setup
+        day = make_day(staging)
+        person = day / "Person"
+        person.mkdir()
+        (person / "Straße_260105_100000.mp4").write_bytes(b"first")
+        (person / "Strasse_260105_110000.mp4").write_bytes(b"second")
+
+        termux_storage.validate_day_tree(str(day), os_adapter=adapter)
+
     def test_refuses_hard_linked_media_and_note_but_leaves_unknown_contents(
         self, private_setup
     ):

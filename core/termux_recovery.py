@@ -15,7 +15,6 @@ receipt stops disposition without replacing anything.  Receipts and recovered
 files are never automatically expired or hard-deleted.
 """
 
-import hashlib
 import json
 import os
 import stat as stat_module
@@ -26,6 +25,16 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from . import cleanup_engine
 from . import config
 from . import termux_storage
+from .file_safety import (
+    exact_path_key,
+    folded_name_candidates,
+    sha256_file as _sha256_file,
+)
+from .termux_storage import (
+    LOOKUP_EXACT,
+    LOOKUP_FOLDED,
+    LOOKUP_UNREADABLE,
+)
 
 RECEIPT_NAME = "receipt.json"
 RECEIPT_VERSION = 1
@@ -91,26 +100,6 @@ class Receipt:
 
 def _one_line(text: str) -> str:
     return " ".join(str(text).split())
-
-
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _identity_tuple(identity) -> Tuple[int, int, int, int]:
-    return (
-        int(identity.device),
-        int(identity.inode),
-        int(identity.size),
-        int(identity.mtime_ns),
-    )
 
 
 def _same_file_identity(identity, device, inode, size, mtime_ns) -> bool:
@@ -381,6 +370,20 @@ def parse_receipt(text: str, token_dir_name: str, receipt_path: str) -> Receipt:
     )
 
 
+def _receipt_name_presence(
+    seam, token_dir: str
+) -> Tuple[bool, List[str]]:
+    """Return (exact receipt name present, case-different candidate names)."""
+    try:
+        entries = seam.list_entries(token_dir)
+    except OSError:
+        entries = []
+    names = [entry.name for entry in entries]
+    if RECEIPT_NAME in names:
+        return True, []
+    return False, folded_name_candidates(names, RECEIPT_NAME)
+
+
 def load_receipt(
     staging_root: str,
     token: str,
@@ -390,18 +393,8 @@ def load_receipt(
     seam = os_adapter or termux_storage.LocalStorageOS()
     path = _receipt_file_path(staging_root, token)
     token_dir = termux_storage.recovery_receipt_dir(staging_root, token)
-    try:
-        entries = seam.list_entries(token_dir)
-    except OSError:
-        entries = []
-    names = [entry.name for entry in entries]
-    if RECEIPT_NAME not in names:
-        folded = [
-            name
-            for name in names
-            if name.casefold() == RECEIPT_NAME.casefold()
-            and name != RECEIPT_NAME
-        ]
+    exact_present, folded = _receipt_name_presence(seam, token_dir)
+    if not exact_present:
         if folded:
             raise ReceiptError(
                 "The recovery receipt file name is stored as "
@@ -451,18 +444,8 @@ def day_receipts(
         except termux_storage.StorageError:
             continue
         receipt_path = os.path.join(entry.path, RECEIPT_NAME)
-        try:
-            token_entries = seam.list_entries(entry.path)
-        except OSError:
-            token_entries = []
-        token_names = [item.name for item in token_entries]
-        if RECEIPT_NAME not in token_names:
-            folded = [
-                name
-                for name in token_names
-                if name.casefold() == RECEIPT_NAME.casefold()
-                and name != RECEIPT_NAME
-            ]
+        exact_present, folded = _receipt_name_presence(seam, entry.path)
+        if not exact_present:
             if folded:
                 raise ReceiptError(
                     f"The recovery receipt in '{entry.path}' is stored as "
@@ -516,7 +499,7 @@ def retrieve_original(
     lookup = termux_storage.lookup_exact_path(
         staging_root, recovery_relative, os_adapter=seam
     )
-    if lookup.status == "folded":
+    if lookup.status == LOOKUP_FOLDED:
         raise ReceiptError(
             "The recovery copy is stored with a case-different name "
             + ", ".join(f"'{name}'" for name in lookup.candidates)
@@ -525,7 +508,7 @@ def retrieve_original(
     source = termux_storage.recovery_path_for(
         staging_root, entry.recovery_relative, receipt.token
     )
-    if lookup.status == "exact":
+    if lookup.status == LOOKUP_EXACT:
         source = lookup.path
     source_info = seam.lstat(source)
     if stat_module.S_ISLNK(source_info.st_mode) or not stat_module.S_ISREG(
@@ -603,16 +586,12 @@ def retrieve_original(
     return target
 
 
-def _path_key(path: str) -> str:
-    return str(path).replace("\\", "/")
-
-
 def _has_record(note, kind: str, path: str) -> bool:
     if note is None:
         return False
-    wanted = _path_key(path)
+    wanted = exact_path_key(path)
     return any(
-        record.kind == kind and _path_key(record.path) == wanted
+        record.kind == kind and exact_path_key(record.path) == wanted
         for record in note.all_records()
     )
 
@@ -620,11 +599,11 @@ def _has_record(note, kind: str, path: str) -> bool:
 def _done_mark_kind(note, path: str) -> str:
     if note is None:
         return ""
-    wanted = _path_key(path)
+    wanted = exact_path_key(path)
     for record in note.all_records():
         if (
             record.kind in (cleanup_engine.NOTE_FIXED, cleanup_engine.NOTE_MERGED)
-            and _path_key(record.path) == wanted
+            and exact_path_key(record.path) == wanted
         ):
             return record.kind
     return ""
@@ -937,7 +916,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         token_persons: Dict[str, str] = {}
 
         def claim_path(path: str, token: str) -> None:
-            key = _path_key(path)
+            key = exact_path_key(path)
             holders = claimed_paths.setdefault(key, [])
             if token not in holders:
                 holders.append(token)
@@ -998,6 +977,58 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         return termux_storage.lookup_exact_path(
             root, relative, os_adapter=self._os
         )
+
+    def _resolve_lookup(
+        self,
+        receipt: Receipt,
+        lookup,
+        *,
+        kind: str,
+        relative: str,
+        what: str,
+        unreadable_failure: Callable[[str], str],
+        fallback: Callable[[], str],
+        context=None,
+        layout=None,
+        missing_failure: Optional[Callable[[], str]] = None,
+    ) -> Tuple[str, bool, Optional[ReceiptOutcome]]:
+        """Turn one exact-path lookup into a path, presence and optional stop.
+
+        Folded names are always the discrepancy stop; unreadable and missing
+        slots use the caller's wording so every existing message stays exact.
+        """
+        if lookup.status == LOOKUP_FOLDED:
+            return (
+                "",
+                False,
+                self._discrepancy_outcome(
+                    receipt,
+                    kind,
+                    relative,
+                    lookup,
+                    context,
+                    what=what,
+                    layout=layout,
+                ),
+            )
+        if lookup.status == LOOKUP_UNREADABLE:
+            return (
+                "",
+                False,
+                ReceiptOutcome(
+                    failure=unreadable_failure(lookup.problem),
+                    machine_fault=True,
+                ),
+            )
+        if lookup.status == LOOKUP_EXACT:
+            return lookup.path, True, None
+        if missing_failure is not None:
+            return (
+                "",
+                False,
+                ReceiptOutcome(failure=missing_failure(), machine_fault=True),
+            )
+        return fallback(), False, None
 
     @staticmethod
     def _candidate_persons(candidate: str, kind: str):
@@ -1064,55 +1095,45 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
 
     def _reconcile_one(self, receipt: Receipt, context) -> ReceiptOutcome:
         final_lookup = self._lookup(self.day_folder, receipt.final_relative)
-        if final_lookup.status == "folded":
-            return self._discrepancy_outcome(
-                receipt,
-                "final",
-                receipt.final_relative,
-                final_lookup,
-                context,
-                what="finished file",
-            )
-        if final_lookup.status == "unreadable":
-            return ReceiptOutcome(
-                failure=(
-                    f"{receipt.person}: the finished file '{receipt.final_relative}' "
-                    f"could not be checked ({final_lookup.problem}); no Original "
-                    "was moved"
-                ),
-                machine_fault=True,
-            )
-        final_path = (
-            final_lookup.path
-            if final_lookup.status == "exact"
-            else os.path.join(self.day_folder, *receipt.final_relative.split("/"))
+        final_path, source_final_exists, final_outcome = self._resolve_lookup(
+            receipt,
+            final_lookup,
+            kind="final",
+            relative=receipt.final_relative,
+            what="finished file",
+            unreadable_failure=lambda problem: (
+                f"{receipt.person}: the finished file '{receipt.final_relative}' "
+                f"could not be checked ({problem}); no Original was moved"
+            ),
+            fallback=lambda: os.path.join(
+                self.day_folder, *receipt.final_relative.split("/")
+            ),
+            context=context,
         )
-        source_final_exists = final_lookup.status == "exact"
+        if final_outcome is not None:
+            return final_outcome
         if not source_final_exists:
             # A receipt-backed output that was never published can be retired
             # only when its proved staged file is still exactly the recorded one.
             temp_lookup = self._lookup(
                 self.day_folder, receipt.temporary_relative
             )
-            if temp_lookup.status == "folded":
-                return self._discrepancy_outcome(
-                    receipt,
-                    "original",
-                    receipt.temporary_relative,
-                    temp_lookup,
-                    context,
-                    what="unpublished staged file",
-                )
-            if temp_lookup.status == "unreadable":
-                return ReceiptOutcome(
-                    failure=(
-                        f"{receipt.person}: the unpublished staged result could "
-                        f"not be inspected ({temp_lookup.problem}); nothing "
-                        "was deleted or rebuilt"
-                    ),
-                    machine_fault=True,
-                )
-            if temp_lookup.status == "exact":
+            _, temp_exists, temp_outcome = self._resolve_lookup(
+                receipt,
+                temp_lookup,
+                kind="original",
+                relative=receipt.temporary_relative,
+                what="unpublished staged file",
+                unreadable_failure=lambda problem: (
+                    f"{receipt.person}: the unpublished staged result could "
+                    f"not be inspected ({problem}); nothing was deleted or rebuilt"
+                ),
+                fallback=lambda: "",
+                context=context,
+            )
+            if temp_outcome is not None:
+                return temp_outcome
+            if temp_exists:
                 temp_path = temp_lookup.path
                 try:
                     info = self._os.lstat(temp_path)
@@ -1260,28 +1281,24 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         changed = False
         moved_any = False
         final_lookup = self._lookup(self.day_folder, receipt.final_relative)
-        if final_lookup.status == "folded":
-            return self._discrepancy_outcome(
-                receipt,
-                "final",
-                receipt.final_relative,
-                final_lookup,
-                what="finished file",
-            )
-        if final_lookup.status != "exact":
-            return ReceiptOutcome(
-                failure=(
-                    f"{person}: the finished file '{receipt.final_relative}' is "
-                    + (
-                        f"unreadable ({final_lookup.problem})"
-                        if final_lookup.status == "unreadable"
-                        else "missing from the top of the day folder"
-                    )
-                    + "; no Original was moved"
-                ),
-                machine_fault=True,
-            )
-        final_path = final_lookup.path
+        final_path, _, final_outcome = self._resolve_lookup(
+            receipt,
+            final_lookup,
+            kind="final",
+            relative=receipt.final_relative,
+            what="finished file",
+            unreadable_failure=lambda problem: (
+                f"{person}: the finished file '{receipt.final_relative}' is "
+                f"unreadable ({problem}); no Original was moved"
+            ),
+            missing_failure=lambda: (
+                f"{person}: the finished file '{receipt.final_relative}' is "
+                "missing from the top of the day folder; no Original was moved"
+            ),
+            fallback=lambda: "",
+        )
+        if final_outcome is not None:
+            return final_outcome
         try:
             info = self._os.lstat(final_path)
             identity = termux_storage.FileIdentity.from_stat(info)
@@ -1398,75 +1415,64 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         for entry in receipt.originals:
             relative = entry.relative_path
             source_lookup = self._lookup(self.day_folder, relative)
-            if source_lookup.status == "folded":
-                discrepancy = self._discrepancy_outcome(
-                    receipt,
-                    "original",
-                    relative,
-                    source_lookup,
-                    what="Original",
-                    layout=layout,
-                )
-                return ReceiptOutcome(
-                    failure=discrepancy.failure,
-                    messages=tuple(messages),
-                    changed=changed,
-                    moved_any=moved_any,
-                    machine_fault=True,
-                    extra_failed=discrepancy.extra_failed,
-                )
-            if source_lookup.status == "unreadable":
-                return ReceiptOutcome(
-                    failure=(
-                        f"{person}: the Original '{relative}' could not be "
-                        f"checked ({source_lookup.problem}); nothing was moved"
-                    ),
-                    messages=tuple(messages),
-                    machine_fault=True,
-                )
-            source = (
-                source_lookup.path
-                if source_lookup.status == "exact"
-                else os.path.join(self.day_folder, *relative.split("/"))
+            source, source_exists, source_outcome = self._resolve_lookup(
+                receipt,
+                source_lookup,
+                kind="original",
+                relative=relative,
+                what="Original",
+                unreadable_failure=lambda problem, relative=relative: (
+                    f"{person}: the Original '{relative}' could not be "
+                    f"checked ({problem}); nothing was moved"
+                ),
+                fallback=lambda relative=relative: os.path.join(
+                    self.day_folder, *relative.split("/")
+                ),
+                layout=layout,
             )
+            if source_outcome is not None:
+                if source_lookup.status == LOOKUP_FOLDED:
+                    return ReceiptOutcome(
+                        failure=source_outcome.failure,
+                        messages=tuple(messages),
+                        changed=changed,
+                        moved_any=moved_any,
+                        machine_fault=True,
+                        extra_failed=source_outcome.extra_failed,
+                    )
+                return ReceiptOutcome(
+                    failure=source_outcome.failure,
+                    messages=tuple(messages),
+                    machine_fault=True,
+                )
             dest_relative = (
                 f"{termux_storage.RESERVED_RECOVERY_NAME}/{receipt.token}/"
                 f"{entry.recovery_relative}"
             )
             dest_lookup = self._lookup(self.staging_root, dest_relative)
-            if dest_lookup.status == "folded":
-                discrepancy = self._discrepancy_outcome(
-                    receipt,
-                    "original",
-                    dest_relative,
-                    dest_lookup,
-                    what="recovery copy",
-                )
-                return ReceiptOutcome(
-                    failure=discrepancy.failure,
-                    messages=tuple(messages),
-                    machine_fault=True,
-                )
-            if dest_lookup.status == "unreadable":
-                return ReceiptOutcome(
-                    failure=(
-                        f"{person}: the recovery copy of '{relative}' could not "
-                        f"be checked ({dest_lookup.problem}); nothing further was "
-                        "moved"
-                    ),
-                    messages=tuple(messages),
-                    machine_fault=True,
-                )
-            dest = (
-                dest_lookup.path
-                if dest_lookup.status == "exact"
-                else termux_storage.recovery_path_for(
-                    self.staging_root, entry.recovery_relative, receipt.token
-                )
+            dest, dest_exists, dest_outcome = self._resolve_lookup(
+                receipt,
+                dest_lookup,
+                kind="original",
+                relative=dest_relative,
+                what="recovery copy",
+                unreadable_failure=lambda problem, relative=relative: (
+                    f"{person}: the recovery copy of '{relative}' could not "
+                    f"be checked ({problem}); nothing further was moved"
+                ),
+                fallback=lambda entry=entry: termux_storage.recovery_path_for(
+                    self.staging_root,
+                    entry.recovery_relative,
+                    receipt.token,
+                ),
             )
+            if dest_outcome is not None:
+                return ReceiptOutcome(
+                    failure=dest_outcome.failure,
+                    messages=tuple(messages),
+                    machine_fault=True,
+                )
             note_marked = _has_record(note, cleanup_engine.NOTE_RECYCLED, relative)
-            source_exists = source_lookup.status == "exact"
-            dest_exists = dest_lookup.status == "exact"
             if note_marked:
                 if source_exists or not dest_exists:
                     return ReceiptOutcome(
@@ -1553,7 +1559,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                     recheck_dest = self._lookup(
                         self.staging_root, dest_relative
                     )
-                    if recheck_dest.status == "folded":
+                    if recheck_dest.status == LOOKUP_FOLDED:
                         discrepancy = self._discrepancy_outcome(
                             receipt,
                             "original",
@@ -1566,7 +1572,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                             messages=tuple(messages),
                             machine_fault=True,
                         )
-                    if recheck_dest.status == "exact":
+                    if recheck_dest.status == LOOKUP_EXACT:
                         return ReceiptOutcome(
                             failure=self._uncertain_message(
                                 person, relative, source, dest, "both are present"
@@ -1596,7 +1602,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                     )
                     if (
                         self._lookup(self.day_folder, relative).status
-                        in ("exact", "unreadable")
+                        in (LOOKUP_EXACT, LOOKUP_UNREADABLE)
                         or not stat_module.S_ISREG(moved_info.st_mode)
                         or not _same_file_identity(
                             moved_identity,
@@ -1716,40 +1722,29 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
 
         # Person Folder: only when truly empty after all planned moves.
         folder_lookup = self._lookup(self.day_folder, receipt.folder_relative)
-        if folder_lookup.status == "folded":
-            discrepancy = self._discrepancy_outcome(
-                receipt,
-                "folder",
-                receipt.folder_relative,
-                folder_lookup,
-                what="Person Folder",
-            )
-            return ReceiptOutcome(
-                failure=discrepancy.failure,
-                messages=tuple(messages),
-                moved_any=moved_any,
-                changed=changed,
-                machine_fault=True,
-            )
-        if folder_lookup.status == "unreadable":
-            return ReceiptOutcome(
-                failure=(
-                    f"{person}: the Person Folder '{receipt.folder_relative}' "
-                    f"could not be checked ({folder_lookup.problem}); everything "
-                    "else that was moved stays in private recovery"
-                ),
-                messages=tuple(messages),
-                moved_any=moved_any,
-                changed=changed,
-                machine_fault=True,
-            )
-        folder_source = (
-            folder_lookup.path
-            if folder_lookup.status == "exact"
-            else os.path.join(
+        folder_source, folder_src_exists, folder_outcome = self._resolve_lookup(
+            receipt,
+            folder_lookup,
+            kind="folder",
+            relative=receipt.folder_relative,
+            what="Person Folder",
+            unreadable_failure=lambda problem: (
+                f"{person}: the Person Folder '{receipt.folder_relative}' "
+                f"could not be checked ({problem}); everything else that was "
+                "moved stays in private recovery"
+            ),
+            fallback=lambda: os.path.join(
                 self.day_folder, *receipt.folder_relative.split("/")
-            )
+            ),
         )
+        if folder_outcome is not None:
+            return ReceiptOutcome(
+                failure=folder_outcome.failure,
+                messages=tuple(messages),
+                moved_any=moved_any,
+                changed=changed,
+                machine_fault=True,
+            )
         folder_dest_relative = (
             f"{termux_storage.RESERVED_RECOVERY_NAME}/{receipt.token}/"
             f"{EMPTY_FOLDER_DIR}/{receipt.folder_relative}"
@@ -1757,42 +1752,31 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         folder_dest_lookup = self._lookup(
             self.staging_root, folder_dest_relative
         )
-        if folder_dest_lookup.status == "folded":
-            discrepancy = self._discrepancy_outcome(
+        folder_dest, folder_dest_exists, folder_dest_outcome = (
+            self._resolve_lookup(
                 receipt,
-                "folder",
-                folder_dest_relative,
                 folder_dest_lookup,
+                kind="folder",
+                relative=folder_dest_relative,
                 what="recovery folder",
-            )
-            return ReceiptOutcome(
-                failure=discrepancy.failure,
-                messages=tuple(messages),
-                moved_any=moved_any,
-                changed=changed,
-                machine_fault=True,
-            )
-        if folder_dest_lookup.status == "unreadable":
-            return ReceiptOutcome(
-                failure=(
+                unreadable_failure=lambda problem: (
                     f"{person}: the recovery folder for the Person Folder could "
-                    f"not be checked ({folder_dest_lookup.problem}); everything "
-                    "else that was moved stays in private recovery"
+                    f"not be checked ({problem}); everything else that was "
+                    "moved stays in private recovery"
                 ),
-                messages=tuple(messages),
-                moved_any=moved_any,
-                changed=changed,
-                machine_fault=True,
-            )
-        folder_dest = (
-            folder_dest_lookup.path
-            if folder_dest_lookup.status == "exact"
-            else _recovery_folder_destination(
-                self.staging_root, receipt.token, receipt.folder_relative
+                fallback=lambda: _recovery_folder_destination(
+                    self.staging_root, receipt.token, receipt.folder_relative
+                ),
             )
         )
-        folder_src_exists = folder_lookup.status == "exact"
-        folder_dest_exists = folder_dest_lookup.status == "exact"
+        if folder_dest_outcome is not None:
+            return ReceiptOutcome(
+                failure=folder_dest_outcome.failure,
+                messages=tuple(messages),
+                moved_any=moved_any,
+                changed=changed,
+                machine_fault=True,
+            )
         if folder_src_exists:
             try:
                 src_info = self._os.lstat(folder_source)
@@ -1838,17 +1822,17 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                     recheck_folder_dest = self._lookup(
                         self.staging_root, folder_dest_relative
                     )
-                    if recheck_folder_dest.status == "folded":
+                    if recheck_folder_dest.status == LOOKUP_FOLDED:
                         raise ReceiptError(
                             "the recovery folder destination differs only in case "
                             "from an existing entry"
                         )
-                    if recheck_folder_dest.status == "exact":
+                    if recheck_folder_dest.status == LOOKUP_EXACT:
                         raise ReceiptError("the recovery folder destination exists")
                     self._os.rename_noreplace(folder_source, folder_dest)
                     if self._lookup(
                         self.day_folder, receipt.folder_relative
-                    ).status in ("exact", "unreadable"):
+                    ).status in (LOOKUP_EXACT, LOOKUP_UNREADABLE):
                         raise ReceiptError("the Person Folder still exists after move")
                     dest_info = self._os.lstat(folder_dest)
                     if not stat_module.S_ISDIR(dest_info.st_mode):
@@ -1917,11 +1901,10 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                     )
                 current = info.path
                 continue
-            folded = [
-                entry
-                for entry in entries
-                if entry.name.casefold() == part.casefold()
-            ]
+            folded_names = set(
+                folded_name_candidates((entry.name for entry in entries), part)
+            )
+            folded = [entry for entry in entries if entry.name in folded_names]
             if folded:
                 raise termux_storage.UnsafePath(
                     f"The recovery folder needs '{part}', but only "

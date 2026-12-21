@@ -120,9 +120,14 @@ class DestinationReport:
     global_blockers: Tuple[Blocker, ...] = ()
 
 
+DIR_PRESENT = "present"
+DIR_MISSING = "missing"
+DIR_BLOCKED = "blocked"
+
+
 @dataclass(frozen=True)
 class _DirCheck:
-    status: str  # "present", "missing" or "blocked"
+    status: str
     observation: Optional[DirectoryObservation] = None
     st: object = None
     problems: Tuple[Tuple[str, str], ...] = ()
@@ -204,7 +209,7 @@ class _Context:
             names = self.names(parent_abs)
         except OSError as exc:
             return _DirCheck(
-                status="blocked",
+                status=DIR_BLOCKED,
                 problems=(
                     (display_path, f"could not check destination folder: {exc}"),
                 ),
@@ -213,7 +218,7 @@ class _Context:
             matches = self.alias_matches(parent_abs, names, component)
         except OSError as exc:
             return _DirCheck(
-                status="blocked",
+                status=DIR_BLOCKED,
                 problems=(
                     (
                         display_path,
@@ -225,7 +230,7 @@ class _Context:
         if len(matches) > 1:
             listed = ", ".join(sorted(matches))
             return _DirCheck(
-                status="blocked",
+                status=DIR_BLOCKED,
                 problems=(
                     (
                         display_path,
@@ -238,7 +243,7 @@ class _Context:
             actual_name = matches[0]
             if actual_name != component:
                 return _DirCheck(
-                    status="blocked",
+                    status=DIR_BLOCKED,
                     problems=(
                         (
                             display_path,
@@ -251,7 +256,7 @@ class _Context:
                 st = self.probe.lstat(intended_abs)
             except OSError as exc:
                 return _DirCheck(
-                    status="blocked",
+                    status=DIR_BLOCKED,
                     problems=(
                         (
                             display_path,
@@ -261,7 +266,7 @@ class _Context:
                 )
             if is_reparse(st):
                 return _DirCheck(
-                    status="blocked",
+                    status=DIR_BLOCKED,
                     problems=(
                         (
                             display_path,
@@ -272,7 +277,7 @@ class _Context:
                 )
             if not stat.S_ISDIR(st.st_mode):
                 return _DirCheck(
-                    status="blocked",
+                    status=DIR_BLOCKED,
                     problems=(
                         (
                             display_path,
@@ -282,15 +287,15 @@ class _Context:
                 )
             observation = directory_observation(display_path, st)
             return _DirCheck(
-                status="present", observation=observation, st=st
+                status=DIR_PRESENT, observation=observation, st=st
             )
         try:
             st = self.probe.lstat(intended_abs)
         except FileNotFoundError:
-            return _DirCheck(status="missing")
+            return _DirCheck(status=DIR_MISSING)
         except OSError as exc:
             return _DirCheck(
-                status="blocked",
+                status=DIR_BLOCKED,
                 problems=(
                     (display_path, f"could not check destination folder: {exc}"),
                 ),
@@ -298,7 +303,7 @@ class _Context:
         # Actual lookup found something even though the parent listing showed
         # no matching name: an 8.3 short name or other hidden name.
         return _DirCheck(
-            status="blocked",
+            status=DIR_BLOCKED,
             problems=(
                 (
                     display_path,
@@ -532,35 +537,58 @@ def inspect_destinations(
             else:
                 ctx.add_local(None, path, reason)
 
-        usernames = sorted(rows_by_person, key=lambda name: (windows_key(name), name))
-        for index, first_name in enumerate(usernames):
-            first_rows = rows_by_person[first_name]
-            first_path = first_rows[0][2].person_folder_path
-            for second_name in usernames[index + 1:]:
-                second_rows = rows_by_person[second_name]
-                second_path = second_rows[0][2].person_folder_path
-                try:
-                    aliases = ctx.probe.child_names_alias(
-                        day_parent_abs, first_name, second_name
+        def _check_pair_collisions(
+            groups_by_name,
+            parent_abs: str,
+            *,
+            path_for_rows,
+            error_reason,
+            collision_reason,
+        ) -> None:
+            names = sorted(
+                groups_by_name, key=lambda name: (windows_key(name), name)
+            )
+            for index, first_name in enumerate(names):
+                first_rows = groups_by_name[first_name]
+                first_path = path_for_rows(first_rows, first_name)
+                for second_name in names[index + 1:]:
+                    second_rows = groups_by_name[second_name]
+                    second_path = path_for_rows(second_rows, second_name)
+                    try:
+                        aliases = ctx.probe.child_names_alias(
+                            parent_abs, first_name, second_name
+                        )
+                    except OSError as exc:
+                        reason = error_reason(first_name, second_name, exc)
+                        _add_for_rows(first_rows, first_path, reason)
+                        _add_for_rows(second_rows, second_path, reason)
+                        continue
+                    if not aliases:
+                        continue
+                    first_reason, second_reason = collision_reason(
+                        first_name, second_name, first_path, second_path
                     )
-                except OSError as exc:
-                    reason = (
-                        f"could not check whether planned person folders "
-                        f"'{first_name}' and '{second_name}' collide on this "
-                        f"destination folder: {exc}"
-                    )
-                    _add_for_rows(first_rows, first_path, reason)
-                    _add_for_rows(second_rows, second_path, reason)
-                    continue
-                if not aliases:
-                    continue
-                reason = (
+                    _add_for_rows(first_rows, first_path, first_reason)
+                    _add_for_rows(second_rows, second_path, second_reason)
+
+        _check_pair_collisions(
+            rows_by_person,
+            day_parent_abs,
+            path_for_rows=lambda rows, _name: rows[0][2].person_folder_path,
+            error_reason=lambda first_name, second_name, exc: (
+                f"could not check whether planned person folders "
+                f"'{first_name}' and '{second_name}' collide on this "
+                f"destination folder: {exc}"
+            ),
+            collision_reason=lambda first_name, second_name, _first, _second: (
+                (
                     f"planned person folders '{first_name}' and '{second_name}' "
                     "are treated as the same name on this destination folder "
-                    "(including letter case); both are held"
+                    "(including letter case); both are held",
                 )
-                _add_for_rows(first_rows, first_path, reason)
-                _add_for_rows(second_rows, second_path, reason)
+                * 2
+            ),
+        )
 
         for username, person_rows in rows_by_person.items():
             person_display = person_rows[0][2].person_folder_path
@@ -578,44 +606,28 @@ def inspect_destinations(
                     "more than one source Clip is planned for the same "
                     f"destination ({len(same_name_rows)} Clips)",
                 )
-            filenames = sorted(
-                by_filename, key=lambda name: (windows_key(name), name)
+            _check_pair_collisions(
+                by_filename,
+                person_parent_abs,
+                path_for_rows=lambda rows, _name: rows[0][2].destination_path,
+                error_reason=lambda first_file, second_file, exc: (
+                    f"could not check whether planned destinations "
+                    f"'{first_file}' and '{second_file}' collide on "
+                    f"this destination folder: {exc}"
+                ),
+                collision_reason=lambda first_file, second_file, first, second: (
+                    (
+                        "destination collides with another planned destination "
+                        "that differs only by letter case or is treated as the "
+                        f"same name on this destination folder: {second}"
+                    ),
+                    (
+                        "destination collides with another planned destination "
+                        "that differs only by letter case or is treated as the "
+                        f"same name on this destination folder: {first}"
+                    ),
+                ),
             )
-            for index, first_file in enumerate(filenames):
-                first_rows = by_filename[first_file]
-                first_destination = first_rows[0][2].destination_path
-                for second_file in filenames[index + 1:]:
-                    second_rows = by_filename[second_file]
-                    second_destination = second_rows[0][2].destination_path
-                    try:
-                        aliases = ctx.probe.child_names_alias(
-                            person_parent_abs, first_file, second_file
-                        )
-                    except OSError as exc:
-                        reason = (
-                            f"could not check whether planned destinations "
-                            f"'{first_file}' and '{second_file}' collide on "
-                            f"this destination folder: {exc}"
-                        )
-                        _add_for_rows(first_rows, first_destination, reason)
-                        _add_for_rows(second_rows, second_destination, reason)
-                        continue
-                    if not aliases:
-                        continue
-                    _add_for_rows(
-                        first_rows,
-                        first_destination,
-                        "destination collides with another planned destination "
-                        "that differs only by letter case or is treated as the "
-                        f"same name on this destination folder: {second_destination}",
-                    )
-                    _add_for_rows(
-                        second_rows,
-                        second_destination,
-                        "destination collides with another planned destination "
-                        "that differs only by letter case or is treated as the "
-                        f"same name on this destination folder: {first_destination}",
-                    )
 
     observations: List[DestinationTargetObservation] = []
     can_probe = (
@@ -640,21 +652,21 @@ def inspect_destinations(
         day_check = ctx.directory(output_abs, day_name, day_display)
         for problem_path, problem_reason in day_check.problems:
             ctx.add_local(appearance, problem_path, problem_reason)
-        day_obs = day_check.observation if day_check.status == "present" else None
+        day_obs = day_check.observation if day_check.status == DIR_PRESENT else None
         person_obs: Optional[DirectoryObservation] = None
         person_st = None
         ancestor_display = plan.output_root
         ancestor_obs = output_observation
         ancestor_st = output_st
 
-        if day_check.status == "present":
+        if day_check.status == DIR_PRESENT:
             person_component = clip.username
             person_check = ctx.directory(
                 day_abs, person_component, person_display
             )
             for problem_path, problem_reason in person_check.problems:
                 ctx.add_local(appearance, problem_path, problem_reason)
-            if person_check.status == "present":
+            if person_check.status == DIR_PRESENT:
                 person_obs = person_check.observation
                 person_st = person_check.st
                 ancestor_display = person_display
@@ -664,7 +676,7 @@ def inspect_destinations(
                 ancestor_display = day_display
                 ancestor_obs = day_obs
                 ancestor_st = day_check.st
-        elif day_check.status == "missing":
+        elif day_check.status == DIR_MISSING:
             pass
         else:
             ancestor_display = plan.output_root

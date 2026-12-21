@@ -150,7 +150,6 @@ add a non-Clip name to the folder the merge reads.
 
 import datetime
 import glob
-import hashlib
 import json
 import logging
 import os
@@ -174,6 +173,12 @@ from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
 from .day_folders import recording_day_from_folder_name
+from .file_safety import exact_path_key
+from .recovery_ledger import (
+    RECOVERY_LEDGER_NAME,
+    RECOVERY_LEDGER_VERSION,
+    RecoveryLedger,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,14 +187,8 @@ logger = logging.getLogger(__name__)
 # finished".
 DAY_NOTE_NAME = "cleanup-day.txt"
 
-# Durable recovery records live beside the day note.  Each record binds the
-# verified finished file's physical and content identity to the exact Originals
-# the run proved it was built from.  A later run may use a valid record only for
-# those Originals, never as permission to adopt, park, rename or claim anything
-# else.  The file is bookkeeping, never an Original or a day file.
-RECOVERY_LEDGER_NAME = "cleanup-recovery.json"
-RECOVERY_LEDGER_VERSION = 1
-
+# Durable recovery records live beside the day note; the shared recovery
+# ledger module owns their exact schema and validation.
 # Every file this module writes under a temporary name starts with this, so a
 # resumed run can tell its own leftovers from a record.
 TEMP_PREFIX = ".daycleanup-tmp-"
@@ -519,11 +518,6 @@ def clip_moment(clip: ClipName) -> datetime.datetime:
     return datetime.datetime.combine(clip.date, clip.time)
 
 
-def _path_token(path: str) -> str:
-    """Return an absolute path with forward slashes, keeping exact letter case."""
-    return os.path.abspath(path).replace("\\", "/")
-
-
 def persons_named_in(paths: Sequence[str]) -> Tuple[str, ...]:
     """Return the exact person each file name speaks for, once each and in order.
 
@@ -616,114 +610,6 @@ def _quick_file_identity(path: str) -> Optional[Tuple[int, int, int, int]]:
         int(info.st_size),
         int(info.st_mtime_ns),
     )
-
-
-def _is_reparse_point(info: os.stat_result) -> bool:
-    """Return True for a Windows link or junction entry."""
-    attributes = int(getattr(info, "st_file_attributes", 0) or 0)
-    flag = int(getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
-    return bool(attributes & flag)
-
-
-def _identity_fields(info: os.stat_result) -> Dict[str, int]:
-    return {
-        "device": int(info.st_dev),
-        "inode": int(info.st_ino),
-        "size": int(info.st_size),
-        "mtime_ns": int(info.st_mtime_ns),
-    }
-
-
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _content_identity(path: str) -> Optional[Dict[str, object]]:
-    """Return stable physical fields and a full content hash for *path*."""
-    try:
-        before = os.lstat(path)
-    except OSError:
-        return None
-    if (
-        stat_module.S_ISLNK(before.st_mode)
-        or not stat_module.S_ISREG(before.st_mode)
-        or _is_reparse_point(before)
-    ):
-        return None
-    fields = _identity_fields(before)
-    try:
-        digest = _sha256_file(path)
-        after = os.lstat(path)
-    except OSError:
-        return None
-    if (
-        stat_module.S_ISLNK(after.st_mode)
-        or not stat_module.S_ISREG(after.st_mode)
-        or _identity_fields(after) != fields
-    ):
-        return None
-    result: Dict[str, object] = dict(fields)
-    result["sha256"] = digest
-    return result
-
-
-def _ledger_identity_matches(recorded, current) -> bool:
-    """Return True when a stored identity exactly matches the file on disk."""
-    if not isinstance(recorded, dict) or not isinstance(current, dict):
-        return False
-    for key in ("device", "inode", "size", "mtime_ns"):
-        if key not in recorded or key not in current:
-            return False
-        try:
-            if int(recorded[key]) != int(current[key]):
-                return False
-        except (TypeError, ValueError):
-            return False
-    recorded_hash = recorded.get("sha256")
-    current_hash = current.get("sha256")
-    return (
-        isinstance(recorded_hash, str)
-        and bool(recorded_hash)
-        and isinstance(current_hash, str)
-        and recorded_hash == current_hash
-    )
-
-
-def _read_recovery_ledger(day_folder: str) -> Tuple[Optional[List[dict]], str]:
-    """Read the recovery ledger, returning (receipts, problem)."""
-    path = os.path.join(day_folder, RECOVERY_LEDGER_NAME)
-    if not os.path.lexists(path):
-        return [], ""
-    try:
-        info = os.lstat(path)
-    except OSError as error:
-        return None, f"the recovery records could not be read ({error})"
-    if (
-        stat_module.S_ISLNK(info.st_mode)
-        or not stat_module.S_ISREG(info.st_mode)
-        or _is_reparse_point(info)
-    ):
-        return None, "the recovery record file is not an ordinary file"
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError) as error:
-        return None, f"the recovery records could not be read ({error})"
-    if not isinstance(data, dict):
-        return None, "the recovery records are not one JSON object"
-    if data.get("version") != RECOVERY_LEDGER_VERSION:
-        return None, "the recovery records have an unknown version"
-    receipts = data.get("receipts")
-    if not isinstance(receipts, list):
-        return None, "the recovery records list is malformed"
-    return receipts, ""
 
 
 def _rename_without_replacing(source: str, target: str) -> None:
@@ -6256,121 +6142,33 @@ class DayCleanup:
         """
         if self._android_policy():
             return {}
-        receipts, problem = _read_recovery_ledger(self._day_folder)
+        ledger = RecoveryLedger(
+            self._day_folder, is_clip_name=is_clip_file_name
+        )
+        receipts, problem = ledger.read()
         if problem:
             logger.warning(
                 f"{person_name}: the recovery records were not usable ({problem}), "
                 "so no historical claim was used."
             )
             return {}
-        if not receipts:
-            return {}
         final_name = os.path.basename(final_path)
         final_relative = self._relative(final_path).replace("\\", "/")
-        if "/" in final_relative or final_relative != final_name:
-            return {}
-        if final_name not in self._top_level_file_names():
-            return {}
-        note_kind = self._done_mark_kind_for(final_name)
-        if note_kind not in (NOTE_FIXED, NOTE_MERGED):
-            return {}
-        final_current = _content_identity(final_path)
-        if final_current is None:
-            return {}
-
-        # Track every receipt that names each Original so competing claims are
-        # treated as ambiguous rather than letting one of them win.
-        claims_by_path: Dict[str, List[int]] = {}
-        for index, receipt in enumerate(receipts):
-            if not isinstance(receipt, dict):
-                continue
-            entries = receipt.get("originals")
-            if not isinstance(entries, list):
-                continue
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                raw = entry.get("relative_path")
-                if not isinstance(raw, str) or not raw:
-                    continue
-                key = raw.replace("\\", "/")
-                claims_by_path.setdefault(key, []).append(index)
-        ambiguous = {
-            key
-            for key, indexes in claims_by_path.items()
-            if len({receipts[index].get("token") for index in indexes}) > 1
-            or len(indexes) > 1
-        }
-
-        proven: Dict[str, str] = {}
-        folder = day_folders.person_folder_path(self._day_folder, person_name)
-        for receipt in receipts:
-            if not isinstance(receipt, dict):
-                continue
-            if receipt.get("person") != person_name:
-                continue
-            if receipt.get("final_relative") != final_name:
-                continue
-            if receipt.get("record_kind") != note_kind:
-                continue
-            if not _ledger_identity_matches(
-                receipt.get("final_identity"), final_current
-            ):
-                self._record_claim_problem(
-                    final_name,
-                    "the finished day file is not the verified result the record names",
-                    person_name,
-                )
-                continue
-            entries = receipt.get("originals")
-            if not isinstance(entries, list):
-                continue
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                raw = entry.get("relative_path")
-                if not isinstance(raw, str) or not raw:
-                    continue
-                relative = raw.replace("\\", "/")
-                parts = relative.split("/")
-                if (
-                    relative.startswith("/")
-                    or ".." in parts
-                    or len(parts) != 2
-                    or parts[0] != person_name
-                    or not is_clip_file_name(parts[1])
-                ):
-                    self._record_claim_problem(
-                        relative,
-                        "the record does not name a Clip inside this exact Person Folder",
-                        person_name,
-                    )
-                    continue
-                if relative in ambiguous:
-                    self._record_claim_problem(
-                        relative,
-                        "more than one recovery record claims this Original",
-                        person_name,
-                    )
-                    continue
-                actual = self._actual_file_in_folder(folder, parts[1])
-                if actual is None:
-                    self._record_claim_problem(
-                        relative,
-                        "no file with that exact name is present in the folder",
-                        person_name,
-                    )
-                    continue
-                current = _content_identity(actual)
-                if not _ledger_identity_matches(entry, current):
-                    self._record_claim_problem(
-                        relative,
-                        "the file now on disk is not the recorded physical Original and content",
-                        person_name,
-                    )
-                    continue
-                proven[relative] = actual
-        return proven
+        note_kind = (
+            self._done_mark_kind_for(final_name)
+            if "/" not in final_relative and final_relative == final_name
+            else ""
+        )
+        return ledger.proven_originals(
+            receipts,
+            person_name=person_name,
+            final_path=final_path,
+            final_relative=final_relative,
+            top_level_names=self._top_level_file_names(),
+            note_kind=note_kind,
+            actual_file_in_folder=self._actual_file_in_folder,
+            report_problem=self._record_claim_problem,
+        )
 
     def _receipt_proven_mismatches(
         self, person_name: str, final_path: str
@@ -6769,7 +6567,7 @@ class DayCleanup:
             return closed
 
         unsettled = [
-            path for path in pending if _path_token(path) not in self._settled
+            path for path in pending if exact_path_key(path) not in self._settled
         ]
         if unsettled:
             outcome = self._wait_until_stable(unsettled)
@@ -7209,7 +7007,7 @@ class DayCleanup:
 
         combined = list(pending)
         for claimed in self._receipt_proven_mismatches(person_name, day_file):
-            if _path_token(claimed) not in {_path_token(path) for path in combined}:
+            if exact_path_key(claimed) not in {exact_path_key(path) for path in combined}:
                 combined.append(claimed)
         expectation = self._day_file_expectation(person_name, combined)
         if not expectation.measured:
@@ -7447,7 +7245,7 @@ class DayCleanup:
             path = self._actual_file_in_folder(folder, name)
             if path is None:
                 continue
-            key = _path_token(path)
+            key = exact_path_key(path)
             if key in seen:
                 continue
             seen.add(key)
@@ -8882,7 +8680,7 @@ class DayCleanup:
 
     def _steps_for(self, path: str, person_name: str = "") -> "ClipSteps":
         """Return the step counter of one Clip, made on first use."""
-        key = _path_token(path)
+        key = exact_path_key(path)
         found = self._ladder_steps.get(key)
         if found is None:
             found = ClipSteps(person_name, os.path.basename(path))
@@ -8895,7 +8693,7 @@ class DayCleanup:
         This is the counter the seven-step rule is enforced by, read back: an
         empty answer means the Clip has not been through the ladder in this run.
         """
-        found = self._ladder_steps.get(_path_token(str(path)))
+        found = self._ladder_steps.get(exact_path_key(str(path)))
         return found.rungs if found is not None else ()
 
     def _build_day(
@@ -9917,7 +9715,7 @@ class DayCleanup:
 
     def _remember_unit(self, path: str, measured) -> None:
         """Keep the numbers *path*'s own decode just reported, for this run."""
-        self._measured_units[_path_token(path)] = measured
+        self._measured_units[exact_path_key(path)] = measured
 
     def _measured_unit(self, path: str):
         """Return *path*'s measured numbers, decoding it only the first time.
@@ -9929,7 +9727,7 @@ class DayCleanup:
         """
         from . import cleanup_checks
 
-        key = _path_token(path)
+        key = exact_path_key(path)
         found = self._measured_units.get(key)
         if found is not None:
             return found
@@ -9973,7 +9771,7 @@ class DayCleanup:
         Read once per file per run: the header of a settled Clip does not change,
         and the day's own accounting asks every Clip for it.
         """
-        key = _path_token(path)
+        key = exact_path_key(path)
         if key in self._declared_spans:
             return self._declared_spans[key]
         outcome = self._run(build_declared_span_command(self._tool_path, path))
@@ -9984,7 +9782,7 @@ class DayCleanup:
     @staticmethod
     def _stable_file_key(path: str) -> tuple:
         """Return the stable identity a valid source-time cache is keyed by."""
-        absolute = _path_token(path)
+        absolute = exact_path_key(path)
         try:
             stat = os.stat(path)
         except OSError:
@@ -10609,14 +10407,14 @@ class DayCleanup:
         3. ``None``, and then the rung says plainly that this day had no healthy
            Clip to rebuild from.
         """
-        current = _path_token(os.path.dirname(path))
+        current = exact_path_key(os.path.dirname(path))
         same = sorted(
             (
                 entry
                 for entry in survey
                 if entry.healthy is not None
-                and _path_token(os.path.dirname(entry.path)) == current
-                and _path_token(entry.path) != _path_token(path)
+                and exact_path_key(os.path.dirname(entry.path)) == current
+                and exact_path_key(entry.path) != exact_path_key(path)
             ),
             key=lambda entry: clip_moment(entry.name),
             reverse=True,
@@ -10631,7 +10429,7 @@ class DayCleanup:
                     if not entry.is_dir():
                         continue
                     folder = os.path.join(self._day_folder, entry.name)
-                    if _path_token(folder) == current:
+                    if exact_path_key(folder) == current:
                         continue
                     for found in self._clips_in(folder):
                         others.append((clip_moment(found.name), found.path))
@@ -10644,7 +10442,7 @@ class DayCleanup:
                 # A file this day already produced — a day file, a Fixed Copy —
                 # is not a recording the recorder wrote, so it is no reference.
                 continue
-            if _path_token(candidate) not in self._settled:
+            if exact_path_key(candidate) not in self._settled:
                 # Still being written: never a reference, never waited for here.
                 continue
             if self._health_read(candidate) is not None:
@@ -13018,7 +12816,7 @@ class DayCleanup:
         seen = set()
         unique: List[str] = []
         for original in originals:
-            key = _path_token(original)
+            key = exact_path_key(original)
             if key in seen:
                 continue
             seen.add(key)
@@ -13267,7 +13065,7 @@ class DayCleanup:
         self._sleep(self._growth_check_seconds)
 
         person_folders = {
-            _path_token(day_folders.person_folder_path(self._day_folder, person))
+            exact_path_key(day_folders.person_folder_path(self._day_folder, person))
             for person in layout.people
         }
         waiting: List[str] = []
@@ -13275,9 +13073,9 @@ class DayCleanup:
         for path, old_size in before.items():
             new_size = self._size_of(path)
             if old_size is None or new_size is None or new_size == old_size:
-                self._settled.add(_path_token(path))
+                self._settled.add(exact_path_key(path))
                 continue
-            parent = _path_token(os.path.dirname(path))
+            parent = exact_path_key(os.path.dirname(path))
             if parent in person_folders and is_clip_file_name(os.path.basename(path)):
                 waiting.append(path)
             else:
@@ -13739,12 +13537,12 @@ class DayCleanup:
                     )
 
         handled = self._note.handled_paths() if self._note else set()
-        screen = {_path_token(path) for path in layout.screen_clips}
+        screen = {exact_path_key(path) for path in layout.screen_clips}
         items: List[str] = []
         for path in sorted(self._all_files(), key=str.casefold):
             if self._is_bookkeeping(path):
                 continue
-            absolute = _path_token(path)
+            absolute = exact_path_key(path)
             if absolute in screen:
                 continue
             relative = self._relative(path).replace("\\", "/")

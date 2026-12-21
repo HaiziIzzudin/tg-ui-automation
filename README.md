@@ -9,7 +9,7 @@ A specialized Windows Python utility that keeps Telegram and a target secondary 
 - **Tray Recovery**: If Telegram is minimized to the tray (its window hidden), it is brought back on screen and sized again, so the clicks keep landing inside it.
 - **Fork-Friendly Title**: The first Telegram window is found by the title in `.env`, so a community fork whose window carries another name works the same way.
 - **Secondary Window Control**: Targets a second window (variable title) to move and resize it, or maximize it.
-- **Persistent Monitoring**: Continuously checks if Telegram is running and restarts the setup sequence if it crashes or closes.
+- **Persistent Monitoring**: Continuously checks if Telegram is running and runs the setup sequence again if it crashes or closes.
 - **Click Retry Ladder**: If the secondary window disappears while Telegram is still running, the click sequence is retried up to a configurable limit before recovery.
 - **Advanced Error Recovery**: If the retry ladder is exhausted or the secondary window is not found, the script kills Telegram and waits a configurable cooldown before retrying.
 - **Screen Fix (optional enforcement)**: Checks the screen resolution and rotation every cycle and fixes them automatically — the screen is turned to Rotation 0 (horizontal) first, the resolution is set there, then the screen is turned to the configured rotation (via `rotate-screen` and the bundled `SetResolution.exe`). One switch, `SCREEN_FIX_ENABLED`, turns the whole of it off (see "Screen Fix" below).
@@ -137,7 +137,7 @@ Example:
 
 Notes:
 - Times use your computer's own local clock. There is no time-zone setting.
-- Edit the file at any time — it is re-read on every monitor cycle (a few seconds), so the change applies without a restart.
+- Edit the file at any time - it is re-read on every monitor cycle (a few seconds), so the change applies without restarting the program.
 - A broken file (bad day name, bad time, start equal to end, empty list, empty or non-object content) stops the automator at startup with a clear error. While running, a broken edit keeps the last working schedule and logs the problem loudly.
 - Deliberately skipping the full setup near the end of a range: when Telegram isn't already running and the range ends within the launch window (about 7 seconds), the automator waits instead of launching Telegram just to close it seconds later.
 - The schedule also names the **Recording Day** a recorded file belongs to, which is not always the calendar date: a file that starts after midnight inside a range that began yesterday belongs to yesterday, and lands in yesterday's Day Folder.
@@ -292,6 +292,69 @@ A stopped run always says why, and always leaves the note without its complete l
 
 **Originals left after the record are finished off.** The other crash window is the opposite one: the day file is at the top and recorded, but the program stopped before the Originals reached the bin. The next run proves the Clips still in the folder against that recorded day file, with the same three comparisons: their picture count adds up to its count, their pictures' length is its length, and its sound ends with their pictures. When they agree, the Clips go to the recycle bin and the emptied folder follows — in that same run. A second batch of Clips, or any other mismatch, cannot add up to a day file that is already finished, so it is left exactly where it is and named in the note, as before. The day file itself is never written, moved, renamed or deleted, and nothing the proof did not cover is ever recycled. A historical recovery record can dispose of only the exact Originals it names and proves by physical identity and content; a case-only match, similar start time, suffix or equal size alone proves nothing, and any disputed Original stays in place. `CLEANUP_LEFTOVER_ORIGINALS=report-only` restores the old behaviour: the run reports that the day file is already at the top and touches nothing.
 
+**A historical recovery record, when one is needed.** Normal cleanup never needs this file and never writes it. It is for the rare old case where you have separately verified which finished day file was built from which original Clips, and cleanup cannot see that from the folder alone — for example a finished day from an older version whose Clip name was spelled with different capitals or lowercase letters. The file is an ordinary file named `cleanup-recovery.json` at the top of the Day Folder, beside `cleanup-day.txt` and the finished files; it must not be a link or junction. It is UTF-8 JSON with this exact shape:
+
+```json
+{
+  "version": 1,
+  "receipts": [
+    {
+      "token": "unique-record-name",
+      "person": "Alice",
+      "final_relative": "Alice_20260105_231500.mp4",
+      "record_kind": "MERGED",
+      "final_identity": {
+        "device": 12345,
+        "inode": 67890,
+        "size": 1234567,
+        "mtime_ns": 1700000000000000000,
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "originals": [
+        {
+          "relative_path": "Alice/alice_260105_232000.mp4",
+          "device": 12345,
+          "inode": 67891,
+          "size": 234567,
+          "mtime_ns": 1700000000000000000,
+          "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Cleanup reads these fields and ignores any others:
+- `version` must be `1`; `receipts` is a list, each item one record.
+- `token`: text unique to that record.
+- `person`: the exact Person Folder spelling, letter for letter (`Alice`, not `alice`).
+- `final_relative`: the exact finished day file name at the top of the Day Folder, with no slashes; the day note must already record that exact name as `FIXED` or `MERGED` for this person.
+- `record_kind`: `FIXED` or `MERGED`, matching that note line's kind.
+- `final_identity`: `device`, `inode`, `size` and `mtime_ns` as whole numbers from the file's own filesystem details, and `sha256` as its full lowercase 64-character content hash. The file at that exact final name must still match all five values.
+- `originals`: the specific Original Clips this result was verified to come from. Each `relative_path` is `Person/Clip.mp4` with forward slashes, the exact Person Folder spelling and the exact Clip file name inside that folder; its `device`, `inode`, `size`, `mtime_ns` and `sha256` follow the same rules. Each file must still match all of them on disk.
+
+An Original may appear only once in the whole file; naming the same Original again makes that Original ambiguous and it is held. A malformed file or a changed file proves nothing: cleanup logs a warning, leaves the affected Originals in place, and never rewrites the record or any archive file. A record proves only the specific Originals it names; it never proves another Clip, another person or folder, a later batch, or a case-only match at the top of the Day Folder, and cleanup never adopts, renames or moves a file on its word.
+
+To supply one, stop cleanup, confirm by hand that the finished day file really is the result built from those exact Originals, measure the files, and save the JSON as `cleanup-recovery.json` in that Day Folder, then run cleanup by hand as usual. This PowerShell command prints the identity fields for one file so you can paste them into the record:
+
+```powershell
+@'
+import hashlib, json, os, sys
+path = sys.argv[1]
+info = os.stat(path)
+with open(path, "rb") as handle:
+    digest = hashlib.sha256(handle.read()).hexdigest()
+print(json.dumps({
+    "device": int(info.st_dev),
+    "inode": int(info.st_ino),
+    "size": int(info.st_size),
+    "mtime_ns": int(info.st_mtime_ns),
+    "sha256": digest,
+}, indent=2))
+'@ | .\venv\Scripts\python.exe - "D:\Videos\Recordings-20261201\Clips-20260105\Alice_20260105_231500.mp4"
+```
+
 **It never frees space.** Recycling does not empty the bin, so a cleaned day still costs its bytes twice until you empty it, and a merge needs room for the originals, the working copies, and the result. Empty the recycle bin yourself when space gets tight; the cleanup never does.
 
 **It refuses a day it cannot afford.** Before touching anything it asks for twice the real size of that day's Clips and keeps the recording warning level clear, so recording always wins. A damaged Clip needs a second copy while it is repaired, so once the read-only look at a person's Clips has named the damaged ones, the same question is asked again with that extra room added: twice their Clips, plus the real size of exactly the Clips that will get a copy. That look writes nothing, so a refusal there costs nothing either. Not enough room means the day is left exactly as it was, reported, and finished later by hand once space is free, and the run stops there rather than filling the disk with the next person's work. If the disk fills during a run, it stops at once and removes only its own half-written file; people already finished stay finished.
@@ -333,7 +396,7 @@ The automator can send **this whole screen** out to a stream site through OBS St
 
 **The one switch.** `BROADCAST_ENABLED` is the only control. It is off by default, and off means: OBS is not opened by the automator, nothing is recorded from the stream address (see Recording above — there is no outgoing stream to record), and any stream already running is stopped and OBS closed, once, so nothing is left sending your screen out. List Recordings are never affected.
 
-**It follows the Schedule.** Inside an allowed period the stream goes live at the first check — *before* the windows are placed, by choice, so a viewer may watch the desktop, the setup clicks, or a recovery happen. The Screen Fix runs first, with `SCREEN_FIX_ENABLED` on, so a resolution or rotation change never shows up in the middle of a live picture. With that switch off the screen keeps whatever shape it happens to have and the picture follows it live: a screen of another shape is fitted into OBS's own canvas — scaled down, given black bars, or cropped at an edge, whichever way OBS is set up, and a rotation made during the run appears live. The automator never inspects the picture, never restarts a stream because of the screen, and says nothing beyond the one startup line. The fix then belongs in OBS: set its canvas to the screen's real shape, or fit the source inside the canvas that is there. When the period ends, the stream is stopped and OBS is left open and idle for the next period; when you press Ctrl+C, the stream is stopped and OBS is closed. With no `schedule.json`, every moment is allowed, so it broadcasts around the clock.
+**It follows the Schedule.** Inside an allowed period the stream goes live at the first check — *before* the windows are placed, by choice, so a viewer may watch the desktop, the setup clicks, or a recovery happen. The Screen Fix runs first, with `SCREEN_FIX_ENABLED` on, so a resolution or rotation change never shows up in the middle of a live picture. With that switch off the screen keeps whatever shape it happens to have and the picture follows it live: a screen of another shape is fitted into OBS's own canvas — scaled down, given black bars, or cropped at an edge, whichever way OBS is set up, and a rotation made during the run appears live. The automator never inspects the picture, never starts the stream again because of the screen, and says nothing beyond the one startup line. The fix then belongs in OBS: set its canvas to the screen's real shape, or fit the source inside the canvas that is there. When the period ends, the stream is stopped and OBS is left open and idle for the next period; when you press Ctrl+C, the stream is stopped and OBS is closed. With no `schedule.json`, every moment is allowed, so it broadcasts around the clock.
 
 **What must already be true inside OBS.** The automator presses two buttons OBS already has, and nothing more. Before you switch broadcasting on, OBS itself must have:
 - its WebSocket server turned on;
@@ -422,7 +485,7 @@ It also reads `RECORDINGS_DIR`, `FOLDER_PREFIX` and `LOG_LEVEL`, exactly as the 
 
 **Where Clips land.** Inside `RECORDINGS_DIR`, in a Day Folder named for the Clip's Recording Day, every person gets a folder of their own named exactly after them, and all their Clips for that day go in it. A List Recording is named after the person first, then its day and start: `Clips-20261025\Alif_Naim\Alif_Naim_20261025_143000.mp4` is the person `Alif Naim`, starting on 2026-10-25 at 14:30:00, in their own folder inside that day's Day Folder. The shape is the Clean Name, an underscore, a four-digit year, month, day, underscore, hour, minute, second, then `.mp4`, and the date is the Clip's Recording Day — so a Clip starting just after midnight inside a range that began yesterday carries yesterday's date and sits in yesterday's folder. In the Clean Name, spaces become underscores and the characters Windows refuses in a file name become underscores. Two usernames that clean to the same exact base get `_2`, `_3`, and so on appended to that full base with their own letters kept; a difference in capital or lowercase letters alone never adds a suffix, and a name that itself ends in `_2` is a different full name, never a suffix to strip or re-clean. Their folders get the same name as their Clips. The folder is made when the person's first recording of the day starts; if it cannot be made, the start fails honestly, is logged and retried, and never falls back to writing at the top level. A Person Folder is made once and used for the whole day: the Daily Cleanup later moves that person's day file to the top of the Day Folder and sends the emptied folder to the recycle bin (see "Daily Cleanup" above). Clips recorded before Day Folders existed stay flat where they are until the one-off move puts them right. The leading name is what tells the two kinds of file apart: a List Recording starts with the person's name, the automator's own files start with the year, e.g. `20261019_140000.mp4`, and those sit at the top of the Day Folder, not in a person's folder.
 
-**Exact usernames and folder claims.** The Stream List gives each person's exact trimmed username. `Ada` and `ada` are two different people even at the same stream address: each has their own absence grace, retry count, recording state and later return, and a change only in letter case is a departure and arrival — it never transfers the old person's folder, Clean Name or stream. An exact repeat of the same trimmed username keeps the first entry only. Before writing a Clip, the recorder makes a durable claim linking the exact username, its Clean Name and its Person Folder for that day in the hidden `.list_recorder_claims` folder beside the Day Folders. The claim sits outside the recyclable Person Folder, so cleanup never counts it as footage and can still recycle the empty folder. An existing valid claim wins; otherwise the first successful claim in Stream List order gets the slot. A departing person, a restart, and recycling a finished folder do not transfer that day's claim to someone else, and a new day allocates independently. The first Clip filename also gets a durable reservation, so a restart in the same second cannot overwrite footage.
+**Exact usernames and folder claims.** The Stream List gives each person's exact trimmed username. `Ada` and `ada` are two different people even at the same stream address: each has their own absence grace, retry count, recording state and later return, and a change only in letter case is a departure and arrival — it never transfers the old person's folder, Clean Name or stream. An exact repeat of the same trimmed username keeps the first entry only. Before writing a Clip, the recorder makes a durable claim linking the exact username, its Clean Name and its Person Folder for that day in the hidden `.list_recorder_claims` folder beside the Day Folders. The claim sits outside the recyclable Person Folder, so cleanup never counts it as footage and can still recycle the empty folder. An existing valid claim wins; otherwise the first successful claim in Stream List order gets the slot. A departing person, the recorder starting again, and recycling a finished folder do not transfer that day's claim to someone else, and a new day allocates independently. The first Clip filename also gets a durable reservation, so the recorder starting again in the same second cannot overwrite footage.
 
 **An older folder is not adopted just because its spelling matches.** A pre-existing Person Folder is reused only when a durable claim or other trusted ownership evidence ties it to the same exact username. An unclaimed folder left by an older version, a differently spelled folder, a replaced folder, or an incomplete claim holds that one person and is reported in the log; everyone else keeps recording. The recorder neither renames that folder nor invents a suffix to get around it. On upgrading with an already populated Day Folder, this can hold one person for that day until the folder is independently proved or a later day offers a free path; there is no automatic migration, and Daily Cleanup can still verify the existing exact-name Clips in that folder.
 
@@ -504,7 +567,7 @@ The script logs the scale factor and the real pixel positions it clicks, so you 
 6. **Monitoring**: Stays active:
    - If the Telegram process disappears, re-runs the full setup.
    - If Telegram is running but its window is minimized to the tray, brings it back on screen and sets it to 800x600 again.
-   - If the secondary window is lost while Telegram is running, retries the click sequence up to `SECOND_WINDOW_RETRY_LIMIT` times (spaced by `CLICK_RETRY_INTERVAL`); if that fails, kills Telegram and waits `KILL_COOLDOWN_SECONDS` before restarting.
+   - If the secondary window is lost while Telegram is running, retries the click sequence up to `SECOND_WINDOW_RETRY_LIMIT` times (spaced by `CLICK_RETRY_INTERVAL`); if that fails, kills Telegram and waits `KILL_COOLDOWN_SECONDS` before relaunching Telegram.
 
 ## Tested on
 Microsoft Windows with a 1080p (100% scaling) monitor as primary monitor.
