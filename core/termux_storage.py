@@ -143,6 +143,22 @@ class EntryInfo:
     problem: str = ""
 
 
+@dataclass(frozen=True)
+class ExactPathLookup:
+    """Result of matching a relative path by exact stored spelling.
+
+    ``status`` is ``exact`` when every component matched an actual entry name,
+    ``folded`` when an exact component was missing but one or more entries
+    spelled it differently in letter case, ``missing`` when nothing matches at
+    all, and ``unreadable`` when a folder could not be listed.
+    """
+
+    status: str
+    path: str = ""
+    candidates: Tuple[str, ...] = ()
+    problem: str = ""
+
+
 class LockHandle:
     """One held OS lock.  Closing the descriptor releases it."""
 
@@ -740,16 +756,92 @@ def validate_relative_note_path(text: str) -> str:
 
 
 def _check_entries_for_ambiguity(entries: Sequence[EntryInfo], folder: str) -> None:
-    seen: Dict[str, str] = {}
+    """Refuse entries that differ only in case yet share one physical object.
+
+    Two truly separate entries whose names differ only in letter case are
+    allowed: a case-sensitive staging folder can hold both. An aliased entry
+    (same physical device and inode) or an entry whose identity cannot be
+    checked still cannot be told apart safely and is refused.
+    """
+    groups: Dict[str, List[EntryInfo]] = {}
     for entry in entries:
-        folded = entry.name.casefold()
-        if folded in seen and seen[folded] != entry.name:
-            raise UnsafePath(
-                f"The folder '{folder}' has names that differ only in case "
-                f"('{seen[folded]}' and '{entry.name}'), so cleanup cannot tell "
-                "them apart safely. Rename or remove one; nothing was changed."
+        groups.setdefault(entry.name.casefold(), []).append(entry)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        for index, first in enumerate(group):
+            for second in group[index + 1 :]:
+                same_object = (
+                    first.identity is None
+                    or second.identity is None
+                    or (
+                        first.identity.device == second.identity.device
+                        and first.identity.inode == second.identity.inode
+                    )
+                )
+                if first.name == second.name and not same_object:
+                    continue
+                if same_object:
+                    raise UnsafePath(
+                        f"The folder '{folder}' has names that differ only in "
+                        f"case ('{first.name}' and '{second.name}') that point "
+                        "to the same physical entry or alias, so cleanup cannot "
+                        "tell them apart safely. Rename or remove one; nothing "
+                        "was changed."
+                    )
+
+
+def lookup_exact_path(
+    root: str,
+    relative: str,
+    *,
+    os_adapter: Optional[LocalStorageOS] = None,
+) -> ExactPathLookup:
+    """Find *relative* beneath *root* by exact stored spelling only.
+
+    A unique (or multiple) differently cased match is reported as ``folded``
+    with its actual candidate spelling so callers can explain a discrepancy.
+    It is never returned as the matched path, so a case-only external rename
+    cannot authorize recovery, adoption, rollback or disposal.
+    """
+    seam = os_adapter or LocalStorageOS()
+    normalized = validate_relative_note_path(relative)
+    base = os.path.abspath(os.path.normpath(str(root)))
+    current = base
+    actual_parts: List[str] = []
+    parts = normalized.split("/")
+    for index, part in enumerate(parts):
+        try:
+            entries = seam.list_entries(current)
+        except OSError as exc:
+            return ExactPathLookup(
+                "unreadable", problem=str(exc), candidates=()
             )
-        seen[folded] = entry.name
+        exact = [entry for entry in entries if entry.name == part]
+        if exact:
+            entry = exact[0]
+            if entry.kind == "unreadable" or entry.identity is None:
+                return ExactPathLookup(
+                    "unreadable",
+                    problem=entry.problem or "unreadable entry",
+                    candidates=(),
+                )
+            current = entry.path
+            actual_parts.append(entry.name)
+            continue
+        folded = [
+            entry
+            for entry in entries
+            if entry.name.casefold() == part.casefold()
+        ]
+        if folded:
+            candidates = []
+            for entry in folded:
+                rel_parts = actual_parts + [entry.name] + parts[index + 1 :]
+                candidates.append("/".join(rel_parts))
+            return ExactPathLookup("folded", candidates=tuple(candidates))
+        return ExactPathLookup("missing")
+    return ExactPathLookup("exact", path=current)
 
 
 def _requires_single_link(name: str) -> bool:
@@ -788,13 +880,21 @@ def resolve_note_path(
                 f"A folder in the note path could not be read: {exc}"
             ) from exc
         _check_entries_for_ambiguity(entries, current)
-        matches = [entry for entry in entries if entry.name.casefold() == part.casefold()]
-        if len(matches) > 1:
-            raise UnsafeNotePath(
-                "A note path matches more than one name that differs only in "
-                "case, so it is ambiguous."
-            )
+        matches = [entry for entry in entries if entry.name == part]
         if not matches:
+            folded = [
+                entry
+                for entry in entries
+                if entry.name.casefold() == part.casefold()
+            ]
+            if folded:
+                names = ", ".join(f"'{entry.name}'" for entry in folded)
+                raise UnsafeNotePath(
+                    f"A note path names '{part}', but the entry actually stored "
+                    f"is {names}, which differs only in case. A case-only "
+                    "external rename is a discrepancy and cannot authorize "
+                    "recovery, adoption, rollback or disposal."
+                )
             raise UnsafeNotePath(
                 "A note path names an entry that is not inside the Day Folder."
             )
@@ -821,7 +921,11 @@ def validate_day_tree(
     day_folder: str, *, os_adapter: Optional[LocalStorageOS] = None
 ) -> None:
     """Refuse links, non-regular entries, hard-linked media/records, mounts
-    and case-folded collisions before cleanup touches a Day Folder."""
+    and case-folded physical aliases before cleanup touches a Day Folder.
+
+    Distinct entries that differ only in case are allowed when they are
+    physically separate; an aliased pair that resolves to one object is not.
+    """
     seam = os_adapter or LocalStorageOS()
     root = os.path.abspath(os.path.normpath(day_folder))
     root_info = seam.lstat(root)
@@ -1686,6 +1790,7 @@ def sweep_abandoned_scratch(
     ledger: ScratchLedger,
     current_run_token: str,
     os_adapter: Optional[LocalStorageOS] = None,
+    protected_paths: Iterable[str] = (),
 ) -> SweepResult:
     """Remove only ledger-owned temporary scratch of ended runs.
 
@@ -1702,6 +1807,12 @@ def sweep_abandoned_scratch(
     removed: List[str] = []
     refused: List[Tuple[str, str]] = []
     left_behind: List[Tuple[str, str]] = []
+    protected = set()
+    for item in protected_paths:
+        try:
+            protected.add(validate_relative_note_path(item))
+        except UnsafeNotePath:
+            continue
     for record in ledger.records():
         relative = record.relative_path
         if record.run_token == current_run_token:
@@ -1710,6 +1821,15 @@ def sweep_abandoned_scratch(
             normalized = validate_relative_note_path(relative)
         except UnsafeNotePath as exc:
             refused.append((relative, str(exc)))
+            continue
+        if normalized in protected:
+            refused.append(
+                (
+                    relative,
+                    "a recovery receipt still names this staged result, so it "
+                    "is kept until the receipt is resolved",
+                )
+            )
             continue
         parts = normalized.split("/")
         if parts[0].casefold() == RESERVED_RECOVERY_NAME.casefold():
