@@ -2360,8 +2360,9 @@ class DayFileProof:
 
     ``expected_name`` is the name this day would write, or an empty string when
     the name is not part of the question (the leftover-Originals direction, where
-    the file is already recorded under its own name). Names compare casefolded,
-    because Windows would open either spelling.
+    the file is already recorded under its own name). Names compare by their
+    exact spelling: a differently cased name belongs to a different person's
+    file, even when the filesystem would open either spelling.
 
     ``verdict`` is :func:`check_day_file`'s own answer, so the picture count, the
     length and the sound end are compared at the one place that owns their bands
@@ -2380,7 +2381,7 @@ class DayFileProof:
         """True when the file carries the name this day would write."""
         if not self.expected_name:
             return True
-        return self.day_file_name.casefold() == self.expected_name.casefold()
+        return self.day_file_name == self.expected_name
 
     @property
     def passed(self) -> bool:

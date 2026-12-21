@@ -781,7 +781,7 @@ class TestFinalProofFailureAndRollback:
         events = []
         rollbacks = []
         final_key = os.path.normcase(os.path.abspath(str(final)))
-        real_replace = os.replace
+        real_rename = os.rename
 
         def refuse_rollback(source_path, target_path, *args, **kwargs):
             source_key = os.path.normcase(os.path.abspath(str(source_path)))
@@ -794,9 +794,9 @@ class TestFinalProofFailureAndRollback:
                     "used by another process",
                     str(source_path),
                 )
-            return real_replace(source_path, target_path, *args, **kwargs)
+            return real_rename(source_path, target_path, *args, **kwargs)
 
-        monkeypatch.setattr(cleanup_engine.os, "replace", refuse_rollback)
+        monkeypatch.setattr(cleanup_engine.os, "rename", refuse_rollback)
         with caplog.at_level(logging.ERROR):
             result = make_engine(
                 day_folder,
@@ -890,7 +890,7 @@ class TestPromotionRetries:
         source = write_clip(person, CLIP_NAME, tool)
         final = day_file(day_folder)
         final_key = os.path.normcase(os.path.abspath(str(final)))
-        real_replace = os.replace
+        real_rename = os.rename
         refusals = []
         events = []
 
@@ -906,9 +906,9 @@ class TestPromotionRetries:
                     "used by another process",
                     str(source_path),
                 )
-            return real_replace(source_path, target_path, *args, **kwargs)
+            return real_rename(source_path, target_path, *args, **kwargs)
 
-        monkeypatch.setattr(cleanup_engine.os, "replace", busy_twice)
+        monkeypatch.setattr(cleanup_engine.os, "rename", busy_twice)
         result = make_engine(
             day_folder,
             tool,
@@ -950,7 +950,7 @@ class TestPromotionRetries:
         keep.write_text("keep me", encoding="utf-8")
         final = day_file(day_folder)
         final_key = os.path.normcase(os.path.abspath(str(final)))
-        real_replace = os.replace
+        real_rename = os.rename
         attempts = []
         events = []
 
@@ -963,9 +963,9 @@ class TestPromotionRetries:
                     "used by another process",
                     str(source_path),
                 )
-            return real_replace(source_path, target_path, *args, **kwargs)
+            return real_rename(source_path, target_path, *args, **kwargs)
 
-        monkeypatch.setattr(cleanup_engine.os, "replace", always_busy)
+        monkeypatch.setattr(cleanup_engine.os, "rename", always_busy)
         result = make_engine(
             day_folder,
             tool,
