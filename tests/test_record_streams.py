@@ -29,6 +29,7 @@ from core.recorder import (
     STATUS_WAITING,
 )
 from core.stream_list import ListedStream
+from core.recording_claims import ClaimLookup, ClaimResult
 from core.streams_config import StreamsSettings
 from core.schedule import parse_schedule
 
@@ -149,13 +150,86 @@ class FakeFreeSpace:
         return int(self.gigabytes * GB)
 
 
-def build_farm(free_gb=50.0, start_ok=True, settings=None):
+class FakeClaimBook:
+    """An in-memory stand-in for the durable claim book.
+
+    It follows the same rules the real book follows: a valid existing claim
+    wins, a claimed name cannot be used by another exact username that day,
+    and a rejected username is held without an engine.
+    """
+
+    def __init__(self):
+        self.claims = {}
+        self.prepare_calls = []
+        self.lookup_calls = []
+        self.reject = {}
+        self.held_reasons = {}
+
+    def lookup(self, recording_day, username):
+        self.lookup_calls.append((recording_day, username))
+        if username in self.reject:
+            return ClaimLookup(
+                "incomplete", reason=self.reject[username]
+            )
+        claim = self.claims.get((recording_day, username))
+        if claim is None:
+            return ClaimLookup("missing")
+        return ClaimLookup("valid", claim=claim)
+
+    def claimed_clean_names(self, recording_day):
+        return {
+            claim.clean_name
+            for (day, _username), claim in self.claims.items()
+            if day == recording_day
+        }
+
+    def prepare(self, recording_day, username, clean_name):
+        self.prepare_calls.append((recording_day, username, clean_name))
+        if username in self.reject:
+            return ClaimResult(False, reason=self.reject[username])
+        existing = self.claims.get((recording_day, username))
+        if existing is not None:
+            return ClaimResult(True, claim=existing)
+        for (day, other), claim in self.claims.items():
+            if day == recording_day and other != username and claim.clean_name == clean_name:
+                return ClaimResult(
+                    False,
+                    reason=(
+                        f"The Person Folder '{clean_name}' is already claimed for "
+                        f"exact username {other!r}; held."
+                    ),
+                )
+        claim = _MakeClaim(recording_day, username, clean_name)
+        self.claims[(recording_day, username)] = claim
+        return ClaimResult(True, claim=claim)
+
+    def verify(self, claim):
+        return True, ""
+
+    def reserve_clip(self, *args, **kwargs):
+        return ClaimResult(True)
+
+
+class _MakeClaim:
+    def __init__(self, recording_day, username, clean_name):
+        self.recording_day = recording_day
+        self.username = username
+        self.clean_name = clean_name
+        self.folder_path = rf"D:\Clips\{recording_day.strftime('%Y%m%d')}\{clean_name}"
+        self.folder_device = 1
+        self.folder_inode = 1
+
+
+def build_farm(free_gb=50.0, start_ok=True, settings=None, claim_book=None):
     """Return ``(farm, factory, free_space)`` wired with fakes."""
     settings = settings or make_settings()
     factory = FakeRecorderFactory(start_ok)
     free = FakeFreeSpace(free_gb)
     farm = ListRecorderFarm(
-        settings, recorder_factory=factory, free_space_bytes=free
+        settings,
+        recorder_factory=factory,
+        free_space_bytes=free,
+        claim_book=claim_book or FakeClaimBook(),
     )
     return farm, factory, free
 
@@ -222,6 +296,7 @@ class TestEngineSettings:
             recorder_factory=factory,
             free_space_bytes=FakeFreeSpace(),
             recording_day_rule=rule,
+            claim_book=FakeClaimBook(),
         )
 
         farm.cycle(at(0), [listed("Jevv")])
@@ -234,6 +309,7 @@ class TestEngineSettings:
             make_settings(output_dir=r"D:\Clips"),
             recorder_factory=FakeRecorderFactory(),
             free_space_bytes=lambda folder: calls.append(folder) or 50 * GB,
+            claim_book=FakeClaimBook(),
         )
 
         farm.cycle(at(0), [])
@@ -339,7 +415,11 @@ class TestEngineSettings:
         # The default factory is looked up when the farm is built, so replacing
         # the module value keeps the real program out of the test.
         monkeypatch.setattr(record_streams, "Recorder", RecordingEngine)
-        farm = ListRecorderFarm(make_settings(), free_space_bytes=FakeFreeSpace())
+        farm = ListRecorderFarm(
+            make_settings(),
+            free_space_bytes=FakeFreeSpace(),
+            claim_book=FakeClaimBook(),
+        )
 
         farm.cycle(at(0), [listed("Jevv")])
 
@@ -657,6 +737,7 @@ class TestScheduleEditMidDay:
             recorder_factory=factory,
             free_space_bytes=FakeFreeSpace(),
             recording_day_rule=rule,
+            claim_book=FakeClaimBook(),
         )
         farm.cycle(at(0), [listed("Jevv")])
         engine = factory.made[0]
@@ -680,6 +761,7 @@ class TestScheduleEditMidDay:
             recorder_factory=factory,
             free_space_bytes=FakeFreeSpace(),
             recording_day_rule=rule,
+            claim_book=FakeClaimBook(),
         )
 
         farm.cycle(at(0), [listed("Jevv")])
@@ -701,6 +783,7 @@ class TestScheduleEditMidDay:
             recorder_factory=factory,
             free_space_bytes=FakeFreeSpace(),
             recording_day_rule=rule,
+            claim_book=FakeClaimBook(),
         )
         farm.cycle(at(0), [listed("Jevv")])
         rule.day = datetime.date(2024, 1, 2)
@@ -955,6 +1038,7 @@ class TestFaults:
             make_settings(),
             recorder_factory=factory,
             free_space_bytes=flaky_free_space,
+            claim_book=FakeClaimBook(),
         )
 
         farm.cycle(at(0), [listed("Jevv")])
@@ -991,6 +1075,7 @@ class TestFaults:
             make_settings(),
             recorder_factory=factory,
             free_space_bytes=FakeFreeSpace(),
+            claim_book=FakeClaimBook(),
         )
 
         farm.cycle(at(0), [listed("Jevv"), listed("noww")])
@@ -1229,7 +1314,7 @@ def feed_poll(monkeypatch, farm, moment, reply):
 class TestPollThroughReconciliation:
     """The real list reader feeds the real reconciliation rules."""
 
-    def test_duplicates_keep_the_first_case_insensitively_and_keep_order(
+    def test_exact_duplicate_is_dropped_and_case_variants_keep_their_order(
         self, monkeypatch, caplog
     ):
         caplog.set_level(logging.DEBUG)
@@ -1239,6 +1324,7 @@ class TestPollThroughReconciliation:
                 {"username": "Qiqi", "stream": "http://bridge.test/first.m3u8"},
                 {"username": "qiqi", "stream": "http://bridge.test/second.m3u8"},
                 {"username": "broken"},
+                {"username": "Qiqi", "stream": "http://bridge.test/repeat.m3u8"},
                 {"username": "noww", "stream": "http://bridge.test/third.m3u8"},
             ]
         )
@@ -1247,16 +1333,18 @@ class TestPollThroughReconciliation:
 
         assert [engine.settings.person_name for engine in factory.made] == [
             "Qiqi",
+            "qiqi",
             "noww",
         ]
         assert [engine.settings.stream_url for engine in factory.made] == [
             "http://bridge.test/first.m3u8",
+            "http://bridge.test/second.m3u8",
             "http://bridge.test/third.m3u8",
         ]
         assert all(engine.starts == [at(0)] for engine in factory.made)
         assert any(
             record.levelno == logging.DEBUG
-            and "item 2" in record.getMessage()
+            and "item 4" in record.getMessage()
             and "already listed" in record.getMessage()
             for record in caplog.records
         )
@@ -1437,13 +1525,13 @@ class TestPollThroughReconciliation:
         assert first_folder == r"D:\Clips\20240101\Alif_Naim"
         assert first.settings.clip_name_prefix == "Alif_Naim_"
 
-        # Same person, different letter case, changed address: same folder
-        # identity, old child closed, fresh child on the new address.
+        # Same exact username, changed address: same folder identity, old
+        # child closed, fresh child on the new address.
         feed_poll(
             monkeypatch,
             farm,
             at(5),
-            '[{"username": "alif naim", '
+            '[{"username": "Alif Naim", '
             '"stream": "http://bridge.test/2/camera.m3u8"}]',
         )
         second = factory.made[1]
@@ -1462,6 +1550,197 @@ class TestPollThroughReconciliation:
             "stream address for Alif_Naim changed" in text
             for text in messages(caplog)
         )
+
+    def test_a_case_variant_is_a_separate_person_and_does_not_take_over(
+        self, monkeypatch, caplog
+    ):
+        caplog.set_level(logging.DEBUG)
+        farm, factory, _free = build_farm()
+        feed_poll(
+            monkeypatch,
+            farm,
+            at(0),
+            '[{"username": "Alif Naim", '
+            '"stream": "http://bridge.test/1/camera.m3u8"}]',
+        )
+        first = factory.made[0]
+
+        feed_poll(
+            monkeypatch,
+            farm,
+            at(5),
+            '[{"username": "Alif Naim", "stream": "http://bridge.test/1/camera.m3u8"},'
+            ' {"username": "alif naim", "stream": "http://bridge.test/2/camera.m3u8"}]',
+        )
+
+        second = factory.made[1]
+        assert first.stops == 0
+        assert first.is_running()
+        assert first.settings.stream_url == "http://bridge.test/1/camera.m3u8"
+        assert second.starts == [at(5)]
+        assert second.settings.person_name == "alif_naim"
+        assert second.settings.clip_name_prefix == "alif_naim_"
+        assert second.settings.stream_username == "alif naim"
+        assert second.settings.stream_url == "http://bridge.test/2/camera.m3u8"
+
+
+# ---------------------------------------------------------------------------
+# Exact username identity, claims and holds in the farm
+# ---------------------------------------------------------------------------
+
+class TestExactUsernameFarm:
+    def test_a_hand_built_exact_repeat_keeps_the_first_entry_only(self):
+        farm, factory, _free = build_farm()
+        first = listed("Qiqi", "http://bridge.test/first.m3u8")
+        repeat = listed("Qiqi", "http://bridge.test/second.m3u8")
+
+        farm.cycle(at(0), [first, repeat])
+
+        assert len(factory.made) == 1
+        assert factory.made[0].settings.stream_url == "http://bridge.test/first.m3u8"
+        assert factory.made[0].settings.stream_username == "Qiqi"
+
+    def test_case_variants_have_independent_absence_grace(self):
+        farm, factory, _free = build_farm()
+        farm.cycle(
+            at(0), [listed("Qiqi", "http://bridge.test/1.m3u8"), listed("qiqi", "http://bridge.test/1.m3u8")]
+        )
+        upper, lower = factory.made
+
+        # Only qiqi misses two replies; Qiqi stays listed and keeps recording.
+        farm.cycle(at(5), [listed("Qiqi", "http://bridge.test/1.m3u8")])
+        assert upper.stops == 0
+        assert lower.stops == 0
+        farm.cycle(at(10), [listed("Qiqi", "http://bridge.test/1.m3u8")])
+        assert upper.stops == 0
+        assert upper.is_running()
+        assert lower.stops == 1
+        assert not lower.is_running()
+
+        # qiqi returns as a fresh recorder under its own spelling.
+        farm.cycle(at(15), [listed("Qiqi", "http://bridge.test/1.m3u8"), listed("qiqi", "http://bridge.test/1.m3u8")])
+        assert len(factory.made) == 3
+        assert factory.made[2].settings.person_name == "qiqi"
+        assert factory.made[2].settings.stream_username == "qiqi"
+        assert upper.stops == 0
+
+    def test_an_address_change_for_one_case_variant_leaves_the_other_alone(self):
+        farm, factory, _free = build_farm()
+        farm.cycle(
+            at(0), [listed("Qiqi", "http://bridge.test/1.m3u8"), listed("qiqi", "http://bridge.test/1.m3u8")]
+        )
+        upper, lower = factory.made
+
+        farm.cycle(
+            at(5),
+            [listed("Qiqi", "http://bridge.test/1.m3u8"), listed("qiqi", "http://bridge.test/2.m3u8")],
+        )
+
+        assert upper.stops == 0
+        assert upper.is_running()
+        assert lower.stops == 1
+        replaced = factory.made[2]
+        assert replaced.settings.stream_username == "qiqi"
+        assert replaced.settings.person_name == "qiqi"
+        assert replaced.settings.stream_url == "http://bridge.test/2.m3u8"
+
+    def test_case_variants_have_independent_retry_budgets(self):
+        class SelectiveFactory(FakeRecorderFactory):
+            def __call__(self, settings):
+                engine = FakeRecorder(settings, start_ok=False)
+                engine.start_ok = settings.stream_username == "qiqi"
+                self.made.append(engine)
+                return engine
+
+        factory = SelectiveFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            claim_book=FakeClaimBook(),
+        )
+        farm.cycle(
+            at(0), [listed("Qiqi", "http://bridge.test/1.m3u8"), listed("qiqi", "http://bridge.test/1.m3u8")]
+        )
+        bad, good = factory.made
+        farm.cycle(at(5), [listed("Qiqi", "http://bridge.test/1.m3u8"), listed("qiqi", "http://bridge.test/1.m3u8")])
+
+        assert bad.starts == [at(0), at(5)]
+        assert good.starts == [at(0)]
+        assert good.is_running()
+        assert not bad.is_running()
+
+    def test_an_existing_claim_name_is_reused_after_a_return(self):
+        claim_book = FakeClaimBook()
+        existing = claim_book.prepare(
+            at(0).date(), "a b", "a_b_2"
+        ).claim
+        farm, factory, _free = build_farm(claim_book=claim_book)
+
+        farm.cycle(at(0), [listed("a b")])
+
+        assert factory.made[0].settings.person_name == "a_b_2"
+        assert factory.made[0].settings.clip_name_prefix == "a_b_2_"
+        assert claim_book.lookup(at(0).date(), "a b").claim is existing
+
+    def test_a_same_day_claim_keeps_a_departed_name_from_a_new_person(self):
+        claim_book = FakeClaimBook()
+        claim_book.prepare(at(0).date(), "a b", "a_b")
+        farm, factory, _free = build_farm(claim_book=claim_book)
+
+        farm.cycle(at(20), [listed("a_b")])
+
+        assert factory.made[0].settings.person_name == "a_b_2"
+        assert claim_book.prepare(at(0).date(), "a_b", "a_b_2").ok
+
+    def test_a_held_person_does_not_stop_unrelated_recordings(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        claim_book = FakeClaimBook()
+        claim_book.reject["Blocked"] = "The folder 'D:\\Clips\\20240101\\Blocked' is held."
+        farm, factory, _free = build_farm(claim_book=claim_book)
+
+        farm.cycle(at(0), [listed("Blocked"), listed("Healthy")])
+
+        assert len(factory.made) == 1
+        assert factory.made[0].settings.stream_username == "Healthy"
+        assert factory.made[0].is_running()
+        assert any(
+            "The folder 'D:\\Clips\\20240101\\Blocked' is held." in text
+            for text in messages(caplog)
+        )
+
+        # While still held no repeated log noise; when the path clears the
+        # person starts without restarting the other person.
+        caplog.clear()
+        farm.cycle(at(5), [listed("Blocked"), listed("Healthy")])
+        assert len(factory.made) == 1
+        assert messages(caplog) == []
+
+        del claim_book.reject["Blocked"]
+        farm.cycle(at(10), [listed("Blocked"), listed("Healthy")])
+        assert len(factory.made) == 2
+        assert factory.made[1].settings.stream_username == "Blocked"
+        assert factory.made[1].is_running()
+        assert factory.made[0].stops == 0
+
+    def test_prepare_uses_the_exact_username_and_the_day_rule(self):
+        rule = MutableDayRule(datetime.date(2024, 1, 2))
+        claim_book = FakeClaimBook()
+        factory = FakeRecorderFactory()
+        farm = ListRecorderFarm(
+            make_settings(),
+            recorder_factory=factory,
+            free_space_bytes=FakeFreeSpace(),
+            recording_day_rule=rule,
+            claim_book=claim_book,
+        )
+
+        farm.cycle(at(0), [listed("Qiqi")])
+
+        assert claim_book.prepare_calls == [
+            (datetime.date(2024, 1, 2), "Qiqi", "Qiqi")
+        ]
+        assert factory.made[0].settings.stream_username == "Qiqi"
 
 
 # ---------------------------------------------------------------------------

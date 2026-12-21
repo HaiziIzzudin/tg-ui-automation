@@ -414,7 +414,9 @@ def test_source_metadata_change_after_preview_invalidates_approval(tmp_path):
     assert not (archive / "Recordings-20240601").exists()
 
 
-def test_new_eligible_source_clip_after_preview_invalidates_approval(tmp_path):
+def test_new_eligible_source_clip_after_preview_is_not_moved_under_old_approval(
+    tmp_path,
+):
     archive = tmp_path / "archive"
     _empty(archive, "Alice_240601_120000.mp4")
 
@@ -430,8 +432,14 @@ def test_new_eligible_source_clip_after_preview_invalidates_approval(tmp_path):
     assert code == 1, out + err
     assert str(archive / "Bob_240601_120000.mp4") in out
     assert "fresh preview" in out
-    assert (archive / "Alice_240601_120000.mp4").exists()
-    assert not (archive / "Recordings-20240601").exists()
+    # The reviewed independent work still moves; the new Clip needs its own
+    # reviewed approval and stays in place.
+    assert (
+        archive / "Recordings-20240601" / "Alice" / "Alice_240601_120000.mp4"
+    ).exists()
+    assert not (archive / "Alice_240601_120000.mp4").exists()
+    assert (archive / "Bob_240601_120000.mp4").exists()
+    assert not (archive / "Recordings-20240601" / "Bob").exists()
 
 
 def test_source_folder_identity_change_after_preview_invalidates_approval(tmp_path):
@@ -868,7 +876,7 @@ def test_single_person_mode_recycles_the_original_person_folder_after_success(
     assert archive.exists()
 
 
-def test_partial_move_never_recycles_any_original_person_folder(tmp_path):
+def test_partial_move_recycles_only_proved_empty_folders_and_keeps_pending(tmp_path):
     archive = tmp_path / "archive"
     _empty(
         archive,
@@ -878,15 +886,25 @@ def test_partial_move_never_recycles_any_original_person_folder(tmp_path):
     renamer = RecordingRenamer(fail_on=2)
     recycled = []
 
+    def fake_recycle(path):
+        recycled.append(path)
+        os.rmdir(path)
+
     code, out, err = _run(
         [str(archive)],
         stdin_text="MOVE\n",
         renamer=renamer,
-        recycle_folder=recycled.append,
+        recycle_folder=fake_recycle,
     )
     assert code == 1, out + err
-    assert recycled == []
-    assert (archive / "Alice").exists() or (archive / "Bob").exists()
+    assert recycled == [str(archive / "Alice")]
+    assert not (archive / "Alice").exists()
+    assert (archive / "Bob").exists()
+    assert (archive / "Bob" / "Bob_240601_120000.mp4").exists()
+    assert "left in place because it still has files inside" in out
+    assert str(archive / "Bob") in out
+    assert "Partial" in out
+    assert "not an all-clear" in out
 
 
 def test_person_folder_with_leftover_file_is_not_recycled_and_is_reported(
@@ -929,7 +947,9 @@ def test_recycle_failure_is_reported_and_completed_moves_stay(tmp_path):
     assert "recycle bin refused" in out
 
 
-def test_named_folder_and_four_digit_filename_file_under_folder_username(tmp_path):
+def test_named_clip_with_different_prefix_in_folder_stays_and_is_reported(
+    tmp_path,
+):
     archive = tmp_path / "archive"
     _empty(archive, "Alice/Bob_20240601_120000.mp4")
     recycled = []
@@ -944,12 +964,13 @@ def test_named_folder_and_four_digit_filename_file_under_folder_username(tmp_pat
         recycle_folder=fake_recycle,
     )
     assert code == 0, out + err
+    assert "username 'Bob' does not match folder 'Alice': 1" in out
     expected = (
         archive / "Recordings-20240601" / "Alice" / "Bob_20240601_120000.mp4"
     )
-    assert expected.exists()
-    assert recycled == [str(archive / "Alice")]
-    assert not (archive / "Alice").exists()
+    assert not expected.exists()
+    assert (archive / "Alice" / "Bob_20240601_120000.mp4").exists()
+    assert recycled == []
 
 
 def test_preview_and_cancel_never_recycle_person_folders(tmp_path):

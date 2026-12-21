@@ -6,6 +6,7 @@ same-volume Windows rename that refuses to replace an existing entry.
 """
 
 import ctypes
+import json
 import os
 import stat
 import time
@@ -20,14 +21,22 @@ from core.legacy_destination_checks import (
 from core.legacy_fs import (
     file_observation,
     is_reparse,
-    matching_names,
     path_spelling_matches,
     windows_key,
 )
 from core.legacy_plan import (
+    Appearance,
+    ApprovedAppearanceRecord,
+    ApprovedState,
+    Blocker,
     DirectoryObservation,
     FileObservation,
+    LegacyClip,
     LegacyPlan,
+    approved_state_from_dict,
+    approved_state_from_plan,
+    approved_state_path,
+    approved_state_to_dict,
     destination_layout,
 )
 from core.legacy_preview import safe_display as _safe_display
@@ -51,6 +60,13 @@ NO_WORK_LINE = "Nothing to move: nothing was moved."
 NONINTERACTIVE_LINE = (
     "Nothing was moved. Run again in an interactive terminal to approve moving."
 )
+PARTIAL_PREVIEW_LINE = (
+    "Partial preview: nothing was moved; held work stays in place."
+)
+PARTIAL_NONINTERACTIVE_LINE = (
+    "Partial: held work remains and nothing was moved. Run again in an "
+    "interactive terminal to approve moving the eligible clips."
+)
 
 
 def move_prompt(count: int) -> str:
@@ -67,7 +83,7 @@ def ask_for_approval(plan: LegacyPlan, stdin, stdout) -> bool:
     and Ctrl+C return False without writing anything.
     """
     stdout.write(OFFLINE_WARNING + "\n")
-    stdout.write(move_prompt(len(plan.clips)) + " ")
+    stdout.write(move_prompt(len(plan.eligible_clips)) + " ")
     try:
         stdout.flush()
     except Exception:
@@ -195,9 +211,16 @@ class MoveResult:
     succeeded: bool = False
     trashed_folders: Tuple[str, ...] = ()
     trash_notes: Tuple[str, ...] = ()
+    held: int = 0
+    partial: bool = False
+    notices: Tuple[str, ...] = ()
+    stopped_problems: Tuple[Tuple[str, str], ...] = ()
 
     def lines(self) -> Tuple[str, ...]:
-        lines = [f"Moved: {self.moved} clip(s). Pending: {self.pending} clip(s)."]
+        first = f"Moved: {self.moved} clip(s). Pending: {self.pending} clip(s)."
+        if self.held:
+            first += f" Held: {self.held} clip(s) not moved."
+        lines = [first]
         if self.first_problem_path is not None:
             lines.append(
                 "First affected path: "
@@ -205,12 +228,26 @@ class MoveResult:
             )
         if self.reason is not None:
             lines.append("Reason: " + _safe_display(self.reason))
+        for path, reason in self.stopped_problems:
+            lines.append(
+                "Stopped appearance: "
+                + _safe_display(path)
+                + ": "
+                + _safe_display(reason)
+            )
+        for notice in self.notices:
+            lines.append(_safe_display(notice))
         for folder in self.trashed_folders:
             lines.append(
                 "Sent folder to recycle bin: " + _safe_display(folder)
             )
         for note in self.trash_notes:
             lines.append(_safe_display(note))
+        if self.partial:
+            lines.append(
+                "Partial: some work is held or still pending; this run is not "
+                "an all-clear."
+            )
         if self.succeeded:
             lines.append("Done: all moves finished.")
         return tuple(lines)
@@ -223,6 +260,279 @@ def _send_folder_to_trash(path: str) -> None:
     send2trash(path)
 
 
+class ApprovedStateError(Exception):
+    """The saved approval record exists but cannot be trusted or read."""
+
+
+def write_approved_state(
+    plan: LegacyPlan, existing_state: Optional[ApprovedState] = None
+) -> int:
+    """Durably save the approved mapping and source identities before moving.
+
+    Previously approved work that is still pending but not part of this
+    approval (for example a held appearance) keeps its original mapping.
+    Returns how many such older pending Clips are still preserved.
+    """
+    state = approved_state_from_plan(plan)
+    preserved: List[ApprovedAppearanceRecord] = []
+    preserved_count = 0
+    if existing_state is not None:
+        restored = restore_approved_state(
+            existing_state, single_person=plan.single_person
+        )
+        still_pending_paths = {
+            clip.source_path
+            for appearance in restored.appearances
+            for clip in appearance.clips
+        }
+        updated_paths = {
+            clip.source_path
+            for appearance in state.appearances
+            for clip in appearance.clips
+        }
+        for old_appearance in existing_state.appearances:
+            kept_clips = tuple(
+                record
+                for record in old_appearance.clips
+                if record.source_path in still_pending_paths
+                and record.source_path not in updated_paths
+            )
+            if kept_clips:
+                preserved.append(
+                    ApprovedAppearanceRecord(
+                        username=old_appearance.username,
+                        assigned_date=old_appearance.assigned_date,
+                        clips=kept_clips,
+                    )
+                )
+                preserved_count += len(kept_clips)
+    combined = sorted(
+        tuple(state.appearances) + tuple(preserved),
+        key=lambda appearance: (
+            appearance.username.casefold(),
+            appearance.username,
+            appearance.assigned_date,
+            appearance.clips[0].start,
+            appearance.clips[0].relative_path,
+        ),
+    )
+    state = ApprovedState(
+        source_root=state.source_root,
+        output_root=state.output_root,
+        single_person=state.single_person,
+        appearances=tuple(combined),
+    )
+    path = approved_state_path(plan.output_root, plan.source_root)
+    temp_path = f"{path}.tmp-{os.getpid()}-{time.time_ns()}"
+    try:
+        with open(temp_path, "x", encoding="utf-8") as handle:
+            json.dump(
+                approved_state_to_dict(state),
+                handle,
+                ensure_ascii=False,
+                indent=1,
+            )
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        raise
+    return preserved_count
+
+
+def clear_approved_state(output_root: str, source_root: str) -> None:
+    """Remove the saved approval record once all approved moves finished."""
+    try:
+        os.remove(approved_state_path(output_root, source_root))
+    except FileNotFoundError:
+        pass
+
+
+def load_approved_state(
+    output_root: str, source_root: str
+) -> Optional[ApprovedState]:
+    """Read a saved approval record for this exact source/output pair."""
+    path = approved_state_path(output_root, source_root)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ApprovedStateError(
+            f"saved approval record could not be read: {path}: {exc}"
+        ) from exc
+    try:
+        state = approved_state_from_dict(json.loads(raw))
+    except Exception as exc:
+        raise ApprovedStateError(
+            f"saved approval record is invalid: {path}: {exc}"
+        ) from exc
+
+    def same_path(first: str, second: str) -> bool:
+        return os.path.normcase(os.path.abspath(first)) == os.path.normcase(
+            os.path.abspath(second)
+        )
+
+    if not same_path(state.source_root, source_root) or not same_path(
+        state.output_root, output_root
+    ):
+        return None
+    return state
+
+
+@dataclass(frozen=True)
+class RestoredParts:
+    """Approved work still pending, with its original mapping and problems."""
+
+    appearances: Tuple[Appearance, ...] = ()
+    extra_held: Tuple[Tuple[Appearance, Tuple[Blocker, ...]], ...] = ()
+    exclude_source_paths: Tuple[str, ...] = ()
+
+
+def restore_approved_state(
+    state: Optional[ApprovedState],
+    *,
+    single_person: bool,
+) -> RestoredParts:
+    """Reconcile a saved approval record read-only against current files.
+
+    Completed approved moves are dropped, pending ones keep their original
+    day mapping, and damaged or uncertain entries are held for review.
+    """
+    if state is None:
+        return RestoredParts()
+    if state.single_person != single_person:
+        return RestoredParts()
+    appearances: List[Appearance] = []
+    extra_held: List[Tuple[Appearance, Tuple[Blocker, ...]]] = []
+    excluded: List[str] = []
+
+    for approved_appearance in state.appearances:
+        clips: List[LegacyClip] = []
+        blockers: List[Blocker] = []
+        for record in approved_appearance.clips:
+            source_problem = None
+            source_observation = None
+            source_missing = False
+            try:
+                source_st = os.lstat(record.source_path)
+            except FileNotFoundError:
+                source_missing = True
+            except OSError as exc:
+                source_problem = (
+                    record.source_path,
+                    "could not check whether the approved source Clip is "
+                    f"still present: {exc}",
+                )
+            if source_problem is None and not source_missing:
+                try:
+                    source_observation = file_observation(source_st)
+                except Exception as exc:
+                    source_problem = (
+                        record.source_path,
+                        f"could not read approved source Clip details: {exc}",
+                    )
+                if source_problem is None:
+                    if source_observation == record.observation:
+                        excluded.append(record.source_path)
+                    else:
+                        # The source changed after approval. It is not covered
+                        # by the old approval; a fresh preview plans it as new
+                        # or replanned work needing its own reviewed approval.
+                        continue
+            elif source_missing:
+                destination_observation = None
+                destination_exists = False
+                try:
+                    destination_st = os.lstat(record.destination_path)
+                    destination_exists = True
+                    destination_observation = file_observation(destination_st)
+                except FileNotFoundError:
+                    destination_exists = False
+                except OSError as exc:
+                    source_problem = (
+                        record.destination_path,
+                        "could not check whether the approved destination "
+                        f"holds the moved Clip: {exc}",
+                    )
+                if source_problem is None and destination_exists:
+                    if destination_observation == record.observation:
+                        # The approved move completed before the interruption.
+                        continue
+                    source_problem = (
+                        record.destination_path,
+                        "the approved source Clip is missing and the destination "
+                        "is occupied by a different entry; the approved move "
+                        "cannot be confirmed",
+                    )
+                elif source_problem is None:
+                    # Both sides are now absent, so there is no pending source
+                    # to move and no occupied destination to preserve.
+                    continue
+            if source_problem is not None:
+                if record.source_path not in excluded:
+                    excluded.append(record.source_path)
+                blockers.append(
+                    Blocker(
+                        path=source_problem[0],
+                        reason=source_problem[1],
+                    )
+                )
+
+            expected_destination = destination_layout(
+                state.output_root,
+                record.username,
+                record.planned_date,
+                record.filename,
+            ).destination_path
+            if (
+                os.path.normpath(record.destination_path)
+                != os.path.normpath(expected_destination)
+            ):
+                blockers.append(
+                    Blocker(
+                        path=record.destination_path,
+                        reason=(
+                            "saved destination does not match the approved "
+                            "Recordings-YYYYMMDD/<username>/<filename> layout"
+                        ),
+                    )
+                )
+            clips.append(
+                LegacyClip(
+                    source_path=record.source_path,
+                    relative_path=record.relative_path,
+                    username=record.username,
+                    filename=record.filename,
+                    start=record.start,
+                    planned_date=record.planned_date,
+                    destination_path=record.destination_path,
+                    observation=record.observation,
+                )
+            )
+        if not clips:
+            continue
+        appearance = Appearance(
+            username=approved_appearance.username,
+            assigned_date=approved_appearance.assigned_date,
+            clips=tuple(clips),
+        )
+        appearances.append(appearance)
+        if blockers:
+            extra_held.append((appearance, tuple(blockers)))
+    return RestoredParts(
+        appearances=tuple(appearances),
+        extra_held=tuple(extra_held),
+        exclude_source_paths=tuple(excluded),
+    )
+
+
 def user_source_folders(plan: LegacyPlan) -> Tuple[str, ...]:
     """Return the original unsorted person folders whose Clips are planned.
 
@@ -230,19 +540,25 @@ def user_source_folders(plan: LegacyPlan) -> Tuple[str, ...]:
     child person folders that held accepted Clips, never the archive root
     itself, so loose Clips at the top level never cause the archive to go.
     """
-    if not plan.clips:
+    clips = plan.eligible_clips
+    if not clips:
         return ()
     if plan.single_person:
         return (plan.source_root,)
-    root_key = windows_key(os.path.abspath(plan.source_root))
+    root_key = os.path.normpath(os.path.abspath(plan.source_root))
     folders: Dict[str, str] = {}
-    for clip in plan.clips:
+    for clip in clips:
         parent = os.path.dirname(clip.source_path)
-        key = windows_key(os.path.abspath(parent))
+        key = os.path.normpath(os.path.abspath(parent))
         if key == root_key:
             continue
         folders.setdefault(key, parent)
     return tuple(folders[key] for key in sorted(folders))
+
+
+def _real_scandir_names(path: str) -> Tuple[str, ...]:
+    with os.scandir(path) as entries:
+        return tuple(entry.name for entry in entries)
 
 
 def _recycle_user_folders(
@@ -258,6 +574,18 @@ def _recycle_user_folders(
     trashed: List[str] = []
     notes: List[str] = []
     for folder in user_source_folders(plan):
+        spelling_ok, spelling_why = path_spelling_matches(
+            folder, _real_scandir_names
+        )
+        if not spelling_ok:
+            notes.append(
+                "Original folder was not recycled because its exact path "
+                "spelling changed or is no longer reachable: "
+                + _safe_display(folder)
+                + "; "
+                + spelling_why
+            )
+            continue
         try:
             st = os.lstat(folder)
         except FileNotFoundError:
@@ -344,6 +672,21 @@ def _path_spelling_matches(path: str, probe: DestinationProbe) -> Tuple[bool, st
     return path_spelling_matches(path, probe.scandir_names)
 
 
+def _probe_matching_names(
+    probe: DestinationProbe,
+    parent_path: str,
+    names,
+    name: str,
+) -> Tuple[str, ...]:
+    matches = []
+    for existing in names:
+        if existing == name or probe.child_names_alias(
+            parent_path, existing, name
+        ):
+            matches.append(existing)
+    return tuple(matches)
+
+
 def _directory_state(path: str, probe: DestinationProbe):
     try:
         st = probe.lstat(path)
@@ -366,9 +709,9 @@ def _directory_spelling_ok(
 ) -> Tuple[bool, str]:
     try:
         names = probe.scandir_names(parent_path)
+        matches = _probe_matching_names(probe, parent_path, names, name)
     except OSError as exc:
         return False, f"could not check destination folder: {exc}"
-    matches = matching_names(names, name)
     if matches == (name,):
         return True, ""
     if matches:
@@ -381,21 +724,43 @@ def _directory_spelling_ok(
     return False, f"folder spelling changed; {name!r} is not present"
 
 
+@dataclass(frozen=True)
+class Revalidation:
+    """Under-lock check result: global stop, per-appearance stops, new work."""
+
+    global_stop: Optional[_Stop] = None
+    appearance_stops: Tuple[Tuple[object, _Stop], ...] = ()
+    unapproved_new_sources: Tuple[str, ...] = ()
+
+
+def _clip_appearances(plan: LegacyPlan) -> Dict[object, object]:
+    mapping = {}
+    for appearance in plan.eligible_appearances:
+        for clip in appearance.clips:
+            mapping[clip] = appearance
+    return mapping
+
+
 def revalidate_plan(
     plan: LegacyPlan,
     *,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     probe: DestinationProbe,
-) -> None:
-    """Refuse the reviewed plan if anything changed since the preview.
+) -> Revalidation:
+    """Recheck the reviewed plan under the lock.
 
-    Raises _Stop with a plain reason and path on the first difference.
+    Global root problems stop the whole run. A problem with one eligible
+    appearance stops only that appearance; independent approved work still
+    moves. New source Clips that were not reviewed are reported and left for
+    their own fresh preview and approval.
     """
     if plan.source_observed_at is None:
-        raise _Stop(
-            plan.source_root,
-            "the source file details were not recorded; run a fresh preview",
+        return Revalidation(
+            global_stop=_Stop(
+                plan.source_root,
+                "the source file details were not recorded; run a fresh preview",
+            )
         )
     elapsed = clock() - plan.source_observed_at
     if elapsed < REQUIRED_SOURCE_OBSERVATION_GAP_SECONDS:
@@ -404,44 +769,79 @@ def revalidate_plan(
     for root in (plan.source_root, plan.output_root):
         ok, why = _path_spelling_matches(root, probe)
         if not ok:
-            raise _Stop(root, why + "; run a fresh preview")
+            return Revalidation(
+                global_stop=_Stop(root, why + "; run a fresh preview")
+            )
 
     report = inspect_destinations(plan, probe=probe)
-    if report.blockers:
-        first = report.blockers[0]
-        raise _Stop(
-            first.path,
-            f"destination check no longer passes: {first.reason}; "
-            "run a fresh preview",
+    if report.global_blockers:
+        first = report.global_blockers[0]
+        return Revalidation(
+            global_stop=_Stop(
+                first.path,
+                f"destination check no longer passes: {first.reason}; "
+                "run a fresh preview",
+            )
         )
     if not _same_directory_identity(
         report.source_root_observation, plan.source_root_observation
     ):
-        raise _Stop(
-            plan.source_root,
-            "the input folder changed: it is not the same folder as in the "
-            "preview; run a fresh preview",
+        return Revalidation(
+            global_stop=_Stop(
+                plan.source_root,
+                "the input folder changed: it is not the same folder as in the "
+                "preview; run a fresh preview",
+            )
         )
     if not _same_directory_identity(
         report.output_root_observation, plan.output_root_observation
     ):
-        raise _Stop(
-            plan.output_root,
-            "the output folder changed: it is not the same folder as in the "
-            "preview; run a fresh preview",
+        return Revalidation(
+            global_stop=_Stop(
+                plan.output_root,
+                "the output folder changed: it is not the same folder as in "
+                "the preview; run a fresh preview",
+            )
         )
     if report.source_volume != plan.source_volume:
-        raise _Stop(
-            plan.source_root,
-            "the input folder volume changed since the preview; "
-            "run a fresh preview",
+        return Revalidation(
+            global_stop=_Stop(
+                plan.source_root,
+                "the input folder volume changed since the preview; "
+                "run a fresh preview",
+            )
         )
     if report.output_volume != plan.output_volume:
-        raise _Stop(
-            plan.output_root,
-            "the output folder volume changed since the preview; "
-            "run a fresh preview",
+        return Revalidation(
+            global_stop=_Stop(
+                plan.output_root,
+                "the output folder volume changed since the preview; "
+                "run a fresh preview",
+            )
         )
+
+    clip_to_appearance = _clip_appearances(plan)
+    stops: Dict[object, _Stop] = {}
+
+    def stop_appearance(appearance, path: str, reason: str) -> None:
+        if appearance is None:
+            return
+        if appearance not in stops:
+            stops[appearance] = _Stop(path, reason)
+
+    fresh_held = {
+        item.appearance: item.blockers for item in report.held_appearances
+    }
+    for appearance in plan.eligible_appearances:
+        blockers = fresh_held.get(appearance)
+        if blockers:
+            first = blockers[0]
+            stop_appearance(
+                appearance,
+                first.path,
+                f"destination check no longer passes: {first.reason}; "
+                "run a fresh preview",
+            )
 
     # Destination path spelling, directory identities, volume and vacancy.
     fresh_by_destination = {
@@ -450,13 +850,8 @@ def revalidate_plan(
     reviewed_by_destination = {
         item.destination_path: item for item in plan.destination_observations
     }
-    if len(report.observations) != len(plan.destination_observations):
-        raise _Stop(
-            plan.output_root,
-            "the list of planned destinations changed since the preview; "
-            "run a fresh preview",
-        )
-    for clip in plan.clips:
+    for clip in plan.eligible_clips:
+        appearance = clip_to_appearance.get(clip)
         expected_destination = destination_layout(
             plan.output_root,
             clip.username,
@@ -468,11 +863,13 @@ def revalidate_plan(
             or expected_destination not in reviewed_by_destination
             or expected_destination not in fresh_by_destination
         ):
-            raise _Stop(
+            stop_appearance(
+                appearance,
                 expected_destination,
                 "planned destination path spelling changed since the preview; "
                 "run a fresh preview",
             )
+            continue
         reviewed = reviewed_by_destination[expected_destination]
         fresh = fresh_by_destination[expected_destination]
         if (
@@ -481,28 +878,34 @@ def revalidate_plan(
             or fresh.day_folder_path != reviewed.day_folder_path
             or fresh.person_folder_path != reviewed.person_folder_path
         ):
-            raise _Stop(
+            stop_appearance(
+                appearance,
                 expected_destination,
                 "destination path spelling changed since the preview; "
                 "run a fresh preview",
             )
+            continue
         if not _same_directory_identity(
             reviewed.day_folder_observation, fresh.day_folder_observation
         ):
-            raise _Stop(
+            stop_appearance(
+                appearance,
                 reviewed.day_folder_path,
                 "destination Day Folder changed: it is not the same folder as "
                 "in the preview; run a fresh preview",
             )
+            continue
         if not _same_directory_identity(
             reviewed.person_folder_observation,
             fresh.person_folder_observation,
         ):
-            raise _Stop(
+            stop_appearance(
+                appearance,
                 reviewed.person_folder_path,
                 "destination person folder changed: it is not the same folder "
                 "as in the preview; run a fresh preview",
             )
+            continue
         if (
             reviewed.existing_ancestor_path != fresh.existing_ancestor_path
             or not _same_directory_identity(
@@ -512,13 +915,16 @@ def revalidate_plan(
             or reviewed.existing_ancestor_volume
             != fresh.existing_ancestor_volume
         ):
-            raise _Stop(
+            stop_appearance(
+                appearance,
                 expected_destination,
                 "destination folder changed: it is not the same folder or "
                 "drive as in the preview; run a fresh preview",
             )
+            continue
         if fresh.target_exists or fresh.target_observation is not None:
-            raise _Stop(
+            stop_appearance(
+                appearance,
                 expected_destination,
                 "destination became occupied since the preview; "
                 "run a fresh preview",
@@ -539,12 +945,15 @@ def revalidate_plan(
                 plan.source_root, plan.source_root_observation
             )
     except ScanError as exc:
-        raise _Stop(
-            plan.source_root,
-            f"could not re-read the source folder: {exc}; run a fresh preview",
-        ) from exc
+        return Revalidation(
+            global_stop=_Stop(
+                plan.source_root,
+                f"could not re-read the source folder: {exc}; run a fresh preview",
+            )
+        )
 
     expected = {}
+    expected_appearance = {}
     for clip in plan.clips:
         expected[clip.source_path] = (
             clip.relative_path,
@@ -553,6 +962,7 @@ def revalidate_plan(
             clip.start,
             clip.observation,
         )
+        expected_appearance[clip.source_path] = clip_to_appearance.get(clip)
     actual = {}
     for candidate in scan.candidates:
         actual[candidate.source_path] = (
@@ -562,48 +972,56 @@ def revalidate_plan(
             candidate.start,
             candidate.observation,
         )
-    for path in sorted(
+    extras = sorted(
         set(actual) - set(expected),
         key=lambda item: (windows_key(item), item),
-    ):
-        raise _Stop(
-            path,
-            "a new eligible Clip appeared in the source since the preview; "
-            "run a fresh preview",
-        )
+    )
     for path in sorted(
         set(expected) - set(actual),
         key=lambda item: (windows_key(item), item),
     ):
-        raise _Stop(
-            path,
-            "a reviewed source Clip is missing or no longer eligible; "
-            "run a fresh preview",
-        )
+        appearance = expected_appearance.get(path)
+        if appearance is not None:
+            stop_appearance(
+                appearance,
+                path,
+                "a reviewed source Clip is missing or no longer eligible; "
+                "run a fresh preview",
+            )
     for path in sorted(
         set(expected) & set(actual),
         key=lambda item: (windows_key(item), item),
     ):
         expected_relative, expected_user, expected_name, expected_start, expected_obs = expected[path]
         actual_relative, actual_user, actual_name, actual_start, actual_obs = actual[path]
+        appearance = expected_appearance.get(path)
         if (
             expected_relative != actual_relative
             or expected_user != actual_user
             or expected_name != actual_name
             or expected_start != actual_start
         ):
-            raise _Stop(
-                path,
-                "source file list or path spelling changed since the preview; "
-                "run a fresh preview",
-            )
+            if appearance is not None:
+                stop_appearance(
+                    appearance,
+                    path,
+                    "source file list or path spelling changed since the "
+                    "preview; run a fresh preview",
+                )
+            continue
         if expected_obs != actual_obs:
-            raise _Stop(
-                path,
-                "source file details (which file it is, its type, its size "
-                "or when it last changed) changed since the preview; run a "
-                "fresh preview",
-            )
+            if appearance is not None:
+                stop_appearance(
+                    appearance,
+                    path,
+                    "source file details (which file it is, its type, its size "
+                    "or when it last changed) changed since the preview; run a "
+                    "fresh preview",
+                )
+    return Revalidation(
+        appearance_stops=tuple(stops.items()),
+        unapproved_new_sources=tuple(extras),
+    )
 
 
 def _source_check(clip, probe: DestinationProbe) -> Tuple[FileObservation, object]:
@@ -635,12 +1053,14 @@ def _source_check(clip, probe: DestinationProbe) -> Tuple[FileObservation, objec
     parent = os.path.dirname(clip.source_path)
     try:
         names = probe.scandir_names(parent)
+        matches = _probe_matching_names(
+            probe, parent, names, clip.filename
+        )
     except OSError as exc:
         raise _Stop(
             clip.source_path,
             f"could not check source folder before its move: {exc}",
         )
-    matches = matching_names(names, clip.filename)
     if matches != (clip.filename,):
         raise _Stop(
             clip.source_path,
@@ -657,7 +1077,7 @@ def _ensure_directory(
     created: Dict[str, DirectoryObservation],
     probe: DestinationProbe,
 ):
-    key = os.path.normcase(os.path.abspath(path))
+    key = os.path.abspath(path)
     state, observation, st, problem = _directory_state(path, probe)
     if state == "missing":
         if reviewed_observation is not None:
@@ -719,12 +1139,14 @@ def _check_target_vacant(
 ) -> None:
     try:
         names = probe.scandir_names(person_path)
+        matches = _probe_matching_names(
+            probe, person_path, names, filename
+        )
     except OSError as exc:
         raise _Stop(
             destination_path,
             f"could not check destination folder before moving: {exc}",
         )
-    matches = matching_names(names, filename)
     try:
         existing = probe.lstat(destination_path)
         lookup_exists = True
@@ -858,12 +1280,13 @@ def _plain_rename_error(exc: OSError, destination_path: str) -> str:
 def move_order(plan: LegacyPlan) -> Tuple:
     """Stable username order, newest first within each person."""
     ordered = []
+    clips_planned = plan.eligible_clips
     usernames = sorted(
-        {clip.username for clip in plan.clips},
+        {clip.username for clip in clips_planned},
         key=lambda name: (windows_key(name), name),
     )
     for username in usernames:
-        clips = [clip for clip in plan.clips if clip.username == username]
+        clips = [clip for clip in clips_planned if clip.username == username]
         ordered.extend(reversed(clips))
     return tuple(ordered)
 
@@ -887,7 +1310,10 @@ def apply_plan(
     lock_factory = lock_factory or (lambda: WindowsMoveLock())
     recycle_folder = recycle_folder or _send_folder_to_trash
 
-    total = len(plan.clips)
+    if plan.global_blockers:
+        first = plan.global_blockers[0]
+        return _failed_result(0, 0, first.path, first.reason)
+    total = len(plan.eligible_clips)
     moved = 0
     lock = None
     try:
@@ -907,10 +1333,48 @@ def apply_plan(
                 f"could not acquire the shared move lock: {exc}",
             )
 
-        try:
-            revalidate_plan(plan, clock=clock, sleep=sleep, probe=probe)
-        except _Stop as stop:
+        recheck = revalidate_plan(
+            plan, clock=clock, sleep=sleep, probe=probe
+        )
+        if recheck.global_stop is not None:
+            stop = recheck.global_stop
             return _failed_result(0, total, stop.path, stop.reason)
+        clip_to_appearance = _clip_appearances(plan)
+        stopped: Dict[object, _Stop] = {
+            appearance: stop
+            for appearance, stop in recheck.appearance_stops
+        }
+        stopped_order: List[object] = [
+            appearance for appearance, _ in recheck.appearance_stops
+        ]
+        will_attempt_any = any(
+            clip_to_appearance.get(clip) not in stopped
+            for clip in plan.eligible_clips
+        )
+        preserved_pending = 0
+        if total and will_attempt_any:
+            try:
+                existing_state = load_approved_state(
+                    plan.output_root, plan.source_root
+                )
+                preserved_pending = write_approved_state(
+                    plan, existing_state
+                )
+            except Exception as exc:
+                return _failed_result(
+                    0,
+                    total,
+                    approved_state_path(plan.output_root, plan.source_root),
+                    "could not save the approved mapping before moving: "
+                    + str(exc),
+                )
+
+        def record_stop(appearance, path: str, reason: str) -> None:
+            if appearance is None:
+                return
+            if appearance not in stopped:
+                stopped[appearance] = _Stop(path, reason)
+                stopped_order.append(appearance)
 
         destination_by_path = {
             item.destination_path: item
@@ -918,7 +1382,10 @@ def apply_plan(
         }
         created: Dict[str, DirectoryObservation] = {}
         order = move_order(plan)
-        for index, clip in enumerate(order):
+        for clip in order:
+            appearance = clip_to_appearance.get(clip)
+            if appearance in stopped:
+                continue
             if before_move is not None:
                 before_move(clip)
             try:
@@ -1018,9 +1485,8 @@ def apply_plan(
                     )
                     if outcome == "moved":
                         moved += 1
-                        return _failed_result(
-                            moved,
-                            total,
+                        record_stop(
+                            appearance,
                             clip.source_path,
                             (
                                 "the rename reported an error but the file "
@@ -1030,15 +1496,16 @@ def apply_plan(
                                 )
                             ),
                         )
-                    return _failed_result(
-                        moved,
-                        total,
+                        continue
+                    record_stop(
+                        appearance,
                         clip.source_path,
                         _plain_rename_error(exc, clip.destination_path),
                     )
+                    continue
                 moved += 1
             except _Stop as stop:
-                return _failed_result(moved, total, stop.path, stop.reason)
+                record_stop(appearance, stop.path, stop.reason)
             except KeyboardInterrupt:
                 return _failed_result(
                     moved,
@@ -1047,13 +1514,78 @@ def apply_plan(
                     "interrupted before the rename started",
                 )
             except OSError as exc:
-                return _failed_result(
-                    moved,
-                    total,
+                record_stop(
+                    appearance,
                     clip.source_path,
                     f"could not prepare or check the move: {exc}",
                 )
+        if total and moved == total and preserved_pending == 0:
+            try:
+                clear_approved_state(plan.output_root, plan.source_root)
+            except OSError:
+                pass
         trashed, trash_notes = _recycle_user_folders(plan, recycle_folder)
+        unapproved = tuple(recheck.unapproved_new_sources)
+        notices = tuple(
+            "New eligible source Clip appeared after review and was not "
+            f"moved: {_safe_display(path)}; run a fresh preview for its own "
+            "review and approval."
+            for path in unapproved
+        )
+        pending = total - moved
+        held_count = len(plan.held_clips)
+        stopped_problems = tuple(
+            (stopped[appearance].path, stopped[appearance].reason)
+            for appearance in stopped_order
+            if appearance in stopped
+        )
+        if stopped_order:
+            first = stopped[stopped_order[0]]
+            return MoveResult(
+                exit_code=1,
+                moved=moved,
+                pending=pending,
+                first_problem_path=first.path,
+                reason=first.reason,
+                succeeded=False,
+                trashed_folders=trashed,
+                trash_notes=trash_notes,
+                held=held_count,
+                partial=bool(moved and pending) or bool(plan.held_appearances),
+                notices=notices,
+                stopped_problems=stopped_problems,
+            )
+        if unapproved:
+            return MoveResult(
+                exit_code=1,
+                moved=moved,
+                pending=pending,
+                first_problem_path=unapproved[0],
+                reason=(
+                    "a new eligible source Clip appeared after the review; it "
+                    "was not moved and needs its own fresh preview and approval"
+                ),
+                succeeded=False,
+                trashed_folders=trashed,
+                trash_notes=trash_notes,
+                held=held_count,
+                partial=True,
+                notices=notices,
+            )
+        if plan.held_appearances:
+            first_blocker = plan.held_appearances[0].blockers[0]
+            return MoveResult(
+                exit_code=1,
+                moved=moved,
+                pending=0,
+                first_problem_path=first_blocker.path,
+                reason="held work remains: " + first_blocker.reason,
+                succeeded=False,
+                trashed_folders=trashed,
+                trash_notes=trash_notes,
+                held=len(plan.held_clips),
+                partial=True,
+            )
         return MoveResult(
             exit_code=0,
             moved=moved,

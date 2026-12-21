@@ -15,19 +15,20 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from core.legacy_fs import (
     InvalidInputError,
     directory_observation,
-    entry_kind,
     file_observation,
     is_reparse,
-    matching_names,
+    names_alias,
     path_spelling_matches,
     reject_path_text,
     windows_key,
 )
 from core.legacy_plan import (
+    Appearance,
     Blocker,
     DestinationTargetObservation,
     DirectoryObservation,
     FileObservation,
+    HeldAppearance,
     LegacyPlan,
     build_plan,
     destination_layout,
@@ -98,6 +99,12 @@ class DestinationProbe:
     def is_local_volume(self, path: str, st) -> bool:
         return _drive_is_local(path)
 
+    def child_names_alias(
+        self, parent_path: str, first: str, second: str
+    ) -> bool:
+        """Return True when *first* and *second* are one child name here."""
+        return names_alias(first, second)
+
 
 @dataclass(frozen=True)
 class DestinationReport:
@@ -109,6 +116,8 @@ class DestinationReport:
     output_root_observation: Optional[DirectoryObservation] = None
     source_volume: Optional[int] = None
     output_volume: Optional[int] = None
+    held_appearances: Tuple[HeldAppearance, ...] = ()
+    global_blockers: Tuple[Blocker, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,28 +125,70 @@ class _DirCheck:
     status: str  # "present", "missing" or "blocked"
     observation: Optional[DirectoryObservation] = None
     st: object = None
+    problems: Tuple[Tuple[str, str], ...] = ()
 
 
 class _Context:
     def __init__(self, probe: DestinationProbe):
         self.probe = probe
         self.blockers: List[Blocker] = []
+        self.global_blockers: List[Blocker] = []
+        self.held: Dict[Appearance, List[Blocker]] = {}
         self._names: Dict[str, Tuple[str, ...]] = {}
         self._dirs: Dict[Tuple[str, str], _DirCheck] = {}
 
-    def add(self, path: str, reason: str) -> None:
-        self.blockers.append(Blocker(path=path, reason=reason))
+    def add_global(self, path: str, reason: str) -> None:
+        blocker = Blocker(path=path, reason=reason)
+        self.blockers.append(blocker)
+        self.global_blockers.append(blocker)
+
+    def add_local(
+        self, appearance: Optional[Appearance], path: str, reason: str
+    ) -> None:
+        blocker = Blocker(path=path, reason=reason)
+        self.blockers.append(blocker)
+        if appearance is None:
+            self.global_blockers.append(blocker)
+        else:
+            self.held.setdefault(appearance, []).append(blocker)
+
+    def add_local_many(
+        self,
+        appearances: Iterable[Appearance],
+        path: str,
+        reason: str,
+    ) -> None:
+        seen = set()
+        for appearance in appearances:
+            if appearance in seen:
+                continue
+            seen.add(appearance)
+            self.add_local(appearance, path, reason)
 
     def names(self, path: str) -> Tuple[str, ...]:
-        key = os.path.normcase(os.path.abspath(path))
+        key = os.path.abspath(path)
         cached = self._names.get(key)
         if cached is None:
             cached = tuple(self.probe.scandir_names(path))
             self._names[key] = cached
         return cached
 
+    def alias_matches(
+        self,
+        parent_abs: str,
+        names: Iterable[str],
+        component: str,
+    ) -> Tuple[str, ...]:
+        matches: List[str] = []
+        for existing in names:
+            if existing == component or self.probe.child_names_alias(
+                parent_abs, existing, component
+            ):
+                matches.append(existing)
+        return tuple(matches)
+
     def directory(self, parent_abs: str, component: str, display_path: str) -> _DirCheck:
-        cache_key = (os.path.normcase(os.path.abspath(parent_abs)), component)
+        cache_key = (os.path.abspath(parent_abs), component)
         cached = self._dirs.get(cache_key)
         if cached is not None:
             return cached
@@ -152,44 +203,83 @@ class _Context:
         try:
             names = self.names(parent_abs)
         except OSError as exc:
-            self.add(display_path, f"could not check destination folder: {exc}")
-            return _DirCheck(status="blocked")
-        matches = matching_names(names, component)
+            return _DirCheck(
+                status="blocked",
+                problems=(
+                    (display_path, f"could not check destination folder: {exc}"),
+                ),
+            )
+        try:
+            matches = self.alias_matches(parent_abs, names, component)
+        except OSError as exc:
+            return _DirCheck(
+                status="blocked",
+                problems=(
+                    (
+                        display_path,
+                        "could not check whether destination folder names "
+                        f"collide: {exc}",
+                    ),
+                ),
+            )
         if len(matches) > 1:
             listed = ", ".join(sorted(matches))
-            self.add(
-                display_path,
-                "more than one existing entry has this name when letter case "
-                f"is ignored: {listed}",
+            return _DirCheck(
+                status="blocked",
+                problems=(
+                    (
+                        display_path,
+                        "more than one existing entry has this name on this "
+                        f"destination folder: {listed}",
+                    ),
+                ),
             )
-            return _DirCheck(status="blocked")
         if matches:
             actual_name = matches[0]
             if actual_name != component:
-                self.add(
-                    display_path,
-                    f"existing entry is spelled '{actual_name}', not "
-                    f"'{component}'; wrong spelling is not reused",
+                return _DirCheck(
+                    status="blocked",
+                    problems=(
+                        (
+                            display_path,
+                            f"existing entry is spelled '{actual_name}', not "
+                            f"'{component}'; wrong spelling is not reused",
+                        ),
+                    ),
                 )
-                return _DirCheck(status="blocked")
             try:
                 st = self.probe.lstat(intended_abs)
             except OSError as exc:
-                self.add(
-                    display_path, f"could not check destination folder: {exc}"
+                return _DirCheck(
+                    status="blocked",
+                    problems=(
+                        (
+                            display_path,
+                            f"could not check destination folder: {exc}",
+                        ),
+                    ),
                 )
-                return _DirCheck(status="blocked")
             if is_reparse(st):
-                self.add(
-                    display_path,
-                    "existing entry is a link or junction; links are not followed",
+                return _DirCheck(
+                    status="blocked",
+                    problems=(
+                        (
+                            display_path,
+                            "existing entry is a link or junction; links are "
+                            "not followed",
+                        ),
+                    ),
                 )
-                return _DirCheck(status="blocked")
             if not stat.S_ISDIR(st.st_mode):
-                self.add(
-                    display_path, "existing entry is not an ordinary folder"
+                return _DirCheck(
+                    status="blocked",
+                    problems=(
+                        (
+                            display_path,
+                            "existing entry is not an ordinary folder",
+                        ),
+                    ),
                 )
-                return _DirCheck(status="blocked")
             observation = directory_observation(display_path, st)
             return _DirCheck(
                 status="present", observation=observation, st=st
@@ -199,16 +289,24 @@ class _Context:
         except FileNotFoundError:
             return _DirCheck(status="missing")
         except OSError as exc:
-            self.add(display_path, f"could not check destination folder: {exc}")
-            return _DirCheck(status="blocked")
-        # Actual Windows lookup found something even though the parent listing
-        # showed no matching name: an 8.3 short name or other hidden name.
-        self.add(
-            display_path,
-            "existing entry is reached only through a different spelling or "
-            "short name; it is not reused",
+            return _DirCheck(
+                status="blocked",
+                problems=(
+                    (display_path, f"could not check destination folder: {exc}"),
+                ),
+            )
+        # Actual lookup found something even though the parent listing showed
+        # no matching name: an 8.3 short name or other hidden name.
+        return _DirCheck(
+            status="blocked",
+            problems=(
+                (
+                    display_path,
+                    "existing entry is reached only through a different "
+                    "spelling or short name; it is not reused",
+                ),
+            ),
         )
-        return _DirCheck(status="blocked")
 
 
 def _inspect_root(
@@ -223,11 +321,11 @@ def _inspect_root(
     try:
         text = reject_path_text(raw_path)
     except InvalidInputError as exc:
-        ctx.add(raw_path, str(exc))
+        ctx.add_global(raw_path, str(exc))
         return None, None, None, None
     spelling_ok, spelling_why = path_spelling_matches(text, ctx.names)
     if not spelling_ok:
-        ctx.add(raw_path, f"{label} folder path: {spelling_why}")
+        ctx.add_global(raw_path, f"{label} folder path: {spelling_why}")
         return None, None, None, None
     absolute = os.path.abspath(text)
     drive, tail = os.path.splitdrive(absolute)
@@ -236,13 +334,15 @@ def _inspect_root(
     try:
         st = ctx.probe.lstat(start)
     except OSError as exc:
-        ctx.add(raw_path, f"could not check {label} folder: {exc}")
+        ctx.add_global(raw_path, f"could not check {label} folder: {exc}")
         return None, None, None, None
     if is_reparse(st):
-        ctx.add(raw_path, f"{label} folder path goes through a link or junction")
+        ctx.add_global(
+            raw_path, f"{label} folder path goes through a link or junction"
+        )
         return None, None, None, None
     if not stat.S_ISDIR(st.st_mode):
-        ctx.add(raw_path, f"{label} folder path is not a folder")
+        ctx.add_global(raw_path, f"{label} folder path is not a folder")
         return None, None, None, None
     current = start
     for part in parts:
@@ -250,19 +350,19 @@ def _inspect_root(
         try:
             st = ctx.probe.lstat(current)
         except FileNotFoundError:
-            ctx.add(raw_path, f"{label} folder does not exist")
+            ctx.add_global(raw_path, f"{label} folder does not exist")
             return None, None, None, None
         except OSError as exc:
-            ctx.add(raw_path, f"could not check {label} folder: {exc}")
+            ctx.add_global(raw_path, f"could not check {label} folder: {exc}")
             return None, None, None, None
         if is_reparse(st):
-            ctx.add(
+            ctx.add_global(
                 raw_path,
                 f"{label} folder path goes through a link or junction at {current}",
             )
             return None, None, None, None
         if not stat.S_ISDIR(st.st_mode):
-            ctx.add(
+            ctx.add_global(
                 raw_path,
                 f"{label} folder path entry is not an ordinary folder: {current}",
             )
@@ -275,7 +375,7 @@ def _unique_sorted(blockers: List[Blocker]) -> Tuple[Blocker, ...]:
     seen = set()
     unique: List[Blocker] = []
     for blocker in blockers:
-        key = (windows_key(blocker.path), blocker.reason)
+        key = (blocker.path, blocker.reason)
         if key not in seen:
             seen.add(key)
             unique.append(blocker)
@@ -308,19 +408,25 @@ def inspect_destinations(
         try:
             source_volume = ctx.probe.volume_key(source_abs, source_st)
         except OSError as exc:
-            ctx.add(plan.source_root, f"could not check input volume: {exc}")
+            ctx.add_global(
+                plan.source_root, f"could not check input volume: {exc}"
+            )
     if output_st is not None and output_abs is not None:
         try:
             output_volume = ctx.probe.volume_key(output_abs, output_st)
         except OSError as exc:
-            ctx.add(plan.output_root, f"could not check output volume: {exc}")
+            ctx.add_global(
+                plan.output_root, f"could not check output volume: {exc}"
+            )
         try:
             local = ctx.probe.is_local_volume(output_abs, output_st)
         except OSError as exc:
-            ctx.add(plan.output_root, f"could not check output drive type: {exc}")
+            ctx.add_global(
+                plan.output_root, f"could not check output drive type: {exc}"
+            )
             local = True
         if not local:
-            ctx.add(
+            ctx.add_global(
                 plan.output_root,
                 "output folder is not on a local Windows drive",
             )
@@ -329,33 +435,30 @@ def inspect_destinations(
             and output_volume is not None
             and source_volume != output_volume
         ):
-            ctx.add(
+            ctx.add_global(
                 plan.output_root,
                 "output folder is on a different volume from the input folder",
             )
 
-    # Plan-level checks: component validity, username aliases, target clashes.
-    unique_usernames = sorted({clip.username for clip in plan.clips})
-    names_by_key: Dict[str, List[str]] = {}
-    for username in unique_usernames:
-        names_by_key.setdefault(windows_key(username), []).append(username)
-    equivalent_names: Dict[str, List[str]] = {}
-    for group in names_by_key.values():
-        if len(group) > 1:
-            for username in group:
-                equivalent_names[username] = [
-                    other for other in group if other != username
-                ]
+    def appearance_for(clip) -> Optional[Appearance]:
+        for appearance in plan.appearances:
+            if clip in appearance.clips:
+                return appearance
+        return None
 
-    expected_by_clip: List[Tuple[object, str, str, str, str, bool]] = []
-    destinations_by_key: Dict[str, List[Tuple[str, object]]] = {}
+    expected_by_clip: List[
+        Tuple[object, Optional[Appearance], str, str, str, str, bool]
+    ] = []
+    layout_rows: List[Tuple[object, Optional[Appearance], object]] = []
     for clip in plan.clips:
+        appearance = appearance_for(clip)
         layout = destination_layout(
             plan.output_root,
             clip.username,
             clip.planned_date,
             clip.filename,
         )
+        layout_rows.append((clip, appearance, layout))
         day_name = layout.day_name
         day_display = layout.day_folder_path
         person_display = layout.person_folder_path
@@ -364,16 +467,22 @@ def inspect_destinations(
         components_ok = True
         day_problem = _component_problem(day_name)
         if day_problem:
-            ctx.add(day_display, f"Day Folder name {day_problem}")
+            ctx.add_local(
+                appearance, day_display, f"Day Folder name {day_problem}"
+            )
             components_ok = False
         username_problem = _component_problem(clip.username)
         if username_problem:
-            ctx.add(person_display, f"username {username_problem}")
+            ctx.add_local(
+                appearance, person_display, f"username {username_problem}"
+            )
             components_ok = False
         filename_problem = _component_problem(clip.filename)
         if filename_problem:
-            ctx.add(
-                expected_destination, f"filename {filename_problem}"
+            ctx.add_local(
+                appearance,
+                expected_destination,
+                f"filename {filename_problem}",
             )
             components_ok = False
 
@@ -381,30 +490,17 @@ def inspect_destinations(
             clip.destination_path
         ) == os.path.normpath(expected_destination)
         if not layout_ok:
-            ctx.add(
+            ctx.add_local(
+                appearance,
                 clip.destination_path,
                 "planned destination does not match "
                 "Recordings-YYYYMMDD/<username>/<original filename>",
             )
 
-        if clip.username in equivalent_names:
-            others = ", ".join(
-                repr(other) for other in sorted(equivalent_names[clip.username])
-            )
-            ctx.add(
-                person_display,
-                f"username '{clip.username}' differs only by letter case from "
-                f"another planned username: {others}; names that differ only "
-                "by case are not merged",
-            )
-
-        key = windows_key(os.path.normpath(expected_destination))
-        destinations_by_key.setdefault(key, []).append(
-            (expected_destination, clip)
-        )
         expected_by_clip.append(
             (
                 clip,
+                appearance,
                 day_name,
                 day_display,
                 person_display,
@@ -413,28 +509,113 @@ def inspect_destinations(
             )
         )
 
-    for group in destinations_by_key.values():
-        if len(group) < 2:
-            continue
-        exact: Dict[str, List[object]] = {}
-        for destination, clip in group:
-            exact.setdefault(destination, []).append(clip)
-        for destination, clips in exact.items():
-            if len(clips) > 1:
-                ctx.add(
+    # Planned sibling conflicts, checked under each exact destination parent.
+    rows_by_day: Dict[str, List[Tuple[object, Optional[Appearance], object]]] = {}
+    for row in layout_rows:
+        key = os.path.normpath(row[2].day_folder_path)
+        rows_by_day.setdefault(key, []).append(row)
+    for rows in rows_by_day.values():
+        day_folder_display = rows[0][2].day_folder_path
+        day_parent_abs = os.path.abspath(os.path.dirname(day_folder_display))
+        rows_by_person: Dict[str, List[Tuple[object, Optional[Appearance], object]]] = {}
+        for row in rows:
+            rows_by_person.setdefault(row[0].username, []).append(row)
+
+        def _add_for_rows(
+            selected_rows, path: str, reason: str
+        ) -> None:
+            appearances = [
+                row[1] for row in selected_rows if row[1] is not None
+            ]
+            if appearances:
+                ctx.add_local_many(appearances, path, reason)
+            else:
+                ctx.add_local(None, path, reason)
+
+        usernames = sorted(rows_by_person, key=lambda name: (windows_key(name), name))
+        for index, first_name in enumerate(usernames):
+            first_rows = rows_by_person[first_name]
+            first_path = first_rows[0][2].person_folder_path
+            for second_name in usernames[index + 1:]:
+                second_rows = rows_by_person[second_name]
+                second_path = second_rows[0][2].person_folder_path
+                try:
+                    aliases = ctx.probe.child_names_alias(
+                        day_parent_abs, first_name, second_name
+                    )
+                except OSError as exc:
+                    reason = (
+                        f"could not check whether planned person folders "
+                        f"'{first_name}' and '{second_name}' collide on this "
+                        f"destination folder: {exc}"
+                    )
+                    _add_for_rows(first_rows, first_path, reason)
+                    _add_for_rows(second_rows, second_path, reason)
+                    continue
+                if not aliases:
+                    continue
+                reason = (
+                    f"planned person folders '{first_name}' and '{second_name}' "
+                    "are treated as the same name on this destination folder "
+                    "(including letter case); both are held"
+                )
+                _add_for_rows(first_rows, first_path, reason)
+                _add_for_rows(second_rows, second_path, reason)
+
+        for username, person_rows in rows_by_person.items():
+            person_display = person_rows[0][2].person_folder_path
+            person_parent_abs = os.path.abspath(person_display)
+            by_filename: Dict[str, List[Tuple[object, Optional[Appearance], object]]] = {}
+            for row in person_rows:
+                by_filename.setdefault(row[0].filename, []).append(row)
+            for filename, same_name_rows in by_filename.items():
+                if len(same_name_rows) < 2:
+                    continue
+                destination = same_name_rows[0][2].destination_path
+                _add_for_rows(
+                    same_name_rows,
                     destination,
                     "more than one source Clip is planned for the same "
-                    f"destination ({len(clips)} Clips)",
+                    f"destination ({len(same_name_rows)} Clips)",
                 )
-        if len(exact) > 1:
-            destinations = list(exact)
-            for destination in destinations:
-                others = [other for other in destinations if other != destination]
-                ctx.add(
-                    destination,
-                    "destination collides with another planned destination "
-                    "that differs only by letter case: " + ", ".join(others),
-                )
+            filenames = sorted(
+                by_filename, key=lambda name: (windows_key(name), name)
+            )
+            for index, first_file in enumerate(filenames):
+                first_rows = by_filename[first_file]
+                first_destination = first_rows[0][2].destination_path
+                for second_file in filenames[index + 1:]:
+                    second_rows = by_filename[second_file]
+                    second_destination = second_rows[0][2].destination_path
+                    try:
+                        aliases = ctx.probe.child_names_alias(
+                            person_parent_abs, first_file, second_file
+                        )
+                    except OSError as exc:
+                        reason = (
+                            f"could not check whether planned destinations "
+                            f"'{first_file}' and '{second_file}' collide on "
+                            f"this destination folder: {exc}"
+                        )
+                        _add_for_rows(first_rows, first_destination, reason)
+                        _add_for_rows(second_rows, second_destination, reason)
+                        continue
+                    if not aliases:
+                        continue
+                    _add_for_rows(
+                        first_rows,
+                        first_destination,
+                        "destination collides with another planned destination "
+                        "that differs only by letter case or is treated as the "
+                        f"same name on this destination folder: {second_destination}",
+                    )
+                    _add_for_rows(
+                        second_rows,
+                        second_destination,
+                        "destination collides with another planned destination "
+                        "that differs only by letter case or is treated as the "
+                        f"same name on this destination folder: {first_destination}",
+                    )
 
     observations: List[DestinationTargetObservation] = []
     can_probe = (
@@ -445,6 +626,7 @@ def inspect_destinations(
     )
     for (
         clip,
+        appearance,
         day_name,
         day_display,
         person_display,
@@ -456,6 +638,8 @@ def inspect_destinations(
 
         day_abs = os.path.join(output_abs, day_name)
         day_check = ctx.directory(output_abs, day_name, day_display)
+        for problem_path, problem_reason in day_check.problems:
+            ctx.add_local(appearance, problem_path, problem_reason)
         day_obs = day_check.observation if day_check.status == "present" else None
         person_obs: Optional[DirectoryObservation] = None
         person_st = None
@@ -468,6 +652,8 @@ def inspect_destinations(
             person_check = ctx.directory(
                 day_abs, person_component, person_display
             )
+            for problem_path, problem_reason in person_check.problems:
+                ctx.add_local(appearance, problem_path, problem_reason)
             if person_check.status == "present":
                 person_obs = person_check.observation
                 person_st = person_check.st
@@ -493,7 +679,8 @@ def inspect_destinations(
                     ancestor_abs, ancestor_st
                 )
             except OSError as exc:
-                ctx.add(
+                ctx.add_local(
+                    appearance,
                     expected_destination,
                     f"could not check destination volume: {exc}",
                 )
@@ -502,7 +689,8 @@ def inspect_destinations(
             and ancestor_volume is not None
             and ancestor_volume != source_volume
         ):
-            ctx.add(
+            ctx.add_local(
+                appearance,
                 expected_destination,
                 "destination is on a different volume from the source Clip",
             )
@@ -511,7 +699,8 @@ def inspect_destinations(
             and source_st is not None
             and clip.observation.device != source_st.st_dev
         ):
-            ctx.add(
+            ctx.add_local(
+                appearance,
                 clip.source_path,
                 "source Clip is on a different volume from the input folder",
             )
@@ -524,60 +713,86 @@ def inspect_destinations(
             try:
                 names = ctx.names(person_abs)
             except OSError as exc:
-                ctx.add(
+                ctx.add_local(
+                    appearance,
                     expected_destination,
                     f"could not check destination: {exc}",
                 )
                 names = None
             if names is not None:
-                matches = list(matching_names(names, clip.filename))
-                destination_st = None
-                lookup_exists = False
-                lookup_failed = False
                 try:
-                    destination_st = ctx.probe.lstat(destination_abs)
-                    lookup_exists = True
-                except FileNotFoundError:
-                    lookup_exists = False
-                except OSError as exc:
-                    lookup_failed = True
-                    ctx.add(
-                        expected_destination,
-                        f"could not check destination: {exc}",
+                    matches = ctx.alias_matches(
+                        person_abs, names, clip.filename
                     )
-                if not lookup_failed and (matches or lookup_exists):
-                    target_exists = True
-                    if destination_st is None and matches:
-                        try:
-                            destination_st = ctx.probe.lstat(
-                                os.path.join(person_abs, matches[0])
-                            )
-                        except OSError:
-                            destination_st = None
-                    if destination_st is not None:
-                        target_observation = file_observation(destination_st)
-                    if matches and lookup_exists:
-                        if matches[0] != clip.filename:
+                except OSError as exc:
+                    ctx.add_local(
+                        appearance,
+                        expected_destination,
+                        "could not check whether destination names collide: "
+                        f"{exc}",
+                    )
+                    matches = None
+                if matches is not None:
+                    destination_st = None
+                    lookup_exists = False
+                    lookup_failed = False
+                    try:
+                        destination_st = ctx.probe.lstat(destination_abs)
+                        lookup_exists = True
+                    except FileNotFoundError:
+                        lookup_exists = False
+                    except OSError as exc:
+                        lookup_failed = True
+                        ctx.add_local(
+                            appearance,
+                            expected_destination,
+                            f"could not check destination: {exc}",
+                        )
+                    if not lookup_failed and (matches or lookup_exists):
+                        target_exists = True
+                        if destination_st is None and matches:
+                            try:
+                                destination_st = ctx.probe.lstat(
+                                    os.path.join(person_abs, matches[0])
+                                )
+                            except OSError:
+                                destination_st = None
+                        if destination_st is not None:
+                            target_observation = file_observation(destination_st)
+                        if matches and lookup_exists:
+                            if (
+                                matches == (clip.filename,)
+                            ):
+                                reason = (
+                                    "destination already occupied; nothing "
+                                    "will be overwritten"
+                                )
+                            elif len(matches) > 1:
+                                reason = (
+                                    "destination already occupied by existing "
+                                    "entries: "
+                                    + ", ".join(repr(item) for item in matches)
+                                )
+                            else:
+                                reason = (
+                                    "destination already occupied by an "
+                                    "existing entry spelled "
+                                    f"'{matches[0]}'"
+                                )
+                        elif lookup_exists and not matches:
                             reason = (
                                 "destination already occupied by an existing "
-                                f"entry spelled '{matches[0]}'"
+                                "entry reached through a different spelling or "
+                                "short name"
                             )
                         else:
                             reason = (
-                                "destination already occupied; nothing will "
-                                "be overwritten"
+                                "destination already occupied; nothing will be "
+                                "overwritten"
                             )
-                    elif lookup_exists and not matches:
-                        reason = (
-                            "destination already occupied by an existing entry "
-                            "reached through a different spelling or short name"
+                        ctx.add_local(
+                            appearance, expected_destination, reason
                         )
-                    else:
-                        reason = (
-                            "destination already occupied; nothing will be "
-                            "overwritten"
-                        )
-                    ctx.add(expected_destination, reason)
 
         observations.append(
             DestinationTargetObservation(
@@ -594,6 +809,16 @@ def inspect_destinations(
             )
         )
 
+    held_appearances: List[HeldAppearance] = []
+    for appearance in plan.appearances:
+        blockers = ctx.held.get(appearance)
+        if blockers:
+            held_appearances.append(
+                HeldAppearance(
+                    appearance=appearance,
+                    blockers=_unique_sorted(list(blockers)),
+                )
+            )
     return DestinationReport(
         blockers=_unique_sorted(ctx.blockers),
         observations=tuple(observations),
@@ -601,6 +826,8 @@ def inspect_destinations(
         output_root_observation=output_observation,
         source_volume=source_volume,
         output_volume=output_volume,
+        held_appearances=tuple(held_appearances),
+        global_blockers=_unique_sorted(ctx.global_blockers),
     )
 
 
@@ -616,6 +843,10 @@ def build_checked_plan(
     destination_probe: Optional[DestinationProbe] = None,
     source_observed_at: Optional[float] = None,
     single_person: bool = False,
+    restored_appearances: Iterable[Appearance] = (),
+    extra_held_appearances: Iterable[
+        Tuple[Appearance, Iterable[Blocker]]
+    ] = (),
 ) -> LegacyPlan:
     """Build the pure plan, then attach read-only destination checks to it."""
     plan = build_plan(
@@ -628,11 +859,59 @@ def build_checked_plan(
         output_root_observation=output_root_observation,
         source_observed_at=source_observed_at,
         single_person=single_person,
+        restored_appearances=restored_appearances,
     )
     report = inspect_destinations(plan, probe=destination_probe)
+    held_map = {
+        item.appearance: list(item.blockers)
+        for item in report.held_appearances
+    }
+    all_blockers = list(report.blockers)
+    for appearance, blockers in extra_held_appearances:
+        for blocker in blockers:
+            held_map.setdefault(appearance, []).append(blocker)
+            all_blockers.append(blocker)
+    held_appearances = []
+    for appearance in plan.appearances:
+        blockers = held_map.get(appearance)
+        if blockers:
+            seen = set()
+            unique = []
+            for blocker in blockers:
+                key = (blocker.path, blocker.reason)
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(blocker)
+            unique.sort(
+                key=lambda item: (
+                    windows_key(item.path),
+                    item.path,
+                    item.reason,
+                )
+            )
+            held_appearances.append(
+                HeldAppearance(
+                    appearance=appearance,
+                    blockers=tuple(unique),
+                )
+            )
+    blockers_seen = set()
+    unique_blockers = []
+    for blocker in all_blockers:
+        key = (blocker.path, blocker.reason)
+        if key not in blockers_seen:
+            blockers_seen.add(key)
+            unique_blockers.append(blocker)
+    unique_blockers.sort(
+        key=lambda item: (
+            windows_key(item.path),
+            item.path,
+            item.reason,
+        )
+    )
     return replace(
         plan,
-        blockers=report.blockers,
+        blockers=tuple(unique_blockers),
         source_root_observation=(
             report.source_root_observation or plan.source_root_observation
         ),
@@ -642,4 +921,6 @@ def build_checked_plan(
         source_volume=report.source_volume,
         output_volume=report.output_volume,
         destination_observations=report.observations,
+        held_appearances=tuple(held_appearances),
+        global_blockers=report.global_blockers,
     )

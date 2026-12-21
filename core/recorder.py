@@ -45,11 +45,13 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Tuple
 
 from . import day_folders
 from .paths import PROJECT_ROOT
+from .recording_claims import RecordingClaimBook
 
 logger = logging.getLogger(__name__)
 
@@ -362,7 +364,9 @@ class RecorderSettings:
     is what a run with no Schedule file uses. ``retry_limit`` None keeps today's
     endless reconnection; a number caps consecutive failed attempts.
     ``retry_reset_seconds`` is how long a child must have lived for its exit to
-    count as a good run and start the attempt count over.
+    count as a good run and start the attempt count over. ``stream_username``
+    is the exact Stream List username that owns a Person Folder; it is appended
+    last so existing positional callers keep working.
     """
 
     stream_url: str
@@ -376,6 +380,31 @@ class RecorderSettings:
     recording_day_rule: Optional[Callable[[datetime.datetime], datetime.date]] = None
     retry_limit: Optional[int] = None
     retry_reset_seconds: float = 120.0
+    stream_username: str = ""
+
+
+def _first_clip_filename(
+    settings: RecorderSettings,
+    recording_day: Optional[datetime.date],
+    moment: datetime.datetime,
+) -> str:
+    """Return the exact first Clip filename ffmpeg will open at *moment*."""
+    if settings.clip_name_prefix:
+        if recording_day is None:
+            return (
+                settings.clip_name_prefix
+                + moment.strftime(day_folders.DAY_FOLDER_DATE_FORMAT)
+                + "_"
+                + moment.strftime("%H%M%S.mp4")
+            )
+        date_text = recording_day.strftime(day_folders.DAY_FOLDER_DATE_FORMAT)
+        return (
+            settings.clip_name_prefix
+            + date_text
+            + "_"
+            + moment.strftime("%H%M%S.mp4")
+        )
+    return moment.strftime(CLIP_NAME_PATTERN)
 
 
 def _clip_name_pattern(
@@ -743,6 +772,10 @@ class Recorder:
         # keeps leftovers from an earlier run out of the log.
         self._last_clip: Optional[str] = None
         self._clips_at_start = set()
+        # Durable ownership and same-second Clip protection for this run.
+        self._claim_book_instance: Optional[RecordingClaimBook] = None
+        self._active_claim = None
+        self._clip_owner = uuid.uuid4().hex
 
     # ------------------------------------------------------------------
     # Process lifecycle
@@ -783,8 +816,11 @@ class Recorder:
                 return True
             self._close_clip_for_new_day(recording_day, folder)
 
+        prepared = self._prepare_person_folder(recording_day)
+        if prepared is None:
+            return False
         self._recording_day = recording_day
-        self._clip_folder = folder
+        self._clip_folder = prepared
         return self._start_child(moment)
 
     def begin_new_day_if_needed(self, moment: datetime.datetime) -> bool:
@@ -814,8 +850,11 @@ class Recorder:
 
         folder = clip_folder_for(self._settings, recording_day)
         self._close_clip_for_new_day(recording_day, folder)
+        prepared = self._prepare_person_folder(recording_day)
+        if prepared is None:
+            return False
         self._recording_day = recording_day
-        self._clip_folder = folder
+        self._clip_folder = prepared
         return self._start_child(moment)
 
     def use_recording_day_rule(self, rule) -> None:
@@ -828,6 +867,53 @@ class Recorder:
         edit apply from the next start and never move a session mid-Clip.
         """
         self._settings = replace(self._settings, recording_day_rule=rule)
+
+    def _claim_book(self) -> RecordingClaimBook:
+        if self._claim_book_instance is None:
+            self._claim_book_instance = RecordingClaimBook(
+                self._settings.output_dir, self._settings.folder_prefix
+            )
+        return self._claim_book_instance
+
+    def _person_username(self) -> str:
+        return self._settings.stream_username or self._settings.person_name
+
+    def _prepare_person_folder(
+        self, recording_day: datetime.date
+    ) -> Optional[str]:
+        """Claim and validate the Person Folder before any Clip is written."""
+        if not self._settings.person_name:
+            self._active_claim = None
+            return clip_folder_for(self._settings, recording_day)
+        result = self._claim_book().prepare(
+            recording_day,
+            self._person_username(),
+            self._settings.person_name,
+        )
+        if not result.ok or result.claim is None:
+            logger.error(result.reason)
+            self._active_claim = None
+            return None
+        claim = result.claim
+        if claim.clean_name != self._settings.person_name:
+            updates = {"person_name": claim.clean_name}
+            if self._settings.clip_name_prefix:
+                updates["clip_name_prefix"] = claim.clean_name + "_"
+            self._settings = replace(self._settings, **updates)
+        self._active_claim = claim
+        return claim.folder_path
+
+    def _reserve_first_clip(self, folder: str, moment: datetime.datetime):
+        filename = _first_clip_filename(
+            self._settings, self._recording_day, moment
+        )
+        return self._claim_book().reserve_clip(
+            self._recording_day or moment.date(),
+            folder,
+            filename,
+            self._clip_owner,
+            self._person_username() if self._settings.person_name else "",
+        )
 
     def _close_clip_for_new_day(
         self, recording_day: datetime.date, folder: str
@@ -868,10 +954,27 @@ class Recorder:
             return True
 
         folder = self._clip_folder or self._settings.output_dir
-        try:
-            os.makedirs(folder, exist_ok=True)
-        except OSError as error:
-            logger.error(f"Could not create the folder '{folder}': {error}")
+        if self._settings.person_name:
+            if self._active_claim is None:
+                logger.error(
+                    "Could not start recording: the Person Folder claim is missing."
+                )
+                return False
+            ok, reason = self._claim_book().verify(self._active_claim)
+            if not ok:
+                logger.error(reason)
+                return False
+            folder = self._active_claim.folder_path
+        else:
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError as error:
+                logger.error(f"Could not create the folder '{folder}': {error}")
+                return False
+
+        reservation = self._reserve_first_clip(folder, moment)
+        if not reservation.ok:
+            logger.error(reservation.reason)
             return False
 
         # Note what is already in the folder: those files belong to an earlier
