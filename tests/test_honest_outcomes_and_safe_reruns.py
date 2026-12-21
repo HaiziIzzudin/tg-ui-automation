@@ -236,7 +236,8 @@ def test_mixed_outcome_then_safe_rerun_through_real_entry(
     assert first.read_bytes() == first_bytes
     assert second.read_bytes() == second_bytes
     assert not list(bilal.glob(TEMP_PREFIX + "*"))
-    assert len(runner.writes) == 2
+    assert len(runner.writes) == 1
+    assert runner.joins == []
     lines = note_lines(day_folder)
     assert any(line.startswith("FIXED") and ALIF_DAY_FILE in line for line in lines)
     assert not any(
@@ -251,14 +252,16 @@ def test_mixed_outcome_then_safe_rerun_through_real_entry(
     assert "Unfinished:     Bilal:" in block
     assert BILAL_FIRST in block or "Bilal_261106_230000.mp4" in block
     assert "Fixed Copy check" in block
-    assert "after one targeted rewrite" in block
+    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in block
+    assert "no sound rewrite was attempted and the join was not built" in block
+    assert "after one targeted rewrite" not in block
     assert "pictures in previously verified copies: 0" in block
     assert "no earlier Fixed Copy passed" in block
     assert "the failed Clip's own picture count is 176" in block
     assert "check F4 at the Fixed Copy check" in block
     assert "clock basis: presentation clock" in block
     assert "copy picture end 5.866666" in block
-    assert "sound end 5.799999" in block
+    assert "sound end 5.800000" in block
     assert "copy pictures 176" in block
     assert "Original pictures 176" in block
     assert "People:         2 (1 finished, 1 stopped)" in block
@@ -563,7 +566,13 @@ def test_a_failed_rewrite_write_is_reported_as_a_write_failure_through_entry(
     assert code == EXIT_STOPPED
     assert files_unchanged(first, second)
     block = "\n".join(summary_block(day_folder))
-    assert "could not be written" in block
+    # No correction writer is enabled for this ladder yet: the exact refusal
+    # stops before any second write, so the injected rewrite write is never
+    # reached and is not reported as a write failure.
+    assert writes["count"] == 1
+    assert "could not be written" not in block
+    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in block
+    assert "no sound rewrite was attempted and the join was not built" in block
     assert "after one targeted rewrite" not in block
     assert "Fixed Copy check" in block
     assert BILAL_FIRST in block

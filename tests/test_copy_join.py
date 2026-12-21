@@ -689,6 +689,9 @@ def test_each_copy_is_checked_against_its_clip_and_a_failing_one_is_retried(
                 if attempts[os.path.basename(source)] == 1:
                     tool.media[command[-1]] = (1, 1 / 30)
                     tool.converted[command[-1]] = 1
+                    # Keep the sound consistent with the shortened picture so
+                    # this stays a non-sound count refusal control.
+                    tool.sound_ends[command[-1]] = 1 / 30
         return outcome
 
     result = make_engine(
@@ -720,6 +723,7 @@ def test_a_copy_that_keeps_failing_leaves_the_day_unfinished_and_the_clip_reacha
             if os.path.basename(source) == "Alif_260105_233000.mp4":
                 tool.media[command[-1]] = (1, 1 / 30)
                 tool.converted[command[-1]] = 1
+                tool.sound_ends[command[-1]] = 1 / 30
         return outcome
 
     first = make_engine(

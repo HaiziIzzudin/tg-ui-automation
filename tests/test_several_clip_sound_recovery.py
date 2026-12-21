@@ -263,29 +263,20 @@ def _two_clip_day(tmp_path, tool):
 
 
 @pytest.mark.parametrize(
-    "label,original_native,copy_pictures,shorten",
+    "label,shorten,expected_microseconds",
     [
-        ("genuine-66.7ms", 176, 176, 2 / 30),
-        ("genuine-100ms", 176, 176, 3 / 30),
-        ("explained-66.7ms", 178, 178, 0.0),
-        ("explained-100ms", 179, 179, 0.0),
+        ("45,333us", 45_333 / 1_000_000, "45333"),
+        ("66,667us", 2 / 30, "66666"),
+        ("100,000us", 3 / 30, "99999"),
     ],
 )
-def test_a_proved_retimed_copy_sound_shortfall_is_repaired_once(
-    tmp_path, clock, caplog, label, original_native, copy_pictures, shorten
+def test_a_constituent_sound_shortfall_is_refused_by_exact_proof_without_rewrite_or_join(
+    tmp_path, clock, caplog, label, shorten, expected_microseconds
 ):
     tool = FakeRecordingTool()
     day_folder, person, first, second = _two_clip_day(tmp_path, tool)
-    # The source's own count and the conversion count can differ by the
-    # re-timing rounding the check allows.
-    tool.media[str(first)] = (original_native, original_native / 30)
-    tool.converted[str(first)] = 176
-    runner = _control_copy(
-        tool,
-        first.name,
-        copy_pictures=copy_pictures,
-        shorten=shorten,
-    )
+    before = snapshot(day_folder)
+    runner = _control_copy(tool, first.name, shorten=shorten)
     caplog.set_level("INFO", logger="core.cleanup_engine")
 
     result = make_engine(
@@ -293,33 +284,27 @@ def test_a_proved_retimed_copy_sound_shortfall_is_repaired_once(
         index_check=ready_index_check,
     ).run()
 
-    assert result.exit_code == EXIT_COMPLETE, result.reason
-    assert len(runner.writes) == 2
-    expected_end = copy_pictures / 30
-    assert _atrim_target(runner.writes[1]) == pytest.approx(expected_end)
-    final = day_folder / "Alif_20260105_230000.mp4"
-    assert final.is_file()
-    # Clip order: the copies were joined in recording order.
-    listed = runner.joined[0]
-    assert len(listed) == 2
-    assert "copy-01" in os.path.basename(listed[0])
-    assert "copy-02" in os.path.basename(listed[1])
-    # Exact summed picture count and presented track ends.
-    total = copy_pictures + 100
-    final_facts = tool._lookup(tool.media, str(final))
-    assert final_facts == (total, pytest.approx(total / 30))
-    assert tool._lookup(tool.converted, str(final)) == total
-    assert tool._lookup(tool.sound_ends, str(final)) == pytest.approx(
-        total / 30 + cleanup_engine.SOUND_FRAME_SECONDS
+    assert result.exit_code == EXIT_STOPPED
+    # No targeted rewrite, no unchanged retry, and no join of the remaining copy.
+    assert len(runner.writes) == 1
+    assert runner.joined == []
+    assert first.read_bytes() == b"clip bytes"
+    assert second.read_bytes() == b"clip bytes"
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert set(snapshot(day_folder)) - set(before) == {DAY_NOTE_NAME}
+    assert _no_day_marks(day_folder) == []
+    unfinished = result.summary.unfinished[0]
+    assert "Fixed Copy check" in unfinished
+    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in unfinished
+    assert "no sound rewrite was attempted" in unfinished
+    assert "join was not built" in unfinished
+    assert f"({expected_microseconds} us" in unfinished or (
+        "before its pictures do" in unfinished
     )
-    merged = [line for line in note_lines(day_folder) if line.startswith("MERGED")]
-    assert len(merged) == 1
-    assert "sound rewritten once to the proved picture end" in merged[0]
-    assert "rewritten once to the proved picture end" in caplog.text
-    assert any(
-        "rewritten once to the proved picture end" in message
-        for message in result.messages
-    )
+    # A constituent refusal is never reported as a joined D4 failure.
+    assert "joined day check" not in unfinished
+    assert "exact joined sound-end proof" not in unfinished
+    assert "rewritten once" not in caplog.text
 
 
 
@@ -330,7 +315,7 @@ def _no_day_marks(day_folder):
     ]
 
 
-def test_a_replacement_that_still_fails_is_refused_after_one_rewrite(
+def test_a_refused_constituent_is_not_rewritten_retried_or_joined(
     tmp_path, clock, caplog
 ):
     tool = FakeRecordingTool()
@@ -347,8 +332,9 @@ def test_a_replacement_that_still_fails_is_refused_after_one_rewrite(
     ).run()
 
     assert result.exit_code == EXIT_STOPPED
-    # Initial write plus the one permitted targeted rewrite, no second retry.
-    assert len(runner.writes) == 2
+    # One copy write only: no targeted rewrite and no identical retry.
+    assert len(runner.writes) == 1
+    assert runner.joined == []
     assert first.read_bytes() == b"clip bytes"
     assert second.read_bytes() == b"clip bytes"
     assert not (day_folder / "Alif_20260105_230000.mp4").exists()
@@ -356,7 +342,9 @@ def test_a_replacement_that_still_fails_is_refused_after_one_rewrite(
     assert _no_day_marks(day_folder) == []
     unfinished = result.summary.unfinished[0]
     assert "fixed copy's sound does not end with its pictures" in unfinished
-    assert "after one targeted rewrite" in unfinished
+    assert "exact retimed proof refused it at the Fixed Copy check (F4)" in unfinished
+    assert "no sound rewrite was attempted" in unfinished
+    assert "join was not built" in unfinished
     assert "66.7 ms before its pictures do" in unfinished
     assert "pictures in previously verified copies: 0" in unfinished
     assert "no earlier Fixed Copy passed" in unfinished
@@ -392,7 +380,8 @@ def test_an_unexplained_picture_growth_blocks_without_a_rewrite(
     assert "179" in unfinished
     assert "176" in unfinished
     assert "not explained" in unfinished
-    assert "no targeted rewrite was possible" in unfinished
+    assert "exact retimed sound-end proof was unavailable" in unfinished
+    assert "no sound rewrite was attempted" in unfinished
     assert "rewritten once" not in caplog.text
     assert "pictures in previously verified copies: 0" in unfinished
     assert "no earlier Fixed Copy passed" in unfinished
@@ -451,7 +440,8 @@ def test_a_failed_second_copy_labels_the_earlier_verified_copies(
     ).run()
 
     assert result.exit_code == EXIT_STOPPED
-    assert len(runner.writes) == 2
+    assert len(runner.writes) == 1
+    assert runner.joined == []
     assert first.read_bytes() == b"clip bytes"
     assert second.read_bytes() == b"clip bytes"
     assert not (day_folder / "Alif_20260105_230000.mp4").exists()
@@ -519,7 +509,7 @@ def test_an_unproved_count_basis_is_unavailable_and_writes_the_copy_once(
     )
 
 
-def test_a_rewrite_keeps_the_trim_of_sound_past_the_verified_picture_end(
+def test_the_copy_keeps_the_trim_of_sound_past_the_verified_picture_end(
     tmp_path, clock
 ):
     tool = FakeRecordingTool()
@@ -527,7 +517,7 @@ def test_a_rewrite_keeps_the_trim_of_sound_past_the_verified_picture_end(
     # The Original's sound runs past its pictures; the copy must still cut its
     # sound at the verified picture end, never stretch the day to the sound.
     tool.sound_ends[str(first)] = 6.0
-    runner = _control_copy(tool, first.name, shorten=2 / 30)
+    runner = _control_copy(tool, first.name)
     runner.joined = []
 
     result = make_engine(
@@ -536,13 +526,13 @@ def test_a_rewrite_keeps_the_trim_of_sound_past_the_verified_picture_end(
     ).run()
 
     assert result.exit_code == EXIT_COMPLETE, result.reason
-    assert len(runner.writes) == 2
-    rewrite = " ".join(runner.writes[1])
+    assert len(runner.writes) == 1
+    command = " ".join(runner.writes[0])
     expected = 176 / 30
     import re
 
-    pad = re.search(r"apad=whole_dur=([0-9.]+)", rewrite)
-    cut = re.search(r"atrim=end=([0-9.]+)", rewrite)
+    pad = re.search(r"apad=whole_dur=([0-9.]+)", command)
+    cut = re.search(r"atrim=end=([0-9.]+)", command)
     assert pad is not None and cut is not None
     assert float(pad.group(1)) == pytest.approx(expected, abs=1e-5)
     assert float(cut.group(1)) == pytest.approx(expected, abs=1e-5)
@@ -553,6 +543,359 @@ def test_a_rewrite_keeps_the_trim_of_sound_past_the_verified_picture_end(
     assert tool._lookup(tool.sound_ends, str(final)) == pytest.approx(
         total / 30 + cleanup_engine.SOUND_FRAME_SECONDS
     )
+
+
+def _proof_only_constituent_runner(tool, controlled, first):
+    """Wrap the controlled copy runner with one proof-only constituent copy.
+
+    The ordinary presentation offsets make the first copy's sound look 35 ms
+    early (outside the 33.334 ms re-timed F4 band), while the exact packet
+    presentation clips the priming and header rounding to the same endpoints on
+    the same bytes.
+    """
+    def runner(command):
+        outcome = controlled(command)
+        if (
+            outcome.return_code == 0
+            and "-filter_complex" in command
+            and "-i" in command
+            and os.path.basename(command[command.index("-i") + 1]) == first.name
+        ):
+            output = command[-1]
+            seconds = tool._lookup(tool.media, output)[1]
+            tool.source_timings[str(output)] = {
+                "start_time": 0,
+                "duration": seconds,
+                "video_time_base": (1, 1_000_000),
+                "video_start_time": 0.015,
+                "video_duration": seconds - 0.015,
+                "audio": (-0.02, seconds + 0.02),
+            }
+            tool.sound_ends[output] = seconds
+        return outcome
+
+    runner.writes = controlled.writes
+    runner.joined = controlled.joined
+    return runner
+
+
+@pytest.mark.parametrize("grouping", ["one-group", "multiple-groups"])
+def test_proof_only_constituent_pass_triggers_exact_joined_proof_and_final_name(
+    tmp_path, clock, caplog, monkeypatch, grouping
+):
+    if grouping == "multiple-groups":
+        monkeypatch.setattr(cleanup_engine, "MERGE_GROUP_MAX_CLIPS", 1)
+    tool = FakeRecordingTool()
+    day_folder, person, first, second = _two_clip_day(tmp_path, tool)
+    controlled = _control_copy(tool, first.name)
+    runner = _proof_only_constituent_runner(tool, controlled, first)
+    caplog.set_level("INFO", logger="core.cleanup_engine")
+
+    result = make_engine(
+        day_folder, tool, None, clock, runner=runner,
+        index_check=ready_index_check,
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final = day_folder / "Alif_20260105_230000.mp4"
+    assert final.is_file()
+    # Two copy writes only: the proof-only pass kept the same bytes and no
+    # rewrite, retry or join repair ran.
+    assert len(controlled.writes) == 1
+    assert len(
+        [
+            command
+            for command in tool.commands
+            if "-filter_complex" in command and "-i" in command
+        ]
+    ) == 2
+    packet_targets = [
+        str(command[-1])
+        for command in tool.commands
+        if "-show_entries" in command
+        and "packet=" in command[command.index("-show_entries") + 1]
+    ]
+    assert any("copy-01" in os.path.basename(target) for target in packet_targets)
+    joined_targets = [
+        target
+        for target in packet_targets
+        if "Alif_20260105_230000.mp4" in os.path.basename(target)
+        and "copy-" not in os.path.basename(target)
+        and "group-" not in os.path.basename(target)
+    ]
+    assert any(
+        os.path.basename(target).startswith(TEMP_PREFIX)
+        for target in joined_targets
+    )
+    assert str(final) in joined_targets
+    merged = [
+        line for line in note_lines(day_folder) if line.startswith("MERGED")
+    ]
+    assert len(merged) == 1
+    assert (
+        "sound end proved on the exact presentation timeline without a rewrite "
+        "for 1 Fixed Copy(s)" in merged[0]
+    )
+    assert not first.exists()
+    assert not second.exists()
+    assert "exact retimed sound-end proof passed in band" in caplog.text
+    assert "exact joined sound-end proof" in caplog.text
+    assert "exact joined D4" in caplog.text
+
+
+def test_ordinary_joined_pass_without_escalation_runs_no_exact_packet_scan(
+    tmp_path, clock
+):
+    tool = FakeRecordingTool()
+    day_folder, person, first, second = _two_clip_day(tmp_path, tool)
+
+    result = make_engine(
+        day_folder, tool, None, clock,
+        index_check=ready_index_check,
+    ).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    final_name = "Alif_20260105_230000.mp4"
+    output_probes = [
+        command
+        for command in tool.commands
+        if "-show_entries" in command
+        and "packet=" in command[command.index("-show_entries") + 1]
+        and (
+            TEMP_PREFIX in str(command[-1])
+            or os.path.basename(str(command[-1])) == final_name
+        )
+    ]
+    assert output_probes == []
+    merged = [
+        line for line in note_lines(day_folder) if line.startswith("MERGED")
+    ]
+    assert len(merged) == 1
+    assert "exact" not in merged[0]
+
+
+def test_d3_and_d4_refusal_exact_d4_clears_but_d3_stays_with_one_join_build(
+    tmp_path, clock, caplog
+):
+    tool = FakeRecordingTool()
+    day_folder, person, first, second = _two_clip_day(tmp_path, tool)
+    before = snapshot(day_folder)
+    real = tool.__call__
+    copy_writes = []
+    joins = []
+
+    def runner(command):
+        outcome = real(command)
+        if (
+            outcome.return_code == 0
+            and "-filter_complex" in command
+            and "-i" in command
+        ):
+            copy_writes.append(list(command))
+        if (
+            outcome.return_code == 0
+            and "-f" in command
+            and command[command.index("-f") + 1] == "concat"
+        ):
+            joins.append(list(command))
+            output = command[-1]
+            seconds = tool._lookup(tool.media, output)[1]
+            # Ordinary D3 and D4 see 50 ms early sound; exact presentation
+            # places the sound from 0.05 s to the picture end at the same
+            # movie end, so exact D4 passes while D3 keeps its raw length.
+            tool.sound_ends[output] = seconds - 0.05
+            tool.source_timings[str(output)] = {
+                "start_time": 0,
+                "duration": seconds,
+                "video_start_time": 0,
+                "video_duration": seconds,
+                "audio": (0.05, seconds - 0.05),
+            }
+        return outcome
+
+    caplog.set_level("INFO", logger="core.cleanup_engine")
+    result = make_engine(
+        day_folder, tool, None, clock, runner=runner,
+        index_check=ready_index_check,
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    # One copy write per Clip, one join build, and no second identical join.
+    assert len(copy_writes) == 2
+    assert len(joins) == 1
+    assert first.read_bytes() == b"clip bytes"
+    assert second.read_bytes() == b"clip bytes"
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert set(snapshot(day_folder)) - set(before) == {DAY_NOTE_NAME}
+    assert _no_day_marks(day_folder) == []
+    unfinished = result.summary.unfinished[0]
+    assert "the day file came out the wrong length" in unfinished
+    assert "exact joined sound-end proof passed in band" in unfinished
+    assert "still failed D3" in unfinished
+    assert "no join repair was attempted" in unfinished
+    assert "joined day check" in unfinished
+    assert "D3" in unfinished
+    assert "not rebuilt" in caplog.text or "not rebuilt" in unfinished
+
+
+def test_final_name_joined_exact_failure_holds_and_rolls_back_only_own_output(
+    tmp_path, clock, caplog
+):
+    from core import test_seam
+
+    tool = FakeRecordingTool()
+    day_folder, person, first, second = _two_clip_day(tmp_path, tool)
+    bin_box = tmp_path / "recycle-bin"
+    bin_box.mkdir()
+    final = day_folder / "Alif_20260105_230000.mp4"
+    controlled = _control_copy(tool, first.name)
+    proof_runner = _proof_only_constituent_runner(tool, controlled, first)
+
+    def runner(command):
+        if (
+            "-show_entries" in command
+            and "packet=" in command[command.index("-show_entries") + 1]
+            and str(command[-1]) == str(final)
+        ):
+            return test_seam.LegacyCommandOutcome(1, "packet read failed")
+        return proof_runner(command)
+
+    runner.writes = controlled.writes
+    runner.joined = controlled.joined
+    caplog.set_level("INFO", logger="core.cleanup_engine")
+    result = make_engine(
+        day_folder, tool, bin_box, clock, runner=runner,
+        index_check=ready_index_check,
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert not final.exists()
+    assert first.read_bytes() == b"clip bytes"
+    assert second.read_bytes() == b"clip bytes"
+    assert list(bin_box.iterdir()) == []
+    assert _no_day_marks(day_folder) == []
+    assert len(controlled.writes) == 1
+    assert len(
+        [
+            command
+            for command in tool.commands
+            if "-filter_complex" in command and "-i" in command
+        ]
+    ) == 2
+    # The proved final-name exact failure rolled the published file back to an
+    # owned temporary name inside the person's folder, not out of existence.
+    assert list(person.glob(TEMP_PREFIX + "*" + final.name))
+    assert "final-name join proof failed" in caplog.text
+    assert "exact joined sound-end proof was unavailable" in caplog.text
+    assert "no join repair was attempted" in caplog.text
+
+
+def test_joined_exact_unavailable_after_constituent_escalation_holds_without_second_join(
+    tmp_path, clock, caplog
+):
+    from core import test_seam
+
+    tool = FakeRecordingTool()
+    day_folder, person, first, second = _two_clip_day(tmp_path, tool)
+    controlled = _control_copy(tool, first.name)
+    proof_runner = _proof_only_constituent_runner(tool, controlled, first)
+    staged_joins = []
+
+    def runner(command):
+        if (
+            staged_joins
+            and "-show_entries" in command
+            and "packet=" in command[command.index("-show_entries") + 1]
+            and str(command[-1]) in staged_joins
+        ):
+            return test_seam.LegacyCommandOutcome(1, "packet read failed")
+        outcome = proof_runner(command)
+        if (
+            outcome.return_code == 0
+            and "-f" in command
+            and command[command.index("-f") + 1] == "concat"
+        ):
+            staged_joins.append(str(command[-1]))
+        return outcome
+
+    runner.writes = controlled.writes
+    runner.joined = controlled.joined
+    caplog.set_level("INFO", logger="core.cleanup_engine")
+    result = make_engine(
+        day_folder, tool, None, clock, runner=runner,
+        index_check=ready_index_check,
+    ).run()
+
+    assert result.exit_code == EXIT_STOPPED
+    assert len(controlled.writes) == 1
+    assert len(controlled.joined) == 1
+    assert first.read_bytes() == b"clip bytes"
+    assert second.read_bytes() == b"clip bytes"
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert _no_day_marks(day_folder) == []
+    unfinished = result.summary.unfinished[0]
+    assert "joined day check" in unfinished
+    assert "exact joined sound-end proof was unavailable" in unfinished
+    assert "join was not rebuilt" in unfinished
+    assert "no join repair was attempted" in unfinished
+
+
+def test_unrecorded_merged_adoption_requires_fresh_exact_joined_d4(
+    tmp_path, clock
+):
+    from core import test_seam
+
+    tool = FakeRecordingTool()
+    day_folder, person, first, second = _two_clip_day(tmp_path, tool)
+    stray = day_folder / "Alif_20260105_230000.mp4"
+    stray.write_bytes(b"day file bytes")
+    tool.media[str(stray)] = (276, 9.2)
+    tool.converted[str(stray)] = 276
+
+    result = make_engine(
+        day_folder, tool, None, clock,
+        index_check=ready_index_check,
+    ).run()
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    probes = [
+        command
+        for command in tool.commands
+        if "-show_entries" in command
+        and "packet=" in command[command.index("-show_entries") + 1]
+        and str(command[-1]) == str(stray)
+    ]
+    assert probes
+
+    # Fresh run with the exact read unavailable: the ordinary pass is not
+    # enough to adopt an unrecorded output.
+    second_root = tmp_path / "second"
+    second_root.mkdir()
+    day_folder2, person2, first2, second2 = _two_clip_day(
+        second_root, tool
+    )
+    stray2 = day_folder2 / "Alif_20260105_230000.mp4"
+    stray2.write_bytes(b"day file bytes")
+    tool.media[str(stray2)] = (276, 9.2)
+    tool.converted[str(stray2)] = 276
+
+    def fail_packets(command):
+        if (
+            "-show_entries" in command
+            and "packet=" in command[command.index("-show_entries") + 1]
+            and str(command[-1]) == str(stray2)
+        ):
+            return test_seam.LegacyCommandOutcome(1, "packet read failed")
+        return tool(command)
+
+    second_result = make_engine(
+        day_folder2, tool, None, clock, runner=fail_packets,
+        index_check=ready_index_check,
+    ).run()
+    assert second_result.exit_code == EXIT_STOPPED
+    assert stray2.read_bytes() == b"day file bytes"
+    assert first2.read_bytes() == b"clip bytes"
+    assert second2.read_bytes() == b"clip bytes"
+    assert _no_day_marks(day_folder2) == []
 
 
 # ---------------------------------------------------------------------------
@@ -673,7 +1016,7 @@ class _ShortFirstCopyMedia:
     FFMPEG is None or FFPROBE is None,
     reason="ffmpeg and ffprobe are not on PATH",
 )
-def test_generated_six_six_point_seven_ms_shortfall_finishes_with_verified_ends(
+def test_generated_six_six_point_seven_ms_shortfall_holds_without_rewrite_or_join(
     tmp_path,
 ):
     day_folder = tmp_path / DAY_FOLDER_NAME
@@ -712,27 +1055,12 @@ def test_generated_six_six_point_seven_ms_shortfall_finishes_with_verified_ends(
     )
     result = engine.run()
 
-    assert result.exit_code == EXIT_COMPLETE, result.reason
-    # The engine rebuilt the first copy's sound once, at the proved picture end.
-    assert len(media.copies) == 3
+    assert result.exit_code == EXIT_STOPPED
+    # The exact proof refused this genuine shortfall without a rewrite or join.
+    assert len(media.copies) == 1
     assert media.copies[0][0] == str(first)
-    assert media.copies[1][0] == str(first)
-    assert media.copies[1][1] == pytest.approx(176 / 30, abs=1e-4)
-    final = day_folder / "Alif_20260105_230000.mp4"
-    assert final.is_file()
-    decoded = cleanup_engine.decoded_facts_from_outcome(
-        cleanup_engine.run_bounded_cleanup_command(
-            cleanup_engine.build_decoded_facts_command("ffmpeg", str(final))
-        )
-    )
-    assert decoded.frame_count == 176 + 100
-    # Clip order on the final output itself: red first, blue after the seam.
-    red = _frame_rgb(final, 0)
-    blue = _frame_rgb(final, 176)
-    assert red[0] > red[2]
-    assert blue[2] > blue[0]
-    ends = _presented_ends(final)
-    assert ends["video"] == pytest.approx(276 / 30, abs=0.05)
-    assert -0.001 <= ends["audio"] - ends["video"] <= 0.06
-    merged = [line for line in note_lines(day_folder) if line.startswith("MERGED")]
-    assert any("sound rewritten once to the proved picture end" in line for line in merged)
+    assert first.is_file()
+    assert second.is_file()
+    assert list(bin_box.iterdir()) == []
+    assert not (day_folder / "Alif_20260105_230000.mp4").exists()
+    assert _no_day_marks(day_folder) == []
