@@ -370,7 +370,7 @@ def test_genuinely_short_sound_is_held_without_a_rewrite_after_exact_proof(
     )
     unfinished = result.summary.unfinished[0]
     assert "Fixed Copy check refused it" in unfinished
-    assert "exact native" in unfinished
+    assert "already matches the baseline's effective sound plan" in unfinished
     assert "no sound rewrite was attempted" in unfinished
     assert "rewritten once" not in caplog.text
 

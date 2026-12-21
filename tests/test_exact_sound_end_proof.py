@@ -615,7 +615,7 @@ def test_exact_refusal_holds_instead_of_authorizing_the_old_rewrite():
         verdict, stage="Fixed Copy check"
     )
     assert not decision.rewrite_allowed
-    assert "ticket 04" in decision.reason
+    assert "sample-addressed" in decision.reason
     assert decision.target_seconds is None
 
     unavailable = cleanup_checks.UnitMeasurement(
@@ -1049,6 +1049,6 @@ def test_proved_out_of_band_mismatch_holds_without_any_rewrite(tmp_path, caplog)
     assert source.read_bytes() == b"clip bytes"
     assert not (day_folder / "Alif_20260105_231500.mp4").exists()
     assert list(bin_folder.iterdir()) == []
-    assert "exact native proof refused it" in caplog.text
+    assert "already matches the baseline's effective sound plan" in caplog.text
     assert "no sound rewrite was attempted" in caplog.text
     assert "rewritten once" not in caplog.text

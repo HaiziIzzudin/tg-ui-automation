@@ -2266,8 +2266,8 @@ def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
             rewrite_allowed=False,
             reason=(
                 f"the exact {exact.route} proof showed an out-of-band sound end; "
-                "ticket 04 holds without writing and no correction writer is "
-                "enabled yet"
+                "the old float-target rewrite is not authorized, and only a "
+                "proved sample-addressed plan may write once"
             ),
         )
     problem = getattr(source, "clock_problem", "")
@@ -2304,6 +2304,862 @@ def sound_rewrite_decision(verdict, *, stage: str = "") -> SoundRewriteDecision:
         rewrite_allowed=True,
         target_seconds=float(target),
         reason=f"the proved picture end is {target:.6f} seconds",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sample-addressed sound correction: shared planning and verification
+# ---------------------------------------------------------------------------
+
+def sound_sample_boundary(
+    picture_end: Fraction, origin: Fraction, sample_rate: int
+) -> Optional[int]:
+    """Return ``ceil((picture_end - origin) * sample_rate)`` as an exact int.
+
+    The picture endpoint and sound origin are exact Fractions on one movie
+    clock. A non-positive span or an invalid rate has no positive sample count,
+    so it returns ``None`` instead of inventing one.
+    """
+    try:
+        rate = int(sample_rate)
+        end = Fraction(picture_end)
+        start = Fraction(origin)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if rate <= 0:
+        return None
+    span = end - start
+    if span <= 0:
+        return None
+    scaled = span * rate
+    count = -(-scaled.numerator // scaled.denominator)
+    return count if count > 0 else None
+
+
+@dataclass(frozen=True)
+class NormalizedSoundObservation:
+    """The bounded normalizer observation of the admitted source's sound."""
+
+    available: bool = False
+    problem: str = ""
+    samples: Optional[int] = None
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE
+
+
+@dataclass(frozen=True)
+class SoundSourceMapping:
+    """How the admitted source's normalized sound maps to the movie timeline.
+
+    ``origin`` is the first kept post-normalizer sample's start on the common
+    movie timeline; ``real_samples`` is the contiguous observed normalized
+    sample count starting there. Any gap, overlap, discard/edit contradiction
+    or observation mismatch leaves ``available`` false with a plain reason.
+    """
+
+    available: bool = False
+    problem: str = ""
+    origin: Optional[Fraction] = None
+    real_samples: int = 0
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE
+    end: Optional[Fraction] = None
+
+    @property
+    def real_end(self) -> Optional[Fraction]:
+        if self.origin is None:
+            return None
+        return self.origin + Fraction(self.real_samples, self.sample_rate)
+
+
+def build_sound_source_mapping(
+    header,
+    audio_packets,
+    observation: NormalizedSoundObservation,
+    *,
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE,
+) -> SoundSourceMapping:
+    """Build the exact source mapping from timing and normalized observation."""
+    if getattr(header, "unsafe", False) or getattr(
+        header, "truncated", False
+    ) or getattr(header, "malformed", False):
+        return SoundSourceMapping(
+            problem="the source header report was incomplete or malformed"
+        )
+    if not getattr(header, "audio_seen", False):
+        return SoundSourceMapping(
+            problem="the admitted source had no usable sound stream to correct"
+        )
+    container_start = getattr(header, "container_start", None)
+    container_duration = getattr(header, "container_duration", None)
+    if container_start is None or container_duration is None or container_duration <= 0:
+        return SoundSourceMapping(
+            problem="the source container's origin or duration was missing"
+        )
+    audio_tb = getattr(header, "audio_time_base", None)
+    if audio_tb is None or audio_tb <= 0:
+        return SoundSourceMapping(
+            problem="the source sound stream's time base was missing or invalid"
+        )
+    if audio_packets is None or getattr(audio_packets, "unsafe", False):
+        return SoundSourceMapping(
+            problem="the source sound packet timing was unavailable or incomplete"
+        )
+    if not getattr(audio_packets, "seen", False) or getattr(
+        audio_packets, "count", 0
+    ) <= 0:
+        return SoundSourceMapping(
+            problem="the source sound packet timing held no presented packets"
+        )
+    if (
+        getattr(audio_packets, "non_tiling", False)
+        or Fraction(getattr(audio_packets, "gap_ticks", 0)) * audio_tb > SOURCE_TIME_SLOP
+        or Fraction(getattr(audio_packets, "overlap_ticks", 0)) * audio_tb
+        > SOURCE_TIME_SLOP
+    ):
+        return SoundSourceMapping(
+            problem=(
+                "the source sound packet run is not contiguous (it holds a hole "
+                "or overlapping intervals), so its sample range cannot be mapped"
+            )
+        )
+    if (
+        getattr(audio_packets, "min_start_ticks", None) is None
+        or getattr(audio_packets, "max_end_ticks", None) is None
+    ):
+        return SoundSourceMapping(
+            problem="the source sound packet timing held no presented interval"
+        )
+    container_end = container_start + container_duration
+    sound_start, sound_end, problem = _exact_stream_bounds(
+        what="sound",
+        raw_start=Fraction(audio_packets.min_start_ticks) * audio_tb,
+        raw_end=Fraction(audio_packets.max_end_ticks) * audio_tb,
+        header_start=getattr(header, "audio_start", None),
+        header_duration=getattr(header, "audio_duration", None),
+        container_start=container_start,
+        container_end=container_end,
+        time_base=audio_tb,
+        pre_roll=SOUND_FRAME_EXACT,
+    )
+    if problem:
+        return SoundSourceMapping(problem=problem)
+    if not observation.available or observation.samples is None:
+        return SoundSourceMapping(
+            problem=observation.problem
+            or "the normalized source sound's sample count could not be observed"
+        )
+    if observation.samples <= 0:
+        return SoundSourceMapping(
+            problem="the normalized source sound held no real samples"
+        )
+    expected = (sound_end - sound_start) * sample_rate
+    if abs(Fraction(observation.samples) - expected) > 1:
+        return SoundSourceMapping(
+            problem=(
+                "the observed normalized sample count "
+                f"{observation.samples} does not match the source timing span "
+                f"({expected})"
+            )
+        )
+    return SoundSourceMapping(
+        available=True,
+        origin=sound_start,
+        real_samples=int(observation.samples),
+        sample_rate=int(sample_rate),
+        end=sound_end,
+    )
+
+
+def read_sound_source_mapping(
+    tool_path: str,
+    source_path: str,
+    runner: Optional[Callable] = None,
+    *,
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE,
+) -> SoundSourceMapping:
+    """Read the admitted source's exact timing and normalized sample range."""
+    run = runner or cleanup_engine.run_bounded_cleanup_command
+    try:
+        header_outcome = run(
+            cleanup_engine.build_source_header_command(tool_path, source_path)
+        )
+        header_status = cleanup_engine.outcome_return_code(header_outcome)
+        if header_status != 0:
+            return SoundSourceMapping(
+                problem=(
+                    "the source sound mapping header read failed "
+                    f"(status {header_status})"
+                )
+            )
+        header = cleanup_engine.source_header_from_outcome(header_outcome)
+        if (
+            getattr(header, "unsafe", False)
+            or getattr(header, "truncated", False)
+            or getattr(header, "malformed", False)
+        ):
+            return SoundSourceMapping(
+                problem="the source header report was incomplete or malformed"
+            )
+        audio_outcome = run(
+            cleanup_engine.build_source_audio_packets_command(
+                tool_path, source_path
+            )
+        )
+        audio_status = cleanup_engine.outcome_return_code(audio_outcome)
+        if audio_status != 0:
+            return SoundSourceMapping(
+                problem=(
+                    "the source sound packet read failed "
+                    f"(status {audio_status})"
+                )
+            )
+        audio_packets = cleanup_engine.source_packets_from_outcome(audio_outcome)
+        observation_outcome = run(
+            cleanup_engine.build_normalized_sound_count_command(
+                tool_path, source_path
+            )
+        )
+        observation_status = cleanup_engine.outcome_return_code(
+            observation_outcome
+        )
+        if observation_status != 0:
+            observation = NormalizedSoundObservation(
+                problem=(
+                    "the normalized source sound observation failed "
+                    f"(status {observation_status})"
+                ),
+                sample_rate=sample_rate,
+            )
+        else:
+            try:
+                samples = cleanup_engine.normalized_sound_samples_from_outcome(
+                    observation_outcome
+                )
+            except Exception as error:
+                samples = None
+                problem = (
+                    "the normalized source sound observation was unusable "
+                    f"({str(error).splitlines()[0] if str(error) else type(error).__name__})"
+                )
+            else:
+                problem = (
+                    ""
+                    if samples is not None
+                    else "the normalized source sound observation reported no sample count"
+                )
+            observation = NormalizedSoundObservation(
+                available=samples is not None,
+                problem=problem,
+                samples=samples,
+                sample_rate=sample_rate,
+            )
+    except (tool_watchdog.ToolWentSilent, cleanup_engine.MachineToolFault):
+        raise
+    except Exception as error:
+        return SoundSourceMapping(
+            problem=(
+                "the source sound mapping could not be read "
+                f"({str(error).splitlines()[0] if str(error) else type(error).__name__})"
+            )
+        )
+    return build_sound_source_mapping(
+        header,
+        audio_packets,
+        observation,
+        sample_rate=sample_rate,
+    )
+
+
+@dataclass(frozen=True)
+class SoundCorrectionPlan:
+    """The exact sample-addressed tail correction and its effective change.
+
+    ``sample_boundary`` is the new ceiling sample count ``N``. The baseline
+    plan is evaluated on the same admitted source and origin, so a different
+    command spelling is never mistaken for a meaningful change.
+    """
+
+    available: bool = False
+    problem: str = ""
+    reason_kind: str = ""
+    safe_to_write: bool = False
+    changed: bool = False
+    change_kind: str = ""
+    reason: str = ""
+    picture_end: Optional[Fraction] = None
+    origin: Optional[Fraction] = None
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE
+    sample_boundary: Optional[int] = None
+    origin_samples: Optional[int] = None
+    real_samples: int = 0
+    kept_real_samples: int = 0
+    trimmed_real_samples: int = 0
+    added_silence_samples: int = 0
+    baseline_boundary: Optional[int] = None
+    baseline_kept_real: int = 0
+    baseline_trimmed_real: int = 0
+    baseline_added_silence: int = 0
+
+    @property
+    def planned_end(self) -> Optional[Fraction]:
+        if self.origin is None or self.sample_boundary is None:
+            return None
+        return self.origin + Fraction(self.sample_boundary, self.sample_rate)
+
+
+def _effective_sound_plan(
+    boundary: int, real_samples: int
+) -> Tuple[int, int, int, int]:
+    """Return effective ``(boundary, kept real, trimmed real, added silence)``."""
+    kept = min(max(real_samples, 0), boundary)
+    trimmed = max(0, real_samples - boundary)
+    added = max(0, boundary - real_samples)
+    return (int(boundary), int(kept), int(trimmed), int(added))
+
+
+def _corroborate_sound_mapping(
+    mapping: SoundSourceMapping, baseline_exact: Optional[ExactEndpoints]
+) -> Optional[str]:
+    """Return why the baseline does not corroborate the mapping, or ``None``."""
+    if baseline_exact is None or not baseline_exact.available:
+        return (
+            "the baseline artifact's exact endpoints were unavailable, so its "
+            "real sound overlap could not corroborate the mapping"
+        )
+    if baseline_exact.sound_start is None or baseline_exact.sound_end is None:
+        return "the baseline artifact held no exact sound endpoints"
+    tolerance = max(
+        SOURCE_TIME_SLOP,
+        baseline_exact.sound_time_base or Fraction(1, mapping.sample_rate),
+    )
+    if abs(baseline_exact.sound_start - mapping.origin) > tolerance:
+        return (
+            "the baseline sound starts at "
+            f"{float(baseline_exact.sound_start):.9f} s where the admitted "
+            f"source maps its first sample to {float(mapping.origin):.9f} s, "
+            "so the sound origin cannot be preserved"
+        )
+    real_end = mapping.real_end
+    if real_end is None:
+        return "the admitted source mapping held no real sample end"
+    overlap = min(baseline_exact.sound_end, real_end) - max(
+        baseline_exact.sound_start, mapping.origin
+    )
+    if overlap <= 0:
+        return (
+            "the baseline artifact carries no overlapping real sound to "
+            "corroborate the mapped sample range"
+        )
+    return None
+
+
+def build_sound_correction_plan(
+    mapping: SoundSourceMapping,
+    picture_end: Fraction,
+    baseline_target_seconds,
+    baseline_exact: Optional[ExactEndpoints],
+    *,
+    sample_rate: Optional[int] = None,
+) -> SoundCorrectionPlan:
+    """Plan one exact tail correction and compare it with the baseline plan."""
+    rate = int(sample_rate or mapping.sample_rate)
+    if not mapping.available or mapping.origin is None:
+        return SoundCorrectionPlan(
+            reason_kind="mapping_unavailable",
+            problem=mapping.problem or "the admitted sound mapping was unavailable",
+            reason=mapping.problem or "the admitted sound mapping was unavailable",
+            sample_rate=rate,
+        )
+    origin = mapping.origin
+    real = int(mapping.real_samples)
+    picture_exact = Fraction(picture_end)
+    boundary = sound_sample_boundary(picture_exact, origin, rate)
+    if boundary is None:
+        return SoundCorrectionPlan(
+            reason_kind="invalid_boundary",
+            problem=(
+                "the proved picture end is at or before the sound origin, so "
+                "no positive sample count exists"
+            ),
+            reason=(
+                "the proved picture end is at or before the sound origin, so "
+                "no positive sample count exists"
+            ),
+            picture_end=picture_exact,
+            origin=origin,
+            sample_rate=rate,
+            real_samples=real,
+        )
+    origin_scaled = origin * rate
+    origin_sample: Optional[int] = None
+    if origin_scaled.denominator == 1:
+        origin_sample = int(origin_scaled)
+    kept = min(real, boundary)
+    trimmed = max(0, real - boundary)
+    added = max(0, boundary - real)
+    target = _exact_seconds(baseline_target_seconds)
+    base_reason = ""
+    reason_kind = ""
+    if target is None or target <= 0:
+        reason_kind = "unresolved_baseline_plan"
+        base_reason = (
+            "the baseline sound plan's target was missing or not positive, so "
+            "whether the correction changes the effective plan cannot be resolved"
+        )
+        old_boundary = None
+    else:
+        old_scaled = (target - origin) * rate
+        if old_scaled <= 0:
+            reason_kind = "unresolved_baseline_plan"
+            base_reason = (
+                "the baseline sound target ends at or before the sound origin, "
+                "so the old effective sample plan cannot be resolved"
+            )
+            old_boundary = None
+        else:
+            old_boundary = -(-old_scaled.numerator // old_scaled.denominator)
+            if old_boundary <= 0:
+                reason_kind = "unresolved_baseline_plan"
+                base_reason = "the baseline sound plan held no positive samples"
+                old_boundary = None
+    old_tuple = (
+        _effective_sound_plan(old_boundary, real)
+        if old_boundary is not None
+        else None
+    )
+    new_tuple = _effective_sound_plan(boundary, real)
+    baseline_kept = old_tuple[1] if old_tuple is not None else 0
+    baseline_trimmed = old_tuple[2] if old_tuple is not None else 0
+    baseline_added = old_tuple[3] if old_tuple is not None else 0
+    corroboration = _corroborate_sound_mapping(mapping, baseline_exact)
+    if reason_kind == "" and corroboration is not None:
+        reason_kind = "baseline_mismatch"
+        base_reason = corroboration
+    # A kept real sample's start must always lie before the picture endpoint.
+    if kept > 0 and origin + Fraction(kept - 1, rate) >= picture_exact:
+        reason_kind = "unsafe_boundary"
+        base_reason = (
+            "the planned boundary would keep a real sample that does not start "
+            "within picture time"
+        )
+    changed = bool(old_tuple is not None and new_tuple != old_tuple)
+    change_kind = ""
+    change_sentence = ""
+    if changed and old_tuple is not None:
+        if new_tuple[1] > old_tuple[1]:
+            change_kind = "retained_in_span_real"
+            change_sentence = (
+                f"retains {new_tuple[1] - old_tuple[1]} real sample(s) that "
+                "start within picture time and the baseline plan omitted"
+            )
+        elif new_tuple[2] > old_tuple[2]:
+            change_kind = "removed_tail"
+            change_sentence = (
+                f"removes {new_tuple[2] - old_tuple[2]} real sample(s) whose "
+                "starts are at or beyond the proved picture end"
+            )
+        elif new_tuple[3] > old_tuple[3]:
+            change_kind = "added_tail_silence"
+            change_sentence = (
+                f"adds {new_tuple[3] - old_tuple[3]} missing tail silence "
+                "sample(s) to reach the proved picture end"
+            )
+        else:
+            change_kind = "removed_tail"
+            change_sentence = (
+                "removes tail samples whose starts are at or beyond the proved "
+                "picture end"
+            )
+    if reason_kind == "" and not changed:
+        reason_kind = "equivalent_plan"
+        base_reason = (
+            f"the proposed boundary of {boundary} sample(s) already matches the "
+            "baseline's effective sound plan, so no different plan was written"
+        )
+    if (
+        reason_kind == ""
+        and changed
+        and (origin < 0 or origin_sample is None)
+    ):
+        reason_kind = "unsupported_origin"
+        if origin < 0:
+            base_reason = (
+                "the sound origin is negative on the movie timeline, which the "
+                "available writer cannot preserve as a kept-sample origin"
+            )
+        else:
+            base_reason = (
+                "the sound origin does not fall on the normalized sample grid, "
+                "so the writer cannot preserve the kept sample's origin"
+            )
+    if (
+        reason_kind == ""
+        and changed
+        and origin_sample is not None
+        and origin_sample != 0
+    ):
+        reason_kind = "unsupported_origin"
+        base_reason = (
+            "a nonzero sound origin cannot be preserved by the available "
+            "writer without relying on default mux shifting, so the route is "
+            "left read-only"
+        )
+    safe = bool(changed and reason_kind == "")
+    if safe:
+        reason = change_sentence
+    else:
+        reason = base_reason
+    return SoundCorrectionPlan(
+        available=True,
+        problem="" if safe else reason,
+        reason_kind=reason_kind,
+        safe_to_write=safe,
+        changed=changed,
+        change_kind=change_kind,
+        reason=reason,
+        picture_end=picture_exact,
+        origin=origin,
+        sample_rate=rate,
+        sample_boundary=boundary,
+        origin_samples=origin_sample,
+        real_samples=real,
+        kept_real_samples=kept,
+        trimmed_real_samples=trimmed,
+        added_silence_samples=added,
+        baseline_boundary=old_boundary,
+        baseline_kept_real=baseline_kept,
+        baseline_trimmed_real=baseline_trimmed,
+        baseline_added_silence=baseline_added,
+    )
+
+
+@dataclass(frozen=True)
+class SoundCorrectionGate:
+    """Whether all other required rows pass and a kept-sound row refused."""
+
+    allowed: bool = False
+    failed_check: str = ""
+    reason_kind: str = ""
+    reason: str = ""
+
+
+def gate_sound_correction(
+    fixed_verdict,
+    day_verdict=None,
+    *,
+    exact: Optional[ExactEndpoints] = None,
+    sound_shape: str = SOUND_KEPT,
+    sound_usable: bool = True,
+    silence_declared: bool = False,
+) -> SoundCorrectionGate:
+    """Check every prerequisite before a correction write may be planned."""
+    if not sound_usable or sound_shape in (
+        SOUND_ABSENT,
+        SOUND_BROKEN,
+        SOUND_BUILT,
+    ) or silence_declared:
+        return SoundCorrectionGate(
+            reason_kind="sound_unusable",
+            reason=(
+                f"the admitted sound was measured as '{sound_shape}' "
+                f"(usable={sound_usable}), which the kept-sound correction "
+                "cannot rewrite"
+            ),
+        )
+    fixed_failures = tuple(
+        getattr(fixed_verdict, "failures", ()) or ()
+    ) if fixed_verdict is not None else ()
+    day_failures = tuple(
+        getattr(day_verdict, "failures", ()) or ()
+    ) if day_verdict is not None else ()
+    other_fixed = [row for row in fixed_failures if row != ROW_F4]
+    if other_fixed:
+        return SoundCorrectionGate(
+            reason_kind="other_required_row",
+            failed_check=other_fixed[0],
+            reason=(
+                f"the Fixed Copy check also failed {other_fixed[0]}, so a "
+                "sound rewrite is not authorized"
+            ),
+        )
+    other_day = [row for row in day_failures if row != ROW_D4]
+    if other_day:
+        return SoundCorrectionGate(
+            reason_kind="other_required_row",
+            failed_check=other_day[0],
+            reason=(
+                f"the single-file day check also failed {other_day[0]}, so a "
+                "sound rewrite is not authorized"
+            ),
+        )
+    sound_rows = [
+        row
+        for row in (*fixed_failures, *day_failures)
+        if row in (ROW_F4, ROW_D4)
+    ]
+    if not sound_rows:
+        return SoundCorrectionGate(
+            reason_kind="no_sound_refusal",
+            reason="no sound-end row was refused, so no correction is authorized",
+        )
+    if exact is None or not getattr(exact, "available", False):
+        return SoundCorrectionGate(
+            reason_kind="proof_unavailable",
+            failed_check=sound_rows[0],
+            reason=(
+                "the exact presentation proof was unavailable, so a correction "
+                "cannot be authorized"
+            ),
+        )
+    unique_rows = []
+    for row in sound_rows:
+        if row not in unique_rows:
+            unique_rows.append(row)
+    return SoundCorrectionGate(
+        allowed=True,
+        failed_check=" and ".join(unique_rows),
+        reason="every other required row passed and a sound-end row refused",
+    )
+
+
+@dataclass(frozen=True)
+class ReplacementProof:
+    """One independent replacement check: ok, unavailable or mismatch."""
+
+    state: str = "unavailable"
+    problem: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.state == "ok"
+
+
+def check_replacement_picture(
+    baseline_packets,
+    replacement_packets,
+    baseline_exact: Optional[ExactEndpoints],
+    replacement_exact: Optional[ExactEndpoints],
+) -> ReplacementProof:
+    """Prove same ordered picture payloads and equivalent effective intervals."""
+    if baseline_exact is None or not baseline_exact.available:
+        return ReplacementProof(
+            "unavailable",
+            "the baseline picture's exact intervals were unavailable",
+        )
+    if replacement_exact is None or not replacement_exact.available:
+        return ReplacementProof(
+            "unavailable",
+            "the replacement picture's exact intervals were unavailable",
+        )
+    if baseline_packets is None or getattr(baseline_packets, "unsafe", False):
+        return ReplacementProof(
+            "unavailable", "the baseline picture sequence probe was unavailable"
+        )
+    if replacement_packets is None or getattr(replacement_packets, "unsafe", False):
+        return ReplacementProof(
+            "unavailable", "the replacement picture sequence probe was unavailable"
+        )
+    if not (
+        getattr(baseline_packets, "payload_hash_seen", False)
+        and getattr(replacement_packets, "payload_hash_seen", False)
+    ):
+        return ReplacementProof(
+            "unavailable",
+            "ordered picture payload hashes were unavailable, so the replacement "
+            "picture payloads cannot be proved equal",
+        )
+    if (
+        baseline_packets.count != replacement_packets.count
+        or baseline_exact.picture_count != replacement_exact.picture_count
+    ):
+        return ReplacementProof(
+            "mismatch",
+            "the replacement picture count differs from the baseline",
+        )
+    tolerance = max(
+        SOURCE_TIME_SLOP,
+        baseline_exact.picture_time_base or Fraction(0),
+        replacement_exact.picture_time_base or Fraction(0),
+    )
+    if (
+        baseline_exact.picture_start is None
+        or baseline_exact.picture_end is None
+        or replacement_exact.picture_start is None
+        or replacement_exact.picture_end is None
+        or abs(baseline_exact.picture_start - replacement_exact.picture_start)
+        > tolerance
+        or abs(baseline_exact.picture_end - replacement_exact.picture_end)
+        > tolerance
+    ):
+        return ReplacementProof(
+            "mismatch",
+            "the replacement picture's effective presentation intervals differ "
+            "from the baseline although the count matches",
+        )
+    if (
+        not baseline_packets.sequence_digest
+        or not replacement_packets.sequence_digest
+        or baseline_packets.sequence_digest != replacement_packets.sequence_digest
+    ):
+        return ReplacementProof(
+            "mismatch",
+            "the replacement picture payload order or effective packet timing "
+            "differs from the baseline",
+        )
+    return ReplacementProof("ok", "")
+
+
+def check_replacement_sound(
+    plan: SoundCorrectionPlan,
+    replacement_exact: Optional[ExactEndpoints],
+) -> ReplacementProof:
+    """Prove the replacement keeps the origin and planned real coverage."""
+    if replacement_exact is None or not replacement_exact.available:
+        return ReplacementProof(
+            "unavailable",
+            "the replacement sound's exact presented intervals were unavailable",
+        )
+    if (
+        replacement_exact.sound_start is None
+        or replacement_exact.sound_end is None
+        or plan.origin is None
+        or plan.sample_boundary is None
+    ):
+        return ReplacementProof(
+            "unavailable",
+            "the replacement sound's exact presented endpoints were missing",
+        )
+    tolerance = max(
+        SOURCE_TIME_SLOP,
+        replacement_exact.sound_time_base or Fraction(0),
+        Fraction(1, plan.sample_rate),
+    )
+    if abs(replacement_exact.sound_start - plan.origin) > tolerance:
+        return ReplacementProof(
+            "mismatch",
+            "the replacement sound does not start at the planned original "
+            f"sample origin ({float(replacement_exact.sound_start):.9f} s vs "
+            f"{float(plan.origin):.9f} s)",
+        )
+    actual_span = replacement_exact.sound_end - replacement_exact.sound_start
+    planned_span = Fraction(plan.sample_boundary, plan.sample_rate)
+    if actual_span < planned_span - tolerance:
+        return ReplacementProof(
+            "mismatch",
+            "the replacement sound's decoded coverage is shorter than the "
+            "planned sample boundary and the intended kept real samples",
+        )
+    if actual_span > planned_span + SOUND_FRAME_EXACT + tolerance:
+        return ReplacementProof(
+            "mismatch",
+            "the replacement sound runs past the planned tail beyond one "
+            "explained sound frame",
+        )
+    return ReplacementProof("ok", "")
+
+
+@dataclass(frozen=True)
+class SoundCorrectionRecord:
+    """The deciding evidence for one correction attempt."""
+
+    stage: str = ""
+    route: str = ""
+    original_refusal: str = ""
+    outcome: str = ""
+    reason_kind: str = ""
+    reason: str = ""
+    before_picture_end: Optional[Fraction] = None
+    before_sound_end: Optional[Fraction] = None
+    after_picture_end: Optional[Fraction] = None
+    after_sound_end: Optional[Fraction] = None
+    sound_origin: Optional[Fraction] = None
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE
+    sample_boundary: Optional[int] = None
+    trimmed_samples: int = 0
+    added_silence_samples: int = 0
+    kept_real_samples: int = 0
+    failed_check: str = ""
+    detail: str = ""
+
+    def sentence(self) -> str:
+        def seconds(value) -> str:
+            return "unavailable" if value is None else f"{float(value):.6f} s"
+
+        parts = [
+            f"stage={self.stage or 'unknown'}",
+            f"route={self.route or 'unknown'}",
+            f"outcome={self.outcome or 'unknown'}",
+        ]
+        if self.reason_kind:
+            parts.append(f"reason_kind={self.reason_kind}")
+        parts += [
+            f"before picture end={seconds(self.before_picture_end)}",
+            f"before sound end={seconds(self.before_sound_end)}",
+            f"sound origin={seconds(self.sound_origin)}",
+        ]
+        if self.sample_boundary is not None:
+            parts.append(
+                f"planned sample boundary={self.sample_boundary} at "
+                f"{self.sample_rate}/s"
+            )
+        parts.append(
+            f"trimmed real samples={self.trimmed_samples} "
+            f"added silence samples={self.added_silence_samples} "
+            f"kept real samples={self.kept_real_samples}"
+        )
+        if self.after_picture_end is not None or self.after_sound_end is not None:
+            parts.append(
+                f"after picture end={seconds(self.after_picture_end)} "
+                f"after sound end={seconds(self.after_sound_end)}"
+            )
+        if self.failed_check:
+            parts.append(f"failed check={self.failed_check}")
+        if self.reason:
+            parts.append(f"reason={self.reason}")
+        if self.detail:
+            parts.append(f"detail={self.detail}")
+        return "; ".join(parts)
+
+
+def correction_record_from_plan(
+    plan: SoundCorrectionPlan,
+    *,
+    stage: str,
+    route: str,
+    original_refusal: str,
+    baseline_exact: Optional[ExactEndpoints] = None,
+    outcome: str = "held_no_write",
+    failed_check: str = "",
+    after_exact: Optional[ExactEndpoints] = None,
+    detail: str = "",
+) -> SoundCorrectionRecord:
+    """Return one structured record for a held, failed or proved attempt."""
+    return SoundCorrectionRecord(
+        stage=stage,
+        route=route,
+        original_refusal=original_refusal,
+        outcome=outcome,
+        reason_kind=plan.reason_kind,
+        reason=plan.reason,
+        before_picture_end=(
+            baseline_exact.picture_end if baseline_exact is not None else None
+        ),
+        before_sound_end=(
+            baseline_exact.sound_end if baseline_exact is not None else None
+        ),
+        after_picture_end=(
+            after_exact.picture_end if after_exact is not None else None
+        ),
+        after_sound_end=(
+            after_exact.sound_end if after_exact is not None else None
+        ),
+        sound_origin=plan.origin,
+        sample_rate=plan.sample_rate,
+        sample_boundary=plan.sample_boundary,
+        trimmed_samples=plan.trimmed_real_samples,
+        added_silence_samples=plan.added_silence_samples,
+        kept_real_samples=plan.kept_real_samples,
+        failed_check=failed_check,
+        detail=detail,
     )
 
 

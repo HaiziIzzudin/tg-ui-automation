@@ -1025,6 +1025,58 @@ def build_single_clip_command(
     ]
 
 
+def build_sound_correction_command(
+    picture_path: str,
+    sound_source_path: str,
+    output_path: str,
+    creation_time: datetime.datetime,
+    *,
+    sample_boundary: int,
+    origin_samples: int = 0,
+    sample_rate: int = TARGET_AUDIO_SAMPLE_RATE,
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+) -> List[str]:
+    """Return the sample-addressed tail correction command.
+
+    The staged picture is copied unchanged from *picture_path*; the sound is
+    taken from the admitted Original *sound_source_path*, normalized once with
+    the same chain the ordinary close uses, then cut and padded to the exact
+    planned sample count. The boundary is applied in normalized samples, never
+    as a movie timestamp: ``atrim=end_sample`` drops only samples whose start is
+    at or beyond the planned end and ``apad=whole_len`` appends only the missing
+    tail silence. ``asetpts`` then places the first normalized sample at the
+    planned origin instead of relying on a muxer's default shift.
+    """
+    moment = format_creation_time(creation_time)
+    count = int(sample_boundary)
+    origin = int(origin_samples)
+    chain = (
+        f"[1:a:0]{AUDIO_NORMALIZER},"
+        f"atrim=start_sample=0:end_sample={count},"
+        f"apad=whole_len={count},"
+        f"asetpts=PTS-STARTPTS+{origin}/({int(sample_rate)}*TB)[aud]"
+    )
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "error",
+        "-y",
+        "-i", picture_path,
+        "-i", sound_source_path,
+        "-filter_complex", chain,
+        "-map", "0:v:0",
+        "-map", "[aud]",
+        "-c:v", "copy",
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+        "-map_metadata", "0",
+        "-movflags", FINISHED_METADATA_FLAGS,
+        "-metadata", f"creation_time={moment}",
+        output_path,
+    ]
+
+
 def build_copy_command(
     source_path: str,
     output_path: str,

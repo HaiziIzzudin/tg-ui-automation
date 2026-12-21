@@ -150,6 +150,7 @@ add a non-Clip name to the folder the merge reads.
 
 import datetime
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -158,7 +159,7 @@ import shutil
 import stat as stat_module
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -2072,6 +2073,52 @@ def build_source_audio_packets_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
+def build_picture_sequence_command(tool_path: str, path: str) -> List[str]:
+    """Return the ffprobe command that proves ordered picture payloads and timing.
+
+    The exact-end proof keeps only a fixed summary of packet intervals. A
+    replacement proof also has to show the same ordered picture payloads, not
+    just the same count, so this probe asks ffprobe for each presented packet's
+    data hash beside its timestamp and duration. The reducer folds the ordered
+    records into one bounded digest and never keeps the per-packet list.
+    """
+    return [
+        resolve_ffprobe_path(tool_path),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "packet=pts,duration,flags,data_hash",
+        "-show_data_hash", "md5",
+        "-of", "compact",
+        path,
+    ]
+
+
+def build_normalized_sound_count_command(tool_path: str, path: str) -> List[str]:
+    """Return the read-only probe that counts the normalized source sound.
+
+    The same normalizer chain the writer uses runs once over the admitted source
+    clip's first sound stream and stops at the null sink. ``astats`` prints the
+    total number of normalized samples at its end, so the sample range is an
+    observation of the same chain, not an extrapolation from a header duration.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "info",
+        "-nostats",
+        "-i", path,
+        "-filter_complex",
+        (
+            f"[0:a:0]{clip_normalizer.AUDIO_NORMALIZER},"
+            "astats=metadata=1:reset=0[aud]"
+        ),
+        "-map", "[aud]",
+        "-f", "null",
+        "-",
+    ]
+
+
 def _parse_exact_decimal(text: str) -> Optional[Fraction]:
     """Parse an ffprobe decimal second string as an exact Fraction."""
     if text is None:
@@ -2388,6 +2435,12 @@ class SourcePacketsEvidence(_FailureMarkers):
     make an order-independent multiset invariant over starts against ends, so
     overlapping and gapped intervals that cancel in total duration are still
     marked ``non_tiling``.
+
+    ``sequence_digest`` is a bounded, order-sensitive digest of every presented
+    packet's timestamp, duration, flags and (when the probe asked for it) its
+    payload data hash. ``payload_hash_seen`` says every presented packet carried
+    a data hash, which is required before two artifacts' picture payloads can be
+    compared.
     """
 
     seen: bool = False
@@ -2407,6 +2460,16 @@ class SourcePacketsEvidence(_FailureMarkers):
     non_tiling: bool = False
     truncated: bool = False
     malformed: bool = False
+    unsafe: bool = False
+    sequence_digest: str = ""
+    payload_hash_seen: bool = False
+
+
+@dataclass(frozen=True)
+class NormalizedSoundEvidence(_FailureMarkers):
+    """The normalized source sound's observed sample count from astats."""
+
+    samples: Optional[int] = None
     unsafe: bool = False
 
 
@@ -2971,6 +3034,8 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         self._endpoint_diff_b = 0
         self._truncated = False
         self._malformed = False
+        self._sequence = hashlib.blake2b(digest_size=16)
+        self._payload_hashes_complete = True
 
     def record(self, text: str, truncated: bool) -> None:
         if truncated:
@@ -2991,6 +3056,13 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         if "D" in fields.get("flags", ""):
             return
         end = pts + duration
+        flags = fields.get("flags", "")
+        data_hash = fields.get("data_hash", "")
+        if not data_hash:
+            self._payload_hashes_complete = False
+        self._sequence.update(
+            f"{pts}|{duration}|{flags}|{data_hash}\n".encode("utf-8")
+        )
         self._seen = True
         self._count += 1
         if self._min_start is None or pts < self._min_start:
@@ -3061,12 +3133,62 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
             truncated=self._truncated,
             malformed=self._malformed,
             unsafe=self._truncated or self._malformed,
+            sequence_digest=self._sequence.hexdigest() if self._seen else "",
+            payload_hash_seen=bool(
+                self._seen and self._payload_hashes_complete
+            ),
             disk_full=self._markers.disk_full,
             empty_sound=self._markers.empty_sound,
         )
 
     def retained_bytes(self) -> int:
-        return super().retained_bytes() + 448
+        return super().retained_bytes() + 480
+
+
+class NormalizedSoundReducer(_ToolEvidenceReducer):
+    """Parse the final normalized sample count from an astats report."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._samples: Optional[int] = None
+        self._unsafe = False
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            if _truncated_keyword_at_risk(text, "Number of samples:"):
+                self._unsafe = True
+            return
+        if "Number of samples:" not in text:
+            return
+        for matched in re.finditer(r"Number of samples:\s*(\d+)", text):
+            try:
+                self._samples = int(matched.group(1))
+            except ValueError:
+                self._unsafe = True
+        if re.search(r"Number of samples:\s*(?:\d+)", text) is None:
+            self._unsafe = True
+
+    def facts(self) -> NormalizedSoundEvidence:
+        return NormalizedSoundEvidence(
+            samples=self._samples,
+            unsafe=self._unsafe
+            or self._markers.disk_full
+            or self._markers.empty_sound,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 96
+
+
+def parse_normalized_sound(output: str) -> NormalizedSoundEvidence:
+    """Parse the normalized sample count from a legacy astats text report."""
+    reducer = NormalizedSoundReducer()
+    reducer.stream(output or "")
+    for line in (output or "").splitlines():
+        reducer.record(line, False)
+    return reducer.facts()
 
 
 def parse_source_header(output: str) -> SourceHeaderEvidence:
@@ -3133,6 +3255,10 @@ def reducer_for_command(command: Sequence[str]):
         for argument in arguments
     ):
         return SoundPeakReducer()
+    if any(
+        "astats=metadata=1:reset=0" in argument for argument in arguments
+    ):
+        return NormalizedSoundReducer()
     if any(
         "blackdetect" in argument
         for argument in arguments
@@ -3329,6 +3455,21 @@ def source_packets_from_outcome(outcome) -> SourcePacketsEvidence:
     )
 
 
+def normalized_sound_samples_from_outcome(outcome) -> Optional[int]:
+    """Return the normalized source sample count from either outcome shape."""
+    if _is_bounded(outcome):
+        facts = _bounded_facts(
+            outcome, NormalizedSoundEvidence, "normalized sound report"
+        )
+        if facts.unsafe:
+            return None
+        return facts.samples
+    facts = parse_normalized_sound(tool_outcome.legacy_output(outcome))
+    if facts.unsafe:
+        return None
+    return facts.samples
+
+
 def _outcome_failure_markers(outcome) -> Tuple[bool, bool]:
     facts = tool_outcome.outcome_facts(outcome)
     if facts is not None and hasattr(facts, "disk_full"):
@@ -3507,7 +3648,9 @@ STAGE_BUILT_PICTURE = "Built Picture check"
 class ScratchAttemptOutcome:
     """What one scratch-artifact attempt loop decided.
 
-    ``stop`` is one of ``passed``, ``rewritten``, ``unavailable``,
+    ``stop`` is one of ``passed``, ``rewritten``, ``corrected``,
+    ``correction_held``, ``correction_write_failed``,
+    ``correction_proof_unavailable``, ``correction_refused``, ``unavailable``,
     ``no_target``, ``rewrite_failed``, ``write_failed`` or
     ``second_failure``. The caller turns it into its route's own report while
     the loop keeps the write, check, shared one-rewrite and unchanged-retry
@@ -3523,6 +3666,22 @@ class ScratchAttemptOutcome:
     write_failed: bool = False
     used_unchanged_retry: bool = False
     exact_review: object = None
+    artifact_path: str = ""
+    correction_record: object = None
+    replacement_expectation: object = None
+
+
+@dataclass
+class ReplacementAttemptResult:
+    """Result of independently reading one written sound-correction candidate."""
+
+    state: str
+    problem: str = ""
+    failed_check: str = ""
+    exact: object = None
+    measured: object = None
+    expectation: object = None
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -3565,6 +3724,10 @@ class ExactReview:
     problem: Optional[ProofProblem] = None
     deciding_row: str = ""
     artifact_measurement: object = None
+    fixed_verdict: object = None
+    day_verdict: object = None
+    copy_measurement: object = None
+    day_measurement: object = None
 
 
 class ClipSteps:
@@ -11555,6 +11718,8 @@ class DayCleanup:
         )
         picture_seconds = sound_facts.picture_seconds
 
+        baseline_target_holder: dict = {}
+
         def build_command(target_seconds: Optional[float] = None):
             """Return this unit's close command, retargeting only its sound."""
             chosen = sound_facts
@@ -11563,7 +11728,7 @@ class DayCleanup:
                     picture_seconds=target_seconds,
                     has_usable_sound=sound_facts.has_usable_sound,
                 )
-            return self._build_single_clip_command(
+            command = self._build_single_clip_command(
                 unit.path,
                 temporary_path,
                 clip_moment(clip),
@@ -11571,6 +11736,19 @@ class DayCleanup:
                 shape=facts.shape,
                 box=day_box,
             )
+            if target_seconds is None:
+                matched = re.search(
+                    r"(?:apad=whole_dur=|atrim=end=)([0-9]+(?:\.[0-9]+)?)",
+                    " ".join(str(part) for part in command),
+                )
+                if matched is not None:
+                    try:
+                        baseline_target_holder["value"] = float(
+                            matched.group(1)
+                        )
+                    except ValueError:
+                        pass
+            return command
 
         # The day's own accounting is read once for this person, because both the
         # build and the proof at the top judge the same file against it. A copied
@@ -11654,6 +11832,8 @@ class DayCleanup:
                         ),
                         exact=None,
                         problem=original,
+                        copy_measurement=original_measurement,
+                        fixed_verdict=getattr(original, "verdict", None),
                     )
             capture = {}
             exact_problem = self._check_against_original(
@@ -11693,6 +11873,10 @@ class DayCleanup:
                         "the old refusal was not confirmed by the exact timing"
                     ),
                     exact=exact,
+                    fixed_verdict=capture.get("fixed_verdict"),
+                    day_verdict=capture.get("day_verdict"),
+                    copy_measurement=capture.get("copy_measurement"),
+                    day_measurement=capture.get("day"),
                 )
             unavailable = bool(
                 exact_problem.unavailable
@@ -11723,7 +11907,214 @@ class DayCleanup:
                 exact_sound_passed=sound_passed,
                 exact=exact,
                 problem=exact_problem,
+                fixed_verdict=capture.get("fixed_verdict"),
+                day_verdict=capture.get("day_verdict"),
+                copy_measurement=capture.get("copy_measurement"),
+                day_measurement=capture.get("day"),
             )
+
+        correction_expectation_holder: dict = {}
+
+        def correct_single(review, checked):
+            """Plan, write once and verify one sample-addressed tail correction."""
+            from . import cleanup_checks
+
+            fixed_verdict = (
+                review.fixed_verdict
+                if review.fixed_verdict is not None
+                else (
+                    getattr(review.problem, "verdict", None)
+                    if review.problem is not None
+                    and review.problem.stage == STAGE_FIXED_COPY
+                    else None
+                )
+            )
+            day_verdict = (
+                review.day_verdict
+                if review.day_verdict is not None
+                else (
+                    getattr(review.problem, "verdict", None)
+                    if review.problem is not None
+                    and review.problem.stage == STAGE_SINGLE_FILE
+                    else None
+                )
+            )
+            copy_measurement = review.copy_measurement
+            if copy_measurement is None and review.problem is not None:
+                measured = getattr(review.problem, "measurement", None)
+                copy_measurement = getattr(measured, "copy", measured)
+            measured_copy = getattr(copy_measurement, "copy", copy_measurement)
+            sound_shape = getattr(
+                measured_copy, "sound", cleanup_checks.SOUND_KEPT
+            )
+            sound_usable = bool(
+                facts.has_usable_sound and not facts.sound_decode_failed
+            )
+            silence_declared = bool(
+                getattr(measured_copy, "silence_declared", False)
+                or getattr(facts, "silence_declared", False)
+            )
+            candidate_path = os.path.join(
+                folder,
+                f"{TEMP_PREFIX}{self._run_token}-sound-"
+                f"{os.path.basename(final_path)}",
+            )
+
+            def verify_candidate(path: str, baseline_packets, plan):
+                capture: dict = {}
+                problem = self._check_against_original(
+                    unit.path,
+                    path,
+                    facts,
+                    accounting,
+                    box=day_box,
+                    require_exact=True,
+                    capture=capture,
+                )
+                exact = capture.get("exact")
+                failed_copy = getattr(
+                    capture.get("copy_measurement"), "copy", None
+                )
+                measured_value = capture.get("copy_measurement") or capture.get(
+                    "day"
+                )
+                if problem is not None:
+                    unavailable = bool(
+                        problem.unavailable
+                        or (
+                            exact is not None
+                            and not getattr(exact, "available", False)
+                        )
+                    )
+                    rows = tuple(
+                        getattr(
+                            getattr(problem, "verdict", None), "failures", ()
+                        )
+                        or ()
+                    )
+                    failed_check = rows[0] if rows else ""
+                    if not failed_check and unavailable:
+                        failed_check = cleanup_checks.ROW_F4
+                    return ReplacementAttemptResult(
+                        state="unavailable" if unavailable else "refused",
+                        problem=problem.sentence,
+                        failed_check=failed_check,
+                        exact=exact,
+                        measured=measured_value,
+                        detail=problem.detail,
+                    )
+                if exact is None or not getattr(exact, "available", False):
+                    return ReplacementAttemptResult(
+                        state="unavailable",
+                        problem=(
+                            "the replacement's exact presentation proof was "
+                            "unavailable"
+                        ),
+                        failed_check=cleanup_checks.ROW_F4,
+                        exact=exact,
+                        measured=measured_value,
+                    )
+                if (
+                    failed_copy is None
+                    or failed_copy.sound != cleanup_checks.SOUND_KEPT
+                    or failed_copy.decode_failures
+                ):
+                    return ReplacementAttemptResult(
+                        state="refused",
+                        problem=(
+                            "the replacement sound did not decode cleanly as "
+                            "kept sound"
+                        ),
+                        failed_check="replacement sound content",
+                        exact=exact,
+                        measured=measured_value,
+                    )
+                replacement_packets, sequence_problem = (
+                    self._read_picture_sequence_packets(path)
+                )
+                if replacement_packets is None:
+                    return ReplacementAttemptResult(
+                        state="unavailable",
+                        problem=(
+                            "the replacement picture payload sequence could not "
+                            f"be proved ({sequence_problem})"
+                        ),
+                        failed_check="replacement picture proof",
+                        exact=exact,
+                        measured=measured_value,
+                    )
+                picture_check = cleanup_checks.check_replacement_picture(
+                    baseline_packets,
+                    replacement_packets,
+                    review.exact,
+                    exact,
+                )
+                if not picture_check.ok:
+                    return ReplacementAttemptResult(
+                        state=(
+                            "unavailable"
+                            if picture_check.state == "unavailable"
+                            else "refused"
+                        ),
+                        problem=picture_check.problem,
+                        failed_check="replacement picture proof",
+                        exact=exact,
+                        measured=measured_value,
+                    )
+                sound_check = cleanup_checks.check_replacement_sound(
+                    plan, exact
+                )
+                if not sound_check.ok:
+                    return ReplacementAttemptResult(
+                        state=(
+                            "unavailable"
+                            if sound_check.state == "unavailable"
+                            else "refused"
+                        ),
+                        problem=sound_check.problem,
+                        failed_check="replacement sound coverage",
+                        exact=exact,
+                        measured=measured_value,
+                    )
+                return ReplacementAttemptResult(
+                    state="ok",
+                    exact=exact,
+                    measured=measured_value,
+                )
+
+            try:
+                outcome = self._attempt_sound_correction(
+                    person_name,
+                    stage=review.stage,
+                    route=review.route,
+                    original_refusal=review.original_refusal,
+                    baseline_path=temporary_path,
+                    baseline_exact=review.exact
+                    or cleanup_checks.ExactEndpoints(available=False),
+                    source_path=unit.path,
+                    baseline_target_seconds=float(
+                        baseline_target_holder.get(
+                            "value", float(sound_facts.picture_seconds)
+                        )
+                    ),
+                    fixed_verdict=fixed_verdict,
+                    day_verdict=day_verdict,
+                    sound_shape=sound_shape,
+                    sound_usable=sound_usable,
+                    silence_declared=silence_declared,
+                    candidate_path=candidate_path,
+                    creation_time=clip_moment(clip),
+                    verify_candidate=verify_candidate,
+                    checked_problem=review.problem,
+                )
+            except BaseException:
+                self._remove_quietly(temporary_path)
+                raise
+            if outcome.stop == "corrected" and outcome.replacement_expectation:
+                correction_expectation_holder.update(
+                    outcome.replacement_expectation
+                )
+            return outcome
 
         attempt = self._run_scratch_attempts(
             person_name,
@@ -11737,12 +12128,129 @@ class DayCleanup:
             exact_inspect=(
                 None if self._android_policy() else inspect_exact
             ),
+            correct=(
+                None if self._android_policy() else correct_single
+            ),
         )
+        correction_record = None
         if attempt.stop == "passed":
             if attempt.used_unchanged_retry:
                 logger.info(
                     f"{person_name}: the second build of the day's file passed "
                     f"every check."
+                )
+        elif attempt.stop == "corrected":
+            repaired = True
+            exact_required = True
+            correction_record = attempt.correction_record
+            temporary_path = attempt.artifact_path
+            record_words = (
+                correction_record.sentence()
+                if correction_record is not None
+                else "correction written and proved"
+            )
+            message = (
+                f"{person_name}: the single-Clip day's sound was rewritten once "
+                f"to the proved sample boundary and the replacement passed every "
+                f"check including exact F4 and single D4 ({record_words})."
+            )
+            logger.info(message)
+            self._run_messages.append(message)
+        elif attempt.stop in (
+            "correction_held",
+            "correction_write_failed",
+            "correction_proof_unavailable",
+            "correction_refused",
+        ):
+            correction_record = attempt.correction_record
+            record_words = (
+                correction_record.sentence()
+                if correction_record is not None
+                else "no correction record was available"
+            )
+            if attempt.stop == "correction_held":
+                stage_word = (
+                    correction_record.stage
+                    if correction_record is not None and correction_record.stage
+                    else "sound-end check"
+                )
+                refusal_word = (
+                    correction_record.original_refusal
+                    if correction_record is not None
+                    and correction_record.original_refusal
+                    else "the sound end was refused"
+                )
+                held_reason = (
+                    correction_record.reason
+                    if correction_record is not None and correction_record.reason
+                    else record_words
+                )
+                plain = (
+                    f"the {stage_word} refused it: {refusal_word}; the proved "
+                    "sound-end mismatch was held without writing a replacement, "
+                    f"so no sound rewrite was attempted ({held_reason})"
+                )
+                detail = record_words
+                problem = Failure(plain=plain, detail=detail)
+                logger.error(
+                    f"{person_name}: the single-Clip day was left unfinished "
+                    f"({plain}); every Original stays where it lies and nothing "
+                    "was marked."
+                )
+            elif attempt.stop == "correction_write_failed":
+                rewrite_problem = attempt.rewrite_problem
+                plain = (
+                    "the sample-addressed sound correction could not be written"
+                    + (
+                        f": {rewrite_problem.plain}"
+                        if rewrite_problem is not None
+                        else ""
+                    )
+                    + f" ({record_words})"
+                )
+                detail = (
+                    rewrite_problem.detail
+                    if rewrite_problem is not None and rewrite_problem.detail
+                    else record_words
+                )
+                problem = Failure(plain=plain, detail=detail)
+                logger.error(
+                    f"{person_name}: the single-Clip day was left unfinished "
+                    f"({plain}); every Original stays where it lies and nothing "
+                    "was marked."
+                )
+            elif attempt.stop == "correction_proof_unavailable":
+                plain = (
+                    "the sound correction was written, but its independent "
+                    f"replacement proof was unavailable; the replacement was not "
+                    f"promoted ({record_words})"
+                )
+                detail = (
+                    correction_record.reason
+                    if correction_record is not None and correction_record.reason
+                    else record_words
+                )
+                problem = Failure(plain=plain, detail=detail)
+                logger.error(
+                    f"{person_name}: the single-Clip day was left unfinished "
+                    f"({plain}); every Original stays where it lies and nothing "
+                    "was marked."
+                )
+            else:
+                plain = (
+                    "the written sound correction still failed its replacement "
+                    f"proof; the replacement was not promoted ({record_words})"
+                )
+                detail = (
+                    correction_record.reason
+                    if correction_record is not None and correction_record.reason
+                    else record_words
+                )
+                problem = Failure(plain=plain, detail=detail)
+                logger.error(
+                    f"{person_name}: the single-Clip day was left unfinished "
+                    f"({plain}); every Original stays where it lies and nothing "
+                    "was marked."
                 )
         elif attempt.stop == "exact_passed":
             exact_required = True
@@ -11878,11 +12386,41 @@ class DayCleanup:
         )
         if repaired:
             day_detail += ", sound rewritten once to the proved picture end"
+            if (
+                correction_record is not None
+                and correction_record.sample_boundary is not None
+            ):
+                day_detail += (
+                    f" at sample boundary {correction_record.sample_boundary} "
+                    f"({correction_record.trimmed_samples} real sample(s) "
+                    f"trimmed, {correction_record.added_silence_samples} silence "
+                    "sample(s) added)"
+                )
         elif proof_only and exact_review is not None:
             day_detail += (
                 f", sound end proved on the exact {exact_review.route} "
                 f"presentation timeline without a rewrite"
             )
+
+        def prove_final_single(path: str) -> Optional[str]:
+            if repaired and correction_expectation_holder:
+                return self._prove_corrected_final(
+                    path,
+                    unit.path,
+                    facts,
+                    accounting,
+                    day_box,
+                    correction_expectation_holder,
+                )
+            return self._verify_against_original(
+                unit.path,
+                path,
+                facts,
+                accounting,
+                box=day_box,
+                require_exact=exact_required,
+            )
+
         outcome = self._promote_day_file(
             person_name,
             healed,
@@ -11890,17 +12428,10 @@ class DayCleanup:
             final_path,
             NOTE_FIXED,
             # A copied picture keeps its own frame rate, so the day's length is the
-            # length its own decode reported — the pictures' length, never the
+            # length its own decode reported - the pictures' length, never the
             # finished file's, which may carry one extra sound frame.
             day_detail,
-            lambda path: self._verify_against_original(
-                unit.path,
-                path,
-                facts,
-                accounting,
-                box=day_box,
-                require_exact=exact_required,
-            ),
+            prove_final_single,
             silenced=(
                 [unit.original]
                 if facts.sound_needs_fill and not unit.piece
@@ -12254,6 +12785,403 @@ class DayCleanup:
             detail=combined,
         )
 
+    def _read_picture_sequence_packets(
+        self, path: str
+    ) -> Tuple[Optional[object], str]:
+        """Read one file's ordered picture packet digest, or say why not."""
+        try:
+            outcome = self._watch(
+                build_picture_sequence_command(
+                    self._tool_path, path
+                )
+            )
+            status = outcome_return_code(outcome)
+            if status != 0:
+                return (
+                    None,
+                    f"the ordered picture sequence read failed (status {status})",
+                )
+            packets = source_packets_from_outcome(outcome)
+        except (tool_watchdog.ToolWentSilent, MachineToolFault):
+            raise
+        except Exception as error:
+            return (
+                None,
+                "the ordered picture sequence read was unavailable "
+                f"({_one_line(str(error)) if str(error) else type(error).__name__})",
+            )
+        if getattr(packets, "unsafe", False):
+            return None, "the ordered picture sequence report was incomplete"
+        if not getattr(packets, "payload_hash_seen", False):
+            return (
+                None,
+                "ordered picture payload hashes were unavailable",
+            )
+        return packets, ""
+
+    def _correction_disk_problem(
+        self, baseline_path: str
+    ) -> Optional[str]:
+        """Return why the drive cannot hold baseline and candidate together."""
+        try:
+            baseline_size = os.path.getsize(baseline_path)
+            available = self._free_space_bytes(self._day_folder)
+        except OSError as error:
+            return (
+                "the disk room for the retained baseline and replacement could "
+                f"not be checked ({_one_line(str(error))})"
+            )
+        if baseline_size <= 0:
+            return "the retained baseline held no bytes to size the replacement"
+        required = baseline_size * 2
+        floor = self._disk_rule.floor_bytes()
+        if available < required or available - required < floor:
+            return (
+                "there is not enough free room to keep the baseline and write a "
+                f"distinct replacement while keeping the floor clear "
+                f"(need {required} bytes, {available} free, floor {floor})"
+            )
+        return None
+
+    def _prove_corrected_final(
+        self,
+        output_path: str,
+        source_path: str,
+        facts,
+        accounting,
+        box,
+        expectation: Mapping,
+    ) -> Optional[str]:
+        """Prove a corrected output again at its final name, media included."""
+        from . import cleanup_checks
+
+        capture: dict = {}
+        problem = self._check_against_original(
+            source_path,
+            output_path,
+            facts,
+            accounting,
+            box=box,
+            require_exact=True,
+            capture=capture,
+        )
+        if problem is not None:
+            return f"{problem.sentence} (the {problem.stage})"
+        exact = capture.get("exact")
+        if exact is None or not getattr(exact, "available", False):
+            return (
+                "the final-name replacement's exact presentation proof was "
+                "unavailable (the final-name replacement proof)"
+            )
+        measured_copy = getattr(
+            capture.get("copy_measurement"), "copy", None
+        )
+        if (
+            measured_copy is None
+            or measured_copy.sound != cleanup_checks.SOUND_KEPT
+            or measured_copy.decode_failures
+        ):
+            return (
+                "the final-name replacement sound did not decode cleanly as "
+                "kept sound (the final-name replacement proof)"
+            )
+        replacement_packets, sequence_problem = self._read_picture_sequence_packets(
+            output_path
+        )
+        if replacement_packets is None:
+            return (
+                "the final-name replacement picture payload sequence could not "
+                f"be proved: {sequence_problem} (the final-name replacement proof)"
+            )
+        picture_check = cleanup_checks.check_replacement_picture(
+            expectation.get("baseline_packets"),
+            replacement_packets,
+            expectation.get("baseline_exact"),
+            exact,
+        )
+        if not picture_check.ok:
+            return (
+                f"{picture_check.problem} (the final-name replacement proof)"
+            )
+        sound_check = cleanup_checks.check_replacement_sound(
+            expectation.get("plan"), exact
+        )
+        if not sound_check.ok:
+            return f"{sound_check.problem} (the final-name replacement proof)"
+        return None
+
+    def _attempt_sound_correction(
+        self,
+        person_name: str,
+        *,
+        stage: str,
+        route: str,
+        original_refusal: str,
+        baseline_path: str,
+        baseline_exact: object,
+        source_path: str,
+        baseline_target_seconds,
+        fixed_verdict,
+        day_verdict,
+        sound_shape: str,
+        sound_usable: bool,
+        silence_declared: bool,
+        candidate_path: str,
+        creation_time: datetime.datetime,
+        verify_candidate: Callable[[str, object, object], ReplacementAttemptResult],
+        checked_problem: Optional[ProofProblem] = None,
+    ) -> ScratchAttemptOutcome:
+        """Run the shared one-write sample correction for one refused artifact."""
+        from . import cleanup_checks
+
+        def held(record, checked=None):
+            return ScratchAttemptOutcome(
+                "correction_held",
+                checked=checked or checked_problem,
+                correction_record=record,
+                artifact_path=baseline_path,
+            )
+
+        gate = cleanup_checks.gate_sound_correction(
+            fixed_verdict,
+            day_verdict,
+            exact=baseline_exact,
+            sound_shape=sound_shape,
+            sound_usable=sound_usable,
+            silence_declared=silence_declared,
+        )
+        if not gate.allowed:
+            record = cleanup_checks.SoundCorrectionRecord(
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                outcome="held_no_write",
+                reason_kind=gate.reason_kind,
+                reason=gate.reason,
+                before_picture_end=getattr(baseline_exact, "picture_end", None),
+                before_sound_end=getattr(baseline_exact, "sound_end", None),
+                failed_check=gate.failed_check,
+            )
+            return held(record)
+
+        mapping = cleanup_checks.read_sound_source_mapping(
+            self._tool_path, source_path, self._watch
+        )
+        if not mapping.available:
+            record = cleanup_checks.SoundCorrectionRecord(
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                outcome="held_no_write",
+                reason_kind="mapping_unavailable",
+                reason=mapping.problem,
+                before_picture_end=getattr(baseline_exact, "picture_end", None),
+                before_sound_end=getattr(baseline_exact, "sound_end", None),
+                failed_check=gate.failed_check,
+            )
+            return held(record)
+        plan = cleanup_checks.build_sound_correction_plan(
+            mapping,
+            baseline_exact.picture_end,
+            baseline_target_seconds,
+            baseline_exact,
+        )
+        if not plan.safe_to_write:
+            record = cleanup_checks.correction_record_from_plan(
+                plan,
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                baseline_exact=baseline_exact,
+                outcome="held_no_write",
+                failed_check=gate.failed_check,
+            )
+            return held(record)
+
+        if os.path.lexists(candidate_path) or os.path.abspath(
+            candidate_path
+        ) in {
+            os.path.abspath(baseline_path),
+            os.path.abspath(source_path),
+        }:
+            record = cleanup_checks.correction_record_from_plan(
+                plan,
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                baseline_exact=baseline_exact,
+                outcome="held_no_write",
+                failed_check=gate.failed_check,
+            )
+            record = replace(
+                record,
+                reason_kind="ownership_hold",
+                reason=(
+                    "the distinct replacement path is occupied or names an "
+                    "existing input, so nothing was written"
+                ),
+                detail="ownership hold: candidate path was not a free owned scratch path",
+            )
+            return held(record)
+
+        disk_problem = self._correction_disk_problem(baseline_path)
+        if disk_problem:
+            record = cleanup_checks.correction_record_from_plan(
+                plan,
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                baseline_exact=baseline_exact,
+                outcome="held_no_write",
+                failed_check=gate.failed_check,
+            )
+            record = replace(
+                record,
+                reason_kind="disk_hold",
+                reason=disk_problem,
+                detail="disk room check failed before the correction write",
+            )
+            return held(record)
+
+        baseline_packets, sequence_problem = self._read_picture_sequence_packets(
+            baseline_path
+        )
+        if baseline_packets is None:
+            record = cleanup_checks.correction_record_from_plan(
+                plan,
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                baseline_exact=baseline_exact,
+                outcome="held_no_write",
+                failed_check=gate.failed_check,
+            )
+            record = replace(
+                record,
+                reason_kind="proof_unavailable",
+                reason=(
+                    "the baseline picture payload sequence could not be proved, "
+                    f"so a replacement could not be checked ({sequence_problem})"
+                ),
+                detail=sequence_problem,
+            )
+            return held(record)
+
+        self._register_owned_scratch(candidate_path)
+        command = clip_normalizer.build_sound_correction_command(
+            baseline_path,
+            source_path,
+            candidate_path,
+            creation_time,
+            sample_boundary=int(plan.sample_boundary),
+            origin_samples=int(plan.origin_samples or 0),
+            sample_rate=int(plan.sample_rate),
+            tool_path=self._tool_path,
+        )
+        try:
+            outcome = self._watch(command, discard=(candidate_path,))
+            ok_write = bool(
+                outcome_succeeded(outcome) and self._has_content(candidate_path)
+            )
+        except BaseException:
+            self._remove_quietly(candidate_path)
+            raise
+        if not ok_write:
+            failure = describe_tool_failure_outcome(outcome)
+            self._remove_quietly(candidate_path)
+            record = cleanup_checks.correction_record_from_plan(
+                plan,
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                baseline_exact=baseline_exact,
+                outcome="write_failed",
+                failed_check=gate.failed_check,
+                detail=say_plainly(failure.plain, failure.detail),
+            )
+            return ScratchAttemptOutcome(
+                "correction_write_failed",
+                checked=checked_problem,
+                correction_record=record,
+                artifact_path=baseline_path,
+                write_failed=True,
+                rewrite_problem=failure,
+            )
+
+        try:
+            result = verify_candidate(candidate_path, baseline_packets, plan)
+        except BaseException:
+            self._remove_quietly(candidate_path)
+            raise
+        if result.state == "ok":
+            record = cleanup_checks.correction_record_from_plan(
+                plan,
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                baseline_exact=baseline_exact,
+                outcome="written_and_proved",
+                after_exact=result.exact,
+                detail=result.detail,
+            )
+            expectation = {
+                "plan": plan,
+                "baseline_exact": baseline_exact,
+                "baseline_packets": baseline_packets,
+            }
+            self._remove_quietly(baseline_path)
+            return ScratchAttemptOutcome(
+                "corrected",
+                measured=result.measured,
+                checked=checked_problem,
+                artifact_path=candidate_path,
+                correction_record=record,
+                replacement_expectation=expectation,
+            )
+        self._remove_quietly(candidate_path)
+        if result.state == "unavailable":
+            record = cleanup_checks.correction_record_from_plan(
+                plan,
+                stage=stage,
+                route=route,
+                original_refusal=original_refusal,
+                baseline_exact=baseline_exact,
+                outcome="proof_unavailable",
+                failed_check=result.failed_check or gate.failed_check,
+                after_exact=result.exact,
+                detail=result.problem,
+            )
+            record = replace(record, reason_kind="replacement_proof_unavailable", reason=result.problem)
+            return ScratchAttemptOutcome(
+                "correction_proof_unavailable",
+                checked=checked_problem,
+                correction_record=record,
+                artifact_path=baseline_path,
+            )
+        record = cleanup_checks.correction_record_from_plan(
+            plan,
+            stage=stage,
+            route=route,
+            original_refusal=original_refusal,
+            baseline_exact=baseline_exact,
+            outcome="replacement_refused",
+            failed_check=result.failed_check or gate.failed_check,
+            after_exact=result.exact,
+            detail=result.detail or result.problem,
+        )
+        record = replace(
+            record,
+            reason_kind="written_replacement_refused",
+            reason=result.problem,
+        )
+        return ScratchAttemptOutcome(
+            "correction_refused",
+            measured=result.measured,
+            checked=checked_problem,
+            correction_record=record,
+            artifact_path=baseline_path,
+        )
+
     def _run_scratch_attempts(
         self,
         person_name: str,
@@ -12268,6 +13196,7 @@ class DayCleanup:
         retry_write_failures: bool = True,
         on_retry: Optional[Callable[[str], None]] = None,
         exact_inspect: Optional[Callable[[], "ExactReview"]] = None,
+        correct: Optional[Callable[[object, ProofProblem], Optional[ScratchAttemptOutcome]]] = None,
     ) -> ScratchAttemptOutcome:
         """Write, check, prove exactly, rewrite once or retry for one scratch file.
 
@@ -12319,9 +13248,14 @@ class DayCleanup:
                                 else review
                             ),
                             checked=checked,
+                            artifact_path=artifact,
                             used_unchanged_retry=retried,
                             exact_review=review,
                         )
+                    if correct is not None:
+                        corrected = correct(review, checked)
+                        if corrected is not None:
+                            return corrected
                     discard_failed()
                     return ScratchAttemptOutcome(
                         "exact_failed",
