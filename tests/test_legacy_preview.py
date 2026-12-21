@@ -355,7 +355,7 @@ def test_ordinary_no_work_exits_0(tmp_path):
     assert "not a legacy Clip filename: 1" in out
 
 
-def test_child_folder_name_wins_over_filename_and_nested_folder_is_ignored(
+def test_folder_name_must_match_written_username_and_nested_folder_is_ignored(
     tmp_path,
 ):
     _empty(
@@ -369,19 +369,33 @@ def test_child_folder_name_wins_over_filename_and_nested_folder_is_ignored(
         ["--preview", str(tmp_path), "--show-files"], interactive=False
     )
     assert code == 0
-    assert "3 clip" in out
-    # 10:00 and 11:00 are together; accepted 19:00 starts a second appearance.
-    assert "2 appearance" in out
-    assert "2024-01-01 19:00:00" in out
-    source = str(tmp_path / "Alice" / "Bob_240101_190000.mp4")
-    destination = str(
+    assert "2 clip" in out
+    assert "1 appearance" in out
+    assert "username 'Bob' does not match folder 'Alice': 1" in out
+    assert "nested folder not scanned: 1" in out
+    mismatch_source = str(tmp_path / "Alice" / "Bob_240101_190000.mp4")
+    mismatch_line = next(
+        line for line in out.splitlines() if mismatch_source in line
+    )
+    assert "does not match folder 'Alice'" in mismatch_line
+    mismatch_destination = str(
         tmp_path
         / "Recordings-20240101"
         / "Alice"
         / "Bob_240101_190000.mp4"
     )
-    assert any(source in line and destination in line for line in out.splitlines())
-    assert "username does not match folder" not in out
+    assert mismatch_destination not in out
+    matched_source = str(tmp_path / "Alice" / "Alice_240101_110000.mp4")
+    matched_destination = str(
+        tmp_path
+        / "Recordings-20240101"
+        / "Alice"
+        / "Alice_240101_110000.mp4"
+    )
+    assert any(
+        matched_source in line and matched_destination in line
+        for line in out.splitlines()
+    )
 
 
 def test_directory_listing_failure_fails_planning_not_partial(tmp_path, monkeypatch):

@@ -80,16 +80,27 @@ def test_person_folder_requires_exact_on_disk_folder_name_case(tmp_path):
     )
     out = tmp_path / "Out"
     out.mkdir()
+    argv = ["--preview", "--person-folder", str(folder), "--output-root", str(out)]
 
-    code, text, err = _run(
-        ["--preview", "--person-folder", str(folder), "--output-root", str(out)],
-        interactive=False,
-    )
-
+    code, text, err = _run(argv, interactive=False)
     assert code == 0, err
-    assert "2 clip" in text
-    assert "alice" in text
-    assert "Alice_240601_120000.mp4" not in text
+    assert "1 clip" in text
+    assert "username 'Alice' does not match folder 'alice': 1" in text
+
+    code_detail, detail, err_detail = _run(argv + ["--show-files"], interactive=False)
+    assert code_detail == 0, err_detail
+    mismatch_source = str(folder / "Alice_240601_120000.mp4")
+    mismatch_line = next(
+        line for line in detail.splitlines() if mismatch_source in line
+    )
+    assert "does not match folder 'alice'" in mismatch_line
+    assert str(
+        out / "Recordings-20240601" / "alice" / "Alice_240601_120000.mp4"
+    ) not in detail
+    expected = str(
+        out / "Recordings-20240601" / "alice" / "alice_240601_130000.mp4"
+    )
+    assert expected in detail
 
 
 def test_wrong_case_typed_person_folder_or_output_root_exits_2_not_mass_excludes(
@@ -234,10 +245,11 @@ def test_show_files_in_archive_mode_lists_pairs_and_individual_exclusions(tmp_pa
         / "Alice"
         / "Bob_240602_010000.mp4"
     )
-    assert any(
-        mismatch_source in line and mismatch_destination in line
-        for line in detail_lines
+    mismatch_line = next(
+        line for line in detail_lines if mismatch_source in line
     )
+    assert "does not match folder 'Alice'" in mismatch_line
+    assert mismatch_destination not in detail
     assert "Recordings-20240101" not in detail
     assert _snapshot(tmp_path) == before
 
@@ -279,10 +291,11 @@ def test_show_files_in_person_mode_shows_same_plan_pairs_and_exclusions(tmp_path
     mismatch_destination = str(
         out / "Recordings-20240601" / "Alice" / "Bob_240601_120000.mp4"
     )
-    assert any(
-        mismatch_source in line and mismatch_destination in line
-        for line in detail_lines
+    mismatch_line = next(
+        line for line in detail_lines if mismatch_source in line
     )
+    assert "does not match folder 'Alice'" in mismatch_line
+    assert mismatch_destination not in detail
     assert _snapshot(tmp_path) == before
 
 
