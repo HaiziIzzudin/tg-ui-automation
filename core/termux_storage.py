@@ -39,8 +39,14 @@ from typing import runtime_checkable
 
 from . import config
 from . import day_folders
+from .file_safety import folded_name_candidates, names_alias
 
 RESERVED_RECOVERY_NAME = ".cleanup-recovery"
+
+LOOKUP_EXACT = "exact"
+LOOKUP_FOLDED = "folded"
+LOOKUP_MISSING = "missing"
+LOOKUP_UNREADABLE = "unreadable"
 PROBE_PREFIX = ".daycleanup-probe-"
 TEMP_PREFIX = ".daycleanup-tmp-"
 DAY_NOTE_NAME = "cleanup-day.txt"
@@ -251,6 +257,7 @@ class LocalStorageOS:
                         identity=identity,
                     )
                 )
+        # Ordering only; identity checks never use this fold.
         return sorted(entries, key=lambda entry: entry.name.casefold())
 
     def scan_guard_entries(self, path: str) -> List[EntryInfo]:
@@ -279,6 +286,7 @@ class LocalStorageOS:
                             problem=str(exc),
                         )
                     )
+        # Ordering only; identity checks never use this fold.
         return sorted(entries, key=lambda entry: entry.name.casefold())
 
     def read_bytes(self, path: str) -> bytes:
@@ -711,7 +719,7 @@ def discover_day_folders(
         raise UnsafePath(f"The staging folder '{root}' is not a folder.")
     found: List[str] = []
     for entry in seam.list_entries(root):
-        if entry.name.casefold() == RESERVED_RECOVERY_NAME.casefold():
+        if names_alias(entry.name, RESERVED_RECOVERY_NAME):
             continue
         if entry.kind != "dir":
             continue
@@ -756,39 +764,31 @@ def validate_relative_note_path(text: str) -> str:
 
 
 def _check_entries_for_ambiguity(entries: Sequence[EntryInfo], folder: str) -> None:
-    """Refuse entries that differ only in case yet share one physical object.
+    """Refuse two names that point to one physical entry or alias.
 
     Two truly separate entries whose names differ only in letter case are
-    allowed: a case-sensitive staging folder can hold both. An aliased entry
-    (same physical device and inode) or an entry whose identity cannot be
-    checked still cannot be told apart safely and is refused.
+    allowed: a case-sensitive staging folder can hold both. Physical identity
+    is the proof: two entries that share a device and inode cannot be told
+    apart safely and are refused. An entry whose identity cannot be checked is
+    refused by the later ordinary-entry checks.
     """
-    groups: Dict[str, List[EntryInfo]] = {}
+    seen: Dict[Tuple[int, int], EntryInfo] = {}
     for entry in entries:
-        groups.setdefault(entry.name.casefold(), []).append(entry)
-    for group in groups.values():
-        if len(group) < 2:
+        if entry.identity is None:
             continue
-        for index, first in enumerate(group):
-            for second in group[index + 1 :]:
-                same_object = (
-                    first.identity is None
-                    or second.identity is None
-                    or (
-                        first.identity.device == second.identity.device
-                        and first.identity.inode == second.identity.inode
-                    )
-                )
-                if first.name == second.name and not same_object:
-                    continue
-                if same_object:
-                    raise UnsafePath(
-                        f"The folder '{folder}' has names that differ only in "
-                        f"case ('{first.name}' and '{second.name}') that point "
-                        "to the same physical entry or alias, so cleanup cannot "
-                        "tell them apart safely. Rename or remove one; nothing "
-                        "was changed."
-                    )
+        key = (entry.identity.device, entry.identity.inode)
+        first = seen.get(key)
+        if first is None:
+            seen[key] = entry
+            continue
+        if first.name == entry.name and first.path == entry.path:
+            continue
+        raise UnsafePath(
+            f"The folder '{folder}' has two names ('{first.name}' and "
+            f"'{entry.name}') that differ only in case or point to the same "
+            "physical entry or alias, so cleanup cannot tell them apart safely. "
+            "Rename or remove one; nothing was changed."
+        )
 
 
 def lookup_exact_path(
@@ -815,36 +815,37 @@ def lookup_exact_path(
             entries = seam.list_entries(current)
         except OSError as exc:
             return ExactPathLookup(
-                "unreadable", problem=str(exc), candidates=()
+                LOOKUP_UNREADABLE, problem=str(exc), candidates=()
             )
         exact = [entry for entry in entries if entry.name == part]
         if exact:
             entry = exact[0]
             if entry.kind == "unreadable" or entry.identity is None:
                 return ExactPathLookup(
-                    "unreadable",
+                    LOOKUP_UNREADABLE,
                     problem=entry.problem or "unreadable entry",
                     candidates=(),
                 )
             current = entry.path
             actual_parts.append(entry.name)
             continue
-        folded = [
-            entry
-            for entry in entries
-            if entry.name.casefold() == part.casefold()
-        ]
+        folded_names = set(
+            folded_name_candidates((entry.name for entry in entries), part)
+        )
+        folded = [entry for entry in entries if entry.name in folded_names]
         if folded:
             candidates = []
             for entry in folded:
                 rel_parts = actual_parts + [entry.name] + parts[index + 1 :]
                 candidates.append("/".join(rel_parts))
-            return ExactPathLookup("folded", candidates=tuple(candidates))
-        return ExactPathLookup("missing")
-    return ExactPathLookup("exact", path=current)
+            return ExactPathLookup(LOOKUP_FOLDED, candidates=tuple(candidates))
+        return ExactPathLookup(LOOKUP_MISSING)
+    return ExactPathLookup(LOOKUP_EXACT, path=current)
 
 
 def _requires_single_link(name: str) -> bool:
+    # Extension and note-name matching here is about file kind, not username
+    # or ownership, so letter-case-insensitive comparison is intended.
     folded = name.casefold()
     if folded == DAY_NOTE_NAME.casefold():
         return True
@@ -882,11 +883,10 @@ def resolve_note_path(
         _check_entries_for_ambiguity(entries, current)
         matches = [entry for entry in entries if entry.name == part]
         if not matches:
-            folded = [
-                entry
-                for entry in entries
-                if entry.name.casefold() == part.casefold()
-            ]
+            folded_names = set(
+                folded_name_candidates((entry.name for entry in entries), part)
+            )
+            folded = [entry for entry in entries if entry.name in folded_names]
             if folded:
                 names = ", ".join(f"'{entry.name}'" for entry in folded)
                 raise UnsafeNotePath(
@@ -1513,7 +1513,7 @@ class TermuxFolderAdmission:
                 "inside the private home folder, not the home folder itself. "
                 "Nothing was changed."
             )
-        if os.path.basename(staging).casefold() == RESERVED_RECOVERY_NAME.casefold():
+        if names_alias(os.path.basename(staging), RESERVED_RECOVERY_NAME):
             raise UnsafePath(
                 "The staging folder cannot be the reserved recovery folder. "
                 "Nothing was changed."
@@ -1543,7 +1543,7 @@ class TermuxFolderAdmission:
         if not isinstance(folder, str) or not folder.strip():
             raise UnsafePath("No folder was given. Nothing was changed.")
         candidate = os.path.abspath(os.path.normpath(folder))
-        if os.path.basename(candidate).casefold() == RESERVED_RECOVERY_NAME.casefold():
+        if names_alias(os.path.basename(candidate), RESERVED_RECOVERY_NAME):
             raise UnsafePath(
                 "The reserved recovery folder cannot be used as a Day Folder. "
                 "Nothing was changed."
@@ -1567,7 +1567,7 @@ class TermuxFolderAdmission:
             )
         relative = os.path.relpath(candidate, staging)
         parts = [] if relative == os.curdir else relative.split(os.sep)
-        if parts and parts[0].casefold() == RESERVED_RECOVERY_NAME.casefold():
+        if parts and names_alias(parts[0], RESERVED_RECOVERY_NAME):
             raise UnsafePath(
                 "The reserved recovery folder and everything inside it are "
                 "excluded from cleanup arguments. Nothing was changed."
@@ -1832,7 +1832,7 @@ def sweep_abandoned_scratch(
             )
             continue
         parts = normalized.split("/")
-        if parts[0].casefold() == RESERVED_RECOVERY_NAME.casefold():
+        if names_alias(parts[0], RESERVED_RECOVERY_NAME):
             refused.append((relative, "the reserved recovery path is never scratch"))
             continue
         if not parts[-1].startswith(TEMP_PREFIX):
@@ -1953,17 +1953,16 @@ class StagedInputGuard:
         self._sleep = sleep or (lambda seconds: time.sleep(seconds))
         self._wait_seconds = float(wait_seconds)
         self._owned_scratch = {
-            validate_relative_note_path(path).casefold()
-            for path in owned_scratch
+            validate_relative_note_path(path) for path in owned_scratch
         }
         self._accepted: Optional[Dict[str, InputEntry]] = None
 
     def _is_owned(self, name: str, relative: str) -> bool:
-        if name == DAY_NOTE_NAME or name.casefold() == DAY_NOTE_NAME.casefold():
+        if names_alias(name, DAY_NOTE_NAME):
             return True
         if name.startswith(TEMP_PREFIX) or name.startswith(PROBE_PREFIX):
             return True
-        return relative.casefold() in self._owned_scratch
+        return relative in self._owned_scratch
 
     def _capture(self) -> Dict[str, InputEntry]:
         found: Dict[str, InputEntry] = {}

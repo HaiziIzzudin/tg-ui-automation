@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Set, Tuple
 
 from . import day_folders
+from .file_safety import is_reparse_point
 
 # The recorder-owned bookkeeping folder inside the Clips folder. It sits beside
 # the Day Folders, never inside a Person Folder or a Day Folder, so cleanup can
@@ -43,12 +44,16 @@ LOOKUP_VALID = "valid"
 LOOKUP_MISSING = "missing"
 LOOKUP_INCOMPLETE = "incomplete"
 
+FOLDER_MISSING = "missing"
+FOLDER_DIRECTORY = "directory"
+FOLDER_WRONG_SPELLING = "wrong_spelling"
+FOLDER_UNSAFE = "unsafe"
+FOLDER_NOT_DIRECTORY = "not_directory"
+
 # How long one claim operation waits for another writer before reporting the
 # bookkeeping as busy. Recording retries later; no fault escapes.
 LOCK_WAIT_SECONDS = 5.0
 LOCK_POLL_SECONDS = 0.02
-
-_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 _THREAD_LOCKS = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -88,13 +93,6 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _is_reparse(st: os.stat_result) -> bool:
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attributes = getattr(st, "st_file_attributes", 0)
-    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
-
-
 def _ensure_directory(path: str) -> None:
     """Create *path* and any missing parent, without relying on makedirs.
 
@@ -131,7 +129,7 @@ def _parent_names(folder: str) -> Optional[List[str]]:
 
 @dataclass(frozen=True)
 class _FolderState:
-    kind: str  # missing, directory, wrong_spelling, unsafe, not_directory
+    kind: str
     device: int = 0
     inode: int = 0
     actual_name: str = ""
@@ -144,26 +142,27 @@ def _inspect_person_folder(folder_path: str, expected_name: str) -> _FolderState
     parent = os.path.dirname(absolute)
     names = _parent_names(parent)
     if names is None:
-        return _FolderState("missing")
+        return _FolderState(FOLDER_MISSING)
     if expected_name in names:
         try:
             st = os.lstat(absolute)
         except OSError as exc:
             return _FolderState(
-                "unsafe", reason=f"The Person Folder '{absolute}' could not be read: {exc}"
+                FOLDER_UNSAFE,
+                reason=f"The Person Folder '{absolute}' could not be read: {exc}",
             )
-        if _is_reparse(st):
+        if is_reparse_point(st):
             return _FolderState(
-                "unsafe",
+                FOLDER_UNSAFE,
                 reason=f"The Person Folder '{absolute}' is a link or junction and is not reused.",
             )
         if not stat.S_ISDIR(st.st_mode):
             return _FolderState(
-                "not_directory",
+                FOLDER_NOT_DIRECTORY,
                 reason=f"The planned Person Folder '{absolute}' is occupied by something that is not a folder.",
             )
         return _FolderState(
-            "directory",
+            FOLDER_DIRECTORY,
             device=int(st.st_dev),
             inode=int(st.st_ino),
             actual_name=expected_name,
@@ -177,7 +176,7 @@ def _inspect_person_folder(folder_path: str, expected_name: str) -> _FolderState
         ]
         occupant = ", ".join(repr(name) for name in folded) if folded else repr(expected_name)
         return _FolderState(
-            "wrong_spelling",
+            FOLDER_WRONG_SPELLING,
             actual_name=folded[0] if folded else "",
             reason=(
                 f"The planned Person Folder '{absolute}' resolves to an entry spelled "
@@ -185,7 +184,7 @@ def _inspect_person_folder(folder_path: str, expected_name: str) -> _FolderState
                 "and no case-only suffix is invented."
             ),
         )
-    return _FolderState("missing")
+    return _FolderState(FOLDER_MISSING)
 
 
 def _day_folder_name_part(folder_prefix: str, recording_day: datetime.date) -> str:
@@ -369,7 +368,7 @@ class RecordingClaimBook:
             )
 
         state = _inspect_person_folder(expected_folder, clean_name)
-        if state.kind == "directory":
+        if state.kind == FOLDER_DIRECTORY:
             return ClaimResult(
                 False,
                 reason=(
@@ -377,11 +376,11 @@ class RecordingClaimBook:
                     f"for exact username {username!r}; it is held and not adopted."
                 ),
             )
-        if state.kind == "wrong_spelling":
+        if state.kind == FOLDER_WRONG_SPELLING:
             return ClaimResult(False, reason=state.reason)
-        if state.kind == "unsafe":
+        if state.kind == FOLDER_UNSAFE:
             return ClaimResult(False, reason=state.reason)
-        if state.kind == "not_directory":
+        if state.kind == FOLDER_NOT_DIRECTORY:
             return ClaimResult(False, reason=state.reason)
 
         created = self._create_person_folder(
@@ -416,7 +415,7 @@ class RecordingClaimBook:
     ) -> ClaimResult:
         folder_path = claim.folder_path
         state = _inspect_person_folder(folder_path, claim.clean_name)
-        if state.kind == "directory":
+        if state.kind == FOLDER_DIRECTORY:
             if (state.device, state.inode) != (
                 claim.folder_device,
                 claim.folder_inode,
@@ -429,11 +428,11 @@ class RecordingClaimBook:
                     ),
                 )
             return ClaimResult(True, claim=claim)
-        if state.kind == "wrong_spelling":
+        if state.kind == FOLDER_WRONG_SPELLING:
             return ClaimResult(False, reason=state.reason)
-        if state.kind == "unsafe":
+        if state.kind == FOLDER_UNSAFE:
             return ClaimResult(False, reason=state.reason)
-        if state.kind == "not_directory":
+        if state.kind == FOLDER_NOT_DIRECTORY:
             return ClaimResult(False, reason=state.reason)
         # The valid claim's original folder is gone (for example it was
         # recycled after cleanup). The claim still belongs to this exact
@@ -481,16 +480,16 @@ class RecordingClaimBook:
         expected_name = _day_folder_name_part(self._folder_prefix, recording_day)
         day_folder = self._day_folder_path(recording_day)
         state = _inspect_person_folder(day_folder, expected_name)
-        if state.kind == "wrong_spelling":
+        if state.kind == FOLDER_WRONG_SPELLING:
             raise OSError(state.reason)
-        if state.kind == "unsafe":
+        if state.kind == FOLDER_UNSAFE:
             raise OSError(state.reason)
-        if state.kind == "not_directory":
+        if state.kind == FOLDER_NOT_DIRECTORY:
             raise OSError(state.reason)
-        if state.kind == "missing":
+        if state.kind == FOLDER_MISSING:
             _ensure_directory(self._output_dir)
             os.mkdir(day_folder)
-        elif state.kind == "directory":
+        elif state.kind == FOLDER_DIRECTORY:
             pass
 
     def _create_person_folder(
@@ -516,7 +515,7 @@ class RecordingClaimBook:
                 reason=f"Could not create the folder '{folder_path}': {exc}",
             )
         state = _inspect_person_folder(folder_path, clean_name)
-        if state.kind != "directory" or state.actual_name != clean_name:
+        if state.kind != FOLDER_DIRECTORY or state.actual_name != clean_name:
             try:
                 os.rmdir(folder_path)
             except OSError:
@@ -765,7 +764,7 @@ class RecordingClaimBook:
                 f"The recording claim for {claim.username!r} changed on disk; this run is held.",
             )
         state = _inspect_person_folder(claim.folder_path, claim.clean_name)
-        if state.kind != "directory":
+        if state.kind != FOLDER_DIRECTORY:
             return False, state.reason or (
                 f"The Person Folder '{claim.folder_path}' is missing; recording is held."
             )

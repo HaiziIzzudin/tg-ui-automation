@@ -445,6 +445,62 @@ class TestHistoricalReceiptCoversSpecificOriginals:
         skipped = "\n".join(note_kinds(day_folder, "SKIPPED"))
         assert "more than one recovery record claims this Original" in skipped
 
+    def test_a_record_written_exactly_as_documented_proves_only_its_named_original(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        final, alice, exact, wrong_case, bilal, bilal_clip = self._history_setup(
+            day_folder, tool
+        )
+        other_wrong_case = write_clip(
+            alice,
+            "alice_260105_232500.mp4",
+            tool,
+            frames=60,
+            seconds=2.0,
+            content=b"unnamed wrong case bytes",
+        )
+        # Exactly the fields documented in README.md, nothing else.
+        documented_record = {
+            "version": 1,
+            "receipts": [
+                {
+                    "token": "documented-token",
+                    "person": "Alice",
+                    "final_relative": final.name,
+                    "record_kind": "MERGED",
+                    "final_identity": file_identity(final),
+                    "originals": [
+                        {
+                            "relative_path": "Alice/alice_260105_232000.mp4",
+                            **file_identity(wrong_case),
+                        }
+                    ],
+                }
+            ],
+        }
+        (day_folder / RECOVERY_LEDGER_NAME).write_text(
+            json.dumps(documented_record, indent=2), encoding="utf-8"
+        )
+        ledger_before = (day_folder / RECOVERY_LEDGER_NAME).read_bytes()
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_STOPPED
+        assert final.read_bytes() == b"day file bytes"
+        assert not wrong_case.exists()
+        assert not exact.exists()
+        assert other_wrong_case.read_bytes() == b"unnamed wrong case bytes"
+        assert (day_folder / RECOVERY_LEDGER_NAME).read_bytes() == ledger_before
+        # The independent person still finishes, and only the named Original
+        # plus the exact cohort it finished with left Alice's folder.
+        assert (day_folder / "Bilal_20260105_234000.mp4").is_file()
+        assert bin_names(bin_folder) == sorted(
+            ["Alice_260105_231500.mp4", "alice_260105_232000.mp4", "Bilal", bilal_clip.name]
+        )
+        skipped = "\n".join(note_kinds(day_folder, "SKIPPED"))
+        assert "Alice/alice_260105_232500.mp4" in skipped
+        assert "Alice/alice_260105_232000.mp4" not in skipped
+
     def test_equal_size_changed_content_at_the_same_path_proves_nothing(
         self, day_folder, tool, bin_folder, clock
     ):

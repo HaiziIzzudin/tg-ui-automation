@@ -5,12 +5,15 @@ observations and case-insensitive name matching. Nothing here writes to disk
 or opens media.
 """
 
-import ctypes
 import os
 import stat
-from ctypes import wintypes
-from typing import Callable, Iterable, Tuple
+from typing import Callable, Tuple
 
+from core.file_safety import (
+    is_reparse_point,
+    matching_names,
+    names_alias,
+)
 from core.legacy_plan import DirectoryObservation, FileObservation
 
 LINK = "link"
@@ -18,7 +21,6 @@ DIRECTORY = "directory"
 REGULAR = "regular"
 OTHER = "other"
 
-_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _FORBIDDEN_PATH_CHARS = set('<>"|?*')
 
 
@@ -28,10 +30,7 @@ class InvalidInputError(Exception):
 
 def is_reparse(st: os.stat_result) -> bool:
     """Return True for a symbolic link, junction or other redirected entry."""
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attributes = getattr(st, "st_file_attributes", 0)
-    return bool(attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
+    return is_reparse_point(st)
 
 
 def entry_kind(st: os.stat_result) -> str:
@@ -67,45 +66,6 @@ def directory_observation(
 def windows_key(name: str) -> str:
     """Ordering key that ignores letter case; never proves physical aliasing."""
     return name.casefold()
-
-
-def names_alias(first: str, second: str) -> bool:
-    """Return True when Windows treats two child names as the same entry.
-
-    A generic case fold is not proof: on Windows ``Straße`` and ``Strasse``
-    are distinct child names even though ``"Straße".casefold()`` equals
-    ``"strasse"``. The platform's own ordinal case-insensitive comparison is
-    used instead. On other systems child names are treated as exact-case.
-    """
-    if first == second:
-        return True
-    if os.name != "nt":
-        return False
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    compare = kernel32.CompareStringOrdinal
-    compare.argtypes = [
-        wintypes.LPCWSTR,
-        ctypes.c_int,
-        wintypes.LPCWSTR,
-        ctypes.c_int,
-        wintypes.BOOL,
-    ]
-    compare.restype = ctypes.c_int
-    ctypes.set_last_error(0)
-    result = compare(first, -1, second, -1, True)
-    if result == 0:
-        error = ctypes.get_last_error()
-        raise OSError(
-            error,
-            "could not compare destination names: "
-            + ctypes.FormatError(error),
-        )
-    return result == 2  # CSTR_EQUAL
-
-
-def matching_names(names: Iterable[str], name: str) -> Tuple[str, ...]:
-    """Every existing name that this volume would treat as equal to *name*."""
-    return tuple(item for item in names if names_alias(item, name))
 
 
 def path_spelling_matches(

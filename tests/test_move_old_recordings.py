@@ -422,6 +422,23 @@ class TestTroubleHeadedOff:
     def test_person_folders_with_no_collision_are_silent(self):
         assert find_case_collisions(["Alif", "Bob"]) == []
 
+    def test_distinguishable_straße_and_strasse_folders_are_not_a_collision(self):
+        assert find_case_collisions(["Straße", "Strasse"]) == []
+
+    def test_straße_and_strasse_old_person_folders_move_independently(self, tmp_path):
+        old = tmp_path / "old"
+        first = write_file(old / "Straße" / "Straße_240101_100000.mp4")
+        second = write_file(old / "Strasse" / "Strasse_240101_110000.mp4")
+
+        outcome = quiet_run(old)
+
+        assert outcome.exit_code == 0
+        assert not first.exists()
+        assert not second.exists()
+        assert (old / "Clips-20240101" / "Straße" / "Straße_240101_100000.mp4").is_file()
+        assert (old / "Clips-20240101" / "Strasse" / "Strasse_240101_110000.mp4").is_file()
+        assert not any("differ only by letter case" in note for note in outcome.notes)
+
     def test_a_case_collision_reaches_the_report_note(self):
         notes = move_old_recordings._case_collision_notes(["alif", "Alif"])
 

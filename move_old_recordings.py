@@ -76,6 +76,14 @@ from dotenv import load_dotenv
 from core import day_folders
 from core import logging_setup
 from core.clip_names import read_clip_name
+from core.file_safety import (
+    identity_matches,
+    is_reparse_point as _is_reparse,
+    matching_names,
+    names_alias,
+    sha256_file as _hash_file,
+    stat_fields as _stat_fields,
+)
 from core.streams_config import load_streams_settings
 
 logger = logging.getLogger(__name__)
@@ -430,6 +438,8 @@ def _entries_in(
     """Return *folder*'s entries, reporting the folder itself if it is unreadable."""
     try:
         with os.scandir(folder) as scanning:
+            # Ordering only; identity is decided by exact names and recorded
+            # physical identity, never by a case fold.
             return sorted(scanning, key=lambda entry: entry.name.casefold())
     except OSError as error:
         others.append(
@@ -493,14 +503,6 @@ def _find_growing_files(
     return grew
 
 
-def _is_reparse(st: os.stat_result) -> bool:
-    """Return True for a symbolic link, junction or other redirected entry."""
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attributes = getattr(st, "st_file_attributes", 0)
-    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
-
-
 def _walk_destination_parents(
     save_folder: str,
     target: str,
@@ -548,7 +550,7 @@ def _walk_destination_parents(
         except OSError as error:
             return False, f"could not check destination folder: {error}", None
         if exists and part not in names:
-            matches = sorted(name for name in names if name.casefold() == part.casefold())
+            matches = sorted(matching_names(names, part))
             if matches and any(name != part for name in matches):
                 return (
                     False,
@@ -625,7 +627,7 @@ def _inspect_target_slot(parent: str, name: str) -> Tuple[bool, str]:
     except OSError as error:
         return False, f"could not check the target: {error}"
     if st is not None:
-        matches = sorted(entry for entry in names if entry.casefold() == name.casefold())
+        matches = sorted(matching_names(names, name))
         if matches:
             return (
                 False,
@@ -660,27 +662,6 @@ def _prepare_destination(save_folder: str, target: str) -> Tuple[bool, str]:
     return _inspect_target_slot(parent, os.path.basename(os.path.abspath(target)))
 
 
-def _hash_file(path: str) -> str:
-    """Return the SHA-256 of every byte in *path*."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _stat_fields(st: os.stat_result) -> Dict[str, int]:
-    return {
-        "device": int(st.st_dev),
-        "inode": int(st.st_ino),
-        "size": int(st.st_size),
-        "mtime_ns": int(st.st_mtime_ns),
-    }
-
-
 def _require_regular(path: str) -> os.stat_result:
     st = os.lstat(path)
     if _is_reparse(st):
@@ -712,21 +693,7 @@ def _matches_identity(
     *,
     check_hash: bool = True,
 ) -> bool:
-    if not current or not recorded:
-        return False
-    for key in ("device", "inode", "size", "mtime_ns"):
-        if key not in current or key not in recorded:
-            return False
-        if int(current[key]) != int(recorded[key]):
-            return False
-    if check_hash:
-        current_hash = current.get("sha256")
-        recorded_hash = recorded.get("sha256")
-        if not current_hash or not recorded_hash:
-            return False
-        if current_hash != recorded_hash:
-            return False
-    return True
+    return identity_matches(recorded, current, check_hash=check_hash)
 
 
 def _state_dir(save_folder: str) -> str:
@@ -1701,19 +1668,25 @@ def _day_folder_date(folder_name: str) -> Optional[datetime.date]:
 
 
 def find_case_collisions(names: List[str]) -> List[Tuple[str, str]]:
-    """Return person folder names that differ only by letter case.
+    """Return old Person Folder names this platform treats as one folder.
 
-    Windows treats such folders as one, so two old folders whose names differ
-    only in case would silently share the new Person Folder. None exist on the
-    real disk this was written for, but the rule has to exist because the old
-    folder may have been copied from a disk that is case sensitive.
+    The platform's own child-name comparison decides (on Windows, the ordinal
+    case-insensitive comparison), never a generic case fold: ``Straße`` and
+    ``Strasse`` are separate Windows names even though a generic fold matches
+    them. Names that really share one folder would silently share the new
+    Person Folder.
     """
-    by_lowercase: Dict[str, List[str]] = {}
+    groups: List[List[str]] = []
     for name in names:
-        by_lowercase.setdefault(name.casefold(), []).append(name)
+        for group in groups:
+            if names_alias(group[0], name):
+                group.append(name)
+                break
+        else:
+            groups.append([name])
 
     collisions: List[Tuple[str, str]] = []
-    for group in by_lowercase.values():
+    for group in groups:
         if len(group) > 1:
             ordered = sorted(group)
             first = ordered[0]

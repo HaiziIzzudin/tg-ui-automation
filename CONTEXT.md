@@ -212,6 +212,11 @@ _Avoid_: Sanitized name, safe name, slug
 The folder holding one Listed Person's Clips for one Recording Day, directly inside that day's Day Folder and named by exactly that person's Clean Name, so folder and Clip name always agree. Made when that person's first recording of the day starts. When the Daily Cleanup has turned the person's Clips into the day's file and that file has been moved to the top of the Day Folder, the folder itself goes to the Windows recycle bin — provided it holds nothing any more; a folder that still holds a file stays and is named in the day note. It is never hard-deleted and never moved anywhere else.
 _Avoid_: person directory, streamer folder
 
+**Recording Claim**:
+The durable record, kept outside the recyclable Person Folder, that ties one exact username and written Clean Name to one Recording Day and one Person Folder by the folder's physical identity, plus a reservation of the first Clip filename. It lets a later start recognize its own folder without adopting an unclaimed folder, and keeps a departed person, a restart, or a recycled folder from handing that day's name to someone else.
+
+_Avoid_: folder lock, ownership file
+
 **Absence Grace**:
 The tolerance for a Listed Person missing from the Stream List: two replies in a row is what stops their recording, because one missing reply is not proof that they left.
 _Avoid_: Timeout, debounce, cooldown
@@ -335,4 +340,26 @@ _Avoid_: finished day, complete day
 **Day File Promotion**:
 The last step of a finished person's day: the day file is moved from the person's folder to the top of the Recording Day's Day Folder, proved readable there, recorded in the day note, and only then are the Original Clips and the emptied Person Folder sent to the Windows recycle bin. Nothing is sent to the bin unless the move and the read-back both succeeded, and a folder that still holds any file is never sent.
 _Avoid_: Export, upload, archive
+
+**Recovery Record**:
+A record supplied by an operator in a Day Folder's recovery ledger, `cleanup-recovery.json`, from contemporaneous evidence that one already recorded day file was built from specific Original Clips. It names the exact finished file and those exact Originals by relative path, physical identity and content hash, and authorizes disposing of only those named Originals; a missing, changed or ambiguous record proves nothing, and a record is never written automatically, never rewrites an archive, and never authorizes adopting, renaming or claiming anything else.
+
+_Avoid_: history note, cleanup log
+
+**Recovery Receipt**:
+The durable record the phone cleanup writes for one person before publishing that person's finished day file. It binds the exact staged output and the exact eligible Originals, each by relative path, physical identity and content hash, so an interrupted run can be resumed or have its missing recycle mark restored for those exact files only. It is kept with the private recovery files and is never expired or rewritten automatically.
+
+_Avoid_: recovery record (keep the operator-supplied Windows recovery record separate), receipt log
+
+## Legacy sorting
+
+**Held Appearance**:
+A legacy sorter appearance that stays in place because a local conflict or uncertain check blocks its destination, such as a linked folder, an occupied target, or two planned names the destination treats as one. A held appearance is listed separately from eligible moves with its reason; it is never approved or moved by another appearance's approval, and a partial plan is never an all-clear.
+
+_Avoid_: skipped appearance, failed move
+
+**Approved Mapping**:
+The saved record of the legacy sorter's approved appearance-to-day plan and each approved Clip's source location and physical identity, kept in a hidden file beside the output root before any move starts. After an interruption or partial run it keeps the original day for the Clips still remaining so a retry cannot re-date an overnight appearance, while still requiring fresh approval for new or changed work.
+
+_Avoid_: move list, sort plan
 

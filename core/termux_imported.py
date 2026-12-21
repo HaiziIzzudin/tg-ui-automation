@@ -14,6 +14,7 @@ import uuid
 from typing import Optional
 
 from . import termux_storage
+from .file_safety import folded_name_candidates
 
 EMPTY_FOLDER_DIR = "empty-folders"
 
@@ -55,11 +56,10 @@ def _make_parents(seam, root: str, destination: str) -> None:
                 )
             current = info.path
             continue
-        folded = [
-            entry
-            for entry in entries
-            if entry.name.casefold() == part.casefold()
-        ]
+        folded_names = set(
+            folded_name_candidates((entry.name for entry in entries), part)
+        )
+        folded = [entry for entry in entries if entry.name in folded_names]
         if folded:
             raise termux_storage.UnsafePath(
                 f"The recovery folder needs '{part}', but only "
