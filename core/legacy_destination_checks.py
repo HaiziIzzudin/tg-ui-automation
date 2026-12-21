@@ -843,6 +843,10 @@ def build_checked_plan(
     destination_probe: Optional[DestinationProbe] = None,
     source_observed_at: Optional[float] = None,
     single_person: bool = False,
+    restored_appearances: Iterable[Appearance] = (),
+    extra_held_appearances: Iterable[
+        Tuple[Appearance, Iterable[Blocker]]
+    ] = (),
 ) -> LegacyPlan:
     """Build the pure plan, then attach read-only destination checks to it."""
     plan = build_plan(
@@ -855,11 +859,59 @@ def build_checked_plan(
         output_root_observation=output_root_observation,
         source_observed_at=source_observed_at,
         single_person=single_person,
+        restored_appearances=restored_appearances,
     )
     report = inspect_destinations(plan, probe=destination_probe)
+    held_map = {
+        item.appearance: list(item.blockers)
+        for item in report.held_appearances
+    }
+    all_blockers = list(report.blockers)
+    for appearance, blockers in extra_held_appearances:
+        for blocker in blockers:
+            held_map.setdefault(appearance, []).append(blocker)
+            all_blockers.append(blocker)
+    held_appearances = []
+    for appearance in plan.appearances:
+        blockers = held_map.get(appearance)
+        if blockers:
+            seen = set()
+            unique = []
+            for blocker in blockers:
+                key = (blocker.path, blocker.reason)
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(blocker)
+            unique.sort(
+                key=lambda item: (
+                    windows_key(item.path),
+                    item.path,
+                    item.reason,
+                )
+            )
+            held_appearances.append(
+                HeldAppearance(
+                    appearance=appearance,
+                    blockers=tuple(unique),
+                )
+            )
+    blockers_seen = set()
+    unique_blockers = []
+    for blocker in all_blockers:
+        key = (blocker.path, blocker.reason)
+        if key not in blockers_seen:
+            blockers_seen.add(key)
+            unique_blockers.append(blocker)
+    unique_blockers.sort(
+        key=lambda item: (
+            windows_key(item.path),
+            item.path,
+            item.reason,
+        )
+    )
     return replace(
         plan,
-        blockers=report.blockers,
+        blockers=tuple(unique_blockers),
         source_root_observation=(
             report.source_root_observation or plan.source_root_observation
         ),
@@ -869,6 +921,6 @@ def build_checked_plan(
         source_volume=report.source_volume,
         output_volume=report.output_volume,
         destination_observations=report.observations,
-        held_appearances=report.held_appearances,
+        held_appearances=tuple(held_appearances),
         global_blockers=report.global_blockers,
     )

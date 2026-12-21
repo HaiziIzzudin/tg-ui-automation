@@ -28,6 +28,7 @@ from core.legacy_plan import (
     ClipCandidate,
     DirectoryObservation,
     Exclusion,
+    is_approved_state_name,
     is_reserved_day_folder_name,
     parse_legacy_name,
 )
@@ -276,6 +277,8 @@ def scan_archive(
                 source_root, entry.name, path, candidates, exclusions
             )
         elif kind == REGULAR:
+            if is_approved_state_name(entry.name):
+                continue
             _consider_file(
                 entry.name,
                 path,
