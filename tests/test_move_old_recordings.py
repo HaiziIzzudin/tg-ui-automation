@@ -9,6 +9,7 @@ The recording guard is the one place a fake is used: sizes are read through an
 injected callable, so a file can be made to grow without a recorder.
 """
 import datetime
+import json
 import logging
 import os
 import sys
@@ -142,19 +143,69 @@ class TestWhereThingsGo:
 class TestClashes:
     """The clash rules, and the one rule the whole safety story rests on."""
 
-    def test_the_same_name_and_size_is_an_earlier_runs_leftover(self, tmp_path):
+    def test_a_same_name_and_size_target_without_a_record_keeps_the_source(self, tmp_path):
         old = tmp_path / "old"
-        write_file(old / "Clips-20240101" / "20240101_120000.mp4", b"same")
-        write_file(old / "20240101_120000.mp4", b"same")
+        target = write_file(old / "Clips-20240101" / "20240101_120000.mp4", b"same")
+        source = write_file(old / "20240101_120000.mp4", b"same")
 
         outcome = quiet_run(old)
 
-        assert outcome.already_moved == ["20240101_120000.mp4"]
-        assert (old / "Clips-20240101" / "20240101_120000.mp4").read_bytes() == b"same"
-        # The source copy is gone, and only one copy is left.
-        assert not (old / "20240101_120000.mp4").exists()
-        assert outcome.left == []
+        assert outcome.already_moved == []
         assert outcome.moved == []
+        assert target.read_bytes() == b"same"
+        assert source.read_bytes() == b"same"
+        assert any(name == "20240101_120000.mp4" for name, _ in outcome.left)
+
+    def test_same_name_and_size_but_different_bytes_keeps_the_source(self, tmp_path):
+        old = tmp_path / "old"
+        target = write_file(old / "Clips-20240101" / "20240101_120000.mp4", b"one")
+        source = write_file(old / "20240101_120000.mp4", b"two")
+
+        outcome = quiet_run(old)
+
+        assert target.read_bytes() == b"one"
+        assert source.read_bytes() == b"two"
+        assert outcome.moved == []
+        assert outcome.already_moved == []
+        assert ("20240101_120000.mp4", NAME_CLASH) in outcome.left
+
+    def test_an_existing_wrong_case_person_folder_is_held_but_safe_moves_continue(
+        self, tmp_path
+    ):
+        old = tmp_path / "old"
+        wrong_case_parent = old / "Clips-20240101" / "Alice"
+        wrong_case_parent.mkdir(parents=True)
+        alice_source = write_file(
+            old / "alice" / "alice_240101_100000.mp4", b"alice payload"
+        )
+        bob_source = write_file(
+            old / "Bob" / "Bob_240101_100000.mp4", b"bob payload"
+        )
+
+        outcome = quiet_run(old)
+
+        assert alice_source.is_file()
+        assert not (wrong_case_parent / "alice_240101_100000.mp4").exists()
+        assert any(name == os.path.join("alice", "alice_240101_100000.mp4") for name, _ in outcome.left)
+        assert (old / "Clips-20240101" / "Bob" / "Bob_240101_100000.mp4").read_bytes() == b"bob payload"
+        assert not bob_source.exists()
+        assert ("Bob" + os.sep + "Bob_240101_100000.mp4", os.path.join("Clips-20240101", "Bob", "Bob_240101_100000.mp4")) in outcome.moved
+
+    def test_a_target_reached_through_a_different_filename_spelling_is_held(
+        self, tmp_path
+    ):
+        old = tmp_path / "old"
+        existing = write_file(
+            old / "Clips-20240101" / "20240101_120000.MP4", b"existing"
+        )
+        source = write_file(old / "20240101_120000.mp4", b"incoming")
+
+        outcome = quiet_run(old)
+
+        assert existing.read_bytes() == b"existing"
+        assert source.is_file()
+        assert outcome.moved == []
+        assert any(name == "20240101_120000.mp4" for name, _ in outcome.left)
 
     def test_the_same_name_at_another_size_is_two_different_clips(self, tmp_path):
         old = tmp_path / "old"
@@ -168,39 +219,42 @@ class TestClashes:
         # Neither file was overwritten.
         assert (old / "Clips-20240101" / "20240101_120000.mp4").read_bytes() == b"one"
 
-    def test_the_source_is_not_removed_when_the_copy_is_the_wrong_size(
+    def test_the_source_is_not_removed_when_the_copy_fails(
         self, tmp_path, monkeypatch
     ):
-        # Across disks the move is a copy. If the copy's size does not match,
-        # the source must stay and no target may appear.
+        # Across disks the move is a copy. If the copy fails part way, the
+        # source must stay, no target may appear, and the owned staging goes.
         old = tmp_path / "old"
         source = write_file(old / "20240101_120000.mp4", b"payload")
         target = old / "Clips-20240101" / "20240101_120000.mp4"
 
-        def refuse_the_rename(from_path, to_path):
-            raise OSError("simulated a different disk")
+        def refuse_the_first_rename(from_path, to_path):
+            if os.path.abspath(from_path) == os.path.abspath(str(source)):
+                raise OSError("simulated a different disk")
+            raise AssertionError("the failed copy must not publish anything")
 
-        monkeypatch.setattr(os, "rename", refuse_the_rename)
+        real_write = os.write
+        writes = {"count": 0}
 
-        def lying_size(path):
-            if os.path.basename(path).startswith(
-                move_old_recordings.TEMP_NAME_PREFIX
-            ):
-                return 999
-            return os.path.getsize(path)
+        def failing_write(fd, data):
+            writes["count"] += 1
+            if writes["count"] == 1:
+                real_write(fd, bytes(data[:2]))
+                raise OSError("simulated a full disk")
+            return real_write(fd, data)
 
-        try:
-            move_old_recordings._move_file(str(source), str(target), 7, lying_size)
-        except OSError:
-            pass
-        else:
-            raise AssertionError("the move should have refused a size mismatch")
+        monkeypatch.setattr(os, "rename", refuse_the_first_rename)
+        monkeypatch.setattr(os, "write", failing_write)
 
-        assert source.is_file()
+        outcome = quiet_run(old)
+
+        assert source.read_bytes() == b"payload"
         assert not target.exists()
+        assert outcome.moved == []
+        assert any(name == "20240101_120000.mp4" for name, _ in outcome.left)
         assert not any(
-            name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
-            for name in os.listdir(target.parent)
+            path.name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+            for path in (old / "Clips-20240101").iterdir()
         )
 
     def test_a_second_run_says_everything_is_already_moved(self, tmp_path):
@@ -468,7 +522,7 @@ class TestInterruptionSafety:
             for name in os.listdir(old / "Clips-20240101")
         )
 
-    def test_a_leftover_temporary_file_from_an_interruption_is_swept(self, tmp_path):
+    def test_an_unrecorded_temporary_name_is_not_deleted(self, tmp_path):
         old = tmp_path / "old"
         leftover = write_file(
             old
@@ -480,8 +534,393 @@ class TestInterruptionSafety:
 
         quiet_run(old)
 
-        assert not leftover.exists()
+        assert leftover.read_bytes() == b"half"
         assert (old / "Clips-20240101" / "20240101_120000.mp4").is_file()
+
+
+class TestRetryAndOperationRecords:
+    """A record proves only the exact operation this tool started."""
+
+    def test_interruption_after_publication_before_source_removal_resumes(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_remove = os.remove
+        real_rename = os.rename
+        state = {"crash": True, "rename_count": 0}
+
+        def cross_disk_then_copy(from_path, to_path):
+            if (
+                state["rename_count"] == 0
+                and os.path.abspath(from_path) == os.path.abspath(str(source))
+                and os.path.abspath(to_path) == os.path.abspath(str(target))
+            ):
+                state["rename_count"] = 1
+                raise OSError("simulated a different disk")
+            return real_rename(from_path, to_path)
+
+        def crash_on_source_remove(path):
+            if state["crash"] and os.path.abspath(path) == os.path.abspath(str(source)):
+                state["crash"] = False
+                raise SystemExit("simulated crash before source removal")
+            return real_remove(path)
+
+        monkeypatch.setattr(os, "rename", cross_disk_then_copy)
+        monkeypatch.setattr(os, "remove", crash_on_source_remove)
+
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        assert target.read_bytes() == b"payload"
+        assert source.is_file()
+
+        second = quiet_run(old)
+
+        assert target.read_bytes() == b"payload"
+        assert not source.exists()
+        assert second.moved == []
+        assert second.already_moved == ["20240101_120000.mp4"]
+        assert second.left == []
+
+    def test_interruption_after_same_volume_rename_is_proved_on_retry(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_rename = os.rename
+        state = {"crash": True}
+
+        def crash_after_rename(from_path, to_path):
+            result = real_rename(from_path, to_path)
+            if (
+                state["crash"]
+                and os.path.abspath(from_path) == os.path.abspath(str(source))
+                and os.path.abspath(to_path) == os.path.abspath(str(target))
+            ):
+                state["crash"] = False
+                raise SystemExit("simulated crash after rename")
+            return result
+
+        monkeypatch.setattr(os, "rename", crash_after_rename)
+
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        assert not source.exists()
+        assert target.read_bytes() == b"payload"
+
+        second = quiet_run(old)
+
+        assert target.read_bytes() == b"payload"
+        assert second.moved == []
+        assert second.already_moved == ["20240101_120000.mp4"]
+        assert second.left == []
+
+    def test_interruption_before_publication_keeps_record_and_retry_finishes(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_rename = os.rename
+        calls = {"count": 0}
+
+        def flaky_rename(from_path, to_path):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("simulated a different disk")
+            if calls["count"] == 2:
+                raise SystemExit("simulated crash before publication")
+            return real_rename(from_path, to_path)
+
+        monkeypatch.setattr(os, "rename", flaky_rename)
+
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        assert source.read_bytes() == b"payload"
+        assert not target.exists()
+        staging = [
+            path
+            for path in (old / "Clips-20240101").iterdir()
+            if path.name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+        ]
+        assert len(staging) == 1
+
+        records = list((old / move_old_recordings.STATE_DIRNAME).glob("*.json"))
+        assert len(records) == 1
+        record = json.loads(records[0].read_text(encoding="utf-8"))
+        assert record["source"] == str(source)
+        assert record["target"] == str(target)
+        assert record["source_identity"]["size"] == 7
+        assert record["source_identity"]["sha256"]
+        assert record["staged_path"] == str(staging[0])
+        assert record["staged_identity"]["sha256"]
+
+        monkeypatch.setattr(os, "rename", real_rename)
+        second = quiet_run(old)
+
+        assert target.read_bytes() == b"payload"
+        assert not source.exists()
+        assert second.moved == [
+            (
+                "20240101_120000.mp4",
+                os.path.join("Clips-20240101", "20240101_120000.mp4"),
+            )
+        ]
+        assert not any(
+            path.name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+            for path in (old / "Clips-20240101").iterdir()
+        )
+
+    def test_interruption_after_source_removal_before_completion_record_resumes(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_remove = os.remove
+        real_rename = os.rename
+        state = {"rename_count": 0}
+
+        def cross_disk_then_copy(from_path, to_path):
+            if (
+                state["rename_count"] == 0
+                and os.path.abspath(from_path) == os.path.abspath(str(source))
+                and os.path.abspath(to_path) == os.path.abspath(str(target))
+            ):
+                state["rename_count"] = 1
+                raise OSError("simulated a different disk")
+            return real_rename(from_path, to_path)
+
+        def remove_then_crash(path):
+            real_remove(path)
+            if os.path.abspath(path) == os.path.abspath(str(source)):
+                raise SystemExit("simulated crash after source removal")
+            return None
+
+        monkeypatch.setattr(os, "rename", cross_disk_then_copy)
+        monkeypatch.setattr(os, "remove", remove_then_crash)
+
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        assert not source.exists()
+        assert target.read_bytes() == b"payload"
+
+        monkeypatch.setattr(os, "remove", real_remove)
+        second = quiet_run(old)
+
+        assert target.read_bytes() == b"payload"
+        assert second.moved == []
+        assert second.already_moved == ["20240101_120000.mp4"]
+        assert second.left == []
+
+    def test_a_replaced_source_is_not_removed_on_retry(self, tmp_path, monkeypatch):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_remove = os.remove
+        real_rename = os.rename
+        state = {"crash": True, "rename_count": 0}
+
+        def cross_disk_then_copy(from_path, to_path):
+            if (
+                state["rename_count"] == 0
+                and os.path.abspath(from_path) == os.path.abspath(str(source))
+                and os.path.abspath(to_path) == os.path.abspath(str(target))
+            ):
+                state["rename_count"] = 1
+                raise OSError("simulated a different disk")
+            return real_rename(from_path, to_path)
+
+        def crash_on_source_remove(path):
+            if state["crash"] and os.path.abspath(path) == os.path.abspath(str(source)):
+                state["crash"] = False
+                raise SystemExit("crash")
+            return real_remove(path)
+
+        monkeypatch.setattr(os, "rename", cross_disk_then_copy)
+        monkeypatch.setattr(os, "remove", crash_on_source_remove)
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        source.write_bytes(b"changed")
+        second = quiet_run(old)
+
+        assert target.read_bytes() == b"payload"
+        assert source.read_bytes() == b"changed"
+        assert second.moved == []
+        assert any(name == "20240101_120000.mp4" for name, _ in second.left)
+
+    def test_a_replaced_destination_is_not_overwritten_or_used_to_remove_source(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_remove = os.remove
+        real_rename = os.rename
+        state = {"crash": True, "rename_count": 0}
+
+        def cross_disk_then_copy(from_path, to_path):
+            if (
+                state["rename_count"] == 0
+                and os.path.abspath(from_path) == os.path.abspath(str(source))
+                and os.path.abspath(to_path) == os.path.abspath(str(target))
+            ):
+                state["rename_count"] = 1
+                raise OSError("simulated a different disk")
+            return real_rename(from_path, to_path)
+
+        def crash_on_source_remove(path):
+            if state["crash"] and os.path.abspath(path) == os.path.abspath(str(source)):
+                state["crash"] = False
+                raise SystemExit("crash")
+            return real_remove(path)
+
+        monkeypatch.setattr(os, "rename", cross_disk_then_copy)
+        monkeypatch.setattr(os, "remove", crash_on_source_remove)
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        target.write_bytes(b"TAMPER!")
+        second = quiet_run(old)
+
+        assert target.read_bytes() == b"TAMPER!"
+        assert source.read_bytes() == b"payload"
+        assert second.moved == []
+        assert any(name == "20240101_120000.mp4" for name, _ in second.left)
+
+    def test_a_late_occupant_for_the_target_keeps_both_files(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_rename = os.rename
+        state = {"raced": False}
+
+        def race_for_target(from_path, to_path):
+            if (
+                not state["raced"]
+                and os.path.abspath(from_path) == os.path.abspath(str(source))
+                and os.path.abspath(to_path) == os.path.abspath(str(target))
+            ):
+                state["raced"] = True
+                write_file(target, b"occupy!")
+            return real_rename(from_path, to_path)
+
+        monkeypatch.setattr(os, "rename", race_for_target)
+
+        outcome = quiet_run(old)
+
+        assert target.read_bytes() == b"occupy!"
+        assert source.read_bytes() == b"payload"
+        assert outcome.moved == []
+        assert ("20240101_120000.mp4", NAME_CLASH) in outcome.left
+        assert not any(
+            path.name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+            for path in (old / "Clips-20240101").iterdir()
+        )
+
+    def test_interruption_during_copy_cleans_partial_staging_on_retry(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_rename = os.rename
+        real_write = os.write
+        state = {"rename_count": 0, "write_count": 0}
+
+        def cross_disk_then_copy(from_path, to_path):
+            if (
+                state["rename_count"] == 0
+                and os.path.abspath(from_path) == os.path.abspath(str(source))
+                and os.path.abspath(to_path) == os.path.abspath(str(target))
+            ):
+                state["rename_count"] = 1
+                raise OSError("simulated a different disk")
+            return real_rename(from_path, to_path)
+
+        def crash_after_partial_write(fd, data):
+            state["write_count"] += 1
+            if state["write_count"] == 1:
+                real_write(fd, bytes(data[:2]))
+                raise SystemExit("simulated crash while staging")
+            return real_write(fd, data)
+
+        monkeypatch.setattr(os, "rename", cross_disk_then_copy)
+        monkeypatch.setattr(os, "write", crash_after_partial_write)
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        assert source.read_bytes() == b"payload"
+        assert not target.exists()
+        staging = [
+            path
+            for path in (old / "Clips-20240101").iterdir()
+            if path.name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+        ]
+        assert len(staging) == 1
+
+        monkeypatch.setattr(os, "rename", real_rename)
+        monkeypatch.setattr(os, "write", real_write)
+        second = quiet_run(old)
+
+        assert target.read_bytes() == b"payload"
+        assert not source.exists()
+        assert second.moved == [
+            (
+                "20240101_120000.mp4",
+                os.path.join("Clips-20240101", "20240101_120000.mp4"),
+            )
+        ]
+        assert not any(
+            path.name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+            for path in (old / "Clips-20240101").iterdir()
+        )
+
+    def test_a_replaced_staging_file_is_preserved_and_blocks_retry(
+        self, tmp_path, monkeypatch
+    ):
+        old = tmp_path / "old"
+        source = write_file(old / "20240101_120000.mp4", b"payload")
+        target = old / "Clips-20240101" / "20240101_120000.mp4"
+        real_rename = os.rename
+        calls = {"count": 0}
+
+        def flaky_rename(from_path, to_path):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise OSError("simulated a different disk")
+            if calls["count"] == 2:
+                raise SystemExit("simulated crash before publication")
+            return real_rename(from_path, to_path)
+
+        monkeypatch.setattr(os, "rename", flaky_rename)
+        with pytest.raises(SystemExit):
+            quiet_run(old)
+
+        staging = next(
+            path
+            for path in (old / "Clips-20240101").iterdir()
+            if path.name.startswith(move_old_recordings.TEMP_NAME_PREFIX)
+        )
+        staging.write_bytes(b"tampered")
+
+        monkeypatch.setattr(os, "rename", real_rename)
+        second = quiet_run(old)
+
+        assert staging.read_bytes() == b"tampered"
+        assert source.read_bytes() == b"payload"
+        assert not target.exists()
+        assert second.moved == []
+        assert any(name == "20240101_120000.mp4" for name, _ in second.left)
 
 
 class TestNoClockOrScheduleIsReplayed:
