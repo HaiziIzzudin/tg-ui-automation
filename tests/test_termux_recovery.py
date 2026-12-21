@@ -1,6 +1,7 @@
 """Receipt-backed Original disposition, recovery and interrupted-run retries."""
 
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -155,6 +156,7 @@ class TestReceiptAndPublicationOrder:
             day / "Alice" / "Alice_20260105_010203.mp4", seconds=0.4
         )
         source_stat = Path(original).stat()
+        source_bytes = Path(original).read_bytes()
         seen = {}
 
         class Inspect(termux_recovery.RecoveryDisposition):
@@ -187,6 +189,7 @@ class TestReceiptAndPublicationOrder:
                 "size": source_stat.st_size,
                 "mtime_ns": source_stat.st_mtime_ns,
                 "recovery_relative": "Alice/Alice_20260105_010203.mp4",
+                "sha256": hashlib.sha256(source_bytes).hexdigest(),
             }
         ]
         dest = recovery_dest(staging, receipt, "Alice/Alice_20260105_010203.mp4")

@@ -45,18 +45,32 @@ def _make_parents(seam, root: str, destination: str) -> None:
     relative = _relative_folder(parent, root)
     current = root
     for part in ([] if not relative else relative.split(os.sep)):
-        current = os.path.join(current, part)
-        if seam.path_exists(current):
-            info = seam.lstat(current)
-            if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISDIR(
-                info.st_mode
-            ):
+        entries = seam.list_entries(current)
+        exact = [entry for entry in entries if entry.name == part]
+        if exact:
+            info = exact[0]
+            if info.kind == "symlink" or info.kind != "dir":
                 raise termux_storage.UnsafePath(
-                    f"The recovery folder '{current}' is not a real folder."
+                    f"The recovery folder '{info.path}' is not a real folder."
                 )
+            current = info.path
             continue
-        seam.mkdir(current, 0o700)
-        seam.sync_dir(os.path.dirname(current))
+        folded = [
+            entry
+            for entry in entries
+            if entry.name.casefold() == part.casefold()
+        ]
+        if folded:
+            raise termux_storage.UnsafePath(
+                f"The recovery folder needs '{part}', but only "
+                + ", ".join(f"'{entry.name}'" for entry in folded)
+                + " differs only in case. A case-only external rename is a "
+                "discrepancy; nothing was written there."
+            )
+        next_path = os.path.join(current, part)
+        seam.mkdir(next_path, 0o700)
+        seam.sync_dir(current)
+        current = next_path
 
 
 def _new_token_dir(seam, staging_root: str):

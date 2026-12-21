@@ -119,14 +119,25 @@ class _OwnedScratch:
         self._ledger.forget(relative_path)
 
     def sweep(self, day_folder, current_run_token):
+        from . import termux_recovery
         from . import termux_storage
 
+        protected = ()
+        staging_root = getattr(self._lease, "staging_root", None)
+        if staging_root:
+            receipts = termux_recovery.day_receipts(
+                staging_root, day_folder, os_adapter=self._os
+            )
+            protected = tuple(
+                receipt.temporary_relative for receipt in receipts
+            )
         return termux_storage.sweep_abandoned_scratch(
             day_folder,
             lease=self._lease,
             ledger=self._ledger,
             current_run_token=current_run_token,
             os_adapter=self._os,
+            protected_paths=protected,
         )
 
 

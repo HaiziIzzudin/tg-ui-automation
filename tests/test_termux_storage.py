@@ -122,6 +122,20 @@ class TestRelativeNotePaths:
                 str(day), "Person/Missing.mp4", os_adapter=adapter
             )
 
+    def test_resolution_refuses_a_case_only_external_rename(
+        self, private_setup
+    ):
+        home, staging, settings, adapter, admission = private_setup
+        day = make_day(staging)
+        person = day / "Alice"
+        person.mkdir()
+        (person / "Clip.mp4").write_bytes(b"x")
+        with pytest.raises(termux_storage.UnsafeNotePath) as raised:
+            termux_storage.resolve_note_path(
+                str(day), "alice/Clip.mp4", os_adapter=adapter
+            )
+        assert "case" in str(raised.value).lower()
+
     def test_resolution_refuses_an_existing_symlink_component(
         self, private_setup
     ):
@@ -361,6 +375,42 @@ class TestAdmission:
         result = collision_admission.admit(str(day), for_run=True)
         assert result.admitted is False
         assert "case" in result.reason.lower() or "ambig" in result.reason.lower()
+
+    def test_admits_distinguishable_case_siblings_in_day_tree(
+        self, private_setup
+    ):
+        home, staging, settings, adapter, admission = private_setup
+        day = make_day(staging)
+        person = day / "Person"
+        person.mkdir()
+        (person / "Clip.mp4").write_bytes(b"x")
+        (person / "other.mp4").write_bytes(b"y")
+
+        class DistinguishableOS(termux_storage.LocalStorageOS):
+            def list_entries(self, path):
+                entries = super().list_entries(path)
+                if os.path.normpath(str(path)) == os.path.normpath(str(day)):
+                    first = entries[0]
+                    identity = first.identity
+                    second_identity = termux_storage.FileIdentity(
+                        device=identity.device,
+                        inode=identity.inode + 1,
+                        size=identity.size,
+                        mtime_ns=identity.mtime_ns,
+                        mode=identity.mode,
+                        links=identity.links,
+                    )
+                    return list(entries) + [
+                        first.__class__(
+                            name=first.name.swapcase(),
+                            path=os.path.join(str(day), first.name.swapcase()),
+                            kind=first.kind,
+                            identity=second_identity,
+                        )
+                    ]
+                return entries
+
+        termux_storage.validate_day_tree(str(day), os_adapter=DistinguishableOS())
 
     def test_refuses_hard_linked_media_and_note_but_leaves_unknown_contents(
         self, private_setup

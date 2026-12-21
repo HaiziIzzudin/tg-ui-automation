@@ -45,6 +45,7 @@ class ReceiptOriginal:
     size: int
     mtime_ns: int
     recovery_relative: str
+    sha256: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -54,6 +55,7 @@ class ReceiptOriginal:
             "size": self.size,
             "mtime_ns": self.mtime_ns,
             "recovery_relative": self.recovery_relative,
+            "sha256": self.sha256,
         }
 
 
@@ -205,6 +207,13 @@ def _require_text(value, label: str) -> str:
     return value
 
 
+def _require_sha256(value, label: str) -> str:
+    digest = _require_text(value, label)
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ReceiptError(f"The receipt field '{label}' is not a content hash.")
+    return digest
+
+
 def parse_receipt(text: str, token_dir_name: str, receipt_path: str) -> Receipt:
     try:
         data = json.loads(text)
@@ -280,6 +289,7 @@ def parse_receipt(text: str, token_dir_name: str, receipt_path: str) -> Receipt:
         raise ReceiptError("The receipt's Original list is malformed.")
     originals: List[ReceiptOriginal] = []
     seen_paths = set()
+    seen_objects = set()
     for index, item in enumerate(originals_data):
         if not isinstance(item, dict):
             raise ReceiptError("One receipt Original entry is malformed.")
@@ -295,18 +305,35 @@ def parse_receipt(text: str, token_dir_name: str, receipt_path: str) -> Receipt:
                 "A receipt recovery destination does not preserve the Original's "
                 "relative path."
             )
-        folded = relative.casefold()
-        if folded in seen_paths:
+        if relative in seen_paths:
             raise ReceiptError("The receipt names one Original more than once.")
-        seen_paths.add(folded)
+        seen_paths.add(relative)
+        device = _require_int(item.get("device"), label + ".device")
+        inode = _require_int(item.get("inode"), label + ".inode")
+        object_key = (device, inode)
+        if object_key in seen_objects:
+            raise ReceiptError(
+                "The receipt names one physical Original more than once."
+            )
+        seen_objects.add(object_key)
+        if "sha256" in item:
+            original_sha256 = _require_sha256(
+                item.get("sha256"), label + ".sha256"
+            )
+        else:
+            # Older receipts carried no Original content proof.  They are read
+            # so the affected person can be held safely, but no move is ever
+            # authorized without the content hash.
+            original_sha256 = ""
         originals.append(
             ReceiptOriginal(
                 relative_path=relative,
-                device=_require_int(item.get("device"), label + ".device"),
-                inode=_require_int(item.get("inode"), label + ".inode"),
+                device=device,
+                inode=inode,
                 size=_require_int(item.get("size"), label + ".size"),
                 mtime_ns=_require_int(item.get("mtime_ns"), label + ".mtime_ns"),
                 recovery_relative=recovery_relative,
+                sha256=original_sha256,
             )
         )
     folder_relative = termux_storage.validate_relative_note_path(
@@ -362,6 +389,28 @@ def load_receipt(
 ) -> Receipt:
     seam = os_adapter or termux_storage.LocalStorageOS()
     path = _receipt_file_path(staging_root, token)
+    token_dir = termux_storage.recovery_receipt_dir(staging_root, token)
+    try:
+        entries = seam.list_entries(token_dir)
+    except OSError:
+        entries = []
+    names = [entry.name for entry in entries]
+    if RECEIPT_NAME not in names:
+        folded = [
+            name
+            for name in names
+            if name.casefold() == RECEIPT_NAME.casefold()
+            and name != RECEIPT_NAME
+        ]
+        if folded:
+            raise ReceiptError(
+                "The recovery receipt file name is stored as "
+                + ", ".join(f"'{name}'" for name in folded)
+                + " instead of its exact recorded name; a case-only rename is "
+                "a discrepancy and the receipt is not used."
+            )
+    else:
+        path = os.path.join(token_dir, RECEIPT_NAME)
     termux_storage.validate_private_record(path, os_adapter=seam)
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -402,6 +451,26 @@ def day_receipts(
         except termux_storage.StorageError:
             continue
         receipt_path = os.path.join(entry.path, RECEIPT_NAME)
+        try:
+            token_entries = seam.list_entries(entry.path)
+        except OSError:
+            token_entries = []
+        token_names = [item.name for item in token_entries]
+        if RECEIPT_NAME not in token_names:
+            folded = [
+                name
+                for name in token_names
+                if name.casefold() == RECEIPT_NAME.casefold()
+                and name != RECEIPT_NAME
+            ]
+            if folded:
+                raise ReceiptError(
+                    f"The recovery receipt in '{entry.path}' is stored as "
+                    + ", ".join(f"'{name}'" for name in folded)
+                    + " instead of its exact recorded name; a case-only rename "
+                    "is a discrepancy, so no recovery record is used."
+                )
+            continue
         if not seam.path_exists(receipt_path):
             continue
         receipt = load_receipt(staging_root, entry.name, os_adapter=seam)
@@ -432,7 +501,7 @@ def retrieve_original(
         (
             item
             for item in receipt.originals
-            if item.relative_path.casefold() == normalized.casefold()
+            if item.relative_path == normalized
         ),
         None,
     )
@@ -440,9 +509,24 @@ def retrieve_original(
         raise ReceiptError(
             "That Original is not listed in this recovery receipt."
         )
+    recovery_relative = (
+        f"{termux_storage.RESERVED_RECOVERY_NAME}/{receipt.token}/"
+        f"{entry.recovery_relative}"
+    )
+    lookup = termux_storage.lookup_exact_path(
+        staging_root, recovery_relative, os_adapter=seam
+    )
+    if lookup.status == "folded":
+        raise ReceiptError(
+            "The recovery copy is stored with a case-different name "
+            + ", ".join(f"'{name}'" for name in lookup.candidates)
+            + "; a case-only rename is a discrepancy and is not used."
+        )
     source = termux_storage.recovery_path_for(
         staging_root, entry.recovery_relative, receipt.token
     )
+    if lookup.status == "exact":
+        source = lookup.path
     source_info = seam.lstat(source)
     if stat_module.S_ISLNK(source_info.st_mode) or not stat_module.S_ISREG(
         source_info.st_mode
@@ -456,6 +540,10 @@ def retrieve_original(
     ):
         raise ReceiptError(
             "The recovery copy no longer matches the identity in its receipt."
+        )
+    if not entry.sha256 or _sha256_file(source) != entry.sha256:
+        raise ReceiptError(
+            "The recovery copy no longer matches the content in its receipt."
         )
     recovery_root = os.path.abspath(
         os.path.normpath(termux_storage.recovery_root_for(staging_root))
@@ -515,12 +603,16 @@ def retrieve_original(
     return target
 
 
+def _path_key(path: str) -> str:
+    return str(path).replace("\\", "/")
+
+
 def _has_record(note, kind: str, path: str) -> bool:
     if note is None:
         return False
-    wanted = path.casefold()
+    wanted = _path_key(path)
     return any(
-        record.kind == kind and record.path.casefold() == wanted
+        record.kind == kind and _path_key(record.path) == wanted
         for record in note.all_records()
     )
 
@@ -528,11 +620,11 @@ def _has_record(note, kind: str, path: str) -> bool:
 def _done_mark_kind(note, path: str) -> str:
     if note is None:
         return ""
-    wanted = path.casefold()
+    wanted = _path_key(path)
     for record in note.all_records():
         if (
             record.kind in (cleanup_engine.NOTE_FIXED, cleanup_engine.NOTE_MERGED)
-            and record.path.casefold() == wanted
+            and _path_key(record.path) == wanted
         ):
             return record.kind
     return ""
@@ -546,6 +638,7 @@ class ReceiptOutcome:
     moved_any: bool = False
     machine_fault: bool = False
     handled_person: bool = True
+    extra_failed: Tuple[Tuple[str, str], ...] = ()
 
 
 class RecoveryDisposition(cleanup_engine.DayDisposition):
@@ -608,13 +701,13 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
             temp_identity = termux_storage.FileIdentity.from_stat(temp_info)
             digest = _sha256_file(context.temporary_path)
             originals: List[ReceiptOriginal] = []
-            seen = set()
+            seen_paths = set()
+            seen_objects = set()
             for original in context.originals:
                 relative = _relative_from_day(context.day_folder, original)
-                folded = relative.casefold()
-                if folded in seen:
+                if relative in seen_paths:
                     continue
-                seen.add(folded)
+                seen_paths.add(relative)
                 info = self._os.lstat(original)
                 if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(
                     info.st_mode
@@ -628,6 +721,14 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                         f"the Original '{relative}' is hard-linked, so the "
                         "finished day was not published and nothing was moved"
                     )
+                object_key = (int(info.st_dev), int(info.st_ino))
+                if object_key in seen_objects:
+                    return (
+                        f"the Original '{relative}' names the same physical file "
+                        "as an earlier Original, so the finished day was not "
+                        "published and nothing was moved"
+                    )
+                seen_objects.add(object_key)
                 originals.append(
                     ReceiptOriginal(
                         relative_path=relative,
@@ -636,6 +737,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                         size=int(info.st_size),
                         mtime_ns=int(info.st_mtime_ns),
                         recovery_relative=relative,
+                        sha256=_sha256_file(original),
                     )
                 )
             folder_relative = _relative_from_day(
@@ -811,46 +913,80 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         if not receipts:
             return cleanup_engine.RecoveryOutcome()
         failed: List[Tuple[str, str]] = []
+        failed_keys = set()
         messages: List[str] = []
         handled: List[str] = []
+        handled_keys = set()
         changed = False
-        # Ambiguous duplicate receipts must stop disposition for that person.
-        claimed_final: Dict[str, str] = {}
-        claimed_source: Dict[str, str] = {}
-        ambiguous = set()
+
+        def add_failed(person: str, reason: str) -> None:
+            if person not in failed_keys:
+                failed_keys.add(person)
+                failed.append((person, reason))
+
+        def add_handled(person: str) -> None:
+            if person not in handled_keys:
+                handled_keys.add(person)
+                handled.append(person)
+
+        # Competing claims for one exact path or physical object stop only the
+        # affected people.  Distinct case-different paths and objects do not
+        # compete with one another.
+        claimed_paths: Dict[str, List[str]] = {}
+        claimed_objects: Dict[Tuple[int, int], List[str]] = {}
+        token_persons: Dict[str, str] = {}
+
+        def claim_path(path: str, token: str) -> None:
+            key = _path_key(path)
+            holders = claimed_paths.setdefault(key, [])
+            if token not in holders:
+                holders.append(token)
+
+        def claim_object(device: int, inode: int, token: str) -> None:
+            if device == 0 and inode == 0:
+                return
+            key = (int(device), int(inode))
+            holders = claimed_objects.setdefault(key, [])
+            if token not in holders:
+                holders.append(token)
+
         for receipt in receipts:
-            final_key = receipt.final_relative.casefold()
-            if final_key in claimed_final and claimed_final[final_key] != receipt.token:
-                ambiguous.add(receipt.person.casefold())
-            claimed_final[final_key] = receipt.token
+            token = receipt.token
+            token_persons[token] = receipt.person
+            claim_path(receipt.final_relative, token)
+            claim_path(receipt.folder_relative, token)
+            claim_object(receipt.staged_device, receipt.staged_inode, token)
             for entry in receipt.originals:
-                source_key = entry.relative_path.casefold()
-                if (
-                    source_key in claimed_source
-                    and claimed_source[source_key] != receipt.token
-                ):
-                    ambiguous.add(receipt.person.casefold())
-                claimed_source[source_key] = receipt.token
+                claim_path(entry.relative_path, token)
+                claim_object(entry.device, entry.inode, token)
+        conflicting_tokens = set()
+        for holders in list(claimed_paths.values()) + list(claimed_objects.values()):
+            if len(set(holders)) > 1:
+                conflicting_tokens.update(holders)
+        ambiguous_persons = {
+            token_persons[token] for token in conflicting_tokens
+        }
         for receipt in receipts:
             person = receipt.person
-            if person.casefold() in ambiguous:
-                failed.append(
-                    (
-                        person,
-                        f"{person}: more than one recovery record claims the same "
-                        "finished file or Original, so nothing was moved or "
-                        "recorded for this person",
-                    )
+            if person in ambiguous_persons:
+                add_failed(
+                    person,
+                    f"{person}: more than one recovery record claims the same "
+                    "exact finished file, Original, folder or physical object, so "
+                    "nothing was moved or recorded for this person",
                 )
-                handled.append(person)
+                add_handled(person)
                 continue
             outcome = self._reconcile_one(receipt, context)
             if outcome.handled_person:
-                handled.append(person)
+                add_handled(person)
             messages.extend(outcome.messages)
             changed = changed or outcome.changed
             if outcome.failure:
-                failed.append((person, outcome.failure))
+                add_failed(person, outcome.failure)
+            for extra_person, extra_reason in outcome.extra_failed:
+                add_failed(extra_person, extra_reason)
+                add_handled(extra_person)
         return cleanup_engine.RecoveryOutcome(
             failed=tuple(failed),
             messages=tuple(messages),
@@ -858,16 +994,126 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
             handled_persons=tuple(handled),
         )
 
-    def _reconcile_one(self, receipt: Receipt, context) -> ReceiptOutcome:
-        final_path = os.path.join(self.day_folder, *receipt.final_relative.split("/"))
-        temp_path = os.path.join(
-            self.day_folder, *receipt.temporary_relative.split("/")
+    def _lookup(self, root: str, relative: str):
+        return termux_storage.lookup_exact_path(
+            root, relative, os_adapter=self._os
         )
-        source_final_exists = self._os.path_exists(final_path)
+
+    @staticmethod
+    def _candidate_persons(candidate: str, kind: str):
+        names: List[str] = []
+        if kind in ("original", "folder"):
+            if "/" in candidate:
+                names.append(candidate.split("/", 1)[0])
+            elif candidate:
+                names.append(candidate)
+        else:
+            parsed = cleanup_engine.parse_clip_name(os.path.basename(candidate))
+            if parsed is not None and parsed.person:
+                names.append(parsed.person)
+        return tuple(dict.fromkeys(name for name in names if name))
+
+    def _discrepancy_outcome(
+        self,
+        receipt: Receipt,
+        kind: str,
+        relative: str,
+        lookup,
+        context=None,
+        *,
+        what: str = "",
+        layout=None,
+    ) -> ReceiptOutcome:
+        label = what or kind
+        candidates = ", ".join(f"'{name}'" for name in lookup.candidates)
+        reason = (
+            f"{receipt.person}: the recovery receipt names the {label} "
+            f"'{relative}', but that exact name is not present; a case-different "
+            f"entry {candidates or '(unknown)'} exists instead. A case-only "
+            "external rename is a discrepancy: the recorded path is not "
+            "rewritten and nothing was moved, adopted, rolled back or recorded."
+        )
+        if layout is None:
+            layout = getattr(context, "layout", None)
+        layout_names = set(
+            getattr(layout, "person_names", ()) or ()
+        )
+        extras: List[Tuple[str, str]] = []
+        for candidate in lookup.candidates:
+            for extra in self._candidate_persons(candidate, kind):
+                if extra == receipt.person:
+                    continue
+                if layout_names and extra not in layout_names:
+                    continue
+                if extra in {person for person, _reason in extras}:
+                    continue
+                extras.append(
+                    (
+                        extra,
+                        f"{extra}: the recovery receipt for '{receipt.person}' "
+                        f"names '{relative}', whose case-different match "
+                        f"'{candidate}' is an unresolved discrepancy, so this "
+                        "person's files were left untouched",
+                    )
+                )
+        return ReceiptOutcome(
+            failure=reason,
+            machine_fault=True,
+            extra_failed=tuple(extras),
+        )
+
+    def _reconcile_one(self, receipt: Receipt, context) -> ReceiptOutcome:
+        final_lookup = self._lookup(self.day_folder, receipt.final_relative)
+        if final_lookup.status == "folded":
+            return self._discrepancy_outcome(
+                receipt,
+                "final",
+                receipt.final_relative,
+                final_lookup,
+                context,
+                what="finished file",
+            )
+        if final_lookup.status == "unreadable":
+            return ReceiptOutcome(
+                failure=(
+                    f"{receipt.person}: the finished file '{receipt.final_relative}' "
+                    f"could not be checked ({final_lookup.problem}); no Original "
+                    "was moved"
+                ),
+                machine_fault=True,
+            )
+        final_path = (
+            final_lookup.path
+            if final_lookup.status == "exact"
+            else os.path.join(self.day_folder, *receipt.final_relative.split("/"))
+        )
+        source_final_exists = final_lookup.status == "exact"
         if not source_final_exists:
             # A receipt-backed output that was never published can be retired
             # only when its proved staged file is still exactly the recorded one.
-            if self._os.path_exists(temp_path):
+            temp_lookup = self._lookup(
+                self.day_folder, receipt.temporary_relative
+            )
+            if temp_lookup.status == "folded":
+                return self._discrepancy_outcome(
+                    receipt,
+                    "original",
+                    receipt.temporary_relative,
+                    temp_lookup,
+                    context,
+                    what="unpublished staged file",
+                )
+            if temp_lookup.status == "unreadable":
+                return ReceiptOutcome(
+                    failure=(
+                        f"{receipt.person}: the unpublished staged result could "
+                        f"not be inspected ({temp_lookup.problem}); nothing "
+                        "was deleted or rebuilt"
+                    ),
+                    machine_fault=True,
+                )
+            if temp_lookup.status == "exact":
+                temp_path = temp_lookup.path
                 try:
                     info = self._os.lstat(temp_path)
                 except OSError as error:
@@ -932,7 +1178,8 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                 ),
                 machine_fault=True,
             )
-        # The final file exists: verify it is still the recorded, proved output.
+        # The final file exists with its exact recorded name: verify it is still
+        # the recorded, proved output.
         try:
             info = self._os.lstat(final_path)
         except OSError as error:
@@ -973,6 +1220,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
             allow_moves=self._moves_allowed(),
             final_verified=True,
             sources=(),
+            layout=getattr(context, "layout", None),
         )
 
     def _retire_unpublished_receipt(self, receipt: Receipt) -> None:
@@ -1005,14 +1253,35 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         allow_moves: bool,
         final_verified: bool,
         sources: Sequence[str],
+        layout=None,
     ) -> ReceiptOutcome:
         person = receipt.person
         messages: List[str] = []
         changed = False
         moved_any = False
-        final_path = os.path.join(
-            self.day_folder, *receipt.final_relative.split("/")
-        )
+        final_lookup = self._lookup(self.day_folder, receipt.final_relative)
+        if final_lookup.status == "folded":
+            return self._discrepancy_outcome(
+                receipt,
+                "final",
+                receipt.final_relative,
+                final_lookup,
+                what="finished file",
+            )
+        if final_lookup.status != "exact":
+            return ReceiptOutcome(
+                failure=(
+                    f"{person}: the finished file '{receipt.final_relative}' is "
+                    + (
+                        f"unreadable ({final_lookup.problem})"
+                        if final_lookup.status == "unreadable"
+                        else "missing from the top of the day folder"
+                    )
+                    + "; no Original was moved"
+                ),
+                machine_fault=True,
+            )
+        final_path = final_lookup.path
         try:
             info = self._os.lstat(final_path)
             identity = termux_storage.FileIdentity.from_stat(info)
@@ -1106,15 +1375,98 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
         token_dir = termux_storage.recovery_receipt_dir(
             self.staging_root, receipt.token
         )
+
+        def original_matches(path: str, entry: ReceiptOriginal):
+            info = self._os.lstat(path)
+            if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISREG(
+                info.st_mode
+            ):
+                return False, "not an ordinary file"
+            identity = termux_storage.FileIdentity.from_stat(info)
+            if not _same_file_identity(
+                identity,
+                entry.device,
+                entry.inode,
+                entry.size,
+                entry.mtime_ns,
+            ):
+                return False, "physical identity"
+            if not entry.sha256 or _sha256_file(path) != entry.sha256:
+                return False, "content"
+            return True, ""
+
         for entry in receipt.originals:
             relative = entry.relative_path
-            source = os.path.join(self.day_folder, *relative.split("/"))
-            dest = termux_storage.recovery_path_for(
-                self.staging_root, entry.recovery_relative, receipt.token
+            source_lookup = self._lookup(self.day_folder, relative)
+            if source_lookup.status == "folded":
+                discrepancy = self._discrepancy_outcome(
+                    receipt,
+                    "original",
+                    relative,
+                    source_lookup,
+                    what="Original",
+                    layout=layout,
+                )
+                return ReceiptOutcome(
+                    failure=discrepancy.failure,
+                    messages=tuple(messages),
+                    changed=changed,
+                    moved_any=moved_any,
+                    machine_fault=True,
+                    extra_failed=discrepancy.extra_failed,
+                )
+            if source_lookup.status == "unreadable":
+                return ReceiptOutcome(
+                    failure=(
+                        f"{person}: the Original '{relative}' could not be "
+                        f"checked ({source_lookup.problem}); nothing was moved"
+                    ),
+                    messages=tuple(messages),
+                    machine_fault=True,
+                )
+            source = (
+                source_lookup.path
+                if source_lookup.status == "exact"
+                else os.path.join(self.day_folder, *relative.split("/"))
+            )
+            dest_relative = (
+                f"{termux_storage.RESERVED_RECOVERY_NAME}/{receipt.token}/"
+                f"{entry.recovery_relative}"
+            )
+            dest_lookup = self._lookup(self.staging_root, dest_relative)
+            if dest_lookup.status == "folded":
+                discrepancy = self._discrepancy_outcome(
+                    receipt,
+                    "original",
+                    dest_relative,
+                    dest_lookup,
+                    what="recovery copy",
+                )
+                return ReceiptOutcome(
+                    failure=discrepancy.failure,
+                    messages=tuple(messages),
+                    machine_fault=True,
+                )
+            if dest_lookup.status == "unreadable":
+                return ReceiptOutcome(
+                    failure=(
+                        f"{person}: the recovery copy of '{relative}' could not "
+                        f"be checked ({dest_lookup.problem}); nothing further was "
+                        "moved"
+                    ),
+                    messages=tuple(messages),
+                    machine_fault=True,
+                )
+            dest = (
+                dest_lookup.path
+                if dest_lookup.status == "exact"
+                else termux_storage.recovery_path_for(
+                    self.staging_root, entry.recovery_relative, receipt.token
+                )
             )
             note_marked = _has_record(note, cleanup_engine.NOTE_RECYCLED, relative)
-            source_exists = self._os.path_exists(source)
-            dest_exists = self._os.path_exists(dest)
+            source_exists = source_lookup.status == "exact"
+            dest_exists = dest_lookup.status == "exact"
             if note_marked:
                 if source_exists or not dest_exists:
                     return ReceiptOutcome(
@@ -1124,7 +1476,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                         machine_fault=True,
                     )
                 try:
-                    dest_info = self._os.lstat(dest)
+                    matched, mismatch = original_matches(dest, entry)
                 except OSError as error:
                     return ReceiptOutcome(
                         failure=(
@@ -1134,16 +1486,14 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                         ),
                         machine_fault=True,
                     )
-                if not stat_module.S_ISREG(dest_info.st_mode) or not _same_file_identity(
-                    termux_storage.FileIdentity.from_stat(dest_info),
-                    entry.device,
-                    entry.inode,
-                    entry.size,
-                    entry.mtime_ns,
-                ):
+                if not matched:
                     return ReceiptOutcome(
                         failure=self._uncertain_message(
-                            person, relative, source, dest, "identity mismatch"
+                            person,
+                            relative,
+                            source,
+                            dest,
+                            "identity or content mismatch",
                         ),
                         machine_fault=True,
                     )
@@ -1164,14 +1514,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                 )
             if source_exists and not dest_exists:
                 try:
-                    source_info = self._os.lstat(source)
-                    if stat_module.S_ISLNK(source_info.st_mode) or not stat_module.S_ISREG(
-                        source_info.st_mode
-                    ):
-                        raise ReceiptError("not an ordinary file")
-                    source_identity = termux_storage.FileIdentity.from_stat(
-                        source_info
-                    )
+                    matched, mismatch = original_matches(source, entry)
                 except Exception as error:
                     return ReceiptOutcome(
                         failure=(
@@ -1180,19 +1523,15 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                         ),
                         machine_fault=True,
                     )
-                if not _same_file_identity(
-                    source_identity,
-                    entry.device,
-                    entry.inode,
-                    entry.size,
-                    entry.mtime_ns,
-                ):
+                if not matched:
                     return ReceiptOutcome(
                         failure=(
                             f"{person}: the Original '{relative}' is no longer the "
-                            "same physical file recorded before publication; it "
-                            "was not moved and nothing was replaced"
+                            "same physical file recorded before publication"
+                            f" ({mismatch}); it was not moved and nothing was "
+                            "replaced"
                         ),
+                        messages=tuple(messages),
                         machine_fault=True,
                     )
                 if not allow_moves:
@@ -1211,11 +1550,28 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                             failure=f"{person}: {blocked}",
                             machine_fault=True,
                         )
-                    if self._os.path_exists(dest):
+                    recheck_dest = self._lookup(
+                        self.staging_root, dest_relative
+                    )
+                    if recheck_dest.status == "folded":
+                        discrepancy = self._discrepancy_outcome(
+                            receipt,
+                            "original",
+                            dest_relative,
+                            recheck_dest,
+                            what="recovery copy",
+                        )
+                        return ReceiptOutcome(
+                            failure=discrepancy.failure,
+                            messages=tuple(messages),
+                            machine_fault=True,
+                        )
+                    if recheck_dest.status == "exact":
                         return ReceiptOutcome(
                             failure=self._uncertain_message(
                                 person, relative, source, dest, "both are present"
                             ),
+                            messages=tuple(messages),
                             machine_fault=True,
                         )
                     self._os.rename_noreplace(source, dest)
@@ -1239,7 +1595,8 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                         moved_info
                     )
                     if (
-                        self._os.path_exists(source)
+                        self._lookup(self.day_folder, relative).status
+                        in ("exact", "unreadable")
                         or not stat_module.S_ISREG(moved_info.st_mode)
                         or not _same_file_identity(
                             moved_identity,
@@ -1248,9 +1605,11 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                             entry.size,
                             entry.mtime_ns,
                         )
+                        or _sha256_file(dest) != entry.sha256
                     ):
                         raise ReceiptError(
-                            "the moved file did not keep the recorded identity"
+                            "the moved file did not keep the recorded identity "
+                            "and content"
                         )
                     self._sync_parent(source)
                     self._sync_parent(dest)
@@ -1303,26 +1662,16 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                 continue
             # Destination present, source absent: recover the missing mark once.
             try:
-                dest_info = self._os.lstat(dest)
-                dest_identity = termux_storage.FileIdentity.from_stat(dest_info)
-                if stat_module.S_ISLNK(dest_info.st_mode) or not stat_module.S_ISREG(
-                    dest_info.st_mode
-                ):
-                    raise ReceiptError("the recovery copy is not an ordinary file")
-                if not _same_file_identity(
-                    dest_identity,
-                    entry.device,
-                    entry.inode,
-                    entry.size,
-                    entry.mtime_ns,
-                ):
+                matched, mismatch = original_matches(dest, entry)
+                if not matched:
                     return ReceiptOutcome(
                         failure=(
                             f"{person}: the recovery copy of '{relative}' at "
                             f"'{dest}' does not match the Original recorded in "
-                            "its receipt; no mark was recorded and nothing was "
-                            "replaced"
+                            f"its receipt ({mismatch}); no mark was recorded and "
+                            "nothing was replaced"
                         ),
+                        messages=tuple(messages),
                         machine_fault=True,
                     )
                 blocked = before_change(
@@ -1331,6 +1680,7 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                 if blocked:
                     return ReceiptOutcome(
                         failure=f"{person}: {blocked}",
+                        messages=tuple(messages),
                         machine_fault=True,
                     )
                 self._sync_parent(dest)
@@ -1365,14 +1715,84 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
             )
 
         # Person Folder: only when truly empty after all planned moves.
-        folder_source = os.path.join(
-            self.day_folder, *receipt.folder_relative.split("/")
+        folder_lookup = self._lookup(self.day_folder, receipt.folder_relative)
+        if folder_lookup.status == "folded":
+            discrepancy = self._discrepancy_outcome(
+                receipt,
+                "folder",
+                receipt.folder_relative,
+                folder_lookup,
+                what="Person Folder",
+            )
+            return ReceiptOutcome(
+                failure=discrepancy.failure,
+                messages=tuple(messages),
+                moved_any=moved_any,
+                changed=changed,
+                machine_fault=True,
+            )
+        if folder_lookup.status == "unreadable":
+            return ReceiptOutcome(
+                failure=(
+                    f"{person}: the Person Folder '{receipt.folder_relative}' "
+                    f"could not be checked ({folder_lookup.problem}); everything "
+                    "else that was moved stays in private recovery"
+                ),
+                messages=tuple(messages),
+                moved_any=moved_any,
+                changed=changed,
+                machine_fault=True,
+            )
+        folder_source = (
+            folder_lookup.path
+            if folder_lookup.status == "exact"
+            else os.path.join(
+                self.day_folder, *receipt.folder_relative.split("/")
+            )
         )
-        folder_dest = _recovery_folder_destination(
-            self.staging_root, receipt.token, receipt.folder_relative
+        folder_dest_relative = (
+            f"{termux_storage.RESERVED_RECOVERY_NAME}/{receipt.token}/"
+            f"{EMPTY_FOLDER_DIR}/{receipt.folder_relative}"
         )
-        folder_src_exists = self._os.path_exists(folder_source)
-        folder_dest_exists = self._os.path_exists(folder_dest)
+        folder_dest_lookup = self._lookup(
+            self.staging_root, folder_dest_relative
+        )
+        if folder_dest_lookup.status == "folded":
+            discrepancy = self._discrepancy_outcome(
+                receipt,
+                "folder",
+                folder_dest_relative,
+                folder_dest_lookup,
+                what="recovery folder",
+            )
+            return ReceiptOutcome(
+                failure=discrepancy.failure,
+                messages=tuple(messages),
+                moved_any=moved_any,
+                changed=changed,
+                machine_fault=True,
+            )
+        if folder_dest_lookup.status == "unreadable":
+            return ReceiptOutcome(
+                failure=(
+                    f"{person}: the recovery folder for the Person Folder could "
+                    f"not be checked ({folder_dest_lookup.problem}); everything "
+                    "else that was moved stays in private recovery"
+                ),
+                messages=tuple(messages),
+                moved_any=moved_any,
+                changed=changed,
+                machine_fault=True,
+            )
+        folder_dest = (
+            folder_dest_lookup.path
+            if folder_dest_lookup.status == "exact"
+            else _recovery_folder_destination(
+                self.staging_root, receipt.token, receipt.folder_relative
+            )
+        )
+        folder_src_exists = folder_lookup.status == "exact"
+        folder_dest_exists = folder_dest_lookup.status == "exact"
         if folder_src_exists:
             try:
                 src_info = self._os.lstat(folder_source)
@@ -1415,10 +1835,20 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
                         token=receipt.token,
                         dest=folder_dest,
                     )
-                    if self._os.path_exists(folder_dest):
+                    recheck_folder_dest = self._lookup(
+                        self.staging_root, folder_dest_relative
+                    )
+                    if recheck_folder_dest.status == "folded":
+                        raise ReceiptError(
+                            "the recovery folder destination differs only in case "
+                            "from an existing entry"
+                        )
+                    if recheck_folder_dest.status == "exact":
                         raise ReceiptError("the recovery folder destination exists")
                     self._os.rename_noreplace(folder_source, folder_dest)
-                    if self._os.path_exists(folder_source):
+                    if self._lookup(
+                        self.day_folder, receipt.folder_relative
+                    ).status in ("exact", "unreadable"):
                         raise ReceiptError("the Person Folder still exists after move")
                     dest_info = self._os.lstat(folder_dest)
                     if not stat_module.S_ISDIR(dest_info.st_mode):
@@ -1477,18 +1907,32 @@ class RecoveryDisposition(cleanup_engine.DayDisposition):
             )
         current = token_dir
         for part in relative.split(os.sep):
-            current = os.path.join(current, part)
-            if self._os.path_exists(current):
-                info = self._os.lstat(current)
-                if stat_module.S_ISLNK(info.st_mode) or not stat_module.S_ISDIR(
-                    info.st_mode
-                ):
+            entries = self._os.list_entries(current)
+            exact = [entry for entry in entries if entry.name == part]
+            if exact:
+                info = exact[0]
+                if info.kind == "symlink" or info.kind != "dir":
                     raise termux_storage.UnsafePath(
-                        f"The recovery folder '{current}' is not a real folder."
+                        f"The recovery folder '{info.path}' is not a real folder."
                     )
+                current = info.path
                 continue
-            self._os.mkdir(current, 0o700)
-            self._os.sync_dir(os.path.dirname(current))
+            folded = [
+                entry
+                for entry in entries
+                if entry.name.casefold() == part.casefold()
+            ]
+            if folded:
+                raise termux_storage.UnsafePath(
+                    f"The recovery folder needs '{part}', but only "
+                    + ", ".join(f"'{entry.name}'" for entry in folded)
+                    + " differs only in case. A case-only external rename is a "
+                    "discrepancy; nothing was written there."
+                )
+            next_path = os.path.join(current, part)
+            self._os.mkdir(next_path, 0o700)
+            self._os.sync_dir(current)
+            current = next_path
 
     def _uncertain_message(
         self, person: str, relative: str, source: str, dest: str, state: str
