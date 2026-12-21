@@ -493,6 +493,61 @@ class TestRecorderUsesClaims:
 
         assert rec.start(at(60)) is False
 
+    def test_case_variants_both_record_when_the_day_folder_keeps_names_case_sensitive(
+        self, tmp_path, monkeypatch
+    ):
+        day_folder = tmp_path / "20240101"
+        day_folder.mkdir()
+        if os.name == "nt":
+            import subprocess
+
+            enabled = subprocess.run(
+                [
+                    "fsutil",
+                    "file",
+                    "setCaseSensitiveInfo",
+                    str(day_folder),
+                    "enable",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if enabled.returncode != 0:
+                pytest.skip("Windows case-sensitive folders are not available here")
+
+        class Child:
+            stdin = None
+
+            def poll(self):
+                return None
+
+        spawned = []
+        monkeypatch.setattr(
+            recorder.subprocess,
+            "Popen",
+            lambda command, **kwargs: spawned.append(command) or Child(),
+        )
+        upper = recorder.Recorder(
+            self._settings(tmp_path, username="Alice", clean="Alice")
+        )
+        lower = recorder.Recorder(
+            self._settings(tmp_path, username="alice", clean="alice")
+        )
+
+        assert upper.start(at(0)) is True
+        assert lower.start(at(0)) is True
+        assert len(spawned) == 2
+        assert sorted(os.listdir(day_folder)) == ["Alice", "alice"]
+        assert not os.path.samefile(
+            day_folder / "Alice", day_folder / "alice"
+        )
+        book = book_for(tmp_path)
+        assert book.lookup(_DAY, "Alice").claim.clean_name == "Alice"
+        assert book.lookup(_DAY, "alice").claim.clean_name == "alice"
+
 
 class TestFarmThroughRealRecorder:
     @pytest.fixture(autouse=True)

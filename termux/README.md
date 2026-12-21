@@ -52,6 +52,8 @@ cp -a "$HOME/storage/shared/Recordings-20260105" "$HOME/tg-ui-automation-staging
 
 Keep a separate source copy. The cleanup must receive an existing Day Folder below the staging root on the same filesystem. It refuses the staging root itself, the reserved recovery folder, links, and anything outside private staging. Use a quoted path when a folder name contains spaces or non-Latin characters.
 
+**Keep username spelling exact.** Cleanup reads each Person Folder, Clip, note path and receipt path letter for letter: `Alice` and `alice` are different people. Copy with `cp -a` so case is preserved. When the day contains two names that differ only in letter case, private staging that can hold both as separate entries lets both finish independently with separate notes and receipts. If two differently cased names resolve to the same physical entry, or a name cannot be checked safely, cleanup refuses that ambiguous part and leaves the files untouched. The same exact-path rule applies to the actual destination you choose for any copy or restore; a destination that folds letter case may already occupy a name, so check it before copying.
+
 ## 4. Check and run
 
 The help works without settings or media tools installed:
@@ -134,7 +136,7 @@ Before publication, the finished day file is verified and moved without replacem
 - Verified Day File: at the top of the Day Folder, named like `<Name>_<YYYYMMDD>_<HHMMSS>.mp4`.
 - Day note: `cleanup-day.txt` at the top of the Day Folder.
 - Retained Originals in the default mode: under `<staging-root>/.cleanup-recovery/<token>/`, keeping each Original's relative path such as `Alice/Alice_20260105_010203.mp4`.
-- Receipt: `receipt.json` inside that same `<token>` folder. It records the verified output, original identities, and recovery destinations.
+- Receipt: `receipt.json` inside that same `<token>` folder. It records the verified output and each Original by exact path, physical identity, content hash and recovery destination.
 - Empty Person Folders moved after success: under `empty-folders` inside the same recovery area.
 - Private run logs: `~/.local/state/tg-ui-automation/cleanup/logs/cleanup-*.log`, outside both the Day Folder and the installation.
 
@@ -142,11 +144,15 @@ Moving Originals to private recovery does not free disk space; the bytes still e
 
 With `CLEANUP_ORIGINALS=keep`, the verified day can still complete, but every Original and Person Folder stays where it is on purpose, and the report says so. This choice is prospective: it does not undo Originals already moved by an earlier run.
 
+**Exact paths in imported notes and receipts.** An imported note or receipt counts only at its exact stored path. A case-only external rename is a discrepancy even when the old spelling still opens: cleanup preserves the files and the receipt, reports the discrepancy, and never rewrites their paths, adopts, rolls back or disposes of them automatically. A unique different-case match may explain what happened, but it is not proof and never authorizes recovery. A corrected import is accepted only when the note and receipt were explicitly corrected to exact paths and the saved object's physical identity and content still match the recorded result; without that proof the files and receipt stay as they are. Genuine duplicate done marks and competing claims for one exact path or physical object still block only the affected recovery.
+
 ## 8. Retry an unfinished day safely
 
 Keep the Day Folder and its `cleanup-day.txt` together. Resolve the reported fault, such as missing media tools, low space, or a busy folder, then run the same command again on the same folder.
 
 Do not delete the day note. Do not remove the verified day file. Rename Originals to force a retry is not needed and must not be done. A second run recognises completed work, preserves successful earlier moves, and only finishes safe pending work. Re-running an already complete day is safe and cheap.
+
+The same exact-name rule holds on a retry: a differently spelled Clip inside a Person Folder — including a case-only mismatch — stays where it is and is reported, and matching Clips or other independent people can still finish. A differently cased day file at the top never finishes another spelling's folder and is not adopted or moved aside. If the exact final filename is already occupied, including by a different-case alias when the copy destination folds case, both the existing file and the Originals stay untouched and the exact conflict is reported. A verified exact output can still recover only the exact Originals its receipt proves; a case-only change without that proof keeps the files and receipt in place.
 
 ## 9. Retrieve an Original without replacing anything
 
@@ -174,7 +180,7 @@ cp -p "$HOME/tg-ui-automation-staging/.cleanup-recovery/<token>/Alice/Alice_2026
   "$HOME/tg-ui-automation-retrieved-20260105/Alice_20260105_010203.mp4"
 ```
 
-The retrieved file is now a separate copy without replacing any file. Keep both the retrieved copy and the recovery copy. For an intentional restore into a Day Folder, choose an empty destination or a different location; never restore over the current contents.
+The retrieved file is now a separate copy without replacing any file. Keep both the retrieved copy and the recovery copy. Retrieval also checks the recovery copy's exact recorded path and its content hash from the receipt; a case-only rename or content change is refused and the files are preserved. For an intentional restore into a Day Folder, choose an empty destination or a different location; never restore over the current contents.
 
 ## 10. Wrong-platform refusal example
 
@@ -193,3 +199,5 @@ The same refusal applies to `record_streams.py`, `move_old_recordings.py`, and `
 The separate checklist in the project checkout at `termux/PHONE_VERIFICATION.md` lists the device-only checks for default and keep-mode runs, generated media, spaces and Unicode paths, mixed and rotated pictures, absent/empty/corrupt audio, missing header duration, no-replacement moves, competing runs, cancellation, killed-parent exclusion, interruption and retry, and actual Original retrieval.
 
 On 2026-12-20 the authorized Termux phone was checked over SSH with generated media only. Default recovery, keep mode, spaces and Unicode paths, mixed and rotated pictures, absent/empty/corrupt audio, no-replacement refusal, competing invocations, Ctrl+C, killed-parent lock inheritance, retrieval, low-space refusal and permission failure passed; the checks found and fixed source-timing, empty-sound, corrupt-sound and installer line-ending defects. Two checklist items remain covered by automated tests rather than a timed phone run: a true no-header-duration fixture (FFmpeg 9.1 still reported a duration for the generated fragmented file) and interruption exactly between publication and Original moves. Use generated fixtures only; never run cleanup, decode, export, or view the confidential samples.
+
+The exact-username behavior — two distinguishable case variants with separate receipts, duplicate marks and competing claims, a case-only external rename with and without corrected proof, and interrupted publication — is covered by automated tests on Windows. The matching run on the Termux device is still pending and is not claimed as passed here.
