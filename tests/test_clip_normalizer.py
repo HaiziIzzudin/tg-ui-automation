@@ -635,6 +635,32 @@ def test_the_cpu_rung_is_used_when_no_graphics_rung_works():
     assert choose_encoder("ffmpeg", runner).name == "libx265"
 
 
+def test_a_requested_encoder_is_tried_alone_even_when_h265_works():
+    runner = FakeRunner()
+    chosen = choose_encoder("ffmpeg", runner, requested_name="libx264")
+    assert chosen.name == "libx264"
+    assert len(runner.commands) == 1
+    assert "libx264" in runner.commands[0]
+
+
+def test_a_requested_encoder_never_falls_back_to_another_rung():
+    runner = FakeRunner(answers={"libx264": 1})
+    with pytest.raises(NoEncoderAvailable) as caught:
+        choose_encoder("ffmpeg", runner, requested_name="libx264")
+    assert len(runner.commands) == 1
+    assert "libx264" in str(caught.value)
+    assert "failed its trial" in str(caught.value)
+
+
+def test_an_unknown_requested_encoder_is_refused_without_running_the_tool():
+    runner = FakeRunner()
+    with pytest.raises(NoEncoderAvailable) as caught:
+        choose_encoder("ffmpeg", runner, requested_name="not_an_encoder")
+    assert runner.commands == []
+    assert "not_an_encoder" in str(caught.value)
+    assert "hevc_nvenc" in str(caught.value)
+
+
 def test_the_chosen_encoder_is_probed_once_per_run():
     runner = FakeRunner(
         answers={

@@ -252,6 +252,13 @@ It reports the recording tool, the index-rebuild program, the recycle helper, an
 
 Leave it running; a long day takes a while. It prints its progress and ends with a summary. The same summary is kept in `cleanup-day.txt` inside the folder.
 
+**Choose the encoder (optional).** Add `--encoder NAME` to pin exactly one video encoder instead of letting the cleanup pick the first working rung. Valid names are `hevc_nvenc`, `hevc_qsv`, `hevc_amf`, `libx265`, `h264_nvenc`, `h264_qsv`, `h264_amf`, and `libx264`. The named encoder is tried on its own: if it is unknown the command ends with code `2`; if it cannot encode on this machine the run stops with code `1` before touching a Clip, and never falls back to another encoder. Put the switch before or after the folder; with `--check-cleanup` it asks whether that one encoder works.
+
+```powershell
+.\venv\Scripts\python.exe daily_cleanup.py --encoder libx264 "D:\Videos\Recordings-20261201\Clips-20260105"
+.\venv\Scripts\python.exe daily_cleanup.py --check-cleanup --encoder hevc_nvenc "D:\Videos\Recordings-20261201\Clips-20260105"
+```
+
 If you are not in the project folder, use the full path to the program, or `cd` there first. `python` works too when the virtual environment is active.
 
 **5. Catching up on several days.** The automatic run never sweeps, so after a failure you clean each day yourself. Run the command once per Day Folder, oldest first:
@@ -270,8 +277,8 @@ The last line is the pass-or-fail sentence, identical to the one written in the 
 | Ending code | Meaning |
 | --- | --- |
 | `0` | The day is complete. |
-| `1` | Stopped or refused — nothing more will happen until you run it again. |
-| `2` | Bad input: not a folder, or a folder whose name carries no day. |
+| `1` | Stopped or refused — nothing more will happen until you run it again. A requested encoder that cannot encode also ends here, before any Clip is touched. |
+| `2` | Bad input: not a folder, a folder whose name carries no day, or an unknown `--encoder` name. |
 
 In PowerShell you can read it with `$LASTEXITCODE` straight after the command.
 

@@ -744,7 +744,24 @@ def probe_encoder(tool_path: str, encoder: Encoder, runner=None) -> bool:
     return False
 
 
-def choose_encoder(tool_path: str = DEFAULT_VIDEO_TOOL, runner=None) -> Encoder:
+def encoder_by_name(name: str) -> Optional[Encoder]:
+    """Return the ladder rung named *name*, or ``None`` when no such rung exists."""
+    for encoder in ENCODER_LADDER:
+        if encoder.name == name:
+            return encoder
+    return None
+
+
+def encoder_names() -> Tuple[str, ...]:
+    """Return every encoder name the ladder offers, in walk order."""
+    return tuple(encoder.name for encoder in ENCODER_LADDER)
+
+
+def choose_encoder(
+    tool_path: str = DEFAULT_VIDEO_TOOL,
+    runner=None,
+    requested_name: Optional[str] = None,
+) -> Encoder:
     """Return the first encoder whose real trial succeeded, and remember it.
 
     The ladder is walked as two family blocks: every H.265 rung is tried first, in
@@ -754,12 +771,41 @@ def choose_encoder(tool_path: str = DEFAULT_VIDEO_TOOL, runner=None) -> Encoder:
     H.265 is usable. Within a block a working graphics encoder is preferred over
     the processor.
 
+    When *requested_name* is given, only that one rung is tried and nothing else
+    takes its place: an unknown name or a failed trial raises
+    :class:`NoEncoderAvailable`, so the caller can stop instead of quietly using
+    another encoder.
+
     The answer is cached for the run, keyed on the tool path: a probe is never
     repeated per file, and every re-encode of the run — Fixed Copies, Built
     Pictures, the capability probe's short encode — uses that one remembered rung,
     so one run never mixes codecs. Raises :class:`NoEncoderAvailable` when every
     rung of both blocks failed, because then nothing in the pipeline can work.
     """
+    if requested_name is not None:
+        cache_key = (tool_path, requested_name)
+        cached = _encoder_by_tool.get(cache_key)
+        if cached is not None:
+            return cached
+        encoder = encoder_by_name(requested_name)
+        if encoder is None:
+            raise NoEncoderAvailable(
+                f"The encoder '{requested_name}' is not available in this "
+                "cleanup. Choose one of: "
+                + ", ".join(encoder_names())
+                + "."
+            )
+        if probe_encoder(tool_path, encoder, runner):
+            logger.info(f"Video encoding uses {encoder_identity(encoder)}.")
+            _encoder_by_tool[cache_key] = encoder
+            return encoder
+        raise NoEncoderAvailable(
+            f"The encoder '{requested_name}' is not available on this machine: "
+            f"it failed its trial with 3 frames. Choose another encoder from: "
+            + ", ".join(encoder_names())
+            + "."
+        )
+
     cached = _encoder_by_tool.get(tool_path)
     if cached is not None:
         return cached

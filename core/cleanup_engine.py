@@ -5286,6 +5286,7 @@ class DayCleanup:
         shape_reader: Optional[Callable[[str, str], Optional[object]]] = None,
         sound_reader: Optional[Callable[[str, str], object]] = None,
         encoder_chooser: Optional[Callable[[], "clip_normalizer.Encoder"]] = None,
+        requested_encoder: Optional[str] = None,
         capability_probe: Optional[Callable] = None,
         recycle: Optional[Callable[[str], None]] = None,
         recycle_probe: Optional[Callable[[], Optional[str]]] = None,
@@ -5366,6 +5367,7 @@ class DayCleanup:
         self._read_shape = shape_reader or clip_normalizer.read_picture_shape
         self._sound_reader = sound_reader
         self._encoder_chooser = encoder_chooser
+        self._requested_encoder = requested_encoder
         self._capability_probe = capability_probe or (
             lambda: self._probe_capability(runner)
         )
@@ -5733,11 +5735,14 @@ class DayCleanup:
             lines.append(f"Recording tool: ready. {capability.reason}")
         else:
             ready = False
-            lines.append(
-                f"Recording tool: {capability.reason} Set STREAMS_FFMPEG_PATH "
-                f"(default '{clip_normalizer.DEFAULT_VIDEO_TOOL}') to the tool's "
-                f"location, then check again."
-            )
+            if self._requested_encoder is not None:
+                lines.append(f"Recording tool: {capability.reason}")
+            else:
+                lines.append(
+                    f"Recording tool: {capability.reason} Set STREAMS_FFMPEG_PATH "
+                    f"(default '{clip_normalizer.DEFAULT_VIDEO_TOOL}') to the tool's "
+                    f"location, then check again."
+                )
             problem = (
                 "the recording tool is not ready (see the line above); nothing "
                 "was changed"
@@ -5815,12 +5820,12 @@ class DayCleanup:
 
     def _probe_capability(self, runner):
         """Prove the recording tool, using the pinned encoder when one is set."""
-        if self._encoder_chooser is None:
+        if self._encoder_chooser is None and self._requested_encoder is None:
             return clip_normalizer.probe_recording_tool(
                 self._tool_path, runner=runner
             )
         try:
-            encoder = self._encoder_chooser()
+            encoder = self._choose_encoder()
         except clip_normalizer.NoEncoderAvailable as error:
             return clip_normalizer.ToolCapability(
                 ready=False,
@@ -5836,11 +5841,16 @@ class DayCleanup:
         """Return the one encoder rung this run uses.
 
         The default keeps the Windows ladder (H.265 first).  An Android run
-        supplies a chooser that pins software H.264 with no fallback rung.
+        supplies a chooser that pins software H.264 with no fallback rung.  A
+        requested encoder is tried alone and never falls back to another rung.
         """
         if self._encoder_chooser is not None:
             return self._encoder_chooser()
-        return clip_normalizer.choose_encoder(self._tool_path, self._run)
+        return clip_normalizer.choose_encoder(
+            self._tool_path,
+            self._run,
+            requested_name=self._requested_encoder,
+        )
 
     def _run_watched(
         self,

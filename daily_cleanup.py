@@ -20,6 +20,13 @@ Ask whether this machine is ready, changing nothing:
 
 ``--check`` is accepted as the same switch, for a shorter hand-typed command.
 
+Pin one video encoder instead of letting the cleanup choose:
+
+    python daily_cleanup.py --encoder libx264 "D:\\Recordings\\Clips-20260105"
+
+An unknown encoder name ends with code 2; one that cannot encode on this
+machine ends with code 1 before any Clip is touched.
+
 Exit codes are the only three a script can read:
 
 * ``0`` the day is complete or the check is ready,
@@ -42,6 +49,7 @@ PROFILE = platform_entry.select_platform()
 # form for a person typing it by hand.
 CHECK_SWITCH = "--check-cleanup"
 CHECK_SWITCH_SHORT = "--check"
+ENCODER_SWITCH = "--encoder"
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +149,29 @@ if PROFILE == platform_entry.WINDOWS:
                 "report whether this machine is ready to clean, and change nothing"
             ),
         )
+        parser.add_argument(
+            ENCODER_SWITCH,
+            dest="encoder",
+            default=None,
+            metavar="NAME",
+            help=(
+                "use exactly this video encoder instead of choosing one; fails "
+                "when it is unknown or cannot encode on this machine"
+            ),
+        )
         return parser
+
+    def encoder_name_problem(name: Optional[str]) -> Optional[str]:
+        """Return a plain error for an unknown encoder name, or ``None``."""
+        if name is None:
+            return None
+        if clip_normalizer.encoder_by_name(name) is not None:
+            return None
+        return (
+            f"Unknown encoder '{name}'. Choose one of: "
+            + ", ".join(clip_normalizer.encoder_names())
+            + "."
+        )
 
     def is_day_folder(path: str) -> bool:
         """Return True when *path* is a folder whose name carries a Recording Day."""
@@ -180,7 +210,7 @@ if PROFILE == platform_entry.WINDOWS:
 
         _outcome(result.ending_line())
 
-    def run_hand_run(day_folder: str) -> int:
+    def run_hand_run(day_folder: str, encoder: Optional[str] = None) -> int:
         """Clean one Day Folder and return the exit code the run earns.
 
         The disk levels are read once here from the same settings the List Recorder
@@ -189,6 +219,10 @@ if PROFILE == platform_entry.WINDOWS:
         same settings object, so this program names no environment variable and no
         default of its own: a new value is one edit, inside the settings module.
         """
+        problem = encoder_name_problem(encoder)
+        if problem is not None:
+            logger.error(problem)
+            return EXIT_BAD_INPUT
         settings = config.Config()
         rule = disk_rule_from_settings()
         if rule.ignore:
@@ -215,6 +249,7 @@ if PROFILE == platform_entry.WINDOWS:
             stray_day_file=settings.stray_day_file,
             leftover_originals=settings.leftover_originals,
             gate=gate,
+            **({"requested_encoder": encoder} if encoder is not None else {}),
         )
         result = engine.run()
         print_result(result)
@@ -244,6 +279,10 @@ if PROFILE == platform_entry.WINDOWS:
             list(sys.argv[1:]) if argv is None else list(argv)
         )
         configure_logging()
+        encoder_problem = encoder_name_problem(arguments.encoder)
+        if encoder_problem is not None:
+            logger.error(encoder_problem)
+            return EXIT_BAD_INPUT
 
         day_folder = arguments.day_folder
         if arguments.check:
@@ -256,6 +295,11 @@ if PROFILE == platform_entry.WINDOWS:
                 day_folder,
                 tool_path=tool_path_from_settings(),
                 untrunc_path=untrunc_path_from_settings(),
+                **(
+                    {"requested_encoder": arguments.encoder}
+                    if arguments.encoder is not None
+                    else {}
+                ),
             )
             return print_readiness(engine)
 
@@ -276,7 +320,7 @@ if PROFILE == platform_entry.WINDOWS:
             )
             return EXIT_BAD_INPUT
 
-        return run_hand_run(day_folder)
+        return run_hand_run(day_folder, arguments.encoder)
 
 
 elif PROFILE == platform_entry.ANDROID:

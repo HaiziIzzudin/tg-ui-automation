@@ -248,6 +248,101 @@ class TestCheckSwitch:
         assert not (day_folder / cleanup_engine.DAY_NOTE_NAME).exists()
 
 
+class TestEncoderSwitch:
+    """``--encoder`` pins one encoder and never falls back to another."""
+
+    def test_unknown_encoder_is_bad_input(self, day_folder, capsys):
+        assert (
+            daily_cleanup.main(["--encoder", "not_an_encoder", str(day_folder)])
+            == EXIT_BAD_INPUT
+        )
+        printed = capsys.readouterr().out + capsys.readouterr().err
+        assert "Unknown encoder 'not_an_encoder'" in printed
+        assert "libx264" in printed
+
+    def test_the_chosen_encoder_reaches_the_hand_run(self, day_folder, monkeypatch):
+        seen = {}
+
+        class Recorder:
+            def __init__(self, *args, **kwargs):
+                seen.update(kwargs)
+
+            def run(self):
+                return DayResult(exit_code=EXIT_COMPLETE, summary=None)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", Recorder)
+        monkeypatch.setattr(daily_cleanup, "configure_logging", lambda *a, **k: None)
+
+        assert (
+            daily_cleanup.main(["--encoder", "libx264", str(day_folder)])
+            == EXIT_COMPLETE
+        )
+        assert seen["requested_encoder"] == "libx264"
+
+    def test_the_chosen_encoder_reaches_the_check(self, day_folder, monkeypatch):
+        seen = {}
+
+        class Ready:
+            ready = True
+            identity = "ffmpeg test build"
+            encoder = None
+            reason = "the recording tool 'ffmpeg' is ready."
+
+        original = daily_cleanup.DayCleanup
+
+        def build(*args, **kwargs):
+            seen.update(kwargs)
+            kwargs.setdefault("capability_probe", lambda: Ready())
+            kwargs.setdefault("index_check", ready_index_check)
+            kwargs.setdefault("recycle_probe", lambda: None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
+        assert (
+            daily_cleanup.main(
+                ["--check", "--encoder", "h264_nvenc", str(day_folder)]
+            )
+            == EXIT_COMPLETE
+        )
+        assert seen["requested_encoder"] == "h264_nvenc"
+
+    def test_an_unavailable_encoder_stops_the_check_and_touches_nothing(
+        self, day_folder, monkeypatch, capsys
+    ):
+        from core import clip_normalizer
+
+        def refuse(*args, **kwargs):
+            raise clip_normalizer.NoEncoderAvailable(
+                "The encoder 'hevc_qsv' is not available on this machine: it "
+                "failed its trial with 3 frames."
+            )
+
+        monkeypatch.setattr(clip_normalizer, "choose_encoder", refuse)
+        original = daily_cleanup.DayCleanup
+
+        def build(*args, **kwargs):
+            kwargs.setdefault("index_check", ready_index_check)
+            kwargs.setdefault("recycle_probe", lambda: None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(daily_cleanup, "DayCleanup", build)
+        person = day_folder / "Alif"
+        person.mkdir()
+        clip = person / "Alif_260105_231500.mp4"
+        clip.write_bytes(b"clip bytes")
+        before = sorted(day_folder.rglob("*"))
+
+        assert (
+            daily_cleanup.main(
+                ["--check", "--encoder", "hevc_qsv", str(day_folder)]
+            )
+            == EXIT_STOPPED
+        )
+        printed = capsys.readouterr().out + capsys.readouterr().err
+        assert "hevc_qsv" in printed
+        assert sorted(day_folder.rglob("*")) == before
+
+
 class TestHandRun:
     """A real run prints the summary, the screen-Clip count, and the ending."""
 
