@@ -5513,13 +5513,22 @@ class DayCleanup:
             encoder=encoder, sound_seconds=sound_seconds,
         )
 
-    def _build_single_clip_command(self, source, output, moment, *, sound, shape, box):
+    def _build_single_clip_command(
+        self, source, output, moment, *, sound, shape, box, encoder=None
+    ):
         if self._media is not None:
             return self._media.single_clip_command(
                 source, output, moment, sound=sound, shape=shape, box=box
             )
         return clip_normalizer.build_single_clip_command(
-            source, output, moment, self._tool_path, sound=sound, shape=shape, box=box
+            source,
+            output,
+            moment,
+            self._tool_path,
+            sound=sound,
+            shape=shape,
+            encoder=encoder,
+            box=box,
         )
 
     def _build_copy_command(self, source, output, moment, box, *, encoder, sound):
@@ -11930,6 +11939,11 @@ class DayCleanup:
             facts.copied_sound_facts() if copied_picture else facts.sound_facts()
         )
         picture_seconds = sound_facts.picture_seconds
+        # A copied picture needs no encoder; a rebuilt one uses the run's one
+        # chosen encoder, including a requested --encoder, never a fresh pick.
+        chosen_encoder = None
+        if not copied_picture and self._media is None:
+            chosen_encoder = self._choose_encoder()
 
         baseline_target_holder: dict = {}
 
@@ -11948,6 +11962,7 @@ class DayCleanup:
                 sound=chosen,
                 shape=facts.shape,
                 box=day_box,
+                encoder=chosen_encoder,
             )
             if target_seconds is None:
                 matched = re.search(

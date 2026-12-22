@@ -535,6 +535,35 @@ class TestTheOneClipDay:
         assert "-filter_complex" not in closing[0]
         assert "copy" in closing[0]
 
+    def test_a_rebuilt_one_clip_day_uses_the_requested_encoder(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        source = write_clip(person, "Alif_260105_230000.mp4", tool)
+        tool.shapes[str(source)] = clip_normalizer.PictureShape(640, 480)
+        seen = []
+        real_choose = clip_normalizer.choose_encoder
+
+        def choose(*args, **kwargs):
+            seen.append(kwargs.get("requested_name"))
+            return real_choose(*args, **kwargs)
+
+        clip_normalizer.choose_encoder = choose
+        try:
+            result = make_engine(
+                day_folder, tool, bin_folder, clock,
+                requested_encoder="hevc_amf",
+            ).run()
+        finally:
+            clip_normalizer.choose_encoder = real_choose
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        closing = closing_command(tool)
+        assert "hevc_amf" in closing
+        assert "hevc_nvenc" not in closing
+        assert seen == ["hevc_amf"]
+
     def test_an_exact_portrait_picture_is_copied_untouched(
         self, day_folder, tool, bin_folder, clock
     ):

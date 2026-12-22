@@ -1234,6 +1234,7 @@ def make_engine(
     thin_days="keep-going",
     stray_day_file="adopt",
     leftover_originals="finish",
+    requested_encoder=None,
     repair=None,
 ):
     """Build the engine with every boundary faked.
@@ -1295,6 +1296,7 @@ def make_engine(
         thin_days=thin_days,
         stray_day_file=stray_day_file,
         leftover_originals=leftover_originals,
+        requested_encoder=requested_encoder,
         repair=repair,
     )
 
