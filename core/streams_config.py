@@ -74,6 +74,8 @@ class StreamsSettings:
     # The Day Folder's lead, shared with the automator. Empty is a real answer:
     # the folder is then named by its date alone.
     folder_prefix: str = ""
+    # True bypasses every free-space guard (recording stops and cleanup gates).
+    ignore_disk_constraints: bool = False
 
 
 def load_streams_settings(env: Optional[Mapping[str, str]] = None) -> StreamsSettings:
@@ -116,6 +118,11 @@ def load_streams_settings(env: Optional[Mapping[str, str]] = None) -> StreamsSet
         disk_stop_gb=disk_stop_gb,
         log_level=_read_log_level(env),
         folder_prefix=_read_folder_prefix(env),
+        ignore_disk_constraints=config.parse_bool(
+            (_read(env, "IGNORE_DISK_CONSTRAINTS") or "").strip() or "false",
+            False,
+            "IGNORE_DISK_CONSTRAINTS",
+        ),
     )
 
 

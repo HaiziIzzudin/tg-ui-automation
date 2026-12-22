@@ -160,6 +160,7 @@ class TestConfig:
         monkeypatch.delenv("RECORD_FFMPEG_PATH", raising=False)
         monkeypatch.delenv("RECORD_DISK_WARN_GB", raising=False)
         monkeypatch.delenv("RECORD_DISK_STOP_GB", raising=False)
+        monkeypatch.delenv("IGNORE_DISK_CONSTRAINTS", raising=False)
         monkeypatch.delenv("LOG_LEVEL", raising=False)
         monkeypatch.delenv("CLEANUP_TIME", raising=False)
 
@@ -184,6 +185,7 @@ class TestConfig:
         assert config.record_ffmpeg_path == "ffmpeg"
         assert config.record_disk_warn_gb == 10
         assert config.record_disk_stop_gb == 2
+        assert config.ignore_disk_constraints is False
         assert config.cleanup_time == datetime.time(4, 0)
         assert config.log_level == "INFO"
         assert config.window_raise_mode == "quiet"
@@ -206,6 +208,7 @@ class TestConfig:
         monkeypatch.setenv("RECORD_FFMPEG_PATH", "C:\\tools\\ffmpeg.exe")
         monkeypatch.setenv("RECORD_DISK_WARN_GB", "20")
         monkeypatch.setenv("RECORD_DISK_STOP_GB", "5")
+        monkeypatch.setenv("IGNORE_DISK_CONSTRAINTS", "true")
         monkeypatch.setenv("LOG_LEVEL", "debug")
         monkeypatch.setenv("WINDOW_RAISE_MODE", " Force ")
 
@@ -229,6 +232,7 @@ class TestConfig:
         assert config.record_ffmpeg_path == "C:\\tools\\ffmpeg.exe"
         assert config.record_disk_warn_gb == 20
         assert config.record_disk_stop_gb == 5
+        assert config.ignore_disk_constraints is True
         assert config.log_level == "DEBUG"
         assert config.window_raise_mode == "force"
 

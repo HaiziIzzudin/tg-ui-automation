@@ -1127,16 +1127,29 @@ def build_exact_endpoints(
     if decoded_picture_seconds is not None:
         decoded_span = _exact_seconds(decoded_picture_seconds)
         picture_tolerance = _exact_tick_tolerance(video_tb)
-        if route == EXACT_ROUTE_JOINED:
-            # A concatenated container can shift the first presented picture
-            # off zero; the decoder's progress end then counts one whole frame
-            # past the stream-relative span even though its frame count and the
-            # exact packet intervals agree. Allow at most that one picture
-            # period, never an arbitrary drift.
-            picture_tolerance = max(
-                picture_tolerance, Fraction(1, int(FRAME_RATE))
+        # The decoder's progress end can count one whole picture period past
+        # the stream-relative span: a concatenated container can shift the
+        # first presented picture off zero, and a native Clip with a nonzero
+        # edit-list start reports the same one-period progress end even though
+        # its frame count and exact packet intervals agree. Allow only that
+        # deterministic one-period count (or the exact span itself), never an
+        # arbitrary in-between drift.
+        last_period_ticks = getattr(
+            video_packets, "max_end_duration_ticks", None
+        )
+        if last_period_ticks is not None and last_period_ticks > 0:
+            last_period = Fraction(last_period_ticks) * video_tb
+        else:
+            last_period = Fraction(1, int(FRAME_RATE))
+        if decoded_span is None:
+            return _exact_unavailable(
+                route,
+                "the decoded picture end does not match the exact presented picture intervals",
             )
-        if decoded_span is None or abs(decoded_span - picture_span) > picture_tolerance:
+        difference = decoded_span - picture_span
+        exact_span = abs(difference) <= picture_tolerance
+        one_period_extra = abs(difference - last_period) <= picture_tolerance
+        if not (exact_span or one_period_extra):
             return _exact_unavailable(
                 route,
                 "the decoded picture end does not match the exact presented picture intervals",
@@ -2507,11 +2520,17 @@ def build_sound_source_mapping(
             problem="the normalized source sound held no real samples"
         )
     expected = (sound_end - sound_start) * sample_rate
-    if abs(Fraction(observation.samples) - expected) > 1:
+    # The decoder can emit padding beyond the presented packet span (for
+    # example AAC encoder priming or a whole final frame), so the normalized
+    # stream may be longer than that span. The correction trims real samples
+    # starting at or after the proved picture end, so extra decoded tail is
+    # safe to keep as trimmable material. A stream that is short of the
+    # presented span has lost samples and cannot be mapped.
+    if Fraction(observation.samples) + 1 < expected:
         return SoundSourceMapping(
             problem=(
                 "the observed normalized sample count "
-                f"{observation.samples} does not match the source timing span "
+                f"{observation.samples} does not cover the source timing span "
                 f"({expected})"
             )
         )

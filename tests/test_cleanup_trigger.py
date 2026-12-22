@@ -615,6 +615,29 @@ class TestPlacement:
 
         assert order == ["new-day", "supervise"]
 
+    def test_ignoring_disk_constraints_skips_the_free_space_guard(self):
+        recorder = MagicMock()
+        config = _make_config(recording_mode="long-living")
+        config.broadcast_enabled = True
+        config.ignore_disk_constraints = True
+        free_space = MagicMock(side_effect=AssertionError("disk guard ran"))
+
+        with patch.object(main, "config", config), \
+             patch.multiple(
+                 main,
+                 _recorder=recorder,
+                 _recording_disk_latched=True,
+                 _recording_disk_level="stop",
+                 _build_recorder_settings=MagicMock(),
+                 _free_space_bytes=free_space,
+                 resolve_recordings_dir=MagicMock(return_value=r"D:\Recordings"),
+             ):
+            main.update_recording(day(12), None)
+
+        free_space.assert_not_called()
+        recorder.stop_for_disk.assert_not_called()
+        assert recorder.supervise.called
+
     def test_the_hand_off_runs_every_cycle_beside_the_recording(self):
         order = []
         mocks, ctx = _cycle_mocks(

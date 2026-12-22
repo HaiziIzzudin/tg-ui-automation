@@ -314,6 +314,22 @@ def test_source_mapping_holds_interior_hole_overlap_bad_priming_and_count_mismat
     assert mapped.origin == 0
     assert mapped.real_samples == 96_000
 
+    # A decoder may emit padding past the presented packet span (AAC priming
+    # or a full final frame); the correction can trim that extra tail because
+    # it starts after the proved picture end. Short coverage still holds.
+    padded = cleanup_checks.build_sound_source_mapping(
+        header,
+        good_audio,
+        cleanup_checks.NormalizedSoundObservation(available=True, samples=97_792),
+    )
+    assert padded.available, padded.problem
+    assert padded.real_samples == 97_792
+    assert not cleanup_checks.build_sound_source_mapping(
+        header,
+        good_audio,
+        cleanup_checks.NormalizedSoundObservation(available=True, samples=95_998),
+    ).available
+
     # Interior hole and overlap both refuse the contiguous sample range.
     hole = _packets_from_ticks(
         [(0, 48_000), (49_000, 47_000)], Fraction(1, 48_000)
@@ -1309,7 +1325,7 @@ def test_generated_sound_correction_through_real_windows_entry(
         if (
             outcome_return := cleanup_engine.outcome_return_code(outcome)
         ) == 0:
-            if any("atrim=start_sample=" in str(part) for part in list_command):
+            if any("apad=whole_len=" in str(part) for part in list_command):
                 commands["correction"] += 1
             elif (
                 "-y" in list_command
@@ -1423,7 +1439,7 @@ def test_generated_native_edit_proof_only_keeps_bytes_and_has_no_extra_write(tmp
         outcome = real_runner(command)
         list_command = list(command)
         if cleanup_engine.outcome_return_code(outcome) == 0:
-            if any("atrim=start_sample=" in str(part) for part in list_command):
+            if any("apad=whole_len=" in str(part) for part in list_command):
                 writes["correction"] += 1
             elif (
                 "-y" in list_command
@@ -1510,7 +1526,7 @@ def test_generated_retimed_sound_corrects_through_real_windows_entry(
         outcome = real_runner(command)
         list_command = list(command)
         if cleanup_engine.outcome_return_code(outcome) == 0:
-            if any("atrim=start_sample=" in str(part) for part in list_command):
+            if any("apad=whole_len=" in str(part) for part in list_command):
                 writes["correction"] += 1
             elif (
                 "-y" in list_command

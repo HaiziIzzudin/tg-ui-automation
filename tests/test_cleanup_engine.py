@@ -337,8 +337,7 @@ class FakeRecordingTool:
         output = command[-1]
         correction = bool(
             any(
-                "atrim=start_sample=" in str(part)
-                or "apad=whole_len=" in str(part)
+                "apad=whole_len=" in str(part)
                 for part in command
             )
         )
@@ -435,7 +434,12 @@ class FakeRecordingTool:
         samples = 0
         for part in command:
             text = str(part)
-            if "atrim=start=" in text:
+            if "atrim=start_sample=" in text:
+                body = text.split("atrim=start_sample=", 1)[1]
+                start_text, _, end_text = body.partition(":end_sample=")
+                end_text = end_text.split(",", 1)[0]
+                samples = max(0, int(end_text) - int(start_text))
+            elif "atrim=start=" in text:
                 body = text.split("atrim=start=", 1)[1]
                 start_text, _, end_text = body.partition(":end=")
                 end_text = end_text.split(",", 1)[0]
@@ -1221,6 +1225,7 @@ def make_engine(
     wait_poll_seconds=15.0,
     disk_warn_bytes=cleanup_engine.DISK_WARN_BYTES,
     disk_stop_bytes=cleanup_engine.DISK_STOP_BYTES,
+    ignore_disk_constraints=False,
     untrunc_path=None,
     index_check=None,
     rebuild_runner=None,
@@ -1284,6 +1289,7 @@ def make_engine(
         growth_check_seconds=0.0,
         disk_warn_bytes=disk_warn_bytes,
         disk_stop_bytes=disk_stop_bytes,
+        ignore_disk_constraints=ignore_disk_constraints,
         empty_clips=empty_clips,
         pictureless_day_file=pictureless_day_file,
         thin_days=thin_days,
@@ -1979,7 +1985,8 @@ class TestSingleClipDay:
         # own length and cut there.
         assert command[command.index("-af") + 1] == (
             clip_normalizer.AUDIO_NORMALIZER
-            + ",apad=whole_dur=10.000000,atrim=end=10.000000"
+            + ",apad=whole_dur=10.000000,atrim=end=10.000000,"
+            "asetpts=STARTPTS+N/SR/TB"
         )
 
     def test_the_output_is_written_under_a_temporary_name_and_verified(
@@ -3080,7 +3087,8 @@ class TestSilenceFill:
         )
         healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
         assert (
-            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]"
+            ",apad=whole_dur=10.000000,atrim=end=10.000000,"
+            "asetpts=STARTPTS+N/SR/TB[a0]"
             in healthy_graph
         )
 
@@ -3133,7 +3141,8 @@ class TestSilenceFill:
         )
         healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
         assert (
-            ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]"
+            ",apad=whole_dur=10.000000,atrim=end=10.000000,"
+            "asetpts=STARTPTS+N/SR/TB[a0]"
             in healthy_graph
         )
 
@@ -3949,6 +3958,12 @@ class TestDiskRule:
         assert "5.0 GB" in sentence
         assert "Nothing was touched" in sentence
 
+    def test_a_gate_that_ignores_disk_constraints_is_always_enough(self):
+        gate = cleanup_engine.DiskGate(
+            free=0, needed=10_000, floor=1_000, clip_bytes=5_000, ignore=True
+        )
+        assert gate.enough is True
+
     def test_the_defaults_are_the_ten_gigabyte_warning_and_two_gigabyte_stop(self):
         rule = cleanup_engine.disk_rule_from_settings({})
         gib = 1024 ** 3
@@ -3972,6 +3987,15 @@ class TestDiskRule:
         gib = 1024 ** 3
         assert rule.warn_bytes == 10 * gib
         assert rule.stop_bytes == 2 * gib
+
+    def test_the_ignore_switch_comes_from_the_same_environment(self):
+        assert cleanup_engine.disk_rule_from_settings({}).ignore is False
+        assert (
+            cleanup_engine.disk_rule_from_settings(
+                {"IGNORE_DISK_CONSTRAINTS": "true"}
+            ).ignore
+            is True
+        )
 
 
 class TestDiskPressureDuringRun:
@@ -4075,6 +4099,26 @@ class TestDiskPressureDuringRun:
         assert alif_clip.is_file() and bilal_clip.is_file()
         assert tool.commands == []
         assert any(message.startswith("The day") for message in result.messages)
+
+    def test_ignoring_disk_constraints_lets_a_day_with_no_free_room_finish(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alif"
+        person.mkdir()
+        write_clip(person, "Alif_260105_231500.mp4", tool, content=b"x" * 600)
+
+        result = make_engine(
+            day_folder,
+            tool,
+            bin_folder,
+            clock,
+            free_bytes=0,
+            ignore_disk_constraints=True,
+            **self.LEVELS,
+        ).run()
+
+        assert result.exit_code == EXIT_COMPLETE
+        assert tool.commands
 
     def test_a_refused_day_changes_nothing_and_stays_unfinished(
         self, day_folder, tool, bin_folder, clock

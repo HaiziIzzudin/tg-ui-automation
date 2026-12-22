@@ -17,7 +17,7 @@ def legacy_target_command(command, target):
 
 def is_correction_command(command):
     """True for the sample-addressed sound correction writer command."""
-    return any("atrim=start_sample=" in str(part) for part in command)
+    return any("apad=whole_len=" in str(part) for part in command)
 
 
 def run_tool(command):

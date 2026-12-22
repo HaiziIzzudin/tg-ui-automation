@@ -1,12 +1,15 @@
 """Builds every video command the pipeline uses, so one format is decided once.
 
 Two jobs live here. First, one target format: the day's one **Day Box** in an
-MP4 — wide (1280x720), portrait (720x1280), or square (1280x1280) for a day that
-mixes portrait and wide pictures or holds a shape nobody could read — 30 fixed
-frames per second, square pixels, and AAC at 192k, 48 kHz, stereo, loudness
-treated. A day of one format is **stretched** to fill its box (proportions not
-kept, the whole picture still on screen); a square day is **fitted** at its true
-proportions with black bars. Every command that re-encodes a picture is built
+MP4 — wide (LONGEST_SIDE x SHORTEST_SIDE), portrait
+(SHORTEST_SIDE x LONGEST_SIDE), or square (LONGEST_SIDE x LONGEST_SIDE) for a day
+that mixes portrait and wide pictures or holds a shape nobody could read — 30
+fixed frames per second, square pixels, and AAC at 192k, 48 kHz, stereo, loudness
+treated. The two sides come from the ``LONGEST_SIDE`` and ``SHORTEST_SIDE``
+environment variables and default to 1280 and 720. A day of one format is
+**stretched** to fill its box (proportions not kept, the whole picture still on
+screen); a square day is **fitted** at its true proportions with black bars. Every
+command that re-encodes a picture is built
 from the constants below, so no later step can re-invent a flag and drift away
 from the format a merge depends on. Second, the choice of encoder: the ladder is
 walked as two family blocks, H.265 first and the H.264 fallback only when every
@@ -34,6 +37,7 @@ import datetime
 import logging
 import math
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -95,15 +99,23 @@ class PictureShape:
 # ---------------------------------------------------------------------------
 # These numbers are the whole point of the module: a person's day is assembled
 # from one copy per Clip in this one box and then joined by copying, which is
-# only safe when every file matches. They are deliberately not settings. The box
-# is chosen once per person-day from the shapes surveyed before anything is
-# written (see :func:`pick_day_box`): wide when every counted picture is wide (or
-# nothing was counted), portrait when every counted picture stands taller than it
-# is wide, and square when the day mixes the two or holds a shape nobody could
-# read. A day of one format is stretched to fill its box; a square day is fitted
-# at its true proportions with black bars, the one day allowed to carry them.
-TARGET_WIDTH = 1280
-TARGET_HEIGHT = 720
+# only safe when every file matches. The two sides are read from the environment
+# (LONGEST_SIDE and SHORTEST_SIDE) and default to 1280 and 720. The box is chosen
+# once per person-day from the shapes surveyed before anything is written (see
+# :func:`pick_day_box`): wide when every counted picture is wide (or nothing was
+# counted), portrait when every counted picture stands taller than it is wide,
+# and square when the day mixes the two or holds a shape nobody could read. A
+# square day takes the longest side for both. A day of one format is stretched
+# to fill its box; a square day is fitted at its true proportions with black
+# bars, the one day allowed to carry them.
+DEFAULT_LONGEST_SIDE = 1280
+DEFAULT_SHORTEST_SIDE = 720
+LONGEST_SIDE_ENV = "LONGEST_SIDE"
+SHORTEST_SIDE_ENV = "SHORTEST_SIDE"
+LONGEST_SIDE = DEFAULT_LONGEST_SIDE
+SHORTEST_SIDE = DEFAULT_SHORTEST_SIDE
+TARGET_WIDTH = LONGEST_SIDE
+TARGET_HEIGHT = SHORTEST_SIDE
 TARGET_FRAME_RATE = 30
 # The codec the day aims for. It is a wish, not a promise: a run that had to walk
 # the H.264 fallback block writes H.264, and a lone Clip whose picture is already
@@ -194,11 +206,12 @@ def pick_day_box(shapes: Optional[Sequence[Optional[PictureShape]]]) -> PictureS
     The rule, fixed by the survey and never re-decided Clip by Clip:
 
     * every counted picture is wide — or nothing at all was counted — gives the
-      wide box, 1280x720 (the day with no picture of its own keeps the box every
-      command produced before a shape could be read);
-    * every counted picture is portrait gives the portrait box, 720x1280;
+      wide box, LONGEST_SIDE x SHORTEST_SIDE (the day with no picture of its own
+      keeps the box every command produced before a shape could be read);
+    * every counted picture is portrait gives the portrait box,
+      SHORTEST_SIDE x LONGEST_SIDE;
     * a mixture (at least one portrait and at least one wide) gives the square,
-      1280x1280;
+      LONGEST_SIDE x LONGEST_SIDE;
     * any counted shape that could not be read gives the square too: an unknown
       shape widens, because the square is the only box that never crushes either
       orientation.
@@ -221,10 +234,55 @@ def pick_day_box(shapes: Optional[Sequence[Optional[PictureShape]]]) -> PictureS
     return SQUARE
 
 
-# The wide box's chain, named for callers that only ever want the wide shape: the
-# capability probe and the one-Clip normalizer both work on a synthetic wide
-# source, so they never need to measure anything.
-PICTURE_NORMALIZER = picture_chain(LANDSCAPE)
+def _env_side(name: str, default: int) -> int:
+    """Read one positive, even side length from *name*, or fall back to *default*."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            f"{name} is not a whole number ('{raw}'); using its default {default}."
+        )
+        return default
+    if value <= 0 or value % 2:
+        logger.warning(
+            f"{name} must be a positive even number ('{raw}'); using its default "
+            f"{default}."
+        )
+        return default
+    return value
+
+
+def refresh_resolution() -> None:
+    """Re-read LONGEST_SIDE and SHORTEST_SIDE from the environment and rebuild the boxes.
+
+    Called at import and again after the settings file is loaded, so a value in
+    ``.env`` reaches every command builder. An invalid value warns once and keeps
+    its default; if the two are given backwards they are swapped with a warning.
+    """
+    global LONGEST_SIDE, SHORTEST_SIDE, TARGET_WIDTH, TARGET_HEIGHT
+    global LANDSCAPE, PORTRAIT, SQUARE, PICTURE_NORMALIZER
+    longest = _env_side(LONGEST_SIDE_ENV, DEFAULT_LONGEST_SIDE)
+    shortest = _env_side(SHORTEST_SIDE_ENV, DEFAULT_SHORTEST_SIDE)
+    if shortest > longest:
+        logger.warning(
+            f"{SHORTEST_SIDE_ENV} ({shortest}) is larger than {LONGEST_SIDE_ENV} "
+            f"({longest}); the two sides were swapped."
+        )
+        longest, shortest = shortest, longest
+    LONGEST_SIDE = longest
+    SHORTEST_SIDE = shortest
+    TARGET_WIDTH = longest
+    TARGET_HEIGHT = shortest
+    LANDSCAPE = PictureShape(longest, shortest)
+    PORTRAIT = PictureShape(shortest, longest)
+    SQUARE = PictureShape(longest, longest)
+    PICTURE_NORMALIZER = picture_chain(LANDSCAPE)
+
+
+refresh_resolution()
 
 # The audio chain: the target sample rate first, then exactly two channels, then
 # the loudness treatment the re-encode notes already used. The order matters:
@@ -286,9 +344,9 @@ class Encoder:
     ``family`` is the codec family the rung belongs to — :data:`FAMILY_H265` or
     :data:`FAMILY_H264` — and it is what the walk is ordered by. Each rung carries
     its exact option list, because the tool has no shared quality switch: a
-    hardware rung runs at its maximum preset under the 1000 kbps windowed ceiling,
-    and the processor rung keeps the visual quality number alone, deliberately
-    uncapped.
+    hardware rung runs at its maximum preset under the VIDEO_MAXRATE windowed
+    ceiling (1000 kbps by default), and the processor rung keeps the visual
+    quality number alone by default, deliberately uncapped.
     """
 
     name: str
@@ -305,142 +363,229 @@ class Encoder:
 # The ceiling: a rate-control buffer window of about two seconds at the roof, not a
 # per-frame cap. Measured: 30-second trials settled at or just under the roof on
 # every spelling; a piece shorter than the window may legitimately sit above it,
-# which is why no check may ever assert a bitrate or a file size.
-CEILING_MAXRATE = "1000k"
-CEILING_BUFSIZE = "2000k"
-# What the roof-first rungs (Intel and AMD) aim their average at: 20 % headroom
-# under the roof for peaks.
-ROOF_FIRST_BITRATE = "800k"
+# which is why no check may ever assert a bitrate or a file size. Both the target
+# bitrate and the ceiling come from VIDEO_BITRATE and VIDEO_MAXRATE in the
+# environment, defaulting to the old frozen words (800k roof-first target and
+# 1000k ceiling, with a 2000k buffer).
+DEFAULT_MAXRATE = "1000k"
+VIDEO_BITRATE_ENV = "VIDEO_BITRATE"
+VIDEO_MAXRATE_ENV = "VIDEO_MAXRATE"
+_BITRATE_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)([kKmMgG]?)$")
+_BITRATE_MULTIPLIERS = {"": 1, "k": 1000, "m": 1000 ** 2, "g": 1000 ** 3}
 
-_CEILING = (
-    "-maxrate", CEILING_MAXRATE,
-    "-bufsize", CEILING_BUFSIZE,
-)
 
-# The ladder, walked in this order. The H.265 block goes first in today's vendor
-# order (NVIDIA, Intel, AMD, CPU); only when every rung of it failed its real trial
-# does the walk move to the H.264 fallback block, again in today's vendor order.
-ENCODER_LADDER: Tuple[Encoder, ...] = (
-    Encoder(
-        name="hevc_nvenc",
-        rank=1,
-        kind="NVIDIA",
-        family=FAMILY_H265,
-        quality_arguments=(
-            "-preset", "p7",
-            "-tune", "hq",
-            "-rc", "vbr",
-            "-cq", "23",
-            "-b:v", "0",
-            *_CEILING,
-            "-profile:v", TARGET_HEVC_PROFILE,
-            "-spatial-aq", "1",
-        ),
-    ),
-    Encoder(
-        name="hevc_qsv",
-        rank=2,
-        kind="Intel",
-        family=FAMILY_H265,
-        quality_arguments=(
-            "-preset", "veryslow",
-            "-b:v", ROOF_FIRST_BITRATE,
-            *_CEILING,
-            "-profile:v", TARGET_HEVC_PROFILE,
-        ),
-    ),
-    Encoder(
-        name="hevc_amf",
-        rank=3,
-        kind="AMD",
-        family=FAMILY_H265,
-        quality_arguments=(
-            "-quality", "high_quality",
-            "-rc", "vbr_peak",
-            "-b:v", ROOF_FIRST_BITRATE,
-            *_CEILING,
-            "-profile:v", TARGET_HEVC_PROFILE,
-        ),
-    ),
-    Encoder(
-        name="libx265",
-        rank=4,
-        kind="CPU",
-        family=FAMILY_H265,
-        # The processor's current words, no ceiling: the directive gives the
-        # 1000 kbps roof to the hardware. `placebo` is the documented maximum and
-        # is deliberately unused.
-        quality_arguments=(
-            "-preset", "medium",
-            "-crf", "23",
-            "-profile:v", TARGET_HEVC_PROFILE,
-        ),
-    ),
-    Encoder(
-        name="h264_nvenc",
-        rank=5,
-        kind="NVIDIA",
-        family=FAMILY_H264,
-        quality_arguments=(
-            "-preset", "p7",
-            "-tune", "hq",
-            "-rc", "vbr",
-            "-cq", "23",
-            "-b:v", "0",
-            *_CEILING,
-            "-profile:v", TARGET_VIDEO_PROFILE,
-            "-spatial-aq", "1",
-        ),
-    ),
-    Encoder(
-        name="h264_qsv",
-        rank=6,
-        kind="Intel",
-        family=FAMILY_H264,
-        quality_arguments=(
-            "-preset", "veryslow",
-            "-b:v", ROOF_FIRST_BITRATE,
-            *_CEILING,
-            "-profile:v", TARGET_VIDEO_PROFILE,
-        ),
-    ),
-    Encoder(
-        name="h264_amf",
-        rank=7,
-        kind="AMD",
-        family=FAMILY_H264,
-        quality_arguments=(
-            "-quality", "high_quality",
-            "-rc", "vbr_peak",
-            "-b:v", ROOF_FIRST_BITRATE,
-            *_CEILING,
-            "-profile:v", TARGET_VIDEO_PROFILE,
-        ),
-    ),
-    Encoder(
-        name="libx264",
-        rank=8,
-        kind="CPU",
-        family=FAMILY_H264,
-        quality_arguments=(
-            "-preset", "medium",
-            "-crf", "23",
-            "-profile:v", TARGET_VIDEO_PROFILE,
-        ),
-    ),
-)
+def _bitrate_bits(text: str) -> int:
+    """Return the bit rate *text* names in bits per second, or raise ValueError."""
+    match = _BITRATE_PATTERN.match((text or "").strip())
+    if match is None:
+        raise ValueError("not a bitrate")
+    value = float(match.group(1)) * _BITRATE_MULTIPLIERS[match.group(2).lower()]
+    if value <= 0:
+        raise ValueError("bitrate must be positive")
+    return int(round(value))
 
-# The H.265 block and the H.264 fallback, named for the reports and the tests.
-H265_LADDER: Tuple[Encoder, ...] = tuple(
-    encoder for encoder in ENCODER_LADDER if encoder.family == FAMILY_H265
-)
-H264_LADDER: Tuple[Encoder, ...] = tuple(
-    encoder for encoder in ENCODER_LADDER if encoder.family == FAMILY_H264
-)
 
-# The last rung, usable directly by a caller that wants to force the software
-# encoder (tests do, so the end-to-end check does not depend on a graphics card).
-CPU_ENCODER = ENCODER_LADDER[-1]
+def _format_bitrate(bits: int) -> str:
+    """Return *bits* in the tool's usual k notation when it divides cleanly."""
+    if bits % 1000 == 0:
+        return f"{bits // 1000}k"
+    return str(bits)
+
+
+def _read_bitrate_env(name: str, default: Optional[str]):
+    """Return ``(text, explicit)`` for one bitrate environment variable."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default, False
+    try:
+        _bitrate_bits(raw)
+    except ValueError:
+        shown = default if default is not None else "the encoder's own value"
+        logger.warning(
+            f"Invalid {name} '{raw}': use a positive number with an optional k, "
+            f"M or G suffix; using {shown}."
+        )
+        return default, False
+    return raw, True
+
+
+_ladder_cache = {}
+
+
+def refresh_video_rates() -> None:
+    """Re-read VIDEO_BITRATE and VIDEO_MAXRATE and rebuild the encoder ladder.
+
+    ``VIDEO_MAXRATE`` sets the ceiling and a buffer of twice its value;
+    ``VIDEO_BITRATE`` sets the average target on every hardware rung. When they
+    are absent the frozen words stay exactly as they were (NVIDIA quality mode,
+    Intel/AMD at 80 % of the ceiling, processor rungs uncapped quality mode).
+    Once either one is given, the processor rungs carry the same ceiling, and an
+    explicit target replaces their quality number with the target bitrate.
+    """
+    global VIDEO_BITRATE, VIDEO_MAXRATE, VIDEO_MAXRATE_EXPLICIT
+    global CEILING_MAXRATE, CEILING_BUFSIZE, ROOF_FIRST_BITRATE, _CEILING
+    global ENCODER_LADDER, H265_LADDER, H264_LADDER, CPU_ENCODER
+
+    bitrate, _ = _read_bitrate_env(VIDEO_BITRATE_ENV, None)
+    maxrate, maxrate_explicit = _read_bitrate_env(
+        VIDEO_MAXRATE_ENV, DEFAULT_MAXRATE
+    )
+    max_bits = _bitrate_bits(maxrate)
+    if bitrate is not None:
+        target_bits = _bitrate_bits(bitrate)
+        if target_bits > max_bits:
+            logger.warning(
+                f"{VIDEO_BITRATE_ENV} ({bitrate}) is above "
+                f"{VIDEO_MAXRATE_ENV} ({maxrate}); raising the maxrate to match."
+            )
+            maxrate = bitrate
+            max_bits = target_bits
+            maxrate_explicit = True
+
+    bufsize = _format_bitrate(max_bits * 2)
+    roof_first = _format_bitrate(int(round(max_bits * 0.8)))
+    ceiling = ("-maxrate", maxrate, "-bufsize", bufsize)
+    nvenc_bitrate = bitrate if bitrate is not None else "0"
+    roof_first_bitrate = bitrate if bitrate is not None else roof_first
+    capped_cpu = bitrate is not None or maxrate_explicit
+    cache_key = (bitrate, maxrate, maxrate_explicit)
+    ladder = _ladder_cache.get(cache_key)
+    if ladder is None:
+        def cpu_arguments(profile: str) -> Tuple[str, ...]:
+            arguments = ["-preset", "medium"]
+            if bitrate is None:
+                arguments.extend(["-crf", "23"])
+            else:
+                arguments.extend(["-b:v", bitrate])
+            if capped_cpu:
+                arguments.extend(ceiling)
+            arguments.extend(["-profile:v", profile])
+            return tuple(arguments)
+
+        ladder = (
+            Encoder(
+                name="hevc_nvenc",
+                rank=1,
+                kind="NVIDIA",
+                family=FAMILY_H265,
+                quality_arguments=(
+                    "-preset", "p7",
+                    "-tune", "hq",
+                    "-rc", "vbr",
+                    "-cq", "23",
+                    "-b:v", nvenc_bitrate,
+                    *ceiling,
+                    "-profile:v", TARGET_HEVC_PROFILE,
+                    "-spatial-aq", "1",
+                ),
+            ),
+            Encoder(
+                name="hevc_qsv",
+                rank=2,
+                kind="Intel",
+                family=FAMILY_H265,
+                quality_arguments=(
+                    "-preset", "veryslow",
+                    "-b:v", roof_first_bitrate,
+                    *ceiling,
+                    "-profile:v", TARGET_HEVC_PROFILE,
+                ),
+            ),
+            Encoder(
+                name="hevc_amf",
+                rank=3,
+                kind="AMD",
+                family=FAMILY_H265,
+                quality_arguments=(
+                    "-quality", "high_quality",
+                    "-rc", "vbr_peak",
+                    "-b:v", roof_first_bitrate,
+                    *ceiling,
+                    "-profile:v", TARGET_HEVC_PROFILE,
+                ),
+            ),
+            Encoder(
+                name="libx265",
+                rank=4,
+                kind="CPU",
+                family=FAMILY_H265,
+                quality_arguments=cpu_arguments(TARGET_HEVC_PROFILE),
+            ),
+            Encoder(
+                name="h264_nvenc",
+                rank=5,
+                kind="NVIDIA",
+                family=FAMILY_H264,
+                quality_arguments=(
+                    "-preset", "p7",
+                    "-tune", "hq",
+                    "-rc", "vbr",
+                    "-cq", "23",
+                    "-b:v", nvenc_bitrate,
+                    *ceiling,
+                    "-profile:v", TARGET_VIDEO_PROFILE,
+                    "-spatial-aq", "1",
+                ),
+            ),
+            Encoder(
+                name="h264_qsv",
+                rank=6,
+                kind="Intel",
+                family=FAMILY_H264,
+                quality_arguments=(
+                    "-preset", "veryslow",
+                    "-b:v", roof_first_bitrate,
+                    *ceiling,
+                    "-profile:v", TARGET_VIDEO_PROFILE,
+                ),
+            ),
+            Encoder(
+                name="h264_amf",
+                rank=7,
+                kind="AMD",
+                family=FAMILY_H264,
+                quality_arguments=(
+                    "-quality", "high_quality",
+                    "-rc", "vbr_peak",
+                    "-b:v", roof_first_bitrate,
+                    *ceiling,
+                    "-profile:v", TARGET_VIDEO_PROFILE,
+                ),
+            ),
+            Encoder(
+                name="libx264",
+                rank=8,
+                kind="CPU",
+                family=FAMILY_H264,
+                quality_arguments=cpu_arguments(TARGET_VIDEO_PROFILE),
+            ),
+        )
+        _ladder_cache[cache_key] = ladder
+
+    VIDEO_BITRATE = bitrate
+    VIDEO_MAXRATE = maxrate
+    VIDEO_MAXRATE_EXPLICIT = maxrate_explicit
+    CEILING_MAXRATE = maxrate
+    CEILING_BUFSIZE = bufsize
+    ROOF_FIRST_BITRATE = roof_first
+    _CEILING = ceiling
+    ENCODER_LADDER = ladder
+    H265_LADDER = tuple(
+        encoder for encoder in ENCODER_LADDER if encoder.family == FAMILY_H265
+    )
+    H264_LADDER = tuple(
+        encoder for encoder in ENCODER_LADDER if encoder.family == FAMILY_H264
+    )
+    CPU_ENCODER = ENCODER_LADDER[-1]
+
+
+refresh_video_rates()
+
+
+def refresh_video_settings() -> None:
+    """Refresh both picture size and encoder bitrate settings from the environment."""
+    refresh_resolution()
+    refresh_video_rates()
 
 
 def encoder_family_words(encoder: Encoder) -> str:
@@ -726,8 +871,13 @@ def sound_chain(sound: SoundFacts) -> str:
     treatment only ever sees sound that was really recorded.
     """
     target = sound.picture_seconds
+    # The pad and cut are timed, but the source's decoded frame timestamps can
+    # be compressed relative to their real sample count. Rebuild the chain's
+    # timestamps from its actual samples so the muxed sound ends at the true
+    # sample boundary instead of a shorter progress-clock boundary.
     return (
-        f"{AUDIO_NORMALIZER},apad=whole_dur={target:.6f},atrim=end={target:.6f}"
+        f"{AUDIO_NORMALIZER},apad=whole_dur={target:.6f},"
+        f"atrim=end={target:.6f},asetpts=STARTPTS+N/SR/TB"
     )
 
 
@@ -901,7 +1051,8 @@ def build_single_clip_command(
     exactly two answers and the Day Box decides between them.
 
     **The picture is copied untouched** when the Clip's own picture already *is*
-    the Day Box (1280x720 on a wide day, 720x1280 on a portrait day). Copying
+    the Day Box (LONGEST_SIDE x SHORTEST_SIDE on a wide day, reversed on a
+    portrait day). Copying
     produces the box exactly, so a re-encode could only lose quality; this is the
     one place a picture is not re-encoded, and its codec stays the recorder's own
     H.264. Its frame rate is kept too. The remux itself is what closes the file:
@@ -1054,7 +1205,7 @@ def build_sound_correction_command(
         f"[1:a:0]{AUDIO_NORMALIZER},"
         f"atrim=start_sample=0:end_sample={count},"
         f"apad=whole_len={count},"
-        f"asetpts=PTS-STARTPTS+{origin}/({int(sample_rate)}*TB)[aud]"
+        f"asetpts=N/SR/TB+{origin}/({int(sample_rate)}*TB)[aud]"
     )
     return [
         tool_path,

@@ -82,6 +82,7 @@ class TestStreamsSettingsShape:
             "disk_stop_gb",
             "log_level",
             "folder_prefix",
+            "ignore_disk_constraints",
         ]
 
     def test_settings_cannot_be_changed(self):
@@ -104,6 +105,7 @@ class TestStreamsSettingsShape:
         assert settings.disk_stop_gb == 2.0
         assert settings.log_level == "INFO"
         assert settings.folder_prefix == ""
+        assert settings.ignore_disk_constraints is False
 
     def test_the_module_defaults_match_the_table(self):
         assert DEFAULT_LIST_URL == "http://127.0.0.1:8479/"
@@ -291,6 +293,21 @@ class TestDiskLevels:
 
         assert settings.disk_stop_gb == 2.0
         assert len(warnings_naming(caplog, "STREAMS_DISK_STOP_GB")) >= 1
+
+    def test_ignoring_disk_constraints_is_a_boolean_switch(self):
+        assert settings_for().ignore_disk_constraints is False
+        assert (
+            settings_for(IGNORE_DISK_CONSTRAINTS="true").ignore_disk_constraints
+            is True
+        )
+        assert (
+            settings_for(IGNORE_DISK_CONSTRAINTS=" false ").ignore_disk_constraints
+            is False
+        )
+        assert (
+            settings_for(IGNORE_DISK_CONSTRAINTS="1").ignore_disk_constraints
+            is True
+        )
 
 
 class TestCleanNameWorkedExamples:

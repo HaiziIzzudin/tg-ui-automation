@@ -37,6 +37,7 @@ from core.recorder import (
 )
 from core.broadcaster import BroadcastSettings, Broadcaster, check_report
 from core import cleanup_trigger
+from core import clip_normalizer
 from core import day_folders
 from core import window_raise
 from core.window_raise import (
@@ -48,6 +49,7 @@ from core.window_raise import (
 
 # Load environment variables from .env file
 load_dotenv()
+clip_normalizer.refresh_video_settings()
 
 # ==============================================================================
 # CONFIGURATION
@@ -1790,38 +1792,42 @@ def update_recording(moment, schedule, dry_run=False) -> None:
 
         folder = resolve_recordings_dir()
         settings = _build_recorder_settings(folder, schedule)
-        free_bytes = _free_space_bytes(folder)
-        warn_bytes = int(config.record_disk_warn_gb * 1024 ** 3)
-        stop_bytes = int(config.record_disk_stop_gb * 1024 ** 3)
-        level = classify_free_space(free_bytes, warn_bytes, stop_bytes)
-
-        if _recording_disk_latched:
-            if level != "ok":
-                # Still below the warning level: keep suppressing starts and
-                # reconnects until the space is back.
-                return
-            logger.info("Free space is back at the warning level; resuming recording.")
+        if getattr(config, "ignore_disk_constraints", False) is True:
             _recording_disk_latched = False
-        elif level == "stop":
-            _recording_disk_latched = True
-            _recording_disk_level = level
-            logger.error(
-                f"Disk space is critically low ({_free_gb(free_bytes)} GB free on "
-                f"'{folder}'); stopping recording so the disk never fills. "
-                f"No Clip is deleted."
-            )
-            if _recorder is not None:
-                _recorder.stop_for_disk()
-                _recorder = None
-            return
-        elif level == "warn" and _recording_disk_level != "warn":
-            logger.warning(
-                f"Low disk space: only {_free_gb(free_bytes)} GB free on "
-                f"'{folder}'. Recording stops below "
-                f"{config.record_disk_stop_gb:g} GB."
-            )
+            _recording_disk_level = None
+        else:
+            free_bytes = _free_space_bytes(folder)
+            warn_bytes = int(config.record_disk_warn_gb * 1024 ** 3)
+            stop_bytes = int(config.record_disk_stop_gb * 1024 ** 3)
+            level = classify_free_space(free_bytes, warn_bytes, stop_bytes)
 
-        _recording_disk_level = level
+            if _recording_disk_latched:
+                if level != "ok":
+                    # Still below the warning level: keep suppressing starts and
+                    # reconnects until the space is back.
+                    return
+                logger.info("Free space is back at the warning level; resuming recording.")
+                _recording_disk_latched = False
+            elif level == "stop":
+                _recording_disk_latched = True
+                _recording_disk_level = level
+                logger.error(
+                    f"Disk space is critically low ({_free_gb(free_bytes)} GB free on "
+                    f"'{folder}'); stopping recording so the disk never fills. "
+                    f"No Clip is deleted."
+                )
+                if _recorder is not None:
+                    _recorder.stop_for_disk()
+                    _recorder = None
+                return
+            elif level == "warn" and _recording_disk_level != "warn":
+                logger.warning(
+                    f"Low disk space: only {_free_gb(free_bytes)} GB free on "
+                    f"'{folder}'. Recording stops below "
+                    f"{config.record_disk_stop_gb:g} GB."
+                )
+
+            _recording_disk_level = level
 
         if _recorder is None:
             # First start (or a retry after a failed start): build the recorder
@@ -1866,6 +1872,11 @@ def log_recording_startup() -> None:
     logger.info(f"Recording mode: {mode}.")
     if mode == "off":
         return
+    if getattr(config, "ignore_disk_constraints", False) is True:
+        logger.warning(
+            "Disk space constraints are ignored: recording will not stop for "
+            "low free space."
+        )
 
     if not config.broadcast_enabled:
         logger.info(

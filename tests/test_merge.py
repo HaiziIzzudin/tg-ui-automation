@@ -1479,8 +1479,14 @@ class TestTheJoinPlacesThePicturesBackToBack:
         copies = tool.copies()
         assert len(copies) == 2
         graphs = [copy[copy.index("-filter_complex") + 1] for copy in copies]
-        assert ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graphs[0]
-        assert ",apad=whole_dur=5.000000,atrim=end=5.000000[a0]" in graphs[1]
+        assert (
+            ",apad=whole_dur=10.000000,atrim=end=10.000000,"
+            "asetpts=STARTPTS+N/SR/TB[a0]" in graphs[0]
+        )
+        assert (
+            ",apad=whole_dur=5.000000,atrim=end=5.000000,"
+            "asetpts=STARTPTS+N/SR/TB[a0]" in graphs[1]
+        )
         # One pad and one cut per Clip, and never one of each for the join.
         assert sum(graph.count("apad=whole_dur=") for graph in graphs) == 2
         assert sum(graph.count("atrim=end=") for graph in graphs) == 2

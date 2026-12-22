@@ -141,6 +141,172 @@ def test_the_target_format_is_the_one_every_merged_clip_shares():
     assert SQUARE_PIXEL_FILTER == "setsar=1"
 
 
+def test_the_day_box_sides_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("LONGEST_SIDE", "1920")
+    monkeypatch.setenv("SHORTEST_SIDE", "1080")
+    try:
+        clip_normalizer.refresh_resolution()
+        assert clip_normalizer.LANDSCAPE == PictureShape(1920, 1080)
+        assert clip_normalizer.PORTRAIT == PictureShape(1080, 1920)
+        assert clip_normalizer.SQUARE == PictureShape(1920, 1920)
+        assert (clip_normalizer.TARGET_WIDTH, clip_normalizer.TARGET_HEIGHT) == (
+            1920,
+            1080,
+        )
+        assert "scale=1920:1080" in clip_normalizer.PICTURE_NORMALIZER
+        assert "scale=1080:1920" in clip_normalizer.picture_chain(
+            clip_normalizer.PORTRAIT
+        )
+        assert "scale=1920:1920" in clip_normalizer.picture_chain(
+            clip_normalizer.SQUARE
+        )
+    finally:
+        monkeypatch.delenv("LONGEST_SIDE", raising=False)
+        monkeypatch.delenv("SHORTEST_SIDE", raising=False)
+        clip_normalizer.refresh_resolution()
+
+
+def test_a_bad_side_warns_and_falls_back(monkeypatch, caplog):
+    monkeypatch.setenv("LONGEST_SIDE", "1921")
+    monkeypatch.setenv("SHORTEST_SIDE", "not-a-number")
+    try:
+        with caplog.at_level("WARNING"):
+            clip_normalizer.refresh_resolution()
+        assert clip_normalizer.LANDSCAPE == PictureShape(1280, 720)
+        assert "LONGEST_SIDE" in caplog.text
+        assert "SHORTEST_SIDE" in caplog.text
+    finally:
+        monkeypatch.delenv("LONGEST_SIDE", raising=False)
+        monkeypatch.delenv("SHORTEST_SIDE", raising=False)
+        clip_normalizer.refresh_resolution()
+
+
+def test_video_bitrate_and_maxrate_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("VIDEO_BITRATE", "1500k")
+    monkeypatch.setenv("VIDEO_MAXRATE", "2000k")
+    try:
+        clip_normalizer.refresh_video_rates()
+        by_name = {
+            encoder.name: encoder
+            for encoder in clip_normalizer.ENCODER_LADDER
+        }
+        assert clip_normalizer.VIDEO_BITRATE == "1500k"
+        assert clip_normalizer.VIDEO_MAXRATE == "2000k"
+        for name in (
+            "hevc_nvenc",
+            "hevc_qsv",
+            "hevc_amf",
+            "h264_nvenc",
+            "h264_qsv",
+            "h264_amf",
+        ):
+            arguments = by_name[name].quality_arguments
+            assert "-b:v" in arguments
+            assert arguments[arguments.index("-b:v") + 1] == "1500k"
+            assert arguments[arguments.index("-maxrate") + 1] == "2000k"
+            assert arguments[arguments.index("-bufsize") + 1] == "4000k"
+        for name in ("libx265", "libx264"):
+            arguments = by_name[name].quality_arguments
+            assert "-crf" not in arguments
+            assert arguments[arguments.index("-b:v") + 1] == "1500k"
+            assert arguments[arguments.index("-maxrate") + 1] == "2000k"
+            assert arguments[arguments.index("-bufsize") + 1] == "4000k"
+    finally:
+        monkeypatch.delenv("VIDEO_BITRATE", raising=False)
+        monkeypatch.delenv("VIDEO_MAXRATE", raising=False)
+        clip_normalizer.refresh_video_rates()
+
+
+def test_only_a_maxrate_caps_the_processor_without_setting_a_bitrate(monkeypatch):
+    monkeypatch.delenv("VIDEO_BITRATE", raising=False)
+    monkeypatch.setenv("VIDEO_MAXRATE", "2M")
+    try:
+        clip_normalizer.refresh_video_rates()
+        by_name = {
+            encoder.name: encoder
+            for encoder in clip_normalizer.ENCODER_LADDER
+        }
+        assert clip_normalizer.VIDEO_BITRATE is None
+        assert clip_normalizer.VIDEO_MAXRATE == "2M"
+        assert by_name["hevc_nvenc"].quality_arguments[
+            by_name["hevc_nvenc"].quality_arguments.index("-b:v") + 1
+        ] == "0"
+        assert by_name["hevc_qsv"].quality_arguments[
+            by_name["hevc_qsv"].quality_arguments.index("-b:v") + 1
+        ] == "1600k"
+        cpu = by_name["libx265"].quality_arguments
+        assert "-crf" in cpu
+        assert cpu[cpu.index("-maxrate") + 1] == "2M"
+        assert cpu[cpu.index("-bufsize") + 1] == "4000k"
+    finally:
+        monkeypatch.delenv("VIDEO_MAXRATE", raising=False)
+        clip_normalizer.refresh_video_rates()
+
+
+def test_a_target_above_the_ceiling_raises_the_ceiling_with_a_warning(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("VIDEO_BITRATE", "5000k")
+    monkeypatch.delenv("VIDEO_MAXRATE", raising=False)
+    try:
+        with caplog.at_level("WARNING"):
+            clip_normalizer.refresh_video_rates()
+        assert clip_normalizer.VIDEO_MAXRATE == "5000k"
+        assert clip_normalizer.CEILING_BUFSIZE == "10000k"
+        assert "raising the maxrate" in caplog.text
+    finally:
+        monkeypatch.delenv("VIDEO_BITRATE", raising=False)
+        clip_normalizer.refresh_video_rates()
+
+
+def test_bad_bitrate_values_warn_and_keep_the_frozen_defaults(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("VIDEO_BITRATE", "fast")
+    monkeypatch.setenv("VIDEO_MAXRATE", "0")
+    try:
+        with caplog.at_level("WARNING"):
+            clip_normalizer.refresh_video_rates()
+        assert clip_normalizer.VIDEO_BITRATE is None
+        assert clip_normalizer.VIDEO_MAXRATE == "1000k"
+        by_name = {
+            encoder.name: encoder
+            for encoder in clip_normalizer.ENCODER_LADDER
+        }
+        assert by_name["hevc_nvenc"].quality_arguments == (
+            "-preset", "p7",
+            "-tune", "hq",
+            "-rc", "vbr",
+            "-cq", "23",
+            "-b:v", "0",
+            "-maxrate", "1000k",
+            "-bufsize", "2000k",
+            "-profile:v", "main",
+            "-spatial-aq", "1",
+        )
+        assert "-maxrate" not in by_name["libx265"].quality_arguments
+        assert "VIDEO_BITRATE" in caplog.text
+        assert "VIDEO_MAXRATE" in caplog.text
+    finally:
+        monkeypatch.delenv("VIDEO_BITRATE", raising=False)
+        monkeypatch.delenv("VIDEO_MAXRATE", raising=False)
+        clip_normalizer.refresh_video_rates()
+
+
+def test_backwards_sides_are_swapped_with_a_warning(monkeypatch, caplog):
+    monkeypatch.setenv("LONGEST_SIDE", "720")
+    monkeypatch.setenv("SHORTEST_SIDE", "1280")
+    try:
+        with caplog.at_level("WARNING"):
+            clip_normalizer.refresh_resolution()
+        assert clip_normalizer.LANDSCAPE == PictureShape(1280, 720)
+        assert "swapped" in caplog.text
+    finally:
+        monkeypatch.delenv("LONGEST_SIDE", raising=False)
+        monkeypatch.delenv("SHORTEST_SIDE", raising=False)
+        clip_normalizer.refresh_resolution()
+
+
 def test_the_picture_chain_stretches_a_one_format_day_to_the_box():
     # The wide box belongs to a day of one format, so the scale fills it exactly:
     # no padding step and no aspect-ratio lock.
@@ -604,7 +770,7 @@ def test_the_merge_can_take_one_labelled_chain_per_input():
     assert chain == (
         f"[2:v]{PICTURE_NORMALIZER}[v2];"
         f"[2:a]{AUDIO_NORMALIZER},apad=whole_dur=5.000000,"
-        f"atrim=end=5.000000[a2]"
+        f"atrim=end=5.000000,asetpts=STARTPTS+N/SR/TB[a2]"
     )
 
 
@@ -739,7 +905,10 @@ def test_a_healthy_copy_cuts_its_sound_at_its_own_pictures():
     assert "anullsrc" not in " ".join(command)
     assert "[v0]concat=n=1:v=1:a=0[v]" in graph
     assert "[a0]concat=n=1:v=0:a=1[a]" in graph
-    assert ",apad=whole_dur=10.000000,atrim=end=10.000000[a0]" in graph
+    assert (
+        ",apad=whole_dur=10.000000,atrim=end=10.000000,"
+        "asetpts=STARTPTS+N/SR/TB[a0]" in graph
+    )
 
 
 def test_a_copy_without_sound_facts_is_todays_graph_untouched():
@@ -771,7 +940,9 @@ def test_the_single_clip_close_pads_and_cuts_a_usable_sound_at_the_picture():
     assert argument_after(command, "-map") == "0:v:0"
     assert command.count("0:a:0") == 1
     assert argument_after(command, "-af") == (
-        AUDIO_NORMALIZER + ",apad=whole_dur=5.000000,atrim=end=5.000000"
+        AUDIO_NORMALIZER
+        + ",apad=whole_dur=5.000000,atrim=end=5.000000,"
+        "asetpts=STARTPTS+N/SR/TB"
     )
     assert command.count("-i") == 1
 

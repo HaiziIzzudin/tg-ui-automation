@@ -574,7 +574,7 @@ def test_a_failed_rewrite_write_is_reported_as_a_write_failure_through_entry(
     real = tool.__call__
 
     def rewrite_write_fails(command):
-        if any("atrim=start_sample=" in str(part) for part in command):
+        if any("apad=whole_len=" in str(part) for part in command):
             writes["corrections"] += 1
             return test_seam.LegacyCommandOutcome(1, "disk full")
         outcome = real(command)

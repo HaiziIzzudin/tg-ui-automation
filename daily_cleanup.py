@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 if PROFILE == platform_entry.WINDOWS:
     from dotenv import load_dotenv
 
+    from core import clip_normalizer
     from core import config
     from core import index_rebuild
     from core import logging_setup
@@ -190,6 +191,11 @@ if PROFILE == platform_entry.WINDOWS:
         """
         settings = config.Config()
         rule = disk_rule_from_settings()
+        if rule.ignore:
+            logger.warning(
+                "Disk space constraints are ignored: the cleanup will not stop "
+                "or refuse for low free space."
+            )
         gate = ProcessingGate(
             mode=settings.cleanup_gate,
             threshold=settings.cleanup_gate_count,
@@ -202,6 +208,7 @@ if PROFILE == platform_entry.WINDOWS:
             untrunc_path=untrunc_path_from_settings(),
             disk_warn_bytes=rule.warn_bytes,
             disk_stop_bytes=rule.stop_bytes,
+            ignore_disk_constraints=rule.ignore,
             empty_clips=settings.empty_clips,
             pictureless_day_file=settings.pictureless_day_file,
             thin_days=settings.thin_days,
@@ -232,6 +239,7 @@ if PROFILE == platform_entry.WINDOWS:
 
         ``argv`` is passed in by tests; ``None`` means the real command line.
         """
+        clip_normalizer.refresh_video_settings()
         arguments = build_parser().parse_args(
             list(sys.argv[1:]) if argv is None else list(argv)
         )

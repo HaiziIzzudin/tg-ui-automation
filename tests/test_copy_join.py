@@ -63,7 +63,10 @@ def test_the_copy_writes_one_input_in_the_days_box_and_cuts_its_sound():
     graph = command[command.index("-filter_complex") + 1]
     assert "scale=720:1280" in graph
     assert "fps=30" in graph
-    assert ",apad=whole_dur=5.000000,atrim=end=5.000000[a0]" in graph
+    assert (
+        ",apad=whole_dur=5.000000,atrim=end=5.000000,"
+        "asetpts=STARTPTS+N/SR/TB[a0]" in graph
+    )
     # The measured shape: the merge's own graph with exactly one input.
     assert "[v0]concat=n=1:v=1:a=0[v]" in graph
     assert "[a0]concat=n=1:v=0:a=1[a]" in graph

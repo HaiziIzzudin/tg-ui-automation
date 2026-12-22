@@ -302,6 +302,8 @@ class ListRecorderFarm:
 
     def _guard_disk(self) -> bool:
         """Read free space and act on it; True means starts are blocked now."""
+        if self._settings.ignore_disk_constraints:
+            return False
         free_bytes = self._free_space_bytes(self._settings.output_dir)
         warn_bytes = int(self._settings.disk_warn_gb * BYTES_PER_GB)
         stop_bytes = int(self._settings.disk_stop_gb * BYTES_PER_GB)

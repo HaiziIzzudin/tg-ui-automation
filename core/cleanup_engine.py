@@ -948,6 +948,7 @@ class DiskRule:
     warn_bytes: int
     stop_bytes: int
     headroom: int = DISK_HEADROOM_FACTOR
+    ignore: bool = False
 
     def room_needed(self, clip_bytes: int) -> int:
         """Return the peak room a set of Clips needs: its bytes times headroom."""
@@ -979,6 +980,7 @@ def disk_rule_from_settings(
     return DiskRule(
         warn_bytes=int(settings.disk_warn_gb * 1024 ** 3),
         stop_bytes=int(settings.disk_stop_gb * 1024 ** 3),
+        ignore=settings.ignore_disk_constraints,
     )
 
 
@@ -1004,10 +1006,13 @@ class DiskGate:
     floor: int
     clip_bytes: int = 0
     reserve: int = 0
+    ignore: bool = False
 
     @property
     def enough(self) -> bool:
         """True when the work fits without dipping below the floor."""
+        if self.ignore:
+            return True
         return self.free >= self.needed + self.floor
 
     def voice(self, subject: str) -> str:
@@ -3296,12 +3301,9 @@ def build_sound_overlap_command(
 ) -> List[str]:
     """Return the bounded astats probe over one decoded sound sample window."""
     prefix = f"{clip_normalizer.AUDIO_NORMALIZER}," if normalize else ""
-    rate = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE
-    start_seconds = Fraction(int(start_sample), rate)
-    end_seconds = Fraction(int(end_sample), rate)
     chain = (
         f"[0:a:0]{prefix}"
-        f"atrim=start={float(start_seconds):.9f}:end={float(end_seconds):.9f},"
+        f"atrim=start_sample={int(start_sample)}:end_sample={int(end_sample)},"
         "astats=metadata=1:reset=0[aud]"
     )
     return [
@@ -5296,6 +5298,7 @@ class DayCleanup:
         growth_check_seconds: float = GROWTH_CHECK_SECONDS,
         disk_warn_bytes: int = DISK_WARN_BYTES,
         disk_stop_bytes: int = DISK_STOP_BYTES,
+        ignore_disk_constraints: bool = False,
         empty_clips: str = EMPTY_CLIPS_DROP,
         pictureless_day_file: str = PICTURELESS_BLACK,
         thin_days: str = THIN_DAYS_KEEP,
@@ -5398,7 +5401,9 @@ class DayCleanup:
         self._wait_poll_seconds = wait_poll_seconds
         self._growth_check_seconds = growth_check_seconds
         self._disk_rule = DiskRule(
-            warn_bytes=disk_warn_bytes, stop_bytes=disk_stop_bytes
+            warn_bytes=disk_warn_bytes,
+            stop_bytes=disk_stop_bytes,
+            ignore=ignore_disk_constraints,
         )
         # The `empty-clips` switch, as a keyword so a test can swap the answer
         # without touching the environment: `drop` (live) leaves a Clip that holds
@@ -7136,6 +7141,8 @@ class DayCleanup:
         the whole-day check and for every person who has not been surveyed, so
         those two keep today's threshold and today's sentence.
         """
+        if self._disk_rule.ignore:
+            return None
         weights = self._clip_bytes(clip_paths)
         if weights is None:
             return (
@@ -7212,6 +7219,8 @@ class DayCleanup:
         names the moment for the report; ``None`` means the drive is fine or its
         free space cannot be read.
         """
+        if self._disk_rule.ignore:
+            return None
         try:
             available = self._free_space_bytes(self._day_folder)
         except OSError:
@@ -12860,6 +12869,8 @@ class DayCleanup:
         self, baseline_path: str
     ) -> Optional[str]:
         """Return why the drive cannot hold baseline and candidate together."""
+        if self._disk_rule.ignore:
+            return None
         try:
             baseline_size = os.path.getsize(baseline_path)
             available = self._free_space_bytes(self._day_folder)
@@ -15266,6 +15277,8 @@ class DayCleanup:
         the merge is never refused here — the disk gate has already decided
         whether the run may start.
         """
+        if self._disk_rule.ignore:
+            return MERGE_GROUP_MAX_BYTES
         try:
             available = self._free_space_bytes(self._day_folder)
         except OSError:

@@ -689,6 +689,11 @@ class Config:
             )
             self.record_disk_warn_gb = 10.0
             self.record_disk_stop_gb = 2.0
+        self.ignore_disk_constraints = parse_bool(
+            (os.getenv("IGNORE_DISK_CONSTRAINTS") or "").strip() or "false",
+            False,
+            "IGNORE_DISK_CONSTRAINTS",
+        )
         # The clock time at which the Daily Cleanup is handed the day that just
         # ended, under Long-living and with no Schedule file. Read once at
         # startup; editing it mid-run is not picked up.

@@ -1015,6 +1015,20 @@ class TestDiskGuard:
         assert engine.starts == [at(0)]
         assert engine.is_running()
 
+    def test_ignoring_disk_constraints_skips_the_guard_and_keeps_recording(self):
+        farm, factory, free = build_farm(
+            settings=make_settings(ignore_disk_constraints=True)
+        )
+        free.gigabytes = 0.0
+
+        farm.cycle(at(0), [listed("Jevv")])
+        farm.cycle(at(5), [listed("Jevv"), listed("noww")])
+
+        assert free.reads == 0
+        assert len(factory.made) == 2
+        assert all(engine.disk_stops == 0 for engine in factory.made)
+        assert all(engine.is_running() for engine in factory.made)
+
 
 # ---------------------------------------------------------------------------
 # One fault never ends the program

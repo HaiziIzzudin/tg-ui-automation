@@ -1160,11 +1160,12 @@ def _validate_proof_header(data: dict, expected_moment: datetime.datetime) -> Op
     if video.get("pix_fmt") != clip_normalizer.TARGET_PIXEL_FORMAT:
         return f"the generated picture is not in the expected pixel format ({video.get('pix_fmt')})"
     if (
-        video.get("width") != clip_normalizer.TARGET_WIDTH
-        or video.get("height") != clip_normalizer.TARGET_HEIGHT
+        video.get("width") != clip_normalizer.LONGEST_SIDE
+        or video.get("height") != clip_normalizer.SHORTEST_SIDE
     ):
         return (
-            "the generated picture size is not 1280x720 "
+            "the generated picture size is not "
+            f"{clip_normalizer.LONGEST_SIDE}x{clip_normalizer.SHORTEST_SIDE} "
             f"({video.get('width')}x{video.get('height')})"
         )
     if str(video.get("r_frame_rate")) != f"{clip_normalizer.TARGET_FRAME_RATE}/1":

@@ -249,6 +249,36 @@ def test_exact_builder_applies_discards_priming_and_origins_once():
     assert exact.sound_samples == 46_080
 
 
+def test_exact_builder_accepts_the_one_period_progress_end_of_a_real_clip():
+    # A real recorder Clip starts its picture stream at 0.021354 s and its
+    # decoder progress end reports one whole picture period past the
+    # stream-relative span. The exact packet intervals and frame count agree,
+    # so the one-period progress end must be accepted while any in-between
+    # drift still holds.
+    header, video, audio = _native_facts()
+    period = Fraction(1, 30)
+    context = cleanup_checks.ExactProofContext(
+        route=cleanup_checks.EXACT_ROUTE_NATIVE,
+        decoded_picture_count=300,
+        decoded_picture_seconds=float(Fraction(10) + period),
+        decoded_sound_seconds=10.0,
+    )
+    exact = cleanup_checks.build_exact_endpoints(
+        header, video, audio, context=context
+    )
+    assert exact.available, exact.problem
+
+    in_between = cleanup_checks.ExactProofContext(
+        route=cleanup_checks.EXACT_ROUTE_NATIVE,
+        decoded_picture_count=300,
+        decoded_picture_seconds=10.0 + float(period) / 2,
+        decoded_sound_seconds=10.0,
+    )
+    assert not cleanup_checks.build_exact_endpoints(
+        header, video, audio, context=in_between
+    ).available
+
+
 def test_exact_builder_rejects_missing_and_contradictory_evidence():
     header, video, audio = _native_facts()
 

@@ -1063,7 +1063,7 @@ def test_generated_two_clip_constituent_sound_corrects_then_joins_with_exact_fin
         outcome = real_runner(command)
         parts = list(command)
         if cleanup_engine.outcome_return_code(outcome) == 0:
-            if any("atrim=start_sample=" in str(part) for part in parts):
+            if any("apad=whole_len=" in str(part) for part in parts):
                 commands["correction"] += 1
             elif (
                 "-filter_complex" in parts
