@@ -290,10 +290,10 @@ class ListRecorderFarm:
         if policy_runtime is not None:
             self._policy_runtime = policy_runtime
         elif policy_settings is not None and policy_settings.enabled:
+            clock = policy_clock or (lambda: time.monotonic())
             source = policy_source
             if source is None:
-                source = build_policy_source(policy_settings)
-            clock = policy_clock or (lambda: time.monotonic())
+                source = build_policy_source(policy_settings, clock=clock)
             runtime = PolicyRuntime(policy_settings, source=source, clock=clock)
             runtime.start()
             self._policy_runtime = runtime

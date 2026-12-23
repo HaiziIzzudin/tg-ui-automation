@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import record_streams
 from core.recording_policy import (
+    GitHubPolicySource,
     LocalPolicySource,
     PolicyDocument,
     PolicyRuntime,
@@ -24,7 +25,7 @@ from core.recorder import (
     STATUS_WAITING,
 )
 from core.stream_list import ListedStream
-from core.streams_config import StreamsSettings
+from core.streams_config import StreamsSettings, load_policy_settings
 from record_streams import ListRecorderFarm
 
 GB = 1024 ** 3
@@ -760,3 +761,214 @@ class TestFreshnessAndLocalEdits:
         assert len(factory.made) == 1
         assert engine.starts == [at(0), at(20)]
         assert engine.is_running()
+
+
+GITHUB_TOKEN = "ghp_FARM_SYNTHETIC_TOKEN"
+
+
+class _GitHubResponse:
+    def __init__(self, status=200, body=b"", headers=None):
+        self.status = status
+        self.code = status
+        self._body = body
+        self._index = 0
+        self.headers = dict(headers or {})
+
+    def read(self, amount=-1):
+        if amount is None or amount < 0:
+            data = self._body[self._index :]
+            self._index = len(self._body)
+            return data
+        data = self._body[self._index : self._index + amount]
+        self._index += len(data)
+        return data
+
+    def close(self):
+        pass
+
+
+class _GitHubTransport:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def __call__(self, url, headers, timeout):
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class TestGitHubPolicyFarm:
+    def _settings(self, tmp_path):
+        return load_policy_settings(
+            {
+                "STREAMS_POLICY_SOURCE": "github",
+                "STREAMS_POLICY_GITHUB_OWNER": "owner",
+                "STREAMS_POLICY_GITHUB_REPO": "repo",
+                "STREAMS_POLICY_GITHUB_PATH": "rules/policy.json",
+                "STREAMS_POLICY_GITHUB_REF": "main",
+                "STREAMS_POLICY_GITHUB_TOKEN": GITHUB_TOKEN,
+                "STREAMS_POLICY_CACHE_PATH": str(tmp_path / "cache.json"),
+                "STREAMS_POLICY_REFRESH_SECONDS": "1",
+                "STREAMS_POLICY_TIMEOUT_SECONDS": "1",
+                "STREAMS_POLICY_MAX_AGE_SECONDS": "10",
+            }
+        )
+
+    def test_github_cold_outage_expiry_and_new_exclusion_never_kill_for_failure_alone(
+        self, tmp_path, caplog
+    ):
+        caplog.set_level(logging.INFO)
+        clock = FakeClock(0.0)
+        import json
+
+        def body(deny_names):
+            return json.dumps(
+                {
+                    "version": 1,
+                    "allow": {"usernames": [], "telegram_user_ids": []},
+                    "deny": {"usernames": list(deny_names), "telegram_user_ids": []},
+                }
+            ).encode("utf-8")
+
+        transport = _GitHubTransport(
+            [
+                _GitHubResponse(200, body(["Bad"]), {"ETag": '"one"'}),
+                RuntimeError("offline SECRET"),
+                _GitHubResponse(200, body(["Jevv"]), {"ETag": '"two"'}),
+                _GitHubResponse(200, body([]), {"ETag": '"three"'}),
+            ]
+        )
+        settings = self._settings(tmp_path)
+        source = GitHubPolicySource(
+            settings,
+            transport=transport,
+            clock=clock,
+            wall_clock=lambda: 1766484000.0,
+        )
+        runtime = PolicyRuntime(
+            settings, source=source, clock=clock, auto_log_mode=False
+        )
+        farm, factory, claims = build_farm(runtime=runtime)
+
+        # Cold start holds every new child.
+        farm.cycle(at(0), [listed("Jevv")])
+        assert factory.made == []
+        assert claims.prepare_calls == []
+
+        assert runtime.refresh_now().ok is True
+        farm.cycle(at(1), [listed("Jevv"), listed("Bad", "http://bridge.test/2.m3u8")])
+        assert [e.settings.stream_username for e in factory.made] == ["Jevv"]
+        engine = factory.made[0]
+        assert engine.is_running()
+        assert runtime.check("Jevv", None).state == "fresh"
+
+        # An outage marks stale but never stops the running child by failure.
+        clock.now = 5.0
+        assert runtime.refresh_now().ok is False
+        farm.cycle(at(5), [listed("Jevv")])
+        assert engine.stops == 0
+        assert engine.is_running()
+        assert len(factory.made) == 1
+        assert runtime.check("Jevv", None).state == "stale"
+
+        # At exact expiry new launches (including engine admission) are held,
+        # while the already running child is not stopped for failure alone.
+        clock.now = 10.0
+        admission_hold = engine.settings.launch_admission()
+        assert admission_hold is not None
+        assert "expired" in admission_hold
+        farm.cycle(at(10), [listed("Jevv"), listed("New", "http://bridge.test/3.m3u8")])
+        assert engine.stops == 0
+        assert engine.is_running()
+        assert len(factory.made) == 1
+        assert runtime.check("New", None).state == "expired"
+
+        # Recovery with a new denial closes the active child normally.
+        clock.now = 11.0
+        assert runtime.refresh_now().ok is True
+        farm.cycle(at(11), [listed("Jevv")])
+        assert engine.stops == 1
+        assert not engine.is_running()
+        assert len(factory.made) == 1
+        assert len(claims.claims) == 1
+
+        # A later valid edit re-allows Jevv after usable list membership.
+        clock.now = 12.0
+        assert runtime.refresh_now().ok is True
+        farm.cycle(at(12), [listed("Jevv")])
+        assert engine.starts == [at(1), at(12)]
+        assert engine.is_running()
+        text = "\n".join(messages(caplog))
+        assert GITHUB_TOKEN not in text
+        assert "SECRET" not in text
+
+    def test_github_restart_uses_cache_within_grace_and_holds_after_expiry(
+        self, tmp_path
+    ):
+        clock = FakeClock(0.0)
+        wall = [1766484000.0]
+
+        def wall_clock():
+            return wall[0]
+
+        import json
+
+        payload = {
+            "version": 1,
+            "allow": {"usernames": [], "telegram_user_ids": []},
+            "deny": {"usernames": ["Blocked"], "telegram_user_ids": []},
+        }
+
+        def body(deny_names):
+            payload["deny"]["usernames"] = list(deny_names)
+            return json.dumps(payload).encode("utf-8")
+
+        settings = self._settings(tmp_path)
+        first_transport = _GitHubTransport(
+            [_GitHubResponse(200, body(["Blocked"]), {"ETag": '"cached"'})]
+        )
+        first_source = GitHubPolicySource(
+            settings,
+            transport=first_transport,
+            clock=FakeClock(),
+            wall_clock=wall_clock,
+        )
+        first_runtime = PolicyRuntime(
+            settings,
+            source=first_source,
+            clock=FakeClock(),
+            auto_log_mode=False,
+        )
+        assert first_runtime.refresh_now().ok is True
+
+        # Restart 4 seconds later; the cached copy is stale but usable.
+        wall[0] += 4.0
+        offline = _GitHubTransport([RuntimeError("offline")])
+        source = GitHubPolicySource(
+            settings, transport=offline, clock=clock, wall_clock=wall_clock
+        )
+        runtime = PolicyRuntime(
+            settings, source=source, clock=clock, auto_log_mode=False
+        )
+        farm, factory, claims = build_farm(runtime=runtime)
+        assert runtime.check("Good", None).state == "stale"
+        assert runtime.check("Blocked", None).excluded is True
+        assert runtime.refresh_now().ok is False
+        farm.cycle(at(0), [listed("Good"), listed("Blocked")])
+        assert [e.settings.stream_username for e in factory.made] == ["Good"]
+        assert claims.prepare_calls == [
+            (at(0).date(), "Good", "Good")
+        ]
+        good = factory.made[0]
+        assert good.is_running()
+
+        # Age is monotonic after restore: exact expiry holds new starts.
+        clock.now = 6.0
+        farm.cycle(at(5), [listed("Good"), listed("Blocked"), listed("New", "http://bridge.test/2.m3u8")])
+        assert good.stops == 0
+        assert good.is_running()
+        assert len(factory.made) == 1
+        assert runtime.check("New", None).state == "expired"
