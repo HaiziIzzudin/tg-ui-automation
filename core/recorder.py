@@ -51,6 +51,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Tuple
 
 from . import day_folders
+from . import handoff
 from . import recording_identity
 from .file_safety import is_reparse_point
 from .paths import PROJECT_ROOT
@@ -775,6 +776,7 @@ class Recorder:
     def __init__(self, settings: RecorderSettings):
         self._settings = settings
         self._child = None
+        self._child_identity: Optional[handoff.ProcessIdentity] = None
         self._reader: Optional[ChildOutputReader] = None
         self._started_at: Optional[datetime.datetime] = None
         self._retry_at: Optional[datetime.datetime] = None
@@ -1267,6 +1269,7 @@ class Recorder:
         self._active_identity_attempt = identity_attempt
         self._identity_attempt_confirmed = False
         self._child = child
+        self._child_identity = handoff.identity_for_handle(child)
         # Straight after the spawn: this child must end when this program
         # ends, however it ends, including a hard kill.
         _children_job.place(child)
@@ -1298,6 +1301,7 @@ class Recorder:
 
         child = self._child
         self._child = None
+        self._child_identity = None
         closed = False
         if child is not None:
             try:
@@ -1309,11 +1313,93 @@ class Recorder:
                 closed = False
             self._confirm_identity_output()
         self._finish_identity_attempt()
+        self._flush_identity_attempts()
         self._last_clip = None
         self._clips_at_start = set()
         # A normal stop never dumps the child's last words; forget the reader.
         self._reader = None
         return closed
+
+    # ------------------------------------------------------------------
+    # Planned Windows reboot handoff: verified cooperative stop
+    # ------------------------------------------------------------------
+
+    def child_identity(self) -> Optional[handoff.ProcessIdentity]:
+        """Return the positive identity of the live child, or None."""
+        if self._child is None:
+            return None
+        return self._child_identity
+
+    def _flush_identity_attempts(self) -> bool:
+        """Retry the identity CSV for the active day; events stay durable."""
+        if not self._identity_enabled() or self._recording_day is None:
+            return True
+        try:
+            return bool(self._identity_book().retry_publish(self._recording_day))
+        except Exception as error:
+            logger.warning(
+                f"Could not flush the recording identity CSV: {error}. "
+                "Confirmed events stay durable for replay."
+            )
+            return False
+
+    def flush_identity(self) -> bool:
+        """Confirm any output and publish the CSV, preserving durable events."""
+        self._confirm_identity_output()
+        self._finish_identity_attempt()
+        self._flush_identity_attempts()
+        return True
+
+    def stop_cooperatively(self, timeout_seconds: float) -> bool:
+        """Ask the child to quit and verify it actually left; never force-kill.
+
+        This is the planned-reboot clean stop: it writes the recorder's own quit
+        key and waits no longer than *timeout_seconds*. It never falls back to
+        terminate or kill. On success the child handle and identity are cleared
+        and the identity CSV is flushed or its confirmed events left durable; on
+        failure the live handle is kept so ordinary work can still observe the
+        surviving child and never starts a duplicate.
+        """
+        self._retry_at = None
+        self._confirm_identity_output()
+        child = self._child
+        if child is None:
+            self._finish_identity_attempt()
+            self._flush_identity_attempts()
+            return True
+
+        identity = self._child_identity
+        exited = child.poll() is not None
+        if not exited:
+            try:
+                timeout = max(0.0, float(timeout_seconds))
+                self._request_quit(child, timeout=timeout)
+            except Exception as error:
+                logger.debug(f"Could not ask the recorder to quit: {error}")
+            exited = child.poll() is not None
+
+        if not exited:
+            self._confirm_identity_output()
+            return False
+
+        if identity is not None and identity.create_time is not None:
+            gone, reason = handoff.identity_is_gone(identity)
+            if not gone:
+                logger.warning(
+                    f"The recorder child has not left yet: {reason}."
+                )
+                return False
+
+        self._child = None
+        self._child_identity = None
+        self._confirm_identity_output()
+        self._finish_identity_attempt()
+        self._flush_identity_attempts()
+        self._last_clip = None
+        self._clips_at_start = set()
+        self._reader = None
+        logger.info("Recorder stopped cooperatively; the current Clip is closed.")
+        return True
 
     def stop_for_disk(self) -> bool:
         """Stop for critically low disk space and block reconnection.
@@ -1646,8 +1732,8 @@ class Recorder:
         return True
 
     @staticmethod
-    def _request_quit(child) -> bool:
-        """Ask the child to quit and wait briefly. True once it has left."""
+    def _request_quit(child, timeout: Optional[float] = None) -> bool:
+        """Ask the child to quit and wait up to *timeout*. True once it left."""
         try:
             if child.stdin is not None:
                 child.stdin.write(b"q")
@@ -1655,8 +1741,9 @@ class Recorder:
         except Exception as error:
             logger.debug(f"Could not ask the recorder to quit: {error}")
 
+        wait_seconds = QUIT_TIMEOUT_SECONDS if timeout is None else timeout
         try:
-            child.wait(timeout=QUIT_TIMEOUT_SECONDS)
+            child.wait(timeout=wait_seconds)
             return True
         except Exception:
             return False

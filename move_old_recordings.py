@@ -1822,6 +1822,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_help()
         return EXIT_DONE
 
+    from core import handoff
+
+    if handoff.handoff_blocks_new_work("move_old_recordings"):
+        logger.warning(
+            "A planned Windows reboot handoff is in progress; refusing to start "
+            "the legacy recordings mover."
+        )
+        return EXIT_REFUSED
+
     load_dotenv()
     settings = load_streams_settings()
     save_folder = os.path.abspath(arguments[0]) if arguments else settings.output_dir

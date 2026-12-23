@@ -59,6 +59,7 @@ if PROFILE == platform_entry.WINDOWS:
 
     from core import clip_normalizer
     from core import config
+    from core import handoff
     from core import index_rebuild
     from core import logging_setup
     from core import streams_config
@@ -226,6 +227,12 @@ if PROFILE == platform_entry.WINDOWS:
         if problem is not None:
             logger.error(problem)
             return EXIT_BAD_INPUT
+        if handoff.handoff_blocks_new_work("daily_cleanup"):
+            logger.warning(
+                "A planned Windows reboot handoff is in progress; refusing to "
+                "start a new Daily Cleanup."
+            )
+            return EXIT_STOPPED
         settings = config.Config()
         rule = disk_rule_from_settings()
         if rule.ignore:
@@ -233,11 +240,16 @@ if PROFILE == platform_entry.WINDOWS:
                 "Disk space constraints are ignored: the cleanup will not stop "
                 "or refuse for low free space."
             )
+
+        def stop_for_handoff() -> bool:
+            return handoff.handoff_stop_requested("daily_cleanup")
+
         gate = ProcessingGate(
             mode=settings.cleanup_gate,
             threshold=settings.cleanup_gate_count,
             settle_seconds=settings.cleanup_gate_settle_seconds,
             poll_seconds=settings.cleanup_gate_poll_seconds,
+            stop_requested=stop_for_handoff,
         )
         engine = DayCleanup(
             day_folder,
@@ -252,9 +264,16 @@ if PROFILE == platform_entry.WINDOWS:
             stray_day_file=settings.stray_day_file,
             leftover_originals=settings.leftover_originals,
             gate=gate,
+            stop_requested=stop_for_handoff,
             **({"requested_encoder": encoder} if encoder is not None else {}),
         )
         result = engine.run()
+        if stop_for_handoff():
+            logger.info(
+                "The Daily Cleanup stopped safely for the planned Windows "
+                "reboot handoff; its resumable status is saved."
+            )
+            handoff.write_safe_stop_ack("daily_cleanup")
         print_result(result)
         return result.exit_code
 

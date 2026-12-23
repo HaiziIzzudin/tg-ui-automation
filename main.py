@@ -39,6 +39,8 @@ from core.broadcaster import BroadcastSettings, Broadcaster, check_report
 from core import cleanup_trigger
 from core import clip_normalizer
 from core import day_folders
+from core import handoff
+from core import planned_reboot
 from core import terminal_color
 from core import window_raise
 from core.window_raise import (
@@ -2258,6 +2260,8 @@ class ListRecorderSupervisor:
         # The handle we keep: our own child, or an adopted process. Never both.
         self._child = None
         self._adopted = None
+        self._child_identity = None
+        self._adopted_identity = None
         # Set before any wait begins, so a child we ended is never a death.
         self._stop_requested = False
         self._restart_at = 0.0
@@ -2288,6 +2292,134 @@ class ListRecorderSupervisor:
     def _forget(self) -> None:
         self._child = None
         self._adopted = None
+        self._child_identity = None
+        self._adopted_identity = None
+
+    def owned_identity(self):
+        """Return the positive identity of the helper we own/adopted, or None."""
+        if self._adopted is not None:
+            return self._adopted_identity
+        if self._child is not None:
+            return self._child_identity
+        return None
+
+    def _tree_identities(self):
+        """Capture helper descendants before sending any cooperative stop."""
+        pid = self._pid()
+        if pid is None:
+            return [], ""
+        return handoff.descendant_identities(pid)
+
+    def stop_cooperatively(self, timeout_seconds=90.0, clock=None, sleep=None) -> tuple:
+        """Ask the helper to stop and verify positive exit + safe closure.
+
+        No terminate or kill is used here. This is the planned-reboot clean
+        stop: the console stop signal asks the helper to close its Clips, and
+        the durable handoff state also tells a helper on another console to
+        stop itself. Success requires the helper's exit code 0 (or a matching
+        durable safe-stop acknowledgment for an adopted process) and proof that
+        its captured descendants are gone.
+        """
+        clock = clock or self._clock
+        sleep = sleep or self._sleep
+        if not self.is_running():
+            if self._adopted is None and self._child is None:
+                return True, ""
+            ok, reason = self._verify_cooperative_exit([], already=True)
+            if ok:
+                self._forget()
+            else:
+                self._forget()
+            return ok, reason
+
+        identities, problem = self._tree_identities()
+        if identities is None:
+            return False, problem
+        identity = self.owned_identity()
+        pid = self._pid()
+        asked = False
+        try:
+            asked = bool(self._ask(pid))
+        except Exception as error:
+            logger.debug(f"Could not ask the List Recorder to stop: {error}")
+        if not asked:
+            logger.debug(
+                "The List Recorder could not be asked through the console; "
+                "waiting for it to observe the durable handoff state."
+            )
+
+        deadline = clock() + max(0.0, float(timeout_seconds))
+        while self.is_running():
+            if clock() >= deadline:
+                return False, "the List Recorder did not stop within the cooperative budget"
+            sleep(self.POLL_INTERVAL_SECONDS)
+
+        ok, reason = self._verify_cooperative_exit(
+            identities, already=False, identity=identity
+        )
+        if ok:
+            self._forget()
+        else:
+            # The process is actually gone; forgetting the stale handle lets
+            # ordinary work replace a proven exit without launching a duplicate.
+            self._forget()
+        return ok, reason
+
+    def _verify_cooperative_exit(self, descendants, already=False, identity=None):
+        if self._adopted is not None:
+            pid = self._pid()
+            ident = identity or self._adopted_identity
+            create_time = getattr(ident, "create_time", None) if ident else None
+            ack = (
+                handoff.read_safe_stop_ack(pid, create_time, program="record_streams")
+                if pid is not None
+                else False
+            )
+            if not ack:
+                # Some fake adopted objects expose a real exit status; accept
+                # only a zero code.
+                code = None
+                poll = getattr(self._adopted, "poll", None)
+                if callable(poll):
+                    try:
+                        code = poll()
+                    except Exception:
+                        code = None
+                if code != 0:
+                    return False, "the adopted List Recorder left no verified safe-closure acknowledgment"
+            if ident is not None and getattr(ident, "create_time", None) is not None:
+                gone, reason = handoff.identity_is_gone(ident)
+                if not gone:
+                    return False, reason
+        elif self._child is not None:
+            code = None
+            try:
+                code = self._child.poll()
+            except Exception:
+                code = None
+            if code is None:
+                return False, "the List Recorder child is still running"
+            pid = self._pid()
+            ident = identity or self._child_identity
+            ack = False
+            if pid is not None:
+                create_time = (
+                    getattr(ident, "create_time", None) if ident is not None else None
+                )
+                ack = handoff.read_safe_stop_ack(
+                    pid, create_time, program="record_streams"
+                )
+            if code != 0 and not ack:
+                return False, f"the List Recorder exited with code {code}"
+            if ident is not None and getattr(ident, "create_time", None) is not None:
+                gone, reason = handoff.identity_is_gone(ident)
+                if not gone:
+                    return False, reason
+        if descendants:
+            ok, reason = handoff.verify_identities_gone(descendants)
+            if not ok:
+                return False, f"a List Recorder child writer survived: {reason}"
+        return True, ""
 
     # -- the small verbs ------------------------------------------------
 
@@ -2295,6 +2427,7 @@ class ListRecorderSupervisor:
         """Take over an outside List Recorder found at startup, once."""
         self._adopted = process
         self._child = None
+        self._adopted_identity = handoff.identity_from_process(process)
         # It is ours now, so a replacement after its death reads as a restart.
         self._started_once = True
         logger.info(
@@ -2339,7 +2472,9 @@ class ListRecorderSupervisor:
             return False
 
         self._child = child
+        self._child_identity = handoff.identity_for_handle(child)
         self._adopted = None
+        self._adopted_identity = None
         if self._started_once:
             logger.info("List Recorder restarted.")
         else:
@@ -2599,6 +2734,7 @@ class CleanupChild:
         self._clock = clock or time.monotonic
         self._sleep = sleep or time.sleep
         self._child = None
+        self._child_identity = None
         self._stop_requested = False
 
     def is_running(self) -> bool:
@@ -2606,6 +2742,71 @@ class CleanupChild:
         if self._child is None:
             return False
         return self._child.poll() is None
+
+    def owned_identity(self):
+        return self._child_identity
+
+    def _verify_cleanup_exit(self) -> tuple:
+        child = self._child
+        if child is None:
+            return True, ""
+        try:
+            code = child.poll()
+        except Exception as error:
+            return False, f"the Daily Cleanup exit could not be read ({error})"
+        if code is None:
+            return False, "the Daily Cleanup is still running"
+        pid = getattr(child, "pid", None)
+        ident = self._child_identity
+        create_time = getattr(ident, "create_time", None) if ident else None
+        ack = (
+            handoff.read_safe_stop_ack(pid, create_time, program="daily_cleanup")
+            if pid is not None
+            else False
+        )
+        if code != 0 and not ack:
+            return False, f"the Daily Cleanup exited with code {code} and no safe-stop acknowledgment"
+        if ident is not None and create_time is not None:
+            gone, reason = handoff.identity_is_gone(ident)
+            if not gone:
+                return False, reason
+        return True, ""
+
+    def stop_cooperatively(self, timeout_seconds=90.0, clock=None, sleep=None) -> tuple:
+        """Wait for the owned cleanup to save its checkpoint, acknowledge and exit.
+
+        The durable handoff state tells the cleanup to stop at its next safe
+        checkpoint, after finishing any publication or disposition already in
+        flight. This method never signals, terminates, or kills it; success is
+        a verified exit code 0 or matching durable acknowledgment with proof
+        that the process is gone.
+        """
+        if self._child is None:
+            return True, ""
+        if not self.is_running():
+            ok, reason = self._verify_cleanup_exit()
+            self._child = None
+            self._child_identity = None
+            return ok, reason
+        clock = clock or self._clock
+        sleep = sleep or self._sleep
+        deadline = clock() + max(0.0, float(timeout_seconds))
+        while self.is_running():
+            if clock() >= deadline:
+                return (
+                    False,
+                    "the Daily Cleanup did not stop within the cooperative budget",
+                )
+            sleep(self.POLL_INTERVAL_SECONDS)
+        ok, reason = self._verify_cleanup_exit()
+        self._child = None
+        self._child_identity = None
+        if ok:
+            logger.info(
+                "Daily Cleanup stopped safely for the reboot handoff; the day "
+                "keeps its resumable status."
+            )
+        return ok, reason
 
     def _pid(self):
         return getattr(self._child, "pid", None) if self._child is not None else None
@@ -2627,8 +2828,10 @@ class CleanupChild:
             self._child = self._spawn(
                 str(day_folder), self.program_path, self.interpreter
             )
+            self._child_identity = handoff.identity_for_handle(self._child)
         except Exception as error:
             self._child = None
+            self._child_identity = None
             logger.error(
                 f"Could not start the Daily Cleanup for '{day_folder}': {error}. "
                 f"The day is left unfinished; run the cleanup by hand to recover it."
@@ -2648,6 +2851,7 @@ class CleanupChild:
 
         if not self.is_running():
             self._child = None
+            self._child_identity = None
             return
 
         asked = self._ask(self._pid())
@@ -2657,6 +2861,7 @@ class CleanupChild:
                 "unfinished and a hand run recovers it."
             )
             self._child = None
+            self._child_identity = None
             return
 
         logger.info(
@@ -2666,6 +2871,7 @@ class CleanupChild:
         self._terminate()
         if self._wait_for_exit(self.kill_grace_seconds):
             self._child = None
+            self._child_identity = None
             return
 
         logger.info("Daily Cleanup still running; killing it.")
@@ -2673,6 +2879,7 @@ class CleanupChild:
         if not self._wait_for_exit(self.kill_grace_seconds):
             logger.debug("The Daily Cleanup could not be killed.")
         self._child = None
+        self._child_identity = None
 
     def _wait_for_exit(self, seconds) -> bool:
         """Wait up to *seconds* for the cleanup to leave; True when it left."""
@@ -2775,6 +2982,1242 @@ def stop_cleanup() -> None:
         logger.error(f"Unexpected problem while stopping the Daily Cleanup: {error}")
 
 # ==============================================================================
+# PLANNED WINDOWS REBOOT
+# ==============================================================================
+# Off by default. Only the long-running Windows Automator checks it at runtime.
+# The durable per-machine handoff document and positive process identities live
+# in core.handoff; the pure timing/settings rules live in core.planned_reboot.
+# This section is the machine boundary: it reconciles durable state, runs the
+# bounded 90-second cooperative stop, writes each handoff phase durably, and
+# makes the one normal Windows restart request (`shutdown.exe /r /t 0`) only
+# after a verified stop. Tests replace the clock, boot identity, process table
+# and restart runner; no real restart is ever issued in tests.
+
+_REAL_DATETIME_MODULE = datetime
+_reboot_clock_override = None
+_reboot_runtime_state = {"config": None}
+
+
+@dataclass(frozen=True)
+class RestartRequestResult:
+    """The result of the single Windows restart request attempt."""
+
+    kind: str  # "accepted", "failed" (definite), or "uncertain"
+    reason: str = ""
+    exit_code: int = None
+
+
+class _HandoffFailure(Exception):
+    """A definite no-request preparation outcome with its phase and reason."""
+
+    def __init__(self, phase: str, reason: str):
+        super().__init__(reason)
+        self.phase = phase
+        self.reason = reason
+
+
+def reboot_settings_from_config(cfg=None):
+    """Return the one RebootSettings object for *cfg*, without re-reading env."""
+    cfg = config if cfg is None else cfg
+    raw = getattr(cfg, "windows_reboot_settings", None)
+    if isinstance(raw, planned_reboot.RebootSettings):
+        return raw
+    enabled_attr = getattr(cfg, "windows_reboot_enabled", None)
+    if enabled_attr is not True:
+        return planned_reboot.RebootSettings(enabled=False)
+    after = getattr(cfg, "windows_reboot_after_days", 1.0)
+    try:
+        after = float(after)
+    except (TypeError, ValueError):
+        after = 1.0
+    window = getattr(cfg, "windows_reboot_window_start", datetime.time(5, 0))
+    if isinstance(window, str):
+        parsed, problem = planned_reboot.parse_window_start(window)
+        window = parsed if not problem else datetime.time(5, 0)
+    elif not isinstance(window, datetime.time):
+        window = datetime.time(5, 0)
+    allow = (
+        getattr(cfg, "windows_reboot_allow_during_allowed_period", False) is True
+    )
+    force = getattr(cfg, "windows_reboot_force_hung_workers", True) is not False
+    return planned_reboot.RebootSettings(
+        enabled=True,
+        after_days=after,
+        window_start=window,
+        allow_during_allowed_period=allow,
+        force_hung_workers=force,
+        requested_enabled=True,
+    )
+
+
+def _reboot_config_is_observable(cfg=None) -> bool:
+    cfg = config if cfg is None else cfg
+    if isinstance(
+        getattr(cfg, "windows_reboot_settings", None),
+        planned_reboot.RebootSettings,
+    ):
+        return True
+    return isinstance(getattr(cfg, "windows_reboot_enabled", None), bool)
+
+
+def _reboot_runtime():
+    global _reboot_runtime_state
+    cfg = config
+    if _reboot_runtime_state.get("config") is not cfg:
+        _reboot_runtime_state = {
+            "config": cfg,
+            "settings": reboot_settings_from_config(cfg),
+            "disabled_for_run": False,
+            "last_log_key": None,
+            "unconfirmed_logged": set(),
+        }
+    return _reboot_runtime_state
+
+
+def _format_moment(moment):
+    if moment is None:
+        return ""
+    try:
+        return moment.isoformat(timespec="seconds")
+    except Exception:
+        return str(moment)
+
+
+def _reboot_log_state(key, level, message):
+    runtime = _reboot_runtime()
+    if runtime.get("last_log_key") == key:
+        return
+    runtime["last_log_key"] = key
+    logger.log(level, message)
+
+
+def reboot_boot_identity():
+    """Return a stable identity for the current Windows boot, or None.
+
+    Derived from the OS boot time, rounded to ten seconds so two processes on
+    the same boot agree despite tiny clock jitter. A real Windows restart moves
+    it; restarting the Automator does not.
+    """
+    try:
+        boot_time = psutil.boot_time()
+    except Exception as error:
+        logger.debug(f"Could not read the Windows boot time: {error}")
+        return None
+    try:
+        value = float(boot_time)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return f"windows-boot-{int(round(value / 10.0)) * 10}"
+
+
+def reboot_uptime_seconds(moment):
+    """Return elapsed Windows uptime at *moment*, or None when unknown."""
+    if moment is None:
+        return None
+    try:
+        boot_time = float(psutil.boot_time())
+    except Exception:
+        return None
+    if boot_time <= 0:
+        return None
+    try:
+        elapsed = moment.timestamp() - boot_time
+    except Exception:
+        return None
+    if elapsed < 0:
+        return None
+    return elapsed
+
+
+def reboot_interactive() -> bool:
+    """Return True in a visible interactive Windows session, not a service."""
+    if sys.platform != "win32":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        session_id = ctypes.c_ulong(0)
+        if not kernel32.ProcessIdToSessionId(
+            os.getpid(), ctypes.byref(session_id)
+        ):
+            return False
+        if session_id.value == 0:
+            return False
+        station = user32.GetProcessWindowStation()
+        if not station:
+            return False
+
+        class _UserObjectFlags(ctypes.Structure):
+            _fields_ = [
+                ("fInherit", ctypes.c_int),
+                ("fReserved", ctypes.c_int),
+                ("dwFlags", ctypes.c_ulong),
+            ]
+
+        flags = _UserObjectFlags()
+        needed = ctypes.c_ulong(0)
+        if not user32.GetUserObjectInformationW(
+            station,
+            1,  # UOI_FLAGS
+            ctypes.byref(flags),
+            ctypes.sizeof(flags),
+            ctypes.byref(needed),
+        ):
+            return False
+        return bool(flags.dwFlags & 0x0001)  # WSF_VISIBLE
+    except Exception as error:
+        logger.debug(f"Could not check the interactive Windows session: {error}")
+        return False
+
+
+def _reboot_current_moment(default_moment, explicit):
+    if _reboot_clock_override is not None:
+        override = _reboot_clock_override
+        return override() if callable(override) else override
+    if not explicit:
+        return datetime.datetime.now()
+    if datetime is not _REAL_DATETIME_MODULE:
+        try:
+            return datetime.datetime.now()
+        except Exception:
+            pass
+    return default_moment
+
+
+def reboot_schedule_decision(moment, settings):
+    """Read the live Schedule file and apply the reboot permission rule."""
+    try:
+        schedule = load_schedule(DEFAULT_SCHEDULE_PATH)
+        valid = True
+        problem = ""
+    except ScheduleError as error:
+        schedule = None
+        valid = False
+        problem = str(error)
+    except Exception as error:
+        schedule = None
+        valid = False
+        problem = f"could not be read ({error})"
+    allowed, reason = planned_reboot.schedule_decides(
+        moment,
+        schedule,
+        schedule_valid=valid,
+        allow_during_allowed_period=settings.allow_during_allowed_period,
+    )
+    if not valid:
+        reason = (
+            "the current Schedule file is invalid or unreadable "
+            f"({problem}), so a reboot is not allowed"
+        )
+    return valid, allowed, reason, schedule
+
+
+def reboot_obs_running() -> bool:
+    from core import broadcaster as broadcaster_module
+
+    return bool(broadcaster_module.obs_running())
+
+
+def reboot_run_restart_command():
+    """Run the one normal non-forcing Windows restart request.
+
+    Only ``shutdown.exe /r /t 0`` with no ``/f``, ``/g``, elevation attempt or
+    positive timeout. The subprocess timeout bounds how long this call waits
+    for an answer; it is not passed to ``shutdown.exe``.
+    """
+    try:
+        completed = subprocess.run(
+            ["shutdown.exe", "/r", "/t", "0"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return RestartRequestResult(
+            "uncertain",
+            "the Windows restart command did not answer within 10 seconds",
+        )
+    except OSError as error:
+        return RestartRequestResult(
+            "failed",
+            f"the Windows restart command could not be started ({error})",
+        )
+    except Exception as error:
+        return RestartRequestResult(
+            "uncertain",
+            f"the Windows restart command result was ambiguous ({error})",
+        )
+    code = getattr(completed, "returncode", None)
+    if code == 0:
+        return RestartRequestResult("accepted", "", 0)
+    detail = ""
+    for text in (
+        getattr(completed, "stderr", ""),
+        getattr(completed, "stdout", ""),
+    ):
+        if text and str(text).strip():
+            detail = " ".join(str(text).split())[:200]
+            break
+    reason = f"Windows refused the restart request (exit code {code})"
+    if detail:
+        reason += f": {detail}"
+    return RestartRequestResult("failed", reason, code)
+
+
+def log_reboot_startup() -> None:
+    """Announce the planned reboot option once at startup on a real run."""
+    if not _reboot_config_is_observable():
+        return
+    settings = _reboot_runtime()["settings"]
+    if not settings.enabled:
+        if settings.invalid_reason:
+            logger.warning(
+                "Planned Windows reboot: off "
+                f"(disarmed for this run: {settings.invalid_reason})."
+            )
+        else:
+            logger.info("Planned Windows reboot: off.")
+        _reboot_runtime()["last_log_key"] = ("startup-off",)
+        return
+    logger.info(
+        "Planned Windows reboot: armed; due after "
+        f"{planned_reboot.format_after_days(settings)} day(s) of Windows "
+        f"uptime; maintenance window(s) {planned_reboot.windows_text(settings)}; "
+        "reboot during an Allowed Period: "
+        f"{'allowed' if settings.allow_during_allowed_period else 'not allowed'}."
+    )
+    _reboot_runtime()["last_log_key"] = ("startup-armed",)
+
+
+# -- durable state transitions ------------------------------------------------
+
+
+def _attempt_spent(state, boot_id) -> bool:
+    if not state or not boot_id:
+        return False
+    if state.get("attempt_boot") == boot_id:
+        return True
+    return state.get("boot_identity") == boot_id and state.get("phase") in (
+        PHASE_PREPARING,
+        PHASE_SUBMITTING,
+        PHASE_ACCEPTED,
+        PHASE_FAILED,
+        PHASE_CANCELED,
+    )
+
+
+PHASE_IDLE = handoff.PHASE_IDLE
+PHASE_PREPARING = handoff.PHASE_PREPARING
+PHASE_SUBMITTING = handoff.PHASE_SUBMITTING
+PHASE_ACCEPTED = handoff.PHASE_ACCEPTED
+PHASE_FAILED = handoff.PHASE_FAILED
+PHASE_CANCELED = handoff.PHASE_CANCELED
+
+
+def _preparing_payload(current, boot_id, moment):
+    current = current or {}
+    if current.get("attempt_boot") == boot_id:
+        raise handoff.AttemptAlreadySpent(
+            "this Windows boot's reboot attempt is already spent"
+        )
+    if (
+        current.get("boot_identity") == boot_id
+        and current.get("phase") in handoff.ACTIVE_PHASES
+    ):
+        raise handoff.AttemptAlreadySpent(
+            "a reboot handoff is already active for this boot"
+        )
+    text = _format_moment(moment)
+    return handoff.new_state(
+        PHASE_PREPARING,
+        boot_identity=boot_id,
+        attempt_boot=boot_id,
+        prepared_at=text,
+        updated_at=text,
+        previous_boot=current.get("boot_identity"),
+    )
+
+
+def _terminal_payload(current, boot_id, phase, reason, moment):
+    current = current or {}
+    text = _format_moment(moment)
+    return handoff.new_state(
+        phase,
+        boot_identity=boot_id or current.get("boot_identity"),
+        attempt_boot=current.get("attempt_boot") or boot_id,
+        prepared_at=current.get("prepared_at"),
+        submitted_at=current.get("submitted_at"),
+        submitted_at_epoch=current.get("submitted_at_epoch"),
+        updated_at=text,
+        reason=reason,
+        previous_boot=current.get("previous_boot"),
+    )
+
+
+def _submitting_payload(current, boot_id, moment):
+    current = current or {}
+    if current.get("phase") != PHASE_PREPARING:
+        raise handoff.HandoffStateError(
+            "the preparing phase is not durable; refusing to submit"
+        )
+    if boot_id and current.get("boot_identity") != boot_id:
+        raise handoff.HandoffStateError(
+            "the durable preparing phase belongs to another boot"
+        )
+    if current.get("submitted_at") is not None:
+        raise handoff.AttemptAlreadySpent(
+            "this Windows boot already submitted a restart request"
+        )
+    text = _format_moment(moment)
+    try:
+        epoch = float(moment.timestamp())
+    except Exception:
+        epoch = None
+    return handoff.new_state(
+        PHASE_SUBMITTING,
+        boot_identity=boot_id or current.get("boot_identity"),
+        attempt_boot=current.get("attempt_boot") or boot_id,
+        prepared_at=current.get("prepared_at"),
+        submitted_at=text,
+        submitted_at_epoch=epoch,
+        updated_at=text,
+        reason="",
+        previous_boot=current.get("previous_boot"),
+    )
+
+
+def _accepted_payload(current, boot_id, outcome, moment):
+    current = current or {}
+    if current.get("phase") != PHASE_SUBMITTING:
+        raise handoff.HandoffStateError(
+            "the submitting phase is not durable; keeping the hold"
+        )
+    return handoff.new_state(
+        PHASE_ACCEPTED,
+        boot_identity=boot_id or current.get("boot_identity"),
+        attempt_boot=current.get("attempt_boot") or boot_id,
+        prepared_at=current.get("prepared_at"),
+        submitted_at=current.get("submitted_at"),
+        submitted_at_epoch=current.get("submitted_at_epoch"),
+        updated_at=_format_moment(moment),
+        reason=outcome.reason or "request accepted by Windows",
+        previous_boot=current.get("previous_boot"),
+    )
+
+
+def _uncertain_payload(current, boot_id, reason, moment):
+    current = current or {}
+    return handoff.new_state(
+        PHASE_SUBMITTING,
+        boot_identity=boot_id or current.get("boot_identity"),
+        attempt_boot=current.get("attempt_boot") or boot_id,
+        prepared_at=current.get("prepared_at"),
+        submitted_at=current.get("submitted_at"),
+        submitted_at_epoch=current.get("submitted_at_epoch"),
+        updated_at=_format_moment(moment),
+        reason=reason or "the restart request result was uncertain",
+        previous_boot=current.get("previous_boot"),
+    )
+
+
+def _reboot_record_terminal(store, boot_id, phase, reason, moment):
+    try:
+        store.update(
+            lambda current: _terminal_payload(
+                current, boot_id, phase, reason, moment
+            )
+        )
+        return True
+    except Exception as error:
+        logger.error(
+            f"Planned Windows reboot: could not record the {phase} phase "
+            f"({error}). The stale preparing phase still proves no restart "
+            "was requested and will be reconciled."
+        )
+        return False
+
+
+def _reboot_hold_message(reason: str) -> str:
+    return (
+        f"Planned Windows reboot: held; {reason}. Check Windows for a blocked "
+        "restart, save any other work, and complete a controlled Windows "
+        "restart. Do not delete the handoff state; ending the scheduled task "
+        "does not cancel a Windows shutdown already requested."
+    )
+
+
+def _reboot_log_unconfirmed(state, moment):
+    runtime = _reboot_runtime()
+    epoch = state.get("submitted_at_epoch")
+    if epoch is None or moment is None:
+        return
+    try:
+        elapsed = moment.timestamp() - float(epoch)
+    except Exception:
+        return
+    if elapsed < 120:
+        return
+    key = (
+        "unconfirmed",
+        state.get("boot_identity"),
+        state.get("submitted_at_epoch"),
+    )
+    if key in runtime["unconfirmed_logged"]:
+        return
+    runtime["unconfirmed_logged"].add(key)
+    logger.warning(
+        "Planned Windows reboot: reboot unconfirmed; no new Windows boot has "
+        "appeared 120 seconds after the restart request was submitted. Starts "
+        "stay held with no reissue. Check Windows for a blocked restart, save "
+        "any other work, and complete a controlled Windows restart. Do not "
+        "delete the handoff state; ending the scheduled task does not cancel "
+        "a Windows shutdown already requested."
+    )
+
+
+def _reboot_reconcile_state(store, settings, boot_id, moment):
+    """Reconcile the durable document for this boot; return proceed or held."""
+    read = store.read()
+    if not read.exists:
+        return "proceed", None
+    if not read.ok:
+        reason = (
+            "the durable reboot handoff state cannot be read "
+            f"({read.reason}) and a restart request may still be pending"
+        )
+        _reboot_log_state(("corrupt", read.reason), logging.WARNING,
+                          _reboot_hold_message(reason))
+        return "held", None
+    state = read.state
+    phase = state.get("phase")
+    state_boot = state.get("boot_identity")
+
+    if boot_id is not None and state_boot and state_boot != boot_id:
+        # A genuinely different OS boot is the positive new-boot proof.
+        text = _format_moment(moment)
+        new_state = handoff.new_state(
+            PHASE_IDLE,
+            boot_identity=boot_id,
+            attempt_boot=None,
+            updated_at=text,
+            reason="new Windows boot confirmed; previous hold cleared",
+            previous_boot=state_boot,
+        )
+        try:
+            store.update(lambda _current: new_state)
+            logger.info(
+                "Planned Windows reboot: new Windows boot confirmed; the "
+                "previous hold is cleared and normal work resumes."
+            )
+            runtime = _reboot_runtime()
+            runtime["last_log_key"] = ("new-boot", boot_id)
+            return "proceed", new_state
+        except Exception as error:
+            if phase in handoff.REQUEST_POSSIBLE_PHASES:
+                reason = (
+                    "the new Windows boot was seen but the previous hold "
+                    f"could not be cleared durably ({error})"
+                )
+                _reboot_log_state(
+                    ("new-boot-write-failed", str(error)),
+                    logging.WARNING,
+                    _reboot_hold_message(reason),
+                )
+                return "held", state
+            logger.warning(
+                "Planned Windows reboot: new Windows boot seen; the stale "
+                f"handoff state could not be rewritten ({error}). Normal work "
+                "resumes."
+            )
+            return "proceed", state
+
+    if phase == PHASE_PREPARING:
+        # A preparing record proves the OS call was never made. Reconcile it
+        # to canceled; the boot's attempt stays spent.
+        reason = (
+            "stale preparing record found; the Windows restart command was "
+            "never submitted"
+        )
+        text = _format_moment(moment)
+        try:
+            store.update(
+                lambda current: _terminal_payload(
+                    current,
+                    boot_id or (current or {}).get("boot_identity"),
+                    PHASE_CANCELED,
+                    reason,
+                    moment,
+                )
+            )
+        except Exception as error:
+            logger.warning(
+                "Planned Windows reboot: could not record the stale preparing "
+                f"reconciliation ({error}); no restart was requested."
+            )
+        logger.warning(
+            "Planned Windows reboot: reconciled a stale preparing record; no "
+            "restart was requested. This boot's attempt remains spent and "
+            "ordinary work resumes."
+        )
+        runtime = _reboot_runtime()
+        runtime["last_log_key"] = ("stale-preparing", boot_id, text)
+        return "proceed", state
+
+    if phase in handoff.REQUEST_POSSIBLE_PHASES:
+        reason = (
+            "a Windows restart request may still be in flight from this boot "
+            f"(phase {phase})"
+        )
+        _reboot_log_state(
+            ("held", state_boot, phase, state.get("submitted_at_epoch")),
+            logging.WARNING,
+            _reboot_hold_message(reason),
+        )
+        _reboot_log_unconfirmed(state, moment)
+        return "held", state
+
+    if phase in (PHASE_FAILED, PHASE_CANCELED):
+        return "proceed", state
+    return "proceed", state
+
+
+def reboot_startup_check(moment):
+    """Reconcile durable state before any normal startup work."""
+    settings = _reboot_runtime()["settings"]
+    store = handoff.HandoffStateStore()
+    boot_id = reboot_boot_identity()
+    action, _state = _reboot_reconcile_state(store, settings, boot_id, moment)
+    return action
+
+
+# -- process ownership, stops, verification ----------------------------------
+
+
+def _reboot_owned_pids():
+    pids = set()
+    if _recorder is not None:
+        child = getattr(_recorder, "_child", None)
+        pid = getattr(child, "pid", None)
+        if pid is not None:
+            pids.add(int(pid))
+    if _list_recorder is not None:
+        try:
+            pid = _list_recorder._pid()
+        except Exception:
+            pid = None
+        if pid is not None:
+            pids.add(int(pid))
+    if _cleanup_child is not None:
+        child = getattr(_cleanup_child, "_child", None)
+        pid = getattr(child, "pid", None)
+        if pid is not None:
+            pids.add(int(pid))
+    return pids
+
+
+def _reboot_preflight_ownership():
+    scan = handoff.scan_supported_writers(_reboot_owned_pids())
+    if not scan.ok:
+        return False, scan.reason
+    if scan.independent:
+        names = ", ".join(sorted({name for name, _ident in scan.independent}))
+        return False, f"an independent supported writer is running ({names})"
+    sup = _list_recorder
+    if isinstance(sup, ListRecorderSupervisor):
+        try:
+            running = sup.is_running()
+        except Exception:
+            running = False
+        ident = sup.owned_identity()
+        if (
+            running
+            and ident is not None
+            and getattr(ident, "create_time", None) is None
+        ):
+            return (
+                False,
+                "the running List Recorder cannot be positively identified "
+                "beyond its process id",
+            )
+    return True, ""
+
+
+def _reboot_capture_worker_identities():
+    identities = []
+    rec = _recorder
+    if isinstance(rec, Recorder):
+        ident = getattr(rec, "_child_identity", None)
+        if ident is not None and getattr(ident, "create_time", None) is not None:
+            identities.append(ident)
+        elif rec.is_running():
+            child = getattr(rec, "_child", None)
+            ident = handoff.identity_for_handle(child)
+            if ident.create_time is None:
+                return None, "the running recorder cannot be positively identified"
+            identities.append(ident)
+    sup = _list_recorder
+    if isinstance(sup, ListRecorderSupervisor):
+        ident = sup.owned_identity()
+        if ident is not None and getattr(ident, "create_time", None) is not None:
+            identities.append(ident)
+        if sup.is_running():
+            tree, problem = sup._tree_identities()
+            if tree is None:
+                return None, f"the List Recorder's child writers could not be accounted for: {problem}"
+            identities.extend(tree)
+    cleanup = _cleanup_child
+    if isinstance(cleanup, CleanupChild):
+        ident = getattr(cleanup, "_child_identity", None)
+        if ident is not None and getattr(ident, "create_time", None) is not None:
+            identities.append(ident)
+        elif cleanup.is_running():
+            child = getattr(cleanup, "_child", None)
+            ident = handoff.identity_for_handle(child)
+            if ident.create_time is None:
+                return None, "the running Daily Cleanup cannot be positively identified"
+            identities.append(ident)
+    return identities, ""
+
+
+def _reboot_stop_recording(deadline):
+    rec = _recorder
+    if rec is None:
+        return True, ""
+    if isinstance(rec, Recorder):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "the cooperative stop budget expired before the recorder stop"
+        if not rec.is_running():
+            rec.flush_identity()
+            return True, ""
+        ok = rec.stop_cooperatively(remaining)
+        if not ok:
+            return False, "the owned recorder did not stop cleanly"
+        rec.flush_identity()
+        return True, ""
+    flush = getattr(rec, "flush_identity", None)
+    try:
+        running = rec.is_running() is True
+    except Exception:
+        running = True
+    if not running:
+        if callable(flush):
+            try:
+                flush()
+            except Exception:
+                pass
+        return True, ""
+    try:
+        rec.stop()
+    except Exception as error:
+        return False, f"the recorder stop failed ({error})"
+    try:
+        if rec.is_running() is True:
+            return False, "the owned recorder is still running"
+    except Exception:
+        return False, "the recorder stop could not be verified"
+    if callable(flush):
+        try:
+            flush()
+        except Exception:
+            pass
+    return True, ""
+
+
+def _reboot_stop_list_recorder(deadline):
+    sup = _list_recorder
+    if sup is None:
+        return True, ""
+    if isinstance(sup, ListRecorderSupervisor):
+        if not sup.is_running():
+            return True, ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "the cooperative stop budget expired before the List Recorder stop"
+        return sup.stop_cooperatively(
+            remaining, clock=time.monotonic, sleep=time.sleep
+        )
+    try:
+        running = sup.is_running() is True
+    except Exception:
+        running = True
+    if not running:
+        return True, ""
+    try:
+        sup.stop()
+    except Exception as error:
+        return False, f"the List Recorder stop failed ({error})"
+    try:
+        if sup.is_running() is True:
+            return False, "the List Recorder is still running"
+    except Exception:
+        return False, "the List Recorder stop could not be verified"
+    return True, ""
+
+
+def _reboot_stop_cleanup(deadline):
+    child = _cleanup_child
+    if child is None:
+        return True, ""
+    if isinstance(child, CleanupChild):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, "the cooperative stop budget expired before the Daily Cleanup stop"
+        return child.stop_cooperatively(
+            remaining, clock=time.monotonic, sleep=time.sleep
+        )
+    try:
+        running = child.is_running() is True
+    except Exception:
+        running = True
+    if not running:
+        return True, ""
+    try:
+        child.stop()
+    except Exception as error:
+        return False, f"the Daily Cleanup stop failed ({error})"
+    try:
+        if child.is_running() is True:
+            return False, "the Daily Cleanup is still running"
+    except Exception:
+        return False, "the Daily Cleanup stop could not be verified"
+    return True, ""
+
+
+def _reboot_stop_broadcast(deadline):
+    broadcaster = _broadcaster
+    if broadcaster is None:
+        return True, ""
+    try:
+        broadcaster.stop()
+    except Exception as error:
+        return False, f"the broadcast stop failed ({error})"
+    try:
+        is_live = getattr(broadcaster, "is_live", None)
+        if callable(is_live) and is_live() is True:
+            return False, "the stream is still live after the broadcast stop"
+    except Exception as error:
+        return False, f"the stream stop could not be verified ({error})"
+    try:
+        if reboot_obs_running():
+            return False, "OBS is still running after the broadcast stop"
+    except Exception as error:
+        return False, f"the OBS close could not be verified ({error})"
+    return True, ""
+
+
+def verify_launch_arrangement_restored(display=None, read_size=None):
+    """Return True when the screen matches the launch arrangement."""
+    if _screen_at_launch is None:
+        return False
+    rotation, width, height = _screen_at_launch
+    try:
+        if display is None:
+            display = rotatescreen.get_primary_display()
+        current_rotation = display.current_orientation
+        current_size = (read_size or read_screen_size)()
+    except Exception:
+        return False
+    return current_rotation == rotation and current_size == (width, height)
+
+
+def _reboot_verify_screen():
+    if getattr(config, "screen_fix_enabled", True) is False:
+        return True, ""
+    try:
+        restore_screen_state()
+    except Exception as error:
+        return False, f"the screen restore failed ({error})"
+    if not verify_launch_arrangement_restored():
+        return False, "the screen does not match its launch arrangement after restore"
+    return True, ""
+
+
+def _reboot_verify_no_writers(captured):
+    rec = _recorder
+    if isinstance(rec, Recorder) and rec.is_running():
+        return False, "the owned recorder is still running"
+    if rec is not None and not isinstance(rec, Recorder):
+        try:
+            if rec.is_running() is True:
+                return False, "the owned recorder is still running"
+        except Exception:
+            pass
+    sup = _list_recorder
+    if isinstance(sup, ListRecorderSupervisor) and sup.is_running():
+        return False, "the List Recorder is still running"
+    cleanup = _cleanup_child
+    if isinstance(cleanup, CleanupChild) and cleanup.is_running():
+        return False, "the Daily Cleanup is still running"
+    if captured:
+        gone, reason = handoff.verify_identities_gone(captured)
+        if not gone:
+            return False, f"an owned writer survived: {reason}"
+    scan = handoff.scan_supported_writers(_reboot_owned_pids())
+    if not scan.ok:
+        return False, scan.reason
+    if scan.independent:
+        names = ", ".join(sorted({name for name, _ident in scan.independent}))
+        return False, f"an independent supported writer is still running ({names})"
+    return True, ""
+
+
+def _reboot_mark_state_defer(key, level, message):
+    _reboot_log_state(key, level, message)
+
+
+def reboot_cycle_check(moment, explicit=False):
+    """Run one reboot maintenance check inside a normal monitor cycle.
+
+    Returns ``"proceed"`` for ordinary work or ``"held"`` when starts must stay
+    held because a restart request may still be in flight.
+    """
+    runtime = _reboot_runtime()
+    settings = runtime["settings"]
+    store = handoff.HandoffStateStore()
+    boot_id = reboot_boot_identity()
+    action, state = _reboot_reconcile_state(store, settings, boot_id, moment)
+    if action == "held":
+        return "held"
+    if not settings.enabled:
+        return "proceed"
+    if runtime["disabled_for_run"]:
+        return "proceed"
+    read = store.read()
+    if read.exists and not read.ok:
+        # The reconcile above already held this case; be conservative.
+        _reboot_mark_state_defer(
+            ("corrupt-after", read.reason),
+            logging.WARNING,
+            _reboot_hold_message(
+                f"the durable reboot handoff state cannot be read ({read.reason})"
+            ),
+        )
+        return "held"
+    state = read.state if read.ok else state
+    if boot_id is None:
+        _reboot_mark_state_defer(
+            ("no-boot",),
+            logging.INFO,
+            "Planned Windows reboot: armed; deferring because this Windows "
+            "boot identity could not be determined.",
+        )
+        return "proceed"
+    if _attempt_spent(state, boot_id):
+        _reboot_mark_state_defer(
+            ("spent", boot_id, (state or {}).get("phase")),
+            logging.INFO,
+            "Planned Windows reboot: held; this Windows boot's one reboot "
+            f"attempt is already spent ({(state or {}).get('phase')}).",
+        )
+        return "proceed"
+    uptime = reboot_uptime_seconds(moment)
+    if uptime is None:
+        _reboot_mark_state_defer(
+            ("no-uptime",),
+            logging.INFO,
+            "Planned Windows reboot: armed; deferring because Windows uptime "
+            "could not be determined.",
+        )
+        return "proceed"
+    if not planned_reboot.is_due(settings, uptime):
+        remaining_hours = max(
+            0.0, planned_reboot.due_after_seconds(settings) - uptime
+        ) / 3600.0
+        _reboot_mark_state_defer(
+            ("not-due",),
+            logging.INFO,
+            "Planned Windows reboot: armed; Windows uptime is below the "
+            f"minimum of {planned_reboot.format_after_days(settings)} day(s) "
+            f"(due in about {remaining_hours:.1f} hour(s)).",
+        )
+        return "proceed"
+    if not planned_reboot.in_maintenance_window(moment, settings):
+        _reboot_mark_state_defer(
+            ("outside-window",),
+            logging.INFO,
+            "Planned Windows reboot: due, deferring because the local clock is "
+            f"outside the maintenance window(s) "
+            f"{planned_reboot.windows_text(settings)}; waiting for the next "
+            "eligible window.",
+        )
+        return "proceed"
+    _valid, allowed, reason, _schedule = reboot_schedule_decision(
+        moment, settings
+    )
+    if not allowed:
+        _reboot_mark_state_defer(
+            ("schedule", reason),
+            logging.INFO,
+            f"Planned Windows reboot: due, deferring because {reason}.",
+        )
+        return "proceed"
+    if not reboot_interactive():
+        _reboot_mark_state_defer(
+            ("not-interactive",),
+            logging.WARNING,
+            "Planned Windows reboot: due, deferring because this is not a "
+            "visible interactive Windows run.",
+        )
+        return "proceed"
+    ok, preflight_reason = _reboot_preflight_ownership()
+    if not ok:
+        _reboot_mark_state_defer(
+            ("preflight", preflight_reason),
+            logging.WARNING,
+            "Planned Windows reboot: due, deferring because "
+            f"{preflight_reason}.",
+        )
+        return "proceed"
+    probe_ok, probe_reason = store.probe()
+    if not probe_ok:
+        _reboot_mark_state_defer(
+            ("state-probe", probe_reason),
+            logging.WARNING,
+            "Planned Windows reboot: due, deferring because "
+            f"{probe_reason}.",
+        )
+        return "proceed"
+    return _reboot_attempt_handoff(moment, explicit, settings, boot_id, store)
+
+
+def reboot_force_close_hung_workers(step_label, deadline):
+    """Seam for the opt-in forced-close fallback added by the next ticket.
+
+    This clean-stop build never force-closes a worker. The setting is parsed
+    and carried on ``RebootSettings.force_hung_workers``; the next ticket
+    replaces this seam with the bounded, positively identified forced stop.
+    Returning False here means the clean-stop failure remains a definite
+    no-request outcome.
+    """
+    return (
+        False,
+        "forced termination of hung workers is not available in this clean-stop build",
+    )
+
+
+def _reboot_attempt_handoff(moment, explicit, settings, boot_id, store):
+    runtime = _reboot_runtime()
+    try:
+        store.update(
+            lambda current: _preparing_payload(current, boot_id, moment)
+        )
+    except handoff.AttemptAlreadySpent:
+        _reboot_mark_state_defer(
+            ("spent", boot_id),
+            logging.INFO,
+            "Planned Windows reboot: held; this Windows boot's one reboot "
+            "attempt is already spent.",
+        )
+        return "proceed"
+    except Exception as error:
+        runtime["disabled_for_run"] = True
+        runtime["last_log_key"] = ("preparing-write-failed",)
+        logger.warning(
+            "Planned Windows reboot: off for this run; the preparing phase "
+            f"could not be recorded durably ({error}). No restart was "
+            "requested and ordinary work continues."
+        )
+        return "proceed"
+
+    text = _format_moment(moment)
+    logger.info(
+        f"Planned Windows reboot: preparing (phase preparing; local {text}; "
+        f"boot {boot_id}). New work, launches and reconnects are blocked."
+    )
+    runtime["last_log_key"] = ("preparing", boot_id, text)
+    deadline = time.monotonic() + 90.0
+    try:
+        ok, reason = _reboot_preflight_ownership()
+        if not ok:
+            raise _HandoffFailure("failed", reason)
+        captured, problem = _reboot_capture_worker_identities()
+        if captured is None:
+            raise _HandoffFailure("failed", problem)
+        steps = (
+            ("recorder stop", _reboot_stop_recording),
+            ("List Recorder stop", _reboot_stop_list_recorder),
+            ("Daily Cleanup stop", _reboot_stop_cleanup),
+            ("broadcast stop", _reboot_stop_broadcast),
+        )
+        for label, step in steps:
+            if time.monotonic() >= deadline:
+                raise _HandoffFailure(
+                    "canceled",
+                    "the 90-second cooperative stop budget expired",
+                )
+            ok, reason = step(deadline)
+            if not ok:
+                if settings.force_hung_workers:
+                    forced, forced_reason = reboot_force_close_hung_workers(
+                        label, deadline
+                    )
+                    if forced:
+                        ok = True
+                    elif forced_reason and forced_reason not in reason:
+                        reason = f"{reason}; {forced_reason}"
+                if not ok:
+                    raise _HandoffFailure("failed", f"{label} failed: {reason}")
+        ok, reason = _reboot_verify_no_writers(captured)
+        if not ok:
+            raise _HandoffFailure("failed", reason)
+        ok, reason = _reboot_verify_screen()
+        if not ok:
+            raise _HandoffFailure("failed", reason)
+
+        # Immediate recheck of clock/window, Schedule, boot identity, ownership
+        # and every stop proof before crossing the durable submitting boundary.
+        now = _reboot_current_moment(moment, explicit)
+        current_boot = reboot_boot_identity()
+        if current_boot is None or current_boot != boot_id:
+            raise _HandoffFailure(
+                "canceled",
+                "the Windows boot identity changed or became unknown during "
+                "preparation",
+            )
+        if not planned_reboot.in_maintenance_window(now, settings):
+            raise _HandoffFailure(
+                "canceled", "the maintenance window expired during preparation"
+            )
+        uptime = reboot_uptime_seconds(now)
+        if uptime is None or not planned_reboot.is_due(settings, uptime):
+            raise _HandoffFailure(
+                "canceled",
+                "Windows uptime could not be confirmed as due during preparation",
+            )
+        _valid, allowed, sched_reason, _schedule = reboot_schedule_decision(
+            now, settings
+        )
+        if not allowed:
+            raise _HandoffFailure(
+                "canceled",
+                f"the Schedule no longer permits a reboot: {sched_reason}",
+            )
+        ok, reason = _reboot_preflight_ownership()
+        if not ok:
+            raise _HandoffFailure("canceled", reason)
+        ok, reason = _reboot_verify_no_writers(captured)
+        if not ok:
+            raise _HandoffFailure("canceled", reason)
+        ok, reason = _reboot_verify_screen()
+        if not ok:
+            raise _HandoffFailure("failed", reason)
+    except KeyboardInterrupt:
+        _reboot_record_terminal(
+            store,
+            boot_id,
+            PHASE_CANCELED,
+            "canceled by user before the restart request was submitted",
+            moment,
+        )
+        logger.info(
+            "Planned Windows reboot: canceled by user before submission; "
+            "using the normal stop. No restart was requested."
+        )
+        raise
+    except _HandoffFailure as failure:
+        _reboot_record_terminal(
+            store, boot_id, failure.phase, failure.reason, moment
+        )
+        logger.warning(
+            f"Planned Windows reboot: {failure.phase} before submission: "
+            f"{failure.reason}. No restart was requested; ordinary work "
+            "resumes from the observed state on this boot."
+        )
+        return "proceed"
+    except Exception as error:
+        _reboot_record_terminal(
+            store, boot_id, PHASE_FAILED, f"preparation fault: {error}", moment
+        )
+        logger.error(
+            f"Planned Windows reboot: preparation failed ({error}). No restart "
+            "was requested; ordinary work resumes on this boot."
+        )
+        return "proceed"
+
+    submit_moment = _reboot_current_moment(moment, explicit)
+    try:
+        store.update(
+            lambda current: _submitting_payload(
+                current, boot_id, submit_moment
+            )
+        )
+    except Exception as error:
+        _reboot_record_terminal(
+            store,
+            boot_id,
+            PHASE_FAILED,
+            f"the submitting phase could not be recorded durably ({error})",
+            submit_moment,
+        )
+        logger.error(
+            "Planned Windows reboot: the submitting phase could not be written "
+            "durably; no restart request was made. Ordinary work resumes."
+        )
+        return "proceed"
+
+    submit_text = _format_moment(submit_moment)
+    logger.info(
+        "Planned Windows reboot: submitting `shutdown.exe /r /t 0` "
+        f"(phase submitting; local {submit_text})."
+    )
+    try:
+        outcome = reboot_run_restart_command()
+    except Exception as error:
+        outcome = RestartRequestResult(
+            "uncertain",
+            f"the Windows restart command result was ambiguous ({error})",
+        )
+    if outcome.kind == "accepted":
+        try:
+            store.update(
+                lambda current: _accepted_payload(
+                    current, boot_id, outcome, submit_moment
+                )
+            )
+        except Exception as error:
+            logger.warning(
+                "Planned Windows reboot: Windows accepted the request but the "
+                f"accepted phase could not be recorded ({error}); the durable "
+                "submitting record still holds all affected starts."
+            )
+        logger.info(
+            "Planned Windows reboot: request accepted by Windows (exit code 0); "
+            "a zero exit acknowledges the request, not a completed restart. "
+            "Waiting for the new Windows boot with starts held."
+        )
+        return "held"
+    if outcome.kind == "failed":
+        _reboot_record_terminal(
+            store, boot_id, PHASE_FAILED, outcome.reason, submit_moment
+        )
+        logger.warning(
+            "Planned Windows reboot: definite no-request result: "
+            f"{outcome.reason}. Ordinary work resumes on this boot."
+        )
+        return "proceed"
+    try:
+        store.update(
+            lambda current: _uncertain_payload(
+                current, boot_id, outcome.reason, submit_moment
+            )
+        )
+    except Exception as error:
+        logger.warning(
+            "Planned Windows reboot: the uncertain result could not be updated "
+            f"({error}); the durable submitting record still holds starts."
+        )
+    logger.warning(
+        "Planned Windows reboot: restart request result is uncertain: "
+        f"{outcome.reason}. Starts stay held because Windows may still restart; "
+        "no second request will be made."
+    )
+    return "held"
+
+
+# ==============================================================================
 # MAIN LOOP
 # ==============================================================================
 
@@ -2853,8 +4296,26 @@ def run_monitor_cycle(schedule, moment=None, dry_run=False):
     """
     global _last_scale_factor
 
+    explicit_moment = moment is not None
     if moment is None:
         moment = datetime.datetime.now()
+
+    # The planned Windows reboot check runs before any normal work in a real
+    # run. Rehearsals never check or request a reboot. A same-boot hold skips
+    # every normal action and waits visibly for the operator or a new boot.
+    if not dry_run:
+        try:
+            reboot_action = reboot_cycle_check(moment, explicit=explicit_moment)
+        except KeyboardInterrupt:
+            raise
+        except Exception as error:
+            logger.error(
+                f"Unexpected problem while checking the planned Windows "
+                f"reboot: {error}"
+            )
+            reboot_action = "proceed"
+        if reboot_action == "held":
+            return "held"
 
     # The List Recorder is kept alive at the very top of the cycle, beside the
     # recording update and before the schedule gate: Suspend, no Schedule file,
@@ -3069,9 +4530,40 @@ def main():
 
     dry_run = dry_run_requested(sys.argv[1:])
 
+    guard = None
+    if not dry_run:
+        guard = handoff.SingleInstanceGuard.acquire()
+        if guard is None:
+            logger.error(
+                "Another Telegram Monitor Service is already running on this "
+                "machine; refusing to start a second copy."
+            )
+            return 1
+    try:
+        return _run_automator(schedule, dry_run)
+    finally:
+        if guard is not None:
+            guard.release()
+
+
+def _run_automator(schedule, dry_run):
     set_dpi_awareness()
     log_startup_locations()
     log_recording_startup()
+    if not dry_run:
+        log_reboot_startup()
+        # Before any normal startup work, honor a same-boot hold from an
+        # accepted/uncertain restart request or reconcile a stale preparing
+        # record. A true new boot clears the hold and lets normal startup run.
+        while True:
+            try:
+                moment = _reboot_current_moment(datetime.datetime.now(), False)
+                if reboot_startup_check(moment) == "proceed":
+                    break
+                time.sleep(MONITOR_INTERVAL)
+            except KeyboardInterrupt:
+                logger.info("Monitor Service stopped by user.")
+                return 0
 
     # One line about the Screen Fix Switch, in place of the old Launch
     # Arrangement line. With the switch on it also reads the user's own screen
@@ -3130,4 +4622,4 @@ def main():
             time.sleep(MONITOR_INTERVAL)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main() or 0)
