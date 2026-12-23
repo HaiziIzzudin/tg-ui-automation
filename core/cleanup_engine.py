@@ -153,12 +153,14 @@ import glob
 import hashlib
 import json
 import logging
+import functools
 import os
 import re
 import shutil
 import stat as stat_module
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -170,11 +172,19 @@ from . import clip_normalizer
 from . import config
 from . import day_folders
 from . import index_rebuild
+from .recording_identity import IDENTITY_CSV_NAME
 from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
 from .day_folders import recording_day_from_folder_name
-from .file_safety import exact_path_key, identity_matches
+from .file_safety import (
+    directory_is_case_sensitive,
+    exact_path_key,
+    identity_matches,
+    is_reparse_point,
+    names_alias,
+)
+from .recording_claims import RecordingClaimBook
 from .recovery_ledger import (
     RECOVERY_LEDGER_NAME,
     RECOVERY_LEDGER_VERSION,
@@ -305,6 +315,141 @@ EMPTY_CLIP_NOTE = (
     "missing because of it"
 )
 
+# Windows picture-first notes. The pictureless note is written when complete
+# selected-media evidence proves no recoverable picture while real sound or
+# other payload is present: the Clip is omitted and its Original kept. The stub
+# note is a report only, never a done mark: every later run proves a remaining
+# stub again.
+PICTURELESS_CLIP_NOTE = (
+    "no recoverable picture was recorded in this Clip, but it holds real sound "
+    "or other payload, so it was left out and its Original was kept"
+)
+STUB_CLIP_NOTE = (
+    "this Clip is a proved payload-free broken stub, so it was left out and "
+    "nothing is missing because of it"
+)
+
+# A payload-free stub may be at most this many bytes: the complete bounded read
+# the stub proof requires. Bigger files are never proved stubs.
+STUB_MAX_BYTES = 4096
+
+# The tool words accepted as a completed no-media refusal for an unchanged
+# zero-byte file, and as a completed corrupt-container/premature-EOF refusal for
+# a nonzero metadata-only stub. Size or an EOF string alone never qualifies:
+# the structural proof below must also accept every byte.
+ZERO_STUB_REFUSAL_MARKERS = (
+    "no such file",
+    "cannot open",
+    "could not open",
+    "failed to open",
+    "error opening input",
+    "moov atom",
+    "no moov",
+    "invalid data",
+    "unrecognized file format",
+    "matches no streams",
+    "does not contain any stream",
+    "header missing",
+    "no header",
+    "corrupt",
+    "end of file",
+    "premature",
+    "truncated",
+)
+NONZERO_STUB_REFUSAL_MARKERS = (
+    "moov atom",
+    "no moov",
+    "invalid data",
+    "unrecognized file format",
+    "header missing",
+    "no header",
+    "corrupt",
+    "end of file",
+    "premature",
+    "truncated",
+)
+
+# Recorder MP4 metadata boxes that can appear in an empty or incomplete header.
+# Sample/fragment boxes are deliberately absent, and explicitly refused, so a
+# file that could carry media payload can never be proved a payload-free stub.
+_MP4_TOP_METADATA_BOXES = frozenset(
+    {b"ftyp", b"moov", b"free", b"skip", b"wide"}
+)
+_MP4_METADATA_BOXES = _MP4_TOP_METADATA_BOXES | frozenset(
+    {
+        b"mvhd",
+        b"tkhd",
+        b"mdhd",
+        b"hdlr",
+        b"vmhd",
+        b"smhd",
+        b"hmhd",
+        b"nmhd",
+        b"dinf",
+        b"dref",
+        b"url ",
+        b"urn ",
+        b"stbl",
+        b"stsd",
+        b"stts",
+        b"ctts",
+        b"stsc",
+        b"stsz",
+        b"stz2",
+        b"stco",
+        b"co64",
+        b"stss",
+        b"sdtp",
+        b"sgpd",
+        b"sbgp",
+        b"elst",
+        b"edts",
+        b"trak",
+        b"mdia",
+        b"minf",
+        b"mvex",
+        b"mehd",
+        b"trex",
+        b"udta",
+        b"meta",
+        b"ilst",
+        b"iods",
+        b"pasp",
+        b"colr",
+        b"avcC",
+        b"hvcC",
+        b"esds",
+        b"btrt",
+        b"clip",
+        b"crgn",
+        b"tref",
+        b"trgr",
+        b"sinf",
+        b"frma",
+        b"schm",
+        b"schi",
+        b"tenc",
+        b"kind",
+        b"data",
+    }
+)
+_MP4_FORBIDDEN_PAYLOAD_BOXES = frozenset(
+    {
+        b"mdat",
+        b"moof",
+        b"traf",
+        b"tfhd",
+        b"tfdt",
+        b"trun",
+        b"mfhd",
+        b"sidx",
+        b"styp",
+        b"mfra",
+        b"tfra",
+        b"mdat",
+    }
+)
+
 # How the note declares the picture a rescued Clip's day carries in place of a
 # picture that could never be kept. It mirrors the built-silence sentence: the
 # black picture is built at the kept sound's own length. It is written only when
@@ -412,6 +557,13 @@ NOTE_EMPTY = "EMPTY"
 # written and read in this same release, because a kind the note reader does not
 # know makes the whole note unreadable by design.
 NOTE_ATTEMPT = "ATTEMPT"
+# Windows picture-first outcomes. PICTURELESS is a conclusive verdict that a
+# Clip has real sound or other payload but no recoverable picture: it is omitted
+# from any day file and its Original is protected. STUB is a report that a file
+# was proved payload-free; it is deliberately not a done mark, so a later run
+# re-proves any stub that is still on disk.
+NOTE_PICTURELESS = "PICTURELESS"
+NOTE_STUB = "STUB"
 
 NOTE_KINDS = (
     NOTE_FIXED,
@@ -429,6 +581,8 @@ NOTE_KINDS = (
     NOTE_LOST,
     NOTE_EMPTY,
     NOTE_ATTEMPT,
+    NOTE_PICTURELESS,
+    NOTE_STUB,
 )
 
 # The record kinds that mean "this file is finished, do not touch it again".
@@ -458,6 +612,7 @@ _DONE_KINDS = (
     NOTE_SALVAGED,
     NOTE_LOST,
     NOTE_EMPTY,
+    NOTE_PICTURELESS,
 )
 
 # The records that say an Original was meant to leave the folder once the day
@@ -2098,6 +2253,30 @@ def build_picture_sequence_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
+def build_source_audio_frames_command(tool_path: str, path: str) -> List[str]:
+    """Return the complete selected-stream decode read of the source sound.
+
+    The source tool decodes its first sound stream to the null sink through
+    ``ashowinfo``. Each decoded frame prints its effective presentation
+    timestamp in sample units, its sample rate and its decoded sample count.
+    That is a complete, read-only, selected-stream read of the actual presented
+    sample timing and decoded frame/sample counts, independent of the header's
+    rounded duration and of the packet interval summary.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "info",
+        "-nostats",
+        "-i", path,
+        "-map", "0:a:0",
+        "-af", "ashowinfo",
+        "-f", "null",
+        "-",
+    ]
+
+
 def build_normalized_sound_count_command(tool_path: str, path: str) -> List[str]:
     """Return the read-only probe that counts the normalized source sound.
 
@@ -2468,6 +2647,36 @@ class SourcePacketsEvidence(_FailureMarkers):
     unsafe: bool = False
     sequence_digest: str = ""
     payload_hash_seen: bool = False
+
+
+@dataclass(frozen=True)
+class SourceAudioFramesEvidence(_FailureMarkers):
+    """Complete decoded source sound frames on the effective sample timeline.
+
+    Every decoded frame contributes its effective presentation start time
+    (``pts`` in sample units at its own sample rate) and its exact decoded
+    sample count. The summary folds the ordered frame run without keeping a
+    per-frame list: total decoded samples, first start, last end, total frame
+    duration, net gap/overlap and the largest consecutive gap/overlap. A
+    malformed, cut-short or mixed-rate report proves nothing.
+    """
+
+    seen: bool = False
+    frame_count: int = 0
+    total_samples: int = 0
+    sample_rate: int = 0
+    first_start: Optional[Fraction] = None
+    end: Optional[Fraction] = None
+    total_duration: Fraction = Fraction(0)
+    gap: Fraction = Fraction(0)
+    overlap: Fraction = Fraction(0)
+    max_gap: Fraction = Fraction(0)
+    max_overlap: Fraction = Fraction(0)
+    mixed_rate: bool = False
+    out_of_order: bool = False
+    truncated: bool = False
+    malformed: bool = False
+    unsafe: bool = False
 
 
 @dataclass(frozen=True)
@@ -3161,6 +3370,125 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         return super().retained_bytes() + 480
 
 
+class SourceAudioFramesReducer(_ToolEvidenceReducer):
+    """Fold the complete ``ashowinfo`` decoded source sound frame report."""
+
+    _PTS = re.compile(r"\bpts:(-?\d+)")
+    _RATE = re.compile(r"\brate:(\d+)")
+    _SAMPLES = re.compile(r"\bnb_samples:(\d+)")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen = False
+        self._count = 0
+        self._total_samples = 0
+        self._rate: Optional[int] = None
+        self._mixed_rate = False
+        self._first_start: Optional[Fraction] = None
+        self._min_start: Optional[Fraction] = None
+        self._max_end: Optional[Fraction] = None
+        self._total_duration = Fraction(0)
+        self._prev_start: Optional[Fraction] = None
+        self._prev_end: Optional[Fraction] = None
+        self._max_gap = Fraction(0)
+        self._max_overlap = Fraction(0)
+        self._out_of_order = False
+        self._truncated = False
+        self._malformed = False
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            if any(
+                token in text
+                for token in ("ashowinfo", "nb_samples", "pts:", "rate:")
+            ):
+                self._truncated = True
+            return
+        if "nb_samples:" not in text or "pts:" not in text:
+            if "ashowinfo" in text:
+                self._malformed = True
+            return
+        matched_pts = self._PTS.search(text)
+        matched_rate = self._RATE.search(text)
+        matched_samples = self._SAMPLES.search(text)
+        if matched_pts is None or matched_rate is None or matched_samples is None:
+            self._malformed = True
+            return
+        try:
+            pts = int(matched_pts.group(1))
+            rate = int(matched_rate.group(1))
+            samples = int(matched_samples.group(1))
+        except ValueError:
+            self._malformed = True
+            return
+        if rate <= 0 or samples <= 0:
+            self._malformed = True
+            return
+        if self._rate is None:
+            self._rate = rate
+        elif rate != self._rate:
+            self._mixed_rate = True
+        start = Fraction(pts, rate)
+        end = start + Fraction(samples, rate)
+        if self._first_start is None:
+            self._first_start = start
+        if self._min_start is None or start < self._min_start:
+            self._min_start = start
+        if self._max_end is None or end > self._max_end:
+            self._max_end = end
+        if self._prev_end is not None:
+            delta = start - self._prev_end
+            if delta > self._max_gap:
+                self._max_gap = delta
+            if -delta > self._max_overlap:
+                self._max_overlap = -delta
+        if self._prev_start is not None and start < self._prev_start:
+            self._out_of_order = True
+        self._prev_start = start
+        self._prev_end = end
+        self._seen = True
+        self._count += 1
+        self._total_samples += samples
+        self._total_duration += Fraction(samples, rate)
+
+    def facts(self) -> SourceAudioFramesEvidence:
+        if self._seen and self._min_start is not None and self._max_end is not None:
+            span = self._max_end - self._min_start
+            gap = max(Fraction(0), span - self._total_duration)
+            overlap = max(Fraction(0), self._total_duration - span)
+        else:
+            gap = overlap = Fraction(0)
+        return SourceAudioFramesEvidence(
+            seen=self._seen,
+            frame_count=self._count,
+            total_samples=self._total_samples,
+            sample_rate=self._rate or 0,
+            first_start=self._first_start,
+            end=self._max_end,
+            total_duration=self._total_duration,
+            gap=gap,
+            overlap=overlap,
+            max_gap=self._max_gap,
+            max_overlap=self._max_overlap,
+            mixed_rate=self._mixed_rate,
+            out_of_order=self._out_of_order,
+            truncated=self._truncated,
+            malformed=self._malformed,
+            unsafe=(
+                self._truncated
+                or self._malformed
+                or self._mixed_rate
+                or self._markers.disk_full
+                or self._markers.empty_sound
+            ),
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 384
+
+
 class NormalizedSoundReducer(_ToolEvidenceReducer):
     """Parse the final normalized sample count from an astats report."""
 
@@ -3258,6 +3586,15 @@ class SoundOverlapReducer(_ToolEvidenceReducer):
 def parse_sound_overlap(output: str) -> SoundOverlapEvidence:
     """Parse overlap sound metrics from a legacy astats text report."""
     reducer = SoundOverlapReducer()
+    reducer.stream(output or "")
+    for line in (output or "").splitlines():
+        reducer.record(line, False)
+    return reducer.facts()
+
+
+def parse_source_audio_frames(output: str) -> SourceAudioFramesEvidence:
+    """Parse a legacy full-text decoded source sound frame report."""
+    reducer = SourceAudioFramesReducer()
     reducer.stream(output or "")
     for line in (output or "").splitlines():
         reducer.record(line, False)
@@ -3368,6 +3705,8 @@ def reducer_for_command(command: Sequence[str]):
         for argument in arguments
     ):
         return SoundPeakReducer()
+    if any("ashowinfo" in argument for argument in arguments):
+        return SourceAudioFramesReducer()
     if any(
         "astats=metadata=1:reset=0" in argument for argument in arguments
     ):
@@ -3570,6 +3909,16 @@ def source_packets_from_outcome(outcome) -> SourcePacketsEvidence:
     )
 
 
+def source_audio_frames_from_outcome(outcome) -> SourceAudioFramesEvidence:
+    """Return the complete decoded source sound frame summary."""
+    return _source_facts_from_outcome(
+        outcome,
+        SourceAudioFramesEvidence,
+        "decoded source sound report",
+        parse_source_audio_frames,
+    )
+
+
 def normalized_sound_samples_from_outcome(outcome) -> Optional[int]:
     """Return the normalized source sample count from either outcome shape."""
     if _is_bounded(outcome):
@@ -3711,6 +4060,821 @@ def outcome_is_recognized_media_refusal(outcome) -> bool:
     if "input #0" in text and ("duration:" in text or "stream #" in text):
         return True
     return False
+
+
+def _mp4_printable_brand(data: bytes) -> bool:
+    return bool(data) and all(0x20 <= byte <= 0x7E for byte in data)
+
+
+def _mp4_text_bytes_ok(data: bytes) -> bool:
+    """Metadata strings may be printable/UTF-8 bytes or a null terminator."""
+    return all(byte == 0 or byte == 9 or byte >= 0x20 for byte in data)
+
+
+def _mp4_check_bytes(body: bytes, offset: int, expected: bytes) -> bool:
+    available = body[offset : offset + len(expected)]
+    return available == expected[: len(available)]
+
+
+def _mp4_check_zero(body: bytes, offset: int, length: int) -> bool:
+    return all(byte == 0 for byte in body[offset : offset + length])
+
+
+def _mp4_check_flags_zero(body: bytes, offset: int = 1) -> bool:
+    return _mp4_check_zero(body, offset, 3)
+
+
+def _mp4_fullbox_versions(
+    body: bytes, *, complete: bool, versions, flags_zero: bool = True
+):
+    """Validate the full-box version/flags prefix; return version or None."""
+    if not body:
+        return 0 if not complete else None
+    version = body[0]
+    if version not in versions:
+        return None
+    if flags_zero and not _mp4_check_flags_zero(body):
+        return None
+    return version
+
+
+def _mp4_fixed_body(
+    body: bytes,
+    *,
+    complete: bool,
+    versions,
+    lengths,
+    flags_zero: bool = True,
+    extra=None,
+):
+    version = _mp4_fullbox_versions(
+        body, complete=complete, versions=versions, flags_zero=flags_zero
+    )
+    if version is None:
+        return False
+    expected = lengths[version]
+    if complete:
+        if len(body) != expected:
+            return False
+    elif len(body) > expected:
+        return False
+    if extra is not None and not extra(body, version):
+        return False
+    return True
+
+
+_MP4_IDENTITY_MATRIX = (
+    b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00"
+)
+
+
+def _mp4_matrix_ok(body: bytes, offset: int) -> bool:
+    return _mp4_check_bytes(body, offset, _MP4_IDENTITY_MATRIX)
+
+
+def _mp4_mvhd_ok(body: bytes, *, complete: bool) -> bool:
+    def extra(data: bytes, version: int) -> bool:
+        if version == 0:
+            rate, volume, reserved, matrix = 20, 24, 26, 36
+        else:
+            rate, volume, reserved, matrix = 32, 36, 38, 48
+        return (
+            _mp4_check_bytes(data, rate, b"\x00\x01\x00\x00")
+            and _mp4_check_bytes(data, volume, b"\x01\x00")
+            and _mp4_check_zero(data, reserved, 2 + 8)
+            and _mp4_matrix_ok(data, matrix)
+            and _mp4_check_zero(data, matrix + 36, 24)
+        )
+
+    return _mp4_fixed_body(
+        body,
+        complete=complete,
+        versions=(0, 1),
+        lengths={0: 100, 1: 112},
+        extra=extra,
+    )
+
+
+def _mp4_tkhd_ok(body: bytes, *, complete: bool) -> bool:
+    def extra(data: bytes, version: int) -> bool:
+        if not _mp4_check_zero(data, 1, 2):
+            return False
+        if version == 0:
+            reserved1, reserved2, vol_reserved, matrix = 16, 24, 38, 40
+        else:
+            reserved1, reserved2, vol_reserved, matrix = 24, 36, 50, 52
+        return (
+            _mp4_check_zero(data, reserved1, 4)
+            and _mp4_check_zero(data, reserved2, 8)
+            and _mp4_check_zero(data, vol_reserved, 2)
+            and _mp4_matrix_ok(data, matrix)
+        )
+
+    return _mp4_fixed_body(
+        body,
+        complete=complete,
+        versions=(0, 1),
+        lengths={0: 84, 1: 96},
+        flags_zero=False,
+        extra=extra,
+    )
+
+
+def _mp4_mdhd_ok(body: bytes, *, complete: bool) -> bool:
+    def extra(data: bytes, version: int) -> bool:
+        return _mp4_check_zero(data, 22 if version == 0 else 34, 2)
+
+    return _mp4_fixed_body(
+        body,
+        complete=complete,
+        versions=(0, 1),
+        lengths={0: 24, 1: 36},
+        extra=extra,
+    )
+
+
+def _mp4_hdlr_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if complete and len(body) < 24:
+        return False
+    if not _mp4_check_zero(body, 4, 4):
+        return False
+    if len(body) >= 12 and not all(0x20 <= b <= 0x7E for b in body[8:12]):
+        return False
+    if not _mp4_check_zero(body, 12, 12):
+        return False
+    if len(body) > 24 and not _mp4_text_bytes_ok(body[24:]):
+        return False
+    return True
+
+
+def _mp4_vmhd_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 12:
+        return False
+    if not complete and len(body) > 12:
+        return False
+    return _mp4_check_bytes(body, 0, b"\x00\x00\x00\x01") and _mp4_check_zero(
+        body, 4, 8
+    )
+
+
+def _mp4_smhd_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 8:
+        return False
+    if not complete and len(body) > 8:
+        return False
+    return _mp4_check_zero(body, 0, 8)
+
+
+def _mp4_zero_fullbox_ok(body: bytes, *, complete: bool, size: int) -> bool:
+    if complete and len(body) != size:
+        return False
+    if not complete and len(body) > size:
+        return False
+    return _mp4_check_zero(body, 0, size)
+
+
+def _mp4_url_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0:
+        return False
+    if len(body) < 4:
+        return _mp4_check_zero(body, 1, 3)
+    if not _mp4_check_zero(body, 1, 3):
+        return False
+    flags = body[3]
+    if flags not in (0, 1):
+        return False
+    rest = body[4:]
+    if flags & 1:
+        return len(rest) == 0
+    if not _mp4_text_bytes_ok(rest):
+        return False
+    if complete:
+        return bool(rest) and rest.endswith(b"\x00")
+    return len(rest) <= STUB_MAX_BYTES
+
+
+def _mp4_urn_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or (len(body) >= 4 and not _mp4_check_zero(body, 1, 3)):
+        return False
+    if len(body) < 4:
+        return _mp4_check_zero(body, 1, 3)
+    rest = body[4:]
+    if not _mp4_text_bytes_ok(rest):
+        return False
+    if complete:
+        return rest.endswith(b"\x00") and rest.count(b"\x00") >= 2
+    return True
+
+
+def _mp4_meta_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 4:
+        return True
+    return _mp4_boxes_metadata_only(body[4:], top=False)
+
+
+def _mp4_dref_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 8:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    rest = body[8:]
+    if count == 0:
+        return len(rest) == 0
+    if not rest:
+        return False
+    return _mp4_boxes_metadata_only(rest, top=False)
+
+
+def _mp4_stsd_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 8:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    if count != 0:
+        return False
+    if complete:
+        return len(body) == 8
+    return len(body) <= 8
+
+
+def _mp4_table_ok(
+    body: bytes,
+    *,
+    complete: bool,
+    versions=(0,),
+    entry_size: int,
+    header_size: int = 8,
+) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in versions:
+        return False
+    if not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < header_size:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    expected = header_size + count * entry_size
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_stsz_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    sample_size = int.from_bytes(body[4:8], "big")
+    sample_count = int.from_bytes(body[8:12], "big")
+    expected = 12 if sample_size else 12 + sample_count * 4
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_stz2_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_check_zero(body, 4, 3):
+        return False
+    field_size = body[7]
+    if field_size not in (4, 8, 16):
+        return False
+    sample_count = int.from_bytes(body[8:12], "big")
+    expected = 12 + (sample_count * field_size + 7) // 8
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_elst_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (0, 1) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 8:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    entry_size = 12 if body[0] == 0 else 20
+    expected = 8 + count * entry_size
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_mehd_ok(body: bytes, *, complete: bool) -> bool:
+    return _mp4_fixed_body(
+        body, complete=complete, versions=(0, 1), lengths={0: 8, 1: 12}
+    )
+
+
+def _mp4_trex_ok(body: bytes, *, complete: bool) -> bool:
+    if not _mp4_fixed_body(
+        body, complete=complete, versions=(0,), lengths={0: 24}
+    ):
+        return False
+    values = [
+        int.from_bytes(body[offset : offset + 4], "big")
+        for offset in (4, 8, 12, 16, 20)
+        if offset + 4 <= len(body)
+    ]
+    if not values:
+        return True
+    if values[0] == 0 or values[0] > 1_000_000:
+        return False
+    if len(values) > 1 and values[1] > 1_000_000:
+        return False
+    if any(value > 1_000_000_000 for value in values[2:]):
+        return False
+    return True
+
+
+def _mp4_pasp_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 8:
+        return False
+    if len(body) > 8:
+        return False
+    if len(body) == 8:
+        width = int.from_bytes(body[:4], "big")
+        height = int.from_bytes(body[4:8], "big")
+        if width == 0 or height == 0 or width > 1_000_000 or height > 1_000_000:
+            return False
+    return True
+
+
+def _mp4_btrt_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 12:
+        return False
+    if len(body) > 12:
+        return False
+    if len(body) == 12:
+        values = [
+            int.from_bytes(body[index : index + 4], "big")
+            for index in (0, 4, 8)
+        ]
+        if any(value > 1_000_000_000 for value in values):
+            return False
+    return True
+
+
+def _mp4_colr_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if len(body) < 4:
+        return _mp4_printable_brand(body)
+    colour_type = body[:4]
+    if colour_type == b"nclx":
+        expected = 11
+    elif colour_type == b"nclc":
+        expected = 10
+    else:
+        return False
+    if not _mp4_printable_brand(colour_type):
+        return False
+    if complete and len(body) != expected:
+        return False
+    if not complete and len(body) > expected:
+        return False
+    if colour_type == b"nclx" and len(body) > 10 and body[10] not in (0, 1):
+        return False
+    return True
+
+
+def _mp4_frma_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 4:
+        return False
+    return len(body) <= 4 and _mp4_printable_brand(body)
+
+
+def _mp4_schm_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0:
+        return False
+    if len(body) >= 4:
+        flags = int.from_bytes(body[1:4], "big")
+        if flags not in (0, 1):
+            return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_printable_brand(body[4:8]):
+        return False
+    if len(body) == 12:
+        return complete and int.from_bytes(body[1:4], "big") == 0
+    if int.from_bytes(body[1:4], "big") != 1:
+        return False
+    rest = body[12:]
+    if not _mp4_text_bytes_ok(rest):
+        return False
+    if complete:
+        return rest.endswith(b"\x00")
+    return True
+
+
+def _mp4_kind_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if not _mp4_text_bytes_ok(body):
+        return False
+    if complete:
+        return body.endswith(b"\x00") and body.count(b"\x00") >= 2
+    return True
+
+
+def _mp4_data_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if len(body) < 8:
+        return not complete and _mp4_text_bytes_ok(body)
+    type_indicator = int.from_bytes(body[:4], "big")
+    if type_indicator != 1:
+        return False
+    if not _mp4_check_zero(body, 4, 4):
+        return False
+    return _mp4_text_bytes_ok(body[8:])
+
+
+def _mp4_tenc_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (0, 1) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 24:
+        return not complete
+    if not _mp4_check_zero(body, 4, 1):
+        return False
+    if body[6] not in (0, 1):
+        return False
+    iv_size = body[7]
+    if body[0] == 0:
+        expected = 24
+    else:
+        expected = 24 + (1 + iv_size if iv_size else 0)
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_avcc_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if complete and len(body) < 7:
+        return False
+    if body[0] != 1:
+        return False
+    if len(body) >= 5 and (body[4] & 0xFC) != 0xFC:
+        return False
+    if len(body) >= 6 and (body[5] & 0xE0) != 0xE0:
+        return False
+    if len(body) < 6:
+        return not complete
+    num_sps = body[5] & 0x1F
+    position = 6
+    for _ in range(num_sps):
+        if position + 2 > len(body):
+            return not complete
+        length = int.from_bytes(body[position : position + 2], "big")
+        position += 2 + length
+        if position > len(body):
+            return not complete
+    if position >= len(body):
+        return not complete
+    num_pps = body[position]
+    position += 1
+    for _ in range(num_pps):
+        if position + 2 > len(body):
+            return not complete
+        length = int.from_bytes(body[position : position + 2], "big")
+        position += 2 + length
+        if position > len(body):
+            return not complete
+    if complete:
+        return position == len(body)
+    return position <= len(body)
+
+
+def _mp4_hvcc_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 1:
+        return False
+    if complete and len(body) < 23:
+        return False
+    if len(body) < 23:
+        return not complete
+    num_arrays = body[22]
+    position = 23
+    for _ in range(num_arrays):
+        if position >= len(body):
+            return not complete
+        position += 1
+        if position + 2 > len(body):
+            return not complete
+        count = int.from_bytes(body[position : position + 2], "big")
+        position += 2
+        for _ in range(count):
+            if position + 2 > len(body):
+                return not complete
+            length = int.from_bytes(body[position : position + 2], "big")
+            position += 2 + length
+            if position > len(body):
+                return not complete
+    if complete:
+        return position == len(body)
+    return position <= len(body)
+
+
+def _mp4_sgpd_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (1, 2) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_printable_brand(body[4:8]):
+        return False
+    default_length = int.from_bytes(body[8:12], "big")
+    if len(body) < 16:
+        return not complete
+    count = int.from_bytes(body[12:16], "big")
+    if default_length == 0:
+        return count == 0 and (not complete or len(body) == 16)
+    expected = 16 + count * default_length
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_sbgp_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (0, 1) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_printable_brand(body[4:8]):
+        return False
+    position = 8
+    if body[0] == 1:
+        if len(body) < 12:
+            return not complete
+        position = 12
+    if len(body) < position + 4:
+        return not complete
+    count = int.from_bytes(body[position : position + 4], "big")
+    expected = position + 4 + count * 8
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+_MP4_CONTAINER_BOXES = frozenset(
+    {
+        b"trak",
+        b"mdia",
+        b"minf",
+        b"stbl",
+        b"edts",
+        b"dinf",
+        b"mvex",
+        b"udta",
+        b"tref",
+        b"trgr",
+        b"sinf",
+        b"schi",
+        b"ilst",
+    }
+)
+
+
+def _mp4_complete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
+    return _mp4_box_body_ok(box_type, body, top=top, complete=True)
+
+
+def _mp4_incomplete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
+    return _mp4_box_body_ok(box_type, body, top=top, complete=False)
+
+
+def _mp4_box_body_ok(
+    box_type: bytes, body: bytes, *, top: bool, complete: bool
+) -> bool:
+    if box_type == b"ftyp":
+        if complete:
+            if len(body) < 8 or (len(body) - 8) % 4 != 0:
+                return False
+        else:
+            if len(body) < 4:
+                return all(byte == 0 for byte in body)
+        if not _mp4_printable_brand(body[:4]):
+            return False
+        if complete:
+            for index in range(8, len(body), 4):
+                if not _mp4_printable_brand(body[index : index + 4]):
+                    return False
+            return True
+        return all(byte == 0 or 0x20 <= byte <= 0x7E for byte in body[4:])
+    if box_type == b"moov":
+        if not body:
+            return True
+        return _mp4_boxes_metadata_only(body, top=False)
+    if box_type in (b"free", b"skip", b"wide"):
+        return all(byte == 0 for byte in body)
+    if box_type == b"mvhd":
+        return _mp4_mvhd_ok(body, complete=complete)
+    if box_type == b"tkhd":
+        return _mp4_tkhd_ok(body, complete=complete)
+    if box_type == b"mdhd":
+        return _mp4_mdhd_ok(body, complete=complete)
+    if box_type == b"hdlr":
+        return _mp4_hdlr_ok(body, complete=complete)
+    if box_type == b"vmhd":
+        return _mp4_vmhd_ok(body, complete=complete)
+    if box_type == b"smhd":
+        return _mp4_smhd_ok(body, complete=complete)
+    if box_type == b"hmhd":
+        return _mp4_zero_fullbox_ok(body, complete=complete, size=20)
+    if box_type == b"nmhd":
+        return _mp4_zero_fullbox_ok(body, complete=complete, size=4)
+    if box_type == b"url ":
+        return _mp4_url_ok(body, complete=complete)
+    if box_type == b"urn ":
+        return _mp4_urn_ok(body, complete=complete)
+    if box_type == b"meta":
+        return _mp4_meta_ok(body, complete=complete)
+    if box_type == b"dref":
+        return _mp4_dref_ok(body, complete=complete)
+    if box_type == b"stsd":
+        return _mp4_stsd_ok(body, complete=complete)
+    if box_type in (b"stts", b"ctts"):
+        versions = (0, 1) if box_type == b"ctts" else (0,)
+        return _mp4_table_ok(
+            body, complete=complete, versions=versions, entry_size=8
+        )
+    if box_type == b"stsc":
+        return _mp4_table_ok(body, complete=complete, entry_size=12)
+    if box_type == b"stco":
+        return _mp4_table_ok(body, complete=complete, entry_size=4)
+    if box_type == b"co64":
+        return _mp4_table_ok(body, complete=complete, entry_size=8)
+    if box_type == b"stss":
+        return _mp4_table_ok(body, complete=complete, entry_size=4)
+    if box_type == b"stsz":
+        return _mp4_stsz_ok(body, complete=complete)
+    if box_type == b"stz2":
+        return _mp4_stz2_ok(body, complete=complete)
+    if box_type == b"sdtp":
+        return _mp4_check_zero(body, 0, len(body))
+    if box_type == b"sgpd":
+        return _mp4_sgpd_ok(body, complete=complete)
+    if box_type == b"sbgp":
+        return _mp4_sbgp_ok(body, complete=complete)
+    if box_type == b"elst":
+        return _mp4_elst_ok(body, complete=complete)
+    if box_type == b"mehd":
+        return _mp4_mehd_ok(body, complete=complete)
+    if box_type == b"trex":
+        return _mp4_trex_ok(body, complete=complete)
+    if box_type == b"pasp":
+        return _mp4_pasp_ok(body, complete=complete)
+    if box_type in (b"clip", b"crgn"):
+        return all(byte == 0 for byte in body)
+    if box_type == b"colr":
+        return _mp4_colr_ok(body, complete=complete)
+    if box_type == b"avcC":
+        return _mp4_avcc_ok(body, complete=complete)
+    if box_type == b"hvcC":
+        return _mp4_hvcc_ok(body, complete=complete)
+    if box_type == b"esds":
+        return _mp4_zero_fullbox_ok(body, complete=complete, size=4)
+    if box_type == b"btrt":
+        return _mp4_btrt_ok(body, complete=complete)
+    if box_type == b"frma":
+        return _mp4_frma_ok(body, complete=complete)
+    if box_type == b"schm":
+        return _mp4_schm_ok(body, complete=complete)
+    if box_type == b"tenc":
+        return _mp4_tenc_ok(body, complete=complete)
+    if box_type == b"kind":
+        return _mp4_kind_ok(body, complete=complete)
+    if box_type == b"data":
+        return _mp4_data_ok(body, complete=complete)
+    if box_type == b"iods":
+        return all(byte == 0 for byte in body)
+    if box_type in _MP4_CONTAINER_BOXES:
+        return _mp4_boxes_metadata_only(body, top=False)
+    return False
+
+
+def _mp4_partial_header_ok(data: bytes, *, top: bool) -> bool:
+    """True when a sub-eight-byte tail could be an incomplete box header."""
+    if not data:
+        return True
+    if all(byte == 0 for byte in data):
+        return True
+    if len(data) <= 4:
+        return False
+    type_part = data[4:]
+    if any(byte < 0x20 or byte > 0x7E for byte in type_part):
+        return False
+    allowed = _MP4_TOP_METADATA_BOXES if top else _MP4_METADATA_BOXES
+    return any(box.startswith(type_part) for box in allowed)
+
+
+def _mp4_boxes_metadata_only(
+    data: bytes, *, top: bool, require_first_ftyp: bool = False
+) -> bool:
+    """Return True only when every byte belongs to empty/incomplete MP4 metadata."""
+    if not data:
+        return not require_first_ftyp
+    size = len(data)
+    position = 0
+    first = True
+    while position < size:
+        remaining = size - position
+        if remaining < 8:
+            return _mp4_partial_header_ok(data[position:], top=top)
+        box_size = int.from_bytes(data[position : position + 4], "big")
+        box_type = data[position + 4 : position + 8]
+        if len(box_type) != 4:
+            return False
+        allowed = _MP4_TOP_METADATA_BOXES if top else _MP4_METADATA_BOXES
+        if box_type in _MP4_FORBIDDEN_PAYLOAD_BOXES:
+            return False
+        if box_type not in allowed:
+            return False
+        if require_first_ftyp and first and box_type != b"ftyp":
+            return False
+        header = 8
+        if box_size == 1:
+            if remaining < 16:
+                return False
+            box_size = int.from_bytes(data[position + 8 : position + 16], "big")
+            header = 16
+            if box_size < 16:
+                return False
+        elif box_size == 0:
+            if box_type in (b"ftyp", b"moov"):
+                return False
+            box_size = remaining
+        if box_size < header:
+            return False
+        if box_size > remaining:
+            body = data[position + header :]
+            return _mp4_incomplete_box_ok(box_type, body, top=top)
+        body = data[position + header : position + box_size]
+        if not _mp4_complete_box_ok(box_type, body, top=top):
+            return False
+        position += box_size
+        first = False
+    return position == size
+
+
+def mp4_metadata_only_stub_bytes(data: bytes) -> bool:
+    """Structural proof for a nonzero payload-free recorder MP4 stub."""
+    if not data or len(data) > STUB_MAX_BYTES:
+        return False
+    return _mp4_boxes_metadata_only(data, top=True, require_first_ftyp=True)
 
 
 def _guard_tool_runner(runner: Callable) -> Callable:
@@ -4010,6 +5174,16 @@ class DayNote:
         self._sync_dir = None
         self._scratch_register = None
         self._scratch_forget = None
+        self._mutation_guard = None
+
+    def set_mutation_guard(self, guard) -> None:
+        """Attach the worker mutation guard around note writes."""
+        self._mutation_guard = guard
+
+    def _guard(self, detail: str):
+        if self._mutation_guard is None:
+            return nullcontext()
+        return self._mutation_guard(detail)
 
     def configure_durability(
         self,
@@ -4183,32 +5357,34 @@ class DayNote:
 
     def _rewrite(self, records: Sequence[NoteRecord]) -> None:
         """Write *records* as the whole note, atomically, and adopt them."""
-        temporary = os.path.join(
-            os.path.dirname(self._path), TEMP_PREFIX + os.path.basename(self._path)
-        )
-        if self._scratch_register is not None:
-            self._scratch_register(temporary)
-        with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-            for record in records:
-                handle.write(record.line() + "\n")
-            handle.flush()
-            if self._sync_file is not None:
-                self._sync_file(temporary)
-        os.replace(temporary, self._path)
-        if self._scratch_forget is not None:
-            self._scratch_forget(temporary)
-        if self._sync_dir is not None:
-            self._sync_dir(os.path.dirname(self._path))
-        self._records = list(records)
+        with self._guard("writing the day note"):
+            temporary = os.path.join(
+                os.path.dirname(self._path), TEMP_PREFIX + os.path.basename(self._path)
+            )
+            if self._scratch_register is not None:
+                self._scratch_register(temporary)
+            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                for record in records:
+                    handle.write(record.line() + "\n")
+                handle.flush()
+                if self._sync_file is not None:
+                    self._sync_file(temporary)
+            os.replace(temporary, self._path)
+            if self._scratch_forget is not None:
+                self._scratch_forget(temporary)
+            if self._sync_dir is not None:
+                self._sync_dir(os.path.dirname(self._path))
+            self._records = list(records)
 
     def _append_lines(self, lines: Sequence[str]) -> None:
-        with open(self._path, "a", encoding="utf-8", newline="\n") as handle:
-            for line in lines:
-                handle.write(line + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        if self._sync_dir is not None:
-            self._sync_dir(os.path.dirname(self._path))
+        with self._guard("appending to the day note"):
+            with open(self._path, "a", encoding="utf-8", newline="\n") as handle:
+                for line in lines:
+                    handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if self._sync_dir is not None:
+                self._sync_dir(os.path.dirname(self._path))
 
 
 # ---------------------------------------------------------------------------
@@ -4236,6 +5412,46 @@ class ClipFile:
 
     path: str
     name: ClipName
+    linked: bool = False
+
+
+@dataclass(frozen=True)
+class FolderRecord:
+    """One safe ordinary Person Folder and the physical identity seen at discovery."""
+
+    name: str
+    path: str
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True)
+class ClipGroup:
+    """Every eligible direct Original of one exact Clean Name and Recording Day.
+
+    The group belongs to the written Clip name, never to the containing folder.
+    ``folders`` lists every physical Person Folder its Clips came from, in
+    discovery order. ``hold`` is non-empty when the group cannot be built
+    safely (duplicate starts/basenames, linked or aliased inputs, ambiguous
+    roles); the files stay exactly where they lie.
+    """
+
+    person: str
+    clips: Tuple[ClipFile, ...]
+    folders: Tuple[str, ...]
+    hold: str = ""
+
+
+@dataclass
+class GroupPlan:
+    """One exact group's resolved work for this run."""
+
+    group: ClipGroup
+    pending: List[str] = field(default_factory=list)
+    hold: str = ""
+    recorded: List[str] = field(default_factory=list)
+    unrecorded: List[str] = field(default_factory=list)
+    planned_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -4302,6 +5518,10 @@ class DayLayout:
     promoted_day_files: Tuple[str, ...] = ()
     unrecorded_day_files: Tuple[str, ...] = ()
     mismatched: Tuple[str, ...] = ()
+    groups: Tuple[ClipGroup, ...] = ()
+    wrong_day: Tuple[str, ...] = ()
+    unsafe_folders: Tuple[str, ...] = ()
+    folder_records: Tuple[FolderRecord, ...] = ()
 
     @property
     def person_names(self) -> Tuple[str, ...]:
@@ -4425,6 +5645,16 @@ class PersonResult:
 
 
 @dataclass(frozen=True)
+class StubProof:
+    """One proved payload-free stub and the bytes/identity rechecked before a move."""
+
+    path: str
+    relative: str
+    identity: dict
+    kind: str
+
+
+@dataclass(frozen=True)
 class ClipSurvey:
     """What the ladder's read-only opening found for one Clip.
 
@@ -4465,15 +5695,25 @@ class ClipSurvey:
     empty: bool = False
     picture_rescue_seconds: Optional[float] = None
     shape: Optional[clip_normalizer.PictureShape] = None
+    # Windows picture-first outcomes: a proved payload-free stub, or a Clip
+    # with real sound/other payload and no recoverable picture. Both yield no
+    # unit; a pictureless Original is protected, a stub may be recycled only
+    # after recorded success or a recorded settled day.
+    stub: bool = False
+    pictureless: bool = False
 
     @property
     def damaged(self) -> bool:
         """True when this Clip has to be healed rather than used as it is.
 
         An Empty Clip is answered, not damaged: it is left out of the day and
-        never taken through a rung, so it asks for no repair room either.
+        never taken through a rung, so it asks for no repair room either. A stub
+        and a pictureless Clip are settled outcomes too, not ladder work.
         """
-        return self.healthy is None and not self.empty
+        return (
+            self.healthy is None
+            and not (self.empty or self.stub or self.pictureless)
+        )
 
 
 @dataclass(frozen=True)
@@ -4514,6 +5754,10 @@ class HealedClip:
     # A Clip whose contribution to the day is a built black picture. The BLACK
     # line is written by the promotion, because it is not a done mark.
     picture_built: bool = False
+    # Windows picture-first outcomes: omitted completely from the day. A stub
+    # is reported separately; a pictureless Clip keeps its Original protected.
+    stub: bool = False
+    pictureless: bool = False
 
 
 @dataclass(frozen=True)
@@ -4602,13 +5846,16 @@ class PromotedDay:
     sentence of 3.6 has to say, and is zero for a clean day.
 
     ``day_file`` is the path the file now owns at the top, so the record and the
-    sentence both name the file where a human will find it.
+    sentence both name the file where a human will find it. ``folders`` lists
+    every physical Person Folder the group's Clips came from, because an exact
+    Clip-name group can span more than one folder.
     """
 
     person: str
     person_folder: str
     day_file: str
     missing_seconds: float = 0.0
+    folders: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -4638,6 +5885,11 @@ class DayFileExpectation:
     empties: Tuple[str, ...] = ()
     problem: str = ""
     admitted_exact: Optional[object] = None
+    # Windows pending paths omitted from the expectation: verified stubs are
+    # disposable only after the result is proved; pictureless Originals are
+    # protected and never removed by this path.
+    stubs: Tuple[str, ...] = ()
+    pictureless: Tuple[str, ...] = ()
 
     @property
     def measured(self) -> bool:
@@ -4725,13 +5977,17 @@ class SettledDayReport:
 
     ``lost`` and ``dropped`` are read from the note's own ``LOST`` and ``EMPTY``
     records, so the sentence says what was in the Clips and what was done with
-    it. The ending itself is the note's one settled sentence, quoted here
+    it. ``protected`` counts pictureless Clips whose Originals are kept, and
+    ``stubs`` counts proved payload-free stubs, reported apart from EMPTY and
+    LOST. The ending itself is the note's one settled sentence, quoted here
     unchanged, so the note and the summary cannot drift apart.
     """
 
     person: str
     lost: int = 0
     dropped: int = 0
+    protected: int = 0
+    stubs: int = 0
 
     def sentence(self) -> str:
         """Return the one sentence a human reads about this person's day."""
@@ -4744,6 +6000,17 @@ class SettledDayReport:
             clauses.append(
                 f"{self.dropped} {clip_word(self.dropped)}: nothing was ever "
                 f"recorded in {'it' if self.dropped == 1 else 'them'}"
+            )
+        if self.protected:
+            clauses.append(
+                f"{self.protected} {clip_word(self.protected)} had no recoverable "
+                f"picture and held real sound or other payload, so "
+                f"{'its Original was' if self.protected == 1 else 'their Originals were'} kept"
+            )
+        if self.stubs:
+            clauses.append(
+                f"{self.stubs} {clip_word(self.stubs)} "
+                f"{'was' if self.stubs == 1 else 'were'} a proved payload-free stub"
             )
         if not clauses:
             clauses.append("nothing in it could be read")
@@ -4771,6 +6038,8 @@ class PersonDay:
     lost: int = 0
     rescued: int = 0
     dropped: int = 0
+    protected: int = 0
+    stubs: int = 0
     verdicts: int = 0
 
 
@@ -4963,6 +6232,11 @@ class DaySummary:
     machine_fault: bool = False
     pictures: Tuple["PictureReport", ...] = ()
     kept: Tuple[str, ...] = ()
+    group_outcomes: Tuple[str, ...] = ()
+    folder_outcomes: Tuple[str, ...] = ()
+    pending_originals: Tuple[str, ...] = ()
+    protected_originals: Tuple[str, ...] = ()
+    stubs: Tuple[str, ...] = ()
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -4988,6 +6262,8 @@ class DaySummary:
             f" healed={self.healed} missing={int(round(self.missing_seconds))} "
             f"lost={self.lost} promoted={self.promoted}"
         )
+        if self.stubs:
+            text += f" stubs={len(self.stubs)}"
         if self.reminder:
             text += f" reminder=\"{self.reminder}\""
         return text
@@ -5039,6 +6315,31 @@ class DaySummary:
                 lines.append(f"  {item} was left in place on purpose")
         lines.append(f"screen Clips left untouched: {self.screen_clips}")
         lines.append(f"{DAY_FILES_AT_TOP_LABEL}{self.promoted}")
+        if self.group_outcomes:
+            lines.append(f"Exact groups:   {len(self.group_outcomes)}")
+            for item in self.group_outcomes:
+                lines.append(f"Group:          {item}")
+        if self.folder_outcomes:
+            recycled_folders = sum(
+                1 for item in self.folder_outcomes if item.endswith("folder recycled")
+            )
+            lines.append(f"Folders recycled: {recycled_folders}")
+            for item in self.folder_outcomes:
+                lines.append(f"Folder closeout: {item}")
+        if self.pending_originals:
+            lines.append(f"Pending Originals: {len(self.pending_originals)}")
+            for item in self.pending_originals:
+                lines.append(f"  pending Original: {item}")
+        if self.stubs:
+            lines.append(f"Confirmed stubs: {len(self.stubs)}")
+            for item in self.stubs:
+                lines.append(f"  confirmed stub: {item}")
+        if self.protected_originals:
+            lines.append(
+                f"Settled Originals kept: {len(self.protected_originals)}"
+            )
+            for item in self.protected_originals:
+                lines.append(f"  settled Original: {item}")
         for item in self.left_behind:
             lines.append(f"Left behind:    {item}")
         for item in self.unfinished:
@@ -5256,6 +6557,20 @@ class DayDisposition:
         return RecoveryOutcome()
 
 
+def _guarded_mutation(detail: str):
+    """Wrap one mutation method in the cleanup's shared unsafe-mutation guard."""
+
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            with self._guard_mutation(detail):
+                return method(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
 class DayCleanup:
     """Cleans exactly one Day Folder: one run, one day, no sweeping.
 
@@ -5306,6 +6621,7 @@ class DayCleanup:
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
         leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
         gate=None,
+        stop_requested=None,
         media=None,
         input_guard=None,
         disposition: Optional[DayDisposition] = None,
@@ -5315,8 +6631,13 @@ class DayCleanup:
         staging_root: Optional[str] = None,
         scratch_ledger=None,
         scratch_sweeper=None,
+        mutation_guard=None,
     ) -> None:
         self._gate = gate
+        # Optional cooperative stop check for a planned reboot handoff. It is
+        # consulted only between whole persons/groups, never during a
+        # publication or disposition step already in flight.
+        self._stop_requested = stop_requested
         self._media = media
         self._input_guard = input_guard
         self._disposition = disposition
@@ -5336,6 +6657,35 @@ class DayCleanup:
         self._recovery_handled: set = set()
         self._receipt_claim_problems: Dict[str, str] = {}
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
+        self._mutation_callback = mutation_guard
+        self._mutation_depth = 0
+        self._initial_safe_hook = None
+        if self._mutation_callback is None and os.environ.get(
+            "TGUI_HANDOFF_STATE_DIR"
+        ):
+            try:
+                from . import handoff as _handoff
+
+                _ident = _handoff.current_process_identity()
+                _folder = self._day_folder or ""
+                self._mutation_callback = (
+                    lambda detail: _handoff.worker_mutation_guard(
+                        "daily_cleanup",
+                        detail,
+                        identity=_ident,
+                        day_folder=_folder,
+                    )
+                )
+                self._initial_safe_hook = lambda: _handoff.record_worker_checkpoint(
+                    "daily_cleanup",
+                    safe=True,
+                    identity=_ident,
+                    phase="boundary",
+                    day_folder=_folder,
+                )
+            except Exception:
+                self._mutation_callback = None
+                self._initial_safe_hook = None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
         raw_run = runner or run_bounded_cleanup_command
@@ -5468,6 +6818,23 @@ class DayCleanup:
         # nothing left to do. The report reads it from here, never from a note
         # mark, so a day built by a later run is never still called settled.
         self._settled_people: set = set()
+        # Exact Windows Clip-name grouping state. A group can span several
+        # physical Person Folders, so folder closeout is deferred until every
+        # group has had its turn and each affected folder is revisited once.
+        self._layout_day: Optional[datetime.date] = None
+        self._active_group_paths: Tuple[str, ...] = ()
+        self._active_group_folders: Tuple[str, ...] = ()
+        self._defer_folder_closeout = False
+        self._folder_records: Dict[str, FolderRecord] = {}
+        self._affected_folders: List[str] = []
+        self._pending_closeouts: Dict[str, PromotedDay] = {}
+        self._closed_out = False
+        self._folder_outcomes: List[str] = []
+        self._group_outcomes: List[str] = []
+        self._group_outcome_counts: Dict[str, int] = {}
+        self._pending_original_paths: set = set()
+        self._protected_original_paths: set = set()
+        self._stub_proofs: Dict[str, StubProof] = {}
         # The numbers each file's own decode already reported in this run, keyed
         # by its absolute path, and the lengths its headers declared. A settled
         # file does not change, so a question already answered (the Original
@@ -5714,6 +7081,32 @@ class DayCleanup:
             if record.path and record.detail in _KEPT_DETAILS
         }
         return kept | self._intentionally_kept
+
+    @contextmanager
+    def _guard_mutation(self, detail: str):
+        """Mark a publication/disposal/note-write step as an unsafe mutation.
+
+        Nested guards share one outer lock, so a worker that is merely reading
+        or building scratch files is outside this guard and remains eligible
+        for a forced stop at a recoverable boundary.
+        """
+        callback = self._mutation_callback
+        if callback is None:
+            yield
+            return
+        if self._mutation_depth > 0:
+            self._mutation_depth += 1
+            try:
+                yield
+            finally:
+                self._mutation_depth -= 1
+            return
+        self._mutation_depth = 1
+        try:
+            with callback(detail):
+                yield
+        finally:
+            self._mutation_depth = 0
 
     # ------------------------------------------------------------------
     # Is this machine ready?
@@ -6084,6 +7477,30 @@ class DayCleanup:
     # The Processing Gate's seam (injected; the engine stays clock-free)
     # ------------------------------------------------------------------
 
+    def _handoff_stop_requested(self) -> bool:
+        """Return True when a planned reboot handoff asked this run to stop."""
+        callback = self._stop_requested
+        if callback is None:
+            return False
+        try:
+            return bool(callback())
+        except Exception:
+            return False
+
+    def _stopped_for_handoff(
+        self, layout: DayLayout, left: Sequence["PersonResult"]
+    ) -> DayResult:
+        return self._stopped(
+            layout,
+            reason=(
+                "the cleanup stopped safely at a resumable checkpoint for a "
+                "planned Windows reboot"
+            ),
+            messages=(),
+            unfinished=self._unfinished_lines(left),
+            always_report=bool(left),
+        )
+
     def _gate_beat(self) -> None:
         """Let the gate re-read its facts while a Current Day File is in hand."""
         gate = self._gate
@@ -6198,6 +7615,11 @@ class DayCleanup:
                 reason="no Day Folder was given",
             )
 
+        if self._initial_safe_hook is not None:
+            try:
+                self._initial_safe_hook()
+            except Exception:
+                pass
         # A run starts with no opinion about the drive; only this run's own
         # findings put the reminder in its report.
         self._space_was_tight = False
@@ -6208,6 +7630,19 @@ class DayCleanup:
         self._receipt_claim_problems = {}
         self._disposition_identities = {}
         self._held_original_reports = set()
+        self._layout_day = None
+        self._active_group_paths = ()
+        self._active_group_folders = ()
+        self._defer_folder_closeout = self._file_ops is None
+        self._folder_records = {}
+        self._affected_folders = []
+        self._pending_closeouts = {}
+        self._closed_out = False
+        self._folder_outcomes = []
+        self._group_outcomes = []
+        self._group_outcome_counts = {}
+        self._pending_original_paths = set()
+        self._protected_original_paths = set()
         # A run walks each Person Folder once and takes each Clip through the
         # ladder once; both guards start empty on every run.
         self._people_visited = set()
@@ -6281,6 +7716,7 @@ class DayCleanup:
                     reason="the day note holds an unsafe relative path",
                 )
         self._note = note
+        note.set_mutation_guard(self._guard_mutation)
         # How much the note held when this run arrived. A run that changes
         # nothing must leave the folder exactly as it was, which includes not
         # adding a summary of its own refusal.
@@ -6342,6 +7778,8 @@ class DayCleanup:
         # again with its complete line last.
         pending_work = self._has_pending_work(layout)
         if note.complete and not pending_work and not self._recovery_failed:
+            if self._defer_folder_closeout:
+                self._prepopulate_existing_outcomes(layout)
             summary = self._summarise(layout, complete=True)
             if recovery.changed:
                 self._write_summary_block(summary)
@@ -6454,7 +7892,12 @@ class DayCleanup:
         ]
         failed_key = {item.person for item in left}
 
+        if self._defer_folder_closeout:
+            return self._run_exact_group_day(layout, left)
+
         for person in layout.people:
+            if self._handoff_stop_requested():
+                return self._stopped_for_handoff(layout, left)
             if person in failed_key:
                 continue
             if person in self._recovery_handled:
@@ -6702,6 +8145,689 @@ class DayCleanup:
                 machine_fault=any(item.machine_fault for item in left),
             )
 
+        if self._handoff_stop_requested():
+            return self._stopped_for_handoff(layout, left)
+        summary = self._summarise(layout, complete=True)
+        self._write_summary_block(summary)
+        note.append(
+            NoteRecord(
+                NOTE_COMPLETE,
+                detail=self._wall_clock().isoformat(timespec="seconds"),
+            )
+        )
+        return DayResult(
+            exit_code=EXIT_COMPLETE,
+            summary=summary,
+            messages=tuple(self._run_messages),
+        )
+
+    def _prepopulate_existing_outcomes(self, layout: DayLayout) -> None:
+        """Report each exact group's already-finished outcome on a repeat run."""
+        seen = set()
+        for group in layout.groups:
+            seen.add(group.person)
+            recorded = self._recorded_results_for_group(group.person)
+            if len(recorded) == 1:
+                self._record_group_outcome(
+                    group.person, "already", os.path.basename(recorded[0])
+                )
+                continue
+            clips = [
+                clip for clip in group.clips if os.path.exists(clip.path)
+            ]
+            if clips and all(
+                any(
+                    record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                    and record.path
+                    and record.path.replace("\\", "/")
+                    == self._relative(clip.path).replace("\\", "/")
+                    for record in self._note.all_records()
+                )
+                for clip in clips
+            ):
+                self._record_group_outcome(group.person, "settled", "")
+                for clip in clips:
+                    relative = self._relative(clip.path).replace("\\", "/")
+                    self._protected_original_paths.add(relative)
+        for path in layout.promoted_day_files:
+            parsed = parse_clip_name(os.path.basename(path))
+            if (
+                parsed is not None
+                and parsed.person
+                and parsed.date == layout.day
+                and parsed.person not in seen
+            ):
+                seen.add(parsed.person)
+                self._record_group_outcome(
+                    parsed.person, "already", os.path.basename(path)
+                )
+
+    def _same_destination_slot(self, first: str, second: str) -> bool:
+        """Return True when two filenames would occupy one actual destination slot."""
+        if first == second:
+            return True
+        if directory_is_case_sensitive(self._day_folder):
+            return False
+        return names_alias(first, second)
+
+    def _record_group_outcome(self, person: str, kind: str, detail: str) -> None:
+        """Record one exact group's outcome and keep its per-kind tally."""
+        labels = {
+            "new": "new result",
+            "already": "already verified result",
+            "settled": "Settled Day without output",
+            "unfinished": "unfinished",
+        }
+        label = labels.get(kind, kind)
+        self._group_outcome_counts[kind] = (
+            self._group_outcome_counts.get(kind, 0) + 1
+        )
+        if person:
+            line = f"{person} - {label}"
+            if detail:
+                line += f" ({detail})"
+        else:
+            line = detail
+        if line not in self._group_outcomes:
+            self._group_outcomes.append(line)
+
+    def _plan_exact_groups(self, layout: DayLayout) -> List[GroupPlan]:
+        """Resolve pending sets, result claims, holds and destination conflicts."""
+        plans: List[GroupPlan] = []
+        known_people = set()
+        for group in layout.groups:
+            known_people.add(group.person)
+            pending = [
+                clip.path
+                for clip in group.clips
+                if not self._is_handled(clip.path)
+            ]
+            recorded = self._recorded_results_for_group(group.person)
+            unrecorded = self._unrecorded_results_for_group(group.person)
+            hold = group.hold
+            if len(recorded) > 1:
+                hold = (
+                    "two recorded results claim this exact group, so it is "
+                    "ambiguous which result is the group's day"
+                )
+            if not hold and len(unrecorded) > 1:
+                hold = (
+                    "two unrecorded files claim this exact group, so it is "
+                    "ambiguous which one is the result"
+                )
+            if not hold:
+                legacy_all = {
+                    record.path.replace("\\", "/")
+                    for record in self._legacy_records_all()
+                    if record.path
+                }
+                for clip in group.clips:
+                    relative = self._relative(clip.path).replace("\\", "/")
+                    if relative in legacy_all and "/" in relative:
+                        folder_part = relative.split("/", 1)[0]
+                        if folder_part != group.person:
+                            hold = (
+                                "an old finished-output record names this file "
+                                "inside a differently-named folder, so it was "
+                                "not relocated or rewritten"
+                            )
+                            break
+            planned_name = ""
+            if group.clips:
+                planned_name = day_file_name(group.person, group.clips[0].name)
+            plans.append(
+                GroupPlan(
+                    group=group,
+                    pending=pending,
+                    hold=hold,
+                    recorded=recorded,
+                    unrecorded=unrecorded,
+                    planned_name=planned_name,
+                )
+            )
+        # A recorded top-level result can exist with no clip of that exact name
+        # left in any folder (for example after all its Originals were already
+        # disposed of historically). Keep a plan for it so a foreign group that
+        # shares its old source folder is still checked for mixed coverage.
+        for path in layout.promoted_day_files:
+            parsed = parse_clip_name(os.path.basename(path))
+            if parsed is None or not parsed.person:
+                continue
+            if parsed.date != layout.day or parsed.person in known_people:
+                continue
+            known_people.add(parsed.person)
+            plans.append(
+                GroupPlan(
+                    group=ClipGroup(person=parsed.person, clips=(), folders=()),
+                    recorded=[path],
+                )
+            )
+
+        # Two new exact groups whose planned outputs map to one actual Windows
+        # destination slot are both held before either is built.
+        attempting = [
+            plan
+            for plan in plans
+            if plan.planned_name
+            and plan.pending
+            and not plan.recorded
+            and not plan.hold
+        ]
+        for index, first in enumerate(attempting):
+            for second in attempting[index + 1 :]:
+                if self._same_destination_slot(
+                    first.planned_name, second.planned_name
+                ):
+                    reason = (
+                        f"its planned result \"{first.planned_name}\" and "
+                        f"\"{second.planned_name}\" reach one destination slot"
+                    )
+                    first.hold = first.hold or reason
+                    second.hold = second.hold or reason
+
+        # Check actual occupants, including differently-cased aliases, before
+        # any publication. A wrong-case recorded result or unrelated file holds
+        # the new group; the group's own exact unrecorded candidate is left to
+        # the existing adoption path.
+        try:
+            with os.scandir(self._day_folder) as entries:
+                occupants = sorted(
+                    (entry.name, entry.path) for entry in entries
+                )
+        except OSError:
+            occupants = []
+        for plan in plans:
+            if plan.hold or not plan.planned_name or not plan.pending:
+                continue
+            if plan.recorded:
+                continue
+            own_candidates = {exact_path_key(path) for path in plan.unrecorded}
+            for name, path in occupants:
+                if not self._same_destination_slot(name, plan.planned_name):
+                    continue
+                if exact_path_key(path) in own_candidates:
+                    continue
+                reason = (
+                    f"its destination slot \"{plan.planned_name}\" is already "
+                    f"occupied by \"{name}\", so nothing was overwritten"
+                )
+                plan.hold = reason
+                break
+
+        # An old in-folder finished-output record for a folder whose exact file
+        # is missing (or differently cased) leaves that folder's role unresolved:
+        # foreign-name groups inside it are held rather than given a new result.
+        clipped = []
+        for plan in plans:
+            for clip in plan.group.clips:
+                clipped.append((plan, clip))
+        for record in self._legacy_records_all():
+            folder_name = record.path.replace("\\", "/").split("/", 1)[0]
+            folder_path = day_folders.person_folder_path(
+                self._day_folder, folder_name
+            )
+            folder_key = exact_path_key(folder_path)
+            if folder_key not in self._folder_records:
+                continue
+            for other in plans:
+                if other.group.person == folder_name or other.hold:
+                    continue
+                if any(
+                    exact_path_key(os.path.dirname(path)) == folder_key
+                    for path in other.pending
+                ):
+                    other.hold = (
+                        f"the folder holds an old finished-output record for "
+                        f"'{folder_name}' whose exact file is missing, so this "
+                        f"foreign-name group is held"
+                    )
+
+        # Unresolved leftovers beside a recorded result are a specific sign of
+        # historical mixed coverage: foreign groups sharing that source folder
+        # are held too until exact evidence excludes them.
+        for owner in plans:
+            if not owner.recorded:
+                continue
+            source_folders = set(owner.group.folders)
+            natural = day_folders.person_folder_path(
+                self._day_folder, owner.group.person
+            )
+            if exact_path_key(natural) in self._folder_records:
+                source_folders.add(natural)
+            pending_inside = any(
+                os.path.dirname(path) in source_folders for path in owner.pending
+            )
+            for folder in source_folders:
+                folder_key = exact_path_key(folder)
+                stale_inside = any(
+                    exact_path_key(os.path.dirname(clip.path)) == folder_key
+                    and self._is_handled(clip.path)
+                    and os.path.exists(clip.path)
+                    for _plan, clip in clipped
+                )
+                if not (pending_inside or stale_inside):
+                    continue
+                for other in plans:
+                    if other.group.person == owner.group.person:
+                        continue
+                    if not any(
+                        exact_path_key(os.path.dirname(path)) == folder_key
+                        for path in other.pending
+                    ):
+                        continue
+                    if other.hold:
+                        continue
+                    other.hold = (
+                        f"the recorded result \"{os.path.basename(owner.recorded[0])}\" "
+                        f"shares its source folder with unresolved Originals, "
+                        f"so historical mixed coverage is unresolved"
+                    )
+        return plans
+
+    def _group_result_kind(
+        self, person: str, result: PersonResult, results_before: set
+    ) -> Tuple[str, str]:
+        after = self._recorded_results_for_group(person)
+        new = [path for path in after if path not in results_before]
+        if new:
+            return "new", os.path.basename(new[0])
+        if result.settled:
+            return "settled", ""
+        if after:
+            return "already", os.path.basename(after[0])
+        return "settled", ""
+
+    def _run_exact_group_day(
+        self, layout: DayLayout, left: List[PersonResult]
+    ) -> DayResult:
+        """Clean one Windows day through exact Clip-name groups."""
+        note = self._note
+        plans = self._plan_exact_groups(layout)
+        failed_key = {item.person for item in left}
+
+        for plan in plans:
+            if self._handoff_stop_requested():
+                return self._stopped_for_handoff(layout, left)
+            person = plan.group.person
+            if person in failed_key or person in self._recovery_handled:
+                continue
+            pending = [
+                clip.path
+                for clip in plan.group.clips
+                if not self._is_handled(clip.path)
+            ]
+            clip_paths = [clip.path for clip in plan.group.clips]
+            folders = plan.group.folders
+            held_existing = [
+                clip.path
+                for clip in plan.group.clips
+                if os.path.exists(clip.path)
+            ]
+            if plan.hold and (pending or held_existing):
+                self._record_group_outcome(person, "unfinished", plan.hold)
+                for path in pending or held_existing:
+                    relative = self._relative(path).replace("\\", "/")
+                    detail = plan.hold
+                    claim_problem = self._receipt_claim_problems.get(relative)
+                    if claim_problem:
+                        detail += (
+                            "; the recovery record claim was not accepted: "
+                            f"{claim_problem}"
+                        )
+                    note.append_once(
+                        NoteRecord(
+                            NOTE_SKIPPED,
+                            path=relative,
+                            detail=detail,
+                        )
+                    )
+                    self._pending_original_paths.add(relative)
+                logger.error(f"{person}: {plan.hold}.")
+                left.append(PersonResult.failed(person, plan.hold))
+                continue
+
+            if not pending:
+                promoted_result = (
+                    plan.recorded[0]
+                    if plan.recorded
+                    else self._named_day_file_for(person)
+                )
+                legacy = self._legacy_day_file_for(person)
+                if legacy is not None and promoted_result is None:
+                    if not self._gate_before_person(person):
+                        return self._stopped_at_gate(layout, left)
+                    self._gate_person_started(person)
+                    self._active_group_folders = folders or (
+                        os.path.dirname(legacy[1]),
+                    )
+                    self._active_group_paths = tuple(clip_paths)
+                    try:
+                        result = self._recover_legacy_day_file(person, legacy)
+                    finally:
+                        self._gate_person_ended(person)
+                        self._active_group_folders = ()
+                        self._active_group_paths = ()
+                    if not result.handled:
+                        left.append(result)
+                        self._record_group_outcome(
+                            person, "unfinished", result.reason
+                        )
+                    else:
+                        self._record_group_outcome(
+                            person,
+                            "already",
+                            os.path.basename(legacy[1]),
+                        )
+                    continue
+                if promoted_result is not None and (
+                    legacy is not None or self._stale_handled_originals(person)
+                ):
+                    if not self._gate_before_person(person):
+                        return self._stopped_at_gate(layout, left)
+                    self._gate_person_started(person)
+                    self._active_group_folders = folders or (
+                        day_folders.person_folder_path(self._day_folder, person),
+                    )
+                    self._active_group_paths = tuple(clip_paths)
+                    try:
+                        finished = self._finish_stale_handled_originals(
+                            person, promoted_result
+                        )
+                    finally:
+                        self._gate_person_ended(person)
+                        self._active_group_folders = ()
+                        self._active_group_paths = ()
+                    if not finished.handled:
+                        left.append(finished)
+                        self._record_group_outcome(
+                            person, "unfinished", finished.reason
+                        )
+                    else:
+                        self._record_group_outcome(
+                            person,
+                            "already",
+                            os.path.basename(promoted_result),
+                        )
+                    continue
+                if promoted_result is not None:
+                    self._record_group_outcome(
+                        person,
+                        "already",
+                        os.path.basename(promoted_result),
+                    )
+                    continue
+                # Every Clip is already in the note (for example a protected
+                # settled verdict). Report it without inventing a result.
+                verdicts = [
+                    clip.path
+                    for clip in plan.group.clips
+                    if any(
+                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                        and record.path
+                        and record.path.replace("\\", "/")
+                        == self._relative(clip.path).replace("\\", "/")
+                        for record in note.all_records()
+                    )
+                ]
+                if verdicts:
+                    self._record_group_outcome(person, "settled", "")
+                for clip in plan.group.clips:
+                    relative = self._relative(clip.path).replace("\\", "/")
+                    if os.path.exists(clip.path) and any(
+                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                        and record.path
+                        and record.path.replace("\\", "/") == relative
+                        for record in note.all_records()
+                    ):
+                        self._protected_original_paths.add(relative)
+                continue
+
+            if self._input_guard is not None and (
+                pending
+                or self._named_day_file_for(person) is not None
+                or self._unrecorded_day_file_for(person) is not None
+                or self._legacy_day_file_for(person) is not None
+                or self._stale_handled_originals(person)
+            ):
+                guard_problem = self._guard_recheck("processing")
+                if guard_problem is not None:
+                    left.append(
+                        PersonResult.failed(
+                            person, guard_problem, machine_fault=True
+                        )
+                    )
+                    self._record_group_outcome(
+                        person, "unfinished", guard_problem
+                    )
+                    continue
+            if self._strict_prior_results:
+                prior_problem = self._strict_prior_problem(person, pending)
+                if prior_problem is not None:
+                    left.append(PersonResult.failed(person, prior_problem))
+                    self._record_group_outcome(
+                        person, "unfinished", prior_problem
+                    )
+                    continue
+
+            recorded_result = (
+                plan.recorded[0]
+                if plan.recorded
+                else self._named_day_file_for(person)
+            )
+            if recorded_result is not None:
+                if not self._gate_before_person(person):
+                    return self._stopped_at_gate(layout, left)
+                self._gate_person_started(person)
+                self._active_group_folders = folders
+                self._active_group_paths = tuple(clip_paths)
+                try:
+                    finished = self._finish_leftover_originals(
+                        person, recorded_result, pending
+                    )
+                finally:
+                    self._gate_person_ended(person)
+                    self._active_group_folders = ()
+                    self._active_group_paths = ()
+                if not finished.handled:
+                    left.append(finished)
+                    self._record_group_outcome(
+                        person, "unfinished", finished.reason
+                    )
+                else:
+                    detail = os.path.basename(recorded_result)
+                    still = [
+                        path
+                        for path in pending
+                        if os.path.exists(path)
+                    ]
+                    if still:
+                        detail += ", pending Originals kept"
+                    self._record_group_outcome(person, "already", detail)
+                continue
+
+            logger.info(
+                f"{person}: {len(pending)} Clip(s) to handle, "
+                f"{len(clip_paths)} Clip(s) in the group."
+            )
+            gate_problem = self.person_disk_gate(person, pending)
+            if gate_problem is not None:
+                return self._stopped(
+                    layout,
+                    reason=f"not enough room for {person}'s day",
+                    messages=(gate_problem,),
+                    problem=f"not enough disk room for {person}'s day",
+                    unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
+                )
+            if not self._gate_before_person(person):
+                return self._stopped_at_gate(layout, left)
+            self._gate_person_started(person)
+            self._active_group_folders = folders
+            self._active_group_paths = tuple(clip_paths)
+            results_before = set(self._recorded_results_for_group(person))
+            try:
+                result = self.finish_person(person, clip_paths)
+            finally:
+                self._gate_person_ended(person)
+                self._active_group_folders = ()
+                self._active_group_paths = ()
+            if not result.handled:
+                if result.refuses_run:
+                    return self._stopped(
+                        layout,
+                        reason=(
+                            f"not enough disk room to repair {person}'s damaged "
+                            f"Clips"
+                        ),
+                        messages=(result.reason,),
+                        unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
+                    )
+                disk_problem = self._disk_below_floor_problem(
+                    f"while finishing {person}'s day"
+                )
+                if disk_problem is not None:
+                    left.append(result)
+                    return self._stopped(
+                        layout,
+                        reason=f"{person} was not finished because the disk filled",
+                        messages=(disk_problem,),
+                        problem=(
+                            f"{person} was not finished because the disk filled"
+                        ),
+                        unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
+                    )
+                left.append(result)
+                self._record_group_outcome(
+                    person, "unfinished", result.reason
+                )
+                if self._defer_folder_closeout:
+                    for path in pending:
+                        self._pending_original_paths.add(
+                            self._relative(path).replace("\\", "/")
+                        )
+                logger.error(
+                    f"{person}: the day was left unfinished; the run carries on "
+                    f"with the next person. {result.reason}"
+                )
+                continue
+            kind, detail = self._group_result_kind(
+                person, result, results_before
+            )
+            self._record_group_outcome(person, kind, detail)
+            if result.settled:
+                self._recycle_settled_stubs(person, pending)
+            for path in pending:
+                if os.path.exists(path):
+                    relative = self._relative(path).replace("\\", "/")
+                    verdict = any(
+                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                        and record.path
+                        and record.path.replace("\\", "/") == relative
+                        for record in note.all_records()
+                    )
+                    if verdict:
+                        self._protected_original_paths.add(relative)
+                    else:
+                        self._pending_original_paths.add(relative)
+            below_floor = self._disk_below_floor_problem(
+                f"after {person}'s day"
+            )
+            if below_floor is not None and self._has_pending_work(layout):
+                return self._stopped(
+                    layout,
+                    reason="the disk filled after a person's day was finished",
+                    messages=(below_floor,),
+                    unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
+                )
+
+        # Wrong-day named Clips are left and reported, never moved across days.
+        for path in layout.wrong_day:
+            if not os.path.exists(path):
+                continue
+            relative = self._relative(path).replace("\\", "/")
+            parsed = parse_clip_name(os.path.basename(path))
+            said = parsed.person if parsed is not None and parsed.person else ""
+            carried = parsed.date if parsed is not None else None
+            detail = (
+                f"its Clip name carries Recording Day "
+                f"{carried.isoformat() if carried else 'unknown'}, not this Day "
+                f"Folder's {layout.day.isoformat()}, so it was left where it is "
+                f"and never moved across days"
+            )
+            note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
+            )
+            self._pending_original_paths.add(relative)
+            if said:
+                left.append(PersonResult.failed(said, detail))
+                self._record_group_outcome(said, "unfinished", detail)
+        for path in layout.unsafe_folders:
+            relative = self._relative(path).replace("\\", "/")
+            detail = (
+                "it is a link, junction or other redirected entry, not a safe "
+                "ordinary Person Folder, so it was left untouched"
+            )
+            note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
+            )
+            name = os.path.basename(path)
+            left.append(PersonResult.failed(name, detail))
+            self._record_group_outcome(name, "unfinished", detail)
+
+        self._close_out_affected_folders()
+
+        # Any surviving Original that is not a settled protected verdict is
+        # pending work, even when a valid result already exists beside it.
+        for plan in plans:
+            for clip in plan.group.clips:
+                if not os.path.exists(clip.path):
+                    continue
+                relative = self._relative(clip.path).replace("\\", "/")
+                verdict = any(
+                    record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                    and record.path
+                    and record.path.replace("\\", "/") == relative
+                    for record in note.all_records()
+                )
+                if verdict:
+                    self._protected_original_paths.add(relative)
+                else:
+                    self._pending_original_paths.add(relative)
+        for path in (
+            note.records(NOTE_LOST)
+            + note.records(NOTE_EMPTY)
+            + note.records(NOTE_PICTURELESS)
+        ):
+            if path.path and os.path.exists(self._path_of(path.path)):
+                self._protected_original_paths.add(path.path.replace("\\", "/"))
+
+        if left:
+            stopped = next((item for item in left if item.stopped), None)
+            if stopped is not None:
+                return self._stopped(
+                    layout,
+                    reason=stopped.stopped,
+                    messages=(),
+                    unfinished=self._unfinished_lines(left),
+                    action=stopped.action,
+                    always_report=True,
+                    machine_fault=True,
+                )
+            reason = self._unfinished_reason(left)
+            return self._stopped(
+                layout,
+                reason=reason,
+                messages=(),
+                unfinished=self._unfinished_lines(left),
+                always_report=True,
+                machine_fault=any(item.machine_fault for item in left),
+            )
+
+        if self._handoff_stop_requested():
+            return self._stopped_for_handoff(layout, left)
         summary = self._summarise(layout, complete=True)
         self._write_summary_block(summary)
         note.append(
@@ -6919,6 +9045,26 @@ class DayCleanup:
             if "/" not in final_relative and final_relative == final_name
             else ""
         )
+        def allow_original_relative(relative: str) -> bool:
+            parts = relative.split("/")
+            if len(parts) != 2:
+                return False
+            if parts[0] == person_name:
+                return True
+            if self._file_ops is not None:
+                return False
+            if not self._layout_day:
+                return False
+            folder = os.path.join(self._day_folder, parts[0])
+            try:
+                info = os.lstat(folder)
+            except OSError:
+                return False
+            if not stat_module.S_ISDIR(info.st_mode) or is_reparse_point(info):
+                return False
+            parsed = parse_clip_name(parts[1])
+            return parsed is not None and parsed.person == person_name
+
         return ledger.proven_originals(
             receipts,
             person_name=person_name,
@@ -6928,6 +9074,9 @@ class DayCleanup:
             note_kind=note_kind,
             actual_file_in_folder=self._actual_file_in_folder,
             report_problem=self._record_claim_problem,
+            allow_original_relative=(
+                allow_original_relative if self._file_ops is None else None
+            ),
         )
 
     def _receipt_proven_mismatches(
@@ -7033,6 +9182,7 @@ class DayCleanup:
                     )
         return None
 
+    @_guarded_mutation("reconciling cleanup recovery records")
     def _reconcile_recovery(self, layout: DayLayout) -> RecoveryOutcome:
         if self._disposition is None:
             return RecoveryOutcome()
@@ -7400,7 +9550,8 @@ class DayCleanup:
                 return PersonResult.failed(person_name, coverage)
 
             if (
-                self.pictureless_day_file == PICTURELESS_SOUND_ONLY
+                self._android_policy()
+                and self.pictureless_day_file == PICTURELESS_SOUND_ONLY
                 and self._day_holds_no_picture(healed)
             ):
                 built = self._finish_sound_only_day(person_name, healed)
@@ -7608,9 +9759,55 @@ class DayCleanup:
             name = parse_clip_name(os.path.basename(path))
             if name is None or name.person != person_name:
                 continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
+                continue
             if self._relative(path).replace("\\", "/") in named:
                 return path
         return None
+
+    def _recorded_results_for_group(
+        self, person_name: str
+    ) -> List[str]:
+        """Return every recorded top-level result bearing this exact group name."""
+        named = self._recorded_day_file_names()
+        found: List[str] = []
+        for path in self._top_level_clip_files():
+            name = parse_clip_name(os.path.basename(path))
+            if name is None or name.person != person_name:
+                continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
+                continue
+            if self._relative(path).replace("\\", "/") in named:
+                found.append(path)
+        return found
+
+    def _unrecorded_results_for_group(
+        self, person_name: str
+    ) -> List[str]:
+        """Return every unrecorded top-level person-part file for this group."""
+        named = self._recorded_day_file_names()
+        found: List[str] = []
+        for path in self._top_level_clip_files():
+            name = parse_clip_name(os.path.basename(path))
+            if name is None or not name.person or name.person != person_name:
+                continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
+                continue
+            if self._relative(path).replace("\\", "/") not in named:
+                found.append(path)
+        return found
 
     def _unrecorded_day_file_for(self, person_name: str) -> Optional[str]:
         """Return a person-part file at the top the day note does not name.
@@ -7625,6 +9822,12 @@ class DayCleanup:
         for path in self._top_level_clip_files():
             name = parse_clip_name(os.path.basename(path))
             if name is None or not name.person or name.person != person_name:
+                continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
                 continue
             if self._relative(path).replace("\\", "/") not in named:
                 return path
@@ -7733,6 +9936,7 @@ class DayCleanup:
     # D6: Originals left after the record, proved and finished off
     # ------------------------------------------------------------------
 
+    @_guarded_mutation("disposing leftover Originals")
     def _finish_leftover_originals(
         self, person_name: str, day_file: str, pending: Sequence[str]
     ) -> PersonResult:
@@ -7771,7 +9975,15 @@ class DayCleanup:
         from . import cleanup_checks
 
         combined = list(pending)
-        for claimed in self._receipt_proven_mismatches(person_name, day_file):
+        if self._defer_folder_closeout:
+            claimed_paths = list(
+                self._receipt_proven_originals(person_name, day_file).values()
+            )
+        else:
+            claimed_paths = list(
+                self._receipt_proven_mismatches(person_name, day_file)
+            )
+        for claimed in claimed_paths:
             if exact_path_key(claimed) not in {exact_path_key(path) for path in combined}:
                 combined.append(claimed)
         for path in combined:
@@ -7779,6 +9991,24 @@ class DayCleanup:
         expectation = self._day_file_expectation(person_name, combined)
         if not expectation.measured:
             self._say_already_at_the_top(person_name, day_file, pending)
+            stubs = self._recyclable_stub_subset(
+                expectation.stubs, person_name
+            )
+            # A stub beside undecided work stays. Only when every combined path
+            # is conclusively resolved as a stub or a protected pictureless
+            # Clip may the recorded result's success authorize moving stubs.
+            resolved = {
+                exact_path_key(path) for path in expectation.stubs
+            } | {
+                exact_path_key(path) for path in expectation.pictureless
+            }
+            unresolved = [
+                path
+                for path in combined
+                if exact_path_key(path) not in resolved
+            ]
+            if stubs and not unresolved:
+                self._recycle_and_record(stubs)
             self._recycle_stale_handled_originals(person_name)
             return PersonResult(person=person_name)
 
@@ -7822,14 +10052,34 @@ class DayCleanup:
         for original in expectation.silenced:
             self._note_silence_fill(original)
 
+        protected_keys = {
+            exact_path_key(path) for path in expectation.pictureless
+        }
+        disposable: List[str] = []
+        for path in combined:
+            key = exact_path_key(path)
+            if key in protected_keys:
+                continue
+            if key in self._stub_proofs:
+                verified = self._recyclable_stub_subset((path,), person_name)
+                if not verified:
+                    continue
+                disposable.extend(verified)
+                continue
+            disposable.append(path)
+        if not disposable:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            self._recycle_stale_handled_originals(person_name)
+            return PersonResult(person=person_name)
         self._recycle_and_record(
-            tuple(combined) + self._empty_originals_for(person_name)
+            tuple(disposable) + self._empty_originals_for(person_name)
         )
         self._recycle_stale_handled_originals(person_name)
         promoted = PromotedDay(
             person=person_name,
-            person_folder=os.path.dirname(combined[0]),
+            person_folder=os.path.dirname(disposable[0]),
             day_file=day_file,
+            folders=self._active_folders(os.path.dirname(disposable[0])),
         )
         return self._dispose_person_folder(promoted)
 
@@ -7935,6 +10185,18 @@ class DayCleanup:
                 relative = self._relative(path).replace("\\", "/")
                 if relative in receipt_proven:
                     stale.append(path)
+        if self._defer_folder_closeout and self._active_group_paths:
+            seen = {exact_path_key(path) for path in stale}
+            for path in self._active_group_paths:
+                if exact_path_key(path) in seen:
+                    continue
+                if not os.path.isfile(path) or not is_clip_file_name(
+                    os.path.basename(path)
+                ):
+                    continue
+                relative = self._relative(path).replace("\\", "/")
+                if relative in handled and relative not in finished:
+                    stale.append(path)
         return sorted(stale, key=lambda path: os.path.basename(path).casefold())
 
     def _finished_day_file_paths(self) -> set:
@@ -7947,6 +10209,22 @@ class DayCleanup:
             for record in self._note.records(kind)
             if record.path
         }
+
+    def _legacy_records_all(self) -> Tuple[NoteRecord, ...]:
+        """Return every old in-folder finished-output record, exact or not."""
+        if self._note is None:
+            return ()
+        found: List[NoteRecord] = []
+        for kind in (NOTE_FIXED, NOTE_MERGED):
+            for record in self._note.records(kind):
+                if not record.path:
+                    continue
+                relative = record.path.replace("\\", "/")
+                parts = relative.split("/")
+                if len(parts) != 2 or not is_clip_file_name(parts[1]):
+                    continue
+                found.append(record)
+        return tuple(found)
 
     def _legacy_day_records(self, person_name: str) -> Tuple[NoteRecord, ...]:
         """Return the old-style finished records for one person's folder.
@@ -8019,6 +10297,7 @@ class DayCleanup:
             found.append(path)
         return found
 
+    @_guarded_mutation("recovering a legacy day file")
     def _recover_legacy_day_file(
         self, person_name: str, legacy: Tuple[NoteRecord, str]
     ) -> PersonResult:
@@ -8071,6 +10350,7 @@ class DayCleanup:
             person=person_name,
             person_folder=os.path.dirname(source_path),
             day_file=target,
+            folders=self._active_folders(os.path.dirname(source_path)),
         )
         return self._dispose_person_folder(promoted)
 
@@ -8332,6 +10612,7 @@ class DayCleanup:
             return _one_line(str(error))
         return None
 
+    @_guarded_mutation("recycling legacy day file Originals")
     def _recycle_legacy_day_files(self, person_name: str) -> None:
         """Recycle older finished day files left in her folder beside the day.
 
@@ -8377,6 +10658,7 @@ class DayCleanup:
                     )
                 )
 
+    @_guarded_mutation("recycling stale handled Originals")
     def _recycle_stale_handled_originals(self, person_name: str) -> None:
         """Clear stale handled Originals only with independent disposal proof.
 
@@ -8446,7 +10728,10 @@ class DayCleanup:
                         detail=STALE_ORIGINAL_RECYCLED_DETAIL,
                     )
                 )
+            if self._defer_folder_closeout:
+                self._note_affected_folder(os.path.dirname(path))
 
+    @_guarded_mutation("finishing handled Originals")
     def _finish_stale_handled_originals(
         self, person_name: str, day_file: str
     ) -> PersonResult:
@@ -8476,12 +10761,12 @@ class DayCleanup:
             self._say_already_at_the_top(person_name, day_file)
             return PersonResult(person=person_name)
         self._recycle_stale_handled_originals(person_name)
+        folder = day_folders.person_folder_path(self._day_folder, person_name)
         promoted = PromotedDay(
             person=person_name,
-            person_folder=day_folders.person_folder_path(
-                self._day_folder, person_name
-            ),
+            person_folder=folder,
             day_file=day_file,
+            folders=self._active_folders(folder),
         )
         return self._dispose_person_folder(promoted)
 
@@ -8489,6 +10774,7 @@ class DayCleanup:
     # D5: a day file at the top the note does not name, proved and adopted
     # ------------------------------------------------------------------
 
+    @_guarded_mutation("adopting an unrecorded day file")
     def _adopt_stray_day_file(
         self, person_name: str, stray: str, pending: Sequence[str]
     ) -> PersonResult:
@@ -8591,14 +10877,31 @@ class DayCleanup:
                     folder, ADOPTED_ORIGINALS_KEPT_DETAIL
                 )
             return PersonResult(person=person_name)
+        protected_keys = {
+            exact_path_key(path) for path in expectation.pictureless
+        }
+        disposable: List[str] = []
+        for path in pending:
+            key = exact_path_key(path)
+            if key in protected_keys:
+                continue
+            if key in self._stub_proofs:
+                verified = self._recyclable_stub_subset((path,), person_name)
+                if not verified:
+                    continue
+                disposable.extend(verified)
+                continue
+            disposable.append(path)
         self._recycle_and_record(
-            tuple(pending) + self._empty_originals_for(person_name)
+            tuple(disposable) + self._empty_originals_for(person_name)
         )
         self._recycle_stale_handled_originals(person_name)
+        anchor = disposable[0] if disposable else pending[0]
         promoted = PromotedDay(
             person=person_name,
-            person_folder=os.path.dirname(pending[0]),
+            person_folder=os.path.dirname(anchor),
             day_file=stray,
+            folders=self._active_folders(os.path.dirname(anchor)),
         )
         return self._dispose_person_folder(promoted)
 
@@ -8664,6 +10967,8 @@ class DayCleanup:
         pieces: List[object] = []
         silenced: List[str] = []
         empties: List[str] = []
+        stub_paths: List[str] = []
+        pictureless_paths: List[str] = []
         contributing = 0
         admitted_exact = None
         wanted = ""
@@ -8672,6 +10977,15 @@ class DayCleanup:
             for path in ordered:
                 file_name = os.path.basename(path)
                 relative = self._relative(path)
+                if not self._android_policy():
+                    proof = self._stub_proofs.get(exact_path_key(path))
+                    if proof is None:
+                        proof = self._prove_stub(path, relative)
+                        if proof is not None:
+                            self._remember_stub_proof(proof)
+                    if proof is not None:
+                        stub_paths.append(path)
+                        continue
                 measured = self._measured_unit(path)
 
                 if measured is not None and measured.damaged:
@@ -8721,6 +11035,25 @@ class DayCleanup:
                             name=wanted,
                             problem=f'"{file_name}" could not be read whole in her folder',
                         )
+                    if not self._android_policy():
+                        # Windows picture-first: no recoverable picture with real
+                        # sound/other payload is omitted and retained, never
+                        # counted as a black picture. Unknown payload blocks the
+                        # expectation rather than being guessed.
+                        if self._windows_pictureless_state(
+                            path, relative, kinds
+                        ):
+                            pictureless_paths.append(path)
+                            continue
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" could not be read whole in her '
+                                f"folder"
+                            ),
+                            stubs=tuple(stub_paths),
+                            pictureless=tuple(pictureless_paths),
+                        )
                     reading = self._sound_reading(path)
                     if reading is None:
                         return DayFileExpectation(
@@ -8767,6 +11100,8 @@ class DayCleanup:
                     "her Clips hold nothing that was ever recorded, so no day "
                     "file could have been built from them"
                 ),
+                stubs=tuple(stub_paths),
+                pictureless=tuple(pictureless_paths),
             )
         return DayFileExpectation(
             name=wanted,
@@ -8775,6 +11110,8 @@ class DayCleanup:
             silenced=tuple(silenced),
             empties=tuple(empties),
             admitted_exact=admitted_exact,
+            stubs=tuple(stub_paths),
+            pictureless=tuple(pictureless_paths),
         )
 
     def _park_stray_day_file(self, person_name: str, stray: str) -> bool:
@@ -8904,6 +11241,7 @@ class DayCleanup:
         self._register_owned_scratch(temporary)
         return temporary
 
+    @_guarded_mutation("publishing a day file or disposing Originals")
     def _promote_day_file(
         self,
         person_name: str,
@@ -8951,6 +11289,30 @@ class DayCleanup:
             auxiliary_records=auxiliary_records,
         )
 
+        parent = os.path.dirname(os.path.abspath(final_path))
+        parent_problem = ""
+        if not os.path.isdir(parent):
+            parent_problem = "its destination parent folder is missing"
+        else:
+            try:
+                parent_info = os.lstat(parent)
+                if is_reparse_point(parent_info):
+                    parent_problem = (
+                        "its destination parent folder is a link or redirect"
+                    )
+            except OSError as error:
+                parent_problem = (
+                    f"its destination parent folder could not be read "
+                    f"({_one_line(str(error))})"
+                )
+        if parent_problem:
+            return self._promotion_failed(
+                person_name,
+                DAY_FILE_NOT_MOVED_SAID.format(
+                    person=person_name, reason=parent_problem
+                ),
+                self._relative(final_path),
+            )
         if os.path.lexists(final_path):
             return self._promotion_failed(
                 person_name,
@@ -9169,9 +11531,12 @@ class DayCleanup:
                 person_name, healed, context, final_path, folder
             )
 
-        # P5: the Windows recycle bin and folder disposal, unchanged.
+        # P5: the Windows recycle bin and folder disposal, with verified
+        # payload-free stubs recycled only now that the final-name result is
+        # recorded. Pictureless Originals are deliberately absent and stay kept.
+        stubs = self._verified_stub_paths(person_name)
         self._recycle_and_record(
-            healed.originals + self._empty_originals_for(person_name)
+            healed.originals + self._empty_originals_for(person_name) + stubs
         )
         self._recycle_stale_handled_originals(person_name)
 
@@ -9180,6 +11545,7 @@ class DayCleanup:
             person_folder=folder,
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
+            folders=self._active_folders(folder),
         )
 
     def _rollback_publication(
@@ -9301,6 +11667,7 @@ class DayCleanup:
                     person_folder=folder,
                     day_file=final_path,
                     missing_seconds=healed.missing_seconds,
+                    folders=self._active_folders(folder),
                 )
             )
         self._note.append_once(
@@ -9315,6 +11682,7 @@ class DayCleanup:
             person_folder=folder,
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
+            folders=self._active_folders(folder),
         )
 
     def _record_kept_intentionally(
@@ -9422,6 +11790,86 @@ class DayCleanup:
         )
         return PersonResult.failed(person_name, reason)
 
+    def _active_folders(self, fallback: Optional[str] = None) -> Tuple[str, ...]:
+        """Return the physical folders of the group being handled right now."""
+        if self._active_group_folders:
+            return tuple(self._active_group_folders)
+        if fallback:
+            return (fallback,)
+        return ()
+
+    def _note_affected_folder(self, path: str) -> None:
+        """Remember one physical Person Folder to revisit after dispositions."""
+        key = exact_path_key(path)
+        if key not in {
+            exact_path_key(item) for item in self._affected_folders
+        }:
+            self._affected_folders.append(path)
+
+    def _folder_recording_hold(self, folder: str) -> Optional[str]:
+        """Return why *folder* is reserved or claimed for recording, else None."""
+        parent = os.path.dirname(self._day_folder)
+        if not os.path.isdir(parent):
+            return None
+        name = os.path.basename(self._day_folder)
+        prefix = name[:-9] if len(name) > 8 and name[-9] == "-" else ""
+        day = self._layout_day or recording_day_from_folder_name(name)
+        if day is None:
+            return None
+        book = RecordingClaimBook(parent, prefix)
+        folder_key = os.path.normcase(os.path.abspath(folder))
+        try:
+            users = book._users_dir(day)
+            with os.scandir(users) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json") or not entry.is_file():
+                        continue
+                    try:
+                        with open(entry.path, "r", encoding="utf-8") as handle:
+                            record = json.load(handle)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    claimed = record.get("folder_path")
+                    if isinstance(claimed, str) and os.path.normcase(
+                        os.path.abspath(claimed)
+                    ) == folder_key:
+                        return "it is claimed for recording"
+                    recorded_folder = self._folder_records.get(
+                        exact_path_key(folder)
+                    )
+                    if (
+                        recorded_folder is not None
+                        and record.get("folder_device") == recorded_folder.device
+                        and record.get("folder_inode") == recorded_folder.inode
+                    ):
+                        return "it is claimed for recording"
+        except OSError:
+            pass
+        try:
+            clips = book._clips_dir(day)
+            with os.scandir(clips) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json") or not entry.is_file():
+                        continue
+                    try:
+                        with open(entry.path, "r", encoding="utf-8") as handle:
+                            record = json.load(handle)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    clip_path = record.get("clip_path")
+                    if isinstance(clip_path, str) and os.path.normcase(
+                        os.path.dirname(os.path.abspath(clip_path))
+                    ) == folder_key:
+                        return "it has a reserved Clip slot for recording"
+        except OSError:
+            pass
+        return None
+
+    @_guarded_mutation("disposing a Person Folder")
     def _dispose_person_folder(self, promoted: PromotedDay) -> PersonResult:
         """P6: send the folder to the bin, and only when it holds nothing.
 
@@ -9431,7 +11879,17 @@ class DayCleanup:
         is, and the sentence says how many files a human will find inside it. The
         number is read from the folder itself, never from a count of what this run
         expected to be there.
+
+        On Windows the exact-group run revisits every affected folder once after
+        all dispositions, so this method only records the folders for that final
+        closeout. Android and other callers keep the immediate single-folder
+        behaviour unchanged.
         """
+        if self._defer_folder_closeout:
+            self._pending_closeouts[promoted.person] = promoted
+            for folder in promoted.folders or (promoted.person_folder,):
+                self._note_affected_folder(folder)
+            return PersonResult(person=promoted.person)
         left_inside = self._files_inside(promoted.person_folder)
         if left_inside:
             # The folder still holds something before its own trip to the bin.
@@ -9471,6 +11929,163 @@ class DayCleanup:
             )
         )
         return PersonResult(person=promoted.person)
+
+    @_guarded_mutation("closing out affected folders")
+    def _close_out_affected_folders(self) -> None:
+        """Revisit every affected physical folder once and recycle only safe empties."""
+        if not self._defer_folder_closeout or self._closed_out:
+            return
+        self._closed_out = True
+        if not self._affected_folders:
+            return
+        folders = list(self._affected_folders)
+        pending_by_folder: Dict[str, List[PromotedDay]] = {}
+        for promoted in self._pending_closeouts.values():
+            for folder in promoted.folders or (promoted.person_folder,):
+                pending_by_folder.setdefault(exact_path_key(folder), []).append(
+                    promoted
+                )
+        results: Dict[str, str] = {}
+        for folder in folders:
+            key = exact_path_key(folder)
+            promoted_here = pending_by_folder.get(key, [])
+            person = promoted_here[0].person if promoted_here else ""
+            if person:
+                exact_folder = day_folders.person_folder_path(
+                    self._day_folder, person
+                )
+                if exact_path_key(exact_folder) == key:
+                    self._recycle_legacy_day_files(person)
+            relative = self._relative(folder).replace("\\", "/")
+            if not os.path.exists(folder):
+                results[key] = "gone"
+                continue
+            try:
+                with os.scandir(folder) as entries:
+                    remaining = list(entries)
+            except OSError as error:
+                reason = f"could not be read ({_one_line(str(error))})"
+                results[key] = "retained:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because it {reason}"
+                )
+                logger.warning(
+                    f"'{relative}' was left in place because it {reason}."
+                )
+                continue
+            if remaining:
+                count = len(remaining)
+                results[key] = f"left:{count}"
+                self._folder_outcomes.append(
+                    f"{relative} - folder left because it still holds {count} "
+                    f"{'entry' if count == 1 else 'entries'}"
+                )
+                continue
+            record = self._folder_records.get(key)
+            try:
+                current = os.lstat(folder)
+            except OSError as error:
+                reason = f"could not be read ({_one_line(str(error))})"
+                results[key] = "retained:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because it {reason}"
+                )
+                continue
+            if (
+                not stat_module.S_ISDIR(current.st_mode)
+                or is_reparse_point(current)
+                or record is None
+                or int(current.st_dev) != record.device
+                or int(current.st_ino) != record.inode
+            ):
+                reason = "it is not the same safe folder seen when the run began"
+                results[key] = "retained:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because {reason}"
+                )
+                logger.warning(
+                    f"'{relative}' was left in place because {reason}."
+                )
+                continue
+            reservation = self._folder_recording_hold(folder)
+            if reservation is not None:
+                results[key] = "retained:" + reservation
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because {reservation}"
+                )
+                logger.info(
+                    f"'{relative}' was left in place because {reservation}."
+                )
+                continue
+            try:
+                self._recycle(folder)
+            except Exception as error:
+                reason = _one_line(str(error))
+                results[key] = "stuck:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder could not be moved to the recycle "
+                    f"bin ({reason})"
+                )
+                continue
+            results[key] = "recycled"
+            self._folder_outcomes.append(f"{relative} - folder recycled")
+
+        # Write one PROMOTED sentence per finished day, in the wording existing
+        # notes already use for a single folder.
+        for person, promoted in self._pending_closeouts.items():
+            its_folders = list(
+                promoted.folders or (promoted.person_folder,)
+            )
+            its_results = [
+                results.get(exact_path_key(folder), "gone")
+                for folder in its_folders
+            ]
+            left_total = sum(
+                int(item.split(":", 1)[1])
+                for item in its_results
+                if item.startswith("left:")
+            )
+            held = next(
+                (
+                    item.split(":", 1)[1]
+                    for item in its_results
+                    if item.startswith("retained:")
+                ),
+                "",
+            )
+            stuck = next(
+                (
+                    item.split(":", 1)[1]
+                    for item in its_results
+                    if item.startswith("stuck:")
+                ),
+                "",
+            )
+            if left_total:
+                sentence = TOP_OF_DAY_FOLDER_LEFT_SAID.format(
+                    person=promoted.person,
+                    count=left_total,
+                    files=file_word(left_total),
+                )
+            elif stuck:
+                sentence = TOP_OF_DAY_FOLDER_STUCK_SAID.format(
+                    person=promoted.person, reason=stuck
+                )
+            elif held:
+                sentence = (
+                    f"{promoted.person}: her folder was left in place because "
+                    f"{held}."
+                )
+            else:
+                sentence = self._top_of_day_folder_sentence(promoted)
+            logger.info(sentence)
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_PROMOTED,
+                    path=self._relative(promoted.day_file),
+                    detail=sentence,
+                )
+            )
 
     def _top_of_day_folder_sentence(self, promoted: PromotedDay) -> str:
         """Return the sentence for a day file at the top whose folder is in the bin."""
@@ -9686,6 +12301,276 @@ class DayCleanup:
             )
         return survey
 
+    def _exact_entry_exists(self, path: str) -> bool:
+        """True only when the exact spelling is a direct ordinary file entry."""
+        absolute = os.path.abspath(path)
+        directory = os.path.dirname(absolute)
+        wanted = os.path.basename(absolute)
+        try:
+            with os.scandir(directory) as entries:
+                return any(
+                    entry.name == wanted
+                    and entry.is_file(follow_symlinks=False)
+                    for entry in entries
+                )
+        except OSError:
+            return False
+
+    def _remember_stub_proof(self, proof: StubProof) -> None:
+        key = exact_path_key(proof.path)
+        self._stub_proofs[key] = proof
+        self._disposition_identities[key] = proof.identity
+        if self._note is not None:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_STUB,
+                    path=proof.relative.replace("\\", "/"),
+                    detail=STUB_CLIP_NOTE,
+                )
+            )
+
+    def _prove_stub(self, path: str, relative: str) -> Optional[StubProof]:
+        """Return a StubProof only when every stub condition is conclusively met.
+
+        A zero-byte file needs the completed no-media refusal and physical EOF.
+        A nonzero file needs a complete bounded read (at most 4 KiB), a specific
+        completed corrupt-container/premature-EOF refusal, and structural proof
+        that every byte is empty/incomplete recorder MP4 metadata. Any fault or
+        incomplete answer raises :class:`ClipUnreadable`, so an undecided input
+        can never become an automatic omission or a loss.
+        """
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            raise ClipUnreadable(
+                f"'" + self._relative(path) + "' could not be checked as a stub: "
+                f"{_one_line(str(error))}"
+            ) from error
+        if (
+            not stat_module.S_ISREG(info.st_mode)
+            or is_reparse_point(info)
+            or int(getattr(info, "st_nlink", 1) or 1) > 1
+        ):
+            return None
+        if not self._exact_entry_exists(path):
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be matched to its exact file "
+                "entry, so it was not decided"
+            )
+        size = int(info.st_size)
+        if size > STUB_MAX_BYTES:
+            return None
+        try:
+            before = file_content_identity(path)
+        except Exception as error:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be identified before its "
+                f"stub check: {_one_line(str(error))}"
+            ) from error
+        if before is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be identified before its "
+                "stub check, so nothing was decided"
+            )
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(STUB_MAX_BYTES + 1)
+        except OSError as error:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be read for its stub check: "
+                f"{_one_line(str(error))}"
+            ) from error
+        if len(data) != size:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' changed while its stub proof was "
+                "being read, so it was left undecided"
+            )
+        if size == 0:
+            if data:
+                return None
+            stub_kind = "zero"
+        else:
+            if not mp4_metadata_only_stub_bytes(data):
+                return None
+            stub_kind = "metadata"
+        command = build_declared_span_command(self._tool_path, path)
+        try:
+            outcome = self._run(command)
+            complete = outcome_feed_complete(outcome)
+        except (MachineToolFault, ClipUnreadable):
+            raise
+        except Exception as error:
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' could not be run "
+                f"({_one_line(str(error))}), so nothing was decided"
+            ) from error
+        if not complete:
+            try:
+                detail = _one_line(
+                    outcome_read_error(outcome) or "output ended early"
+                )
+            except Exception:
+                detail = "output ended early"
+            raise EvidenceUnavailable(
+                f"the stub check of '{self._relative(path)}' was not complete "
+                f"({detail}), so nothing was decided"
+            )
+        try:
+            status = outcome_return_code(outcome)
+            text = outcome_diagnostic(outcome).casefold()
+        except Exception as error:
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' gave an unusable "
+                f"answer ({_one_line(str(error))}), so nothing was decided"
+            ) from error
+        if status == 0:
+            return None
+        if not outcome_is_recognized_media_refusal(outcome):
+            detail = _one_line(outcome_diagnostic(outcome))
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' ended with an "
+                f"unclassified status {status}"
+                + (f' ("{detail}")' if detail else "")
+                + ", so nothing was decided"
+            )
+        markers = (
+            ZERO_STUB_REFUSAL_MARKERS
+            if size == 0
+            else NONZERO_STUB_REFUSAL_MARKERS
+        )
+        if not any(marker in text for marker in markers):
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' refused the file "
+                "without the specific no-media or corrupt-container/premature-EOF "
+                "answer the stub rule requires, so it was left undecided"
+            )
+        try:
+            after = file_content_identity(path)
+        except Exception:
+            after = None
+        if after is None or not identity_matches(before, after):
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' changed during its stub proof, so it "
+                "was left undecided and in place"
+            )
+        return StubProof(
+            path=path,
+            relative=relative.replace("\\", "/"),
+            identity=before,
+            kind=stub_kind,
+        )
+
+    def _stub_identity_problem(self, proof: StubProof) -> Optional[str]:
+        """Return why a proved stub must not be moved now, or None."""
+        path = proof.path
+        if not self._exact_entry_exists(path):
+            return "its exact path is no longer the ordinary file that was proved"
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            return f"it could not be read before moving it ({_one_line(str(error))})"
+        if (
+            not stat_module.S_ISREG(info.st_mode)
+            or is_reparse_point(info)
+            or int(getattr(info, "st_nlink", 1) or 1) > 1
+        ):
+            return "it is no longer an ordinary single-link file"
+        try:
+            current = file_content_identity(path)
+        except Exception:
+            current = None
+        if current is None:
+            return "its identity could not be checked before moving it"
+        if not identity_matches(proof.identity, current):
+            return CHANGED_ORIGINAL_HELD_DETAIL
+        return None
+
+    def _recyclable_stub_subset(
+        self, paths: Sequence[str], person_name: str
+    ) -> Tuple[str, ...]:
+        """Recheck exact path/identity/bytes for each proved stub before moving."""
+        if self._android_policy():
+            return ()
+        found: List[str] = []
+        seen: set = set()
+        for path in paths:
+            key = exact_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            proof = self._stub_proofs.get(key)
+            if proof is None or not os.path.exists(path):
+                continue
+            problem = self._stub_identity_problem(proof)
+            if problem is not None:
+                self._report_held_original(person_name, path, problem)
+                continue
+            found.append(path)
+        return tuple(found)
+
+    def _verified_stub_paths(
+        self, person_name: str, *, only_active_group: bool = True
+    ) -> Tuple[str, ...]:
+        """Return proved stubs safe to recycle now, after identity recheck."""
+        if self._android_policy():
+            return ()
+        active = (
+            {exact_path_key(path) for path in self._active_group_paths}
+            if only_active_group and self._active_group_paths
+            else None
+        )
+        candidates = [
+            proof.path
+            for key, proof in list(self._stub_proofs.items())
+            if active is None or key in active
+        ]
+        return self._recyclable_stub_subset(candidates, person_name)
+
+    @_guarded_mutation("recycling settled stub Originals")
+    def _recycle_settled_stubs(
+        self, person_name: str, pending: Sequence[str]
+    ) -> None:
+        """Recycle proved stubs after a settled no-output day is recorded."""
+        if self._android_policy():
+            return
+        pending_keys = {exact_path_key(path) for path in pending}
+        stubs = [
+            path
+            for path in self._verified_stub_paths(person_name)
+            if exact_path_key(path) in pending_keys
+        ]
+        if not stubs:
+            return
+        for path in stubs:
+            proof = self._stub_proofs.get(exact_path_key(path))
+            if proof is not None:
+                self._disposition_identities[exact_path_key(path)] = proof.identity
+        self._recycle_and_record(tuple(stubs))
+
+    def _windows_pictureless_state(
+        self, path: str, relative: str, kinds: frozenset
+    ) -> bool:
+        """Return True when Windows proves this Clip has no recoverable picture.
+
+        A complete header naming no picture stream, with any non-picture stream
+        or usable real sound, is conclusive. When the header names no streams at
+        all and the bytes were not a proved stub, the payload is unknown and
+        undecided: it blocks the group instead of becoming a loss or omission.
+        """
+        if "Video" in kinds:
+            return False
+        if kinds:
+            self._note_byte_verdict(relative, NOTE_PICTURELESS)
+            return True
+        reading = self._sound_reading(path)
+        if reading is not None and reading.usable:
+            self._note_byte_verdict(relative, NOTE_PICTURELESS)
+            return True
+        # No picture stream, no sound stream, and not a proved stub: let the
+        # existing ladder complete its classified reads and reach the existing
+        # LOST verdict, or block on a fault/incomplete answer.
+        return False
+
     def _survey_clip(
         self, person_name: str, path: str, name: ClipName, relative: str
     ) -> "ClipSurvey":
@@ -9726,6 +12611,45 @@ class DayCleanup:
                 shape=self._surveyed_shape(path),
             )
 
+        if not self._android_policy():
+            # Windows picture-first: prove payload-free stubs, then apply the
+            # complete no-picture-stream evidence. A picture that exists, even
+            # damaged, keeps the ordinary ladder below.
+            proof = self._prove_stub(path, relative)
+            if proof is not None:
+                self._remember_stub_proof(proof)
+                logger.info(
+                    f'{person_name}: "{os.path.basename(path)}" is a proved '
+                    f"payload-free stub, so it is left out of the day and "
+                    f"nothing is missing because of it."
+                )
+                return ClipSurvey(
+                    path=path,
+                    relative=relative,
+                    name=name,
+                    healthy=healthy,
+                    stub=True,
+                )
+            kinds = self._stream_kinds(path)
+            if kinds is None:
+                raise ClipUnreadable(
+                    f"'{relative}' could not say what streams it holds, so the "
+                    "run could not classify its picture"
+                )
+            if self._windows_pictureless_state(path, relative, kinds):
+                logger.info(
+                    f'{person_name}: "{os.path.basename(path)}" has real sound '
+                    f"or other payload and no recoverable picture, so it is "
+                    f"left out of the day and its Original is kept."
+                )
+                return ClipSurvey(
+                    path=path,
+                    relative=relative,
+                    name=name,
+                    healthy=healthy,
+                    pictureless=True,
+                )
+
         if self._android_policy() and self._sound_reader is not None:
             reading = self._sound_reading(path)
             if reading is not None and reading.broken:
@@ -9733,20 +12657,21 @@ class DayCleanup:
                 if picture is not None and picture.frame_count > 0:
                     raise CorruptSoundClip(relative, CORRUPT_SOUND_REASON)
 
-        rescue_seconds = self._picture_rescue_seconds(path, healthy)
-        if rescue_seconds is not None:
-            logger.info(
-                f'{person_name}: "{os.path.basename(path)}" holds '
-                f"{spoken_seconds(rescue_seconds)} of real sound and no picture "
-                f"that can be kept, so it is rescued: the day file carries a black "
-                f"picture in its place."
-            )
-            return ClipSurvey(
-                path=path,
-                relative=relative,
-                name=name,
-                picture_rescue_seconds=rescue_seconds,
-            )
+        if self._android_policy():
+            rescue_seconds = self._picture_rescue_seconds(path, healthy)
+            if rescue_seconds is not None:
+                logger.info(
+                    f'{person_name}: "{os.path.basename(path)}" holds '
+                    f"{spoken_seconds(rescue_seconds)} of real sound and no picture "
+                    f"that can be kept, so it is rescued: the day file carries a black "
+                    f"picture in its place."
+                )
+                return ClipSurvey(
+                    path=path,
+                    relative=relative,
+                    name=name,
+                    picture_rescue_seconds=rescue_seconds,
+                )
 
         logger.info(
             f'{person_name}: "{os.path.basename(path)}" is damaged, so it is '
@@ -9810,7 +12735,12 @@ class DayCleanup:
         return [
             entry.shape
             for entry in survey
-            if not entry.empty and entry.picture_rescue_seconds is None
+            if not (
+                getattr(entry, "empty", False)
+                or getattr(entry, "stub", False)
+                or getattr(entry, "pictureless", False)
+            )
+            and getattr(entry, "picture_rescue_seconds", None) is None
         ]
 
     def _box_and_stretch(
@@ -9917,6 +12847,12 @@ class DayCleanup:
                 # the day file has passed. Its Original is carried here so it can
                 # go to the bin with the day's other Originals.
                 clips.append(HealedClip(relative=entry.relative, empty=True))
+                continue
+            if entry.stub:
+                clips.append(HealedClip(relative=entry.relative, stub=True))
+                continue
+            if entry.pictureless:
+                clips.append(HealedClip(relative=entry.relative, pictureless=True))
                 continue
             if entry.picture_rescue_seconds is not None:
                 # The health read's rescue answer: real sound, no picture that can
@@ -10136,6 +13072,22 @@ class DayCleanup:
         seconds = self._real_sound_seconds(path)
         if seconds is None:
             return None
+        if not self._android_policy():
+            # Windows picture-first: real sound with no recoverable picture is
+            # omitted and retained, never turned into a black picture, and it
+            # contributes no Missing Time because no recorded picture is proved
+            # lost.
+            self._note_byte_verdict(relative, NOTE_PICTURELESS)
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" holds '
+                f"{spoken_seconds(seconds)} of real sound and no picture that can "
+                f"be kept, so it is left out of the day and its Original is kept."
+            )
+            return HealedClip(
+                relative=relative,
+                missing_seconds=0.0,
+                pictureless=True,
+            )
         if declared is None:
             declared = self._declared_span(path)
         missing = 0.0
@@ -11570,9 +14522,9 @@ class DayCleanup:
         :meth:`_note_byte_verdict`. A Clip that carries one is skipped here.
         """
         for clip in healed.clips:
-            if clip.empty or clip.lost:
-                # Both were settled when the ladder decided them, whether or not
-                # the day file was ever built.
+            if clip.empty or clip.lost or clip.stub or clip.pictureless:
+                # All were settled when the ladder/survey decided them, whether
+                # or not the day file was ever built.
                 continue
             if clip.picture_built:
                 # A Picture Rescue says its own sentence, and that sentence is
@@ -11621,7 +14573,12 @@ class DayCleanup:
         if self._note is None:
             return
         self._guard_commit_or_raise()
-        detail = EMPTY_CLIP_NOTE if kind == NOTE_EMPTY else LOST_REASON
+        if kind == NOTE_EMPTY:
+            detail = EMPTY_CLIP_NOTE
+        elif kind == NOTE_PICTURELESS:
+            detail = PICTURELESS_CLIP_NOTE
+        else:
+            detail = LOST_REASON
         self._note.append_once(NoteRecord(kind, path=relative, detail=detail))
 
     def _settle_day(self, person_name: str) -> PersonResult:
@@ -11724,13 +14681,19 @@ class DayCleanup:
     def _day_holds_no_picture(healed: HealedPerson) -> bool:
         """True when every unit this day holds is a built black picture.
 
-        This is the `sound-only` switch's question: a day whose Clips hold no
-        picture at all. An Empty Clip says nothing either way — it is in no unit —
-        so it never decides the answer by itself.
+        This is the `sound-only` switch's question on Android: a day whose Clips
+        hold no picture at all. An Empty Clip says nothing either way — it is in
+        no unit — so it never decides the answer by itself.
         """
         if not healed.units:
             return False
-        return all(clip.empty or clip.picture_built for clip in healed.clips)
+        return all(
+            clip.empty
+            or clip.stub
+            or clip.pictureless
+            or clip.picture_built
+            for clip in healed.clips
+        )
 
     def _finish_sound_only_day(
         self, person_name: str, healed: HealedPerson
@@ -12169,6 +15132,7 @@ class DayCleanup:
                     creation_time=clip_moment(clip),
                     verify_candidate=verify_candidate,
                     checked_problem=review.problem,
+                    final_path=final_path,
                 )
             except BaseException:
                 self._remove_quietly(temporary_path)
@@ -12324,7 +15288,8 @@ class DayCleanup:
                 f"day, but the exact {exact_review.route} presentation proof "
                 f"passed on the same bytes without a rewrite; the old refusal "
                 f"was not confirmed by the exact timing, and the day file will "
-                f"be proved again at its final name."
+                f"be proved again at its final name (no-write pass, "
+                f"source={unit.path}, final={final_path})."
             )
             logger.info(message)
             self._run_messages.append(message)
@@ -12361,9 +15326,13 @@ class DayCleanup:
                     f"sound rewrite was attempted"
                 ),
                 detail=(
-                    exact_review.problem.detail
-                    if exact_review.problem is not None and exact_review.problem.detail
-                    else exact_review.deciding
+                    (
+                        exact_review.problem.detail
+                        if exact_review.problem is not None
+                        and exact_review.problem.detail
+                        else exact_review.deciding
+                    )
+                    + f"; source={unit.path}; final={final_path}"
                 ),
             )
             logger.error(
@@ -13247,6 +16216,7 @@ class DayCleanup:
         creation_time: datetime.datetime,
         verify_candidate: Callable[[str, object, object], ReplacementAttemptResult],
         checked_problem: Optional[ProofProblem] = None,
+        final_path: str = "",
     ) -> ScratchAttemptOutcome:
         """Run the shared one-write sample correction for one refused artifact."""
         from . import cleanup_checks
@@ -13283,12 +16253,23 @@ class DayCleanup:
                 before_picture_end=getattr(baseline_exact, "picture_end", None),
                 before_sound_end=getattr(baseline_exact, "sound_end", None),
                 failed_check=gate.failed_check,
+                source_path=source_path,
+                final_path=final_path,
+                refusal_cause=gate.reason_kind,
             )
             return held(record)
 
-        mapping = cleanup_checks.read_sound_source_mapping(
-            self._tool_path, source_path, self._watch
-        )
+        if self._android_policy():
+            mapping = cleanup_checks.read_sound_source_mapping(
+                self._tool_path, source_path, self._watch
+            )
+        else:
+            mapping = cleanup_checks.read_sound_source_mapping_with_fallback(
+                self._tool_path,
+                source_path,
+                self._watch,
+                picture_end=getattr(baseline_exact, "picture_end", None),
+            )
         if not mapping.available:
             record = cleanup_checks.SoundCorrectionRecord(
                 stage=stage,
@@ -13300,6 +16281,14 @@ class DayCleanup:
                 before_picture_end=getattr(baseline_exact, "picture_end", None),
                 before_sound_end=getattr(baseline_exact, "sound_end", None),
                 failed_check=gate.failed_check,
+                source_path=source_path,
+                final_path=final_path,
+                mapping_route=getattr(mapping, "evidence_route", ""),
+                refusal_cause=(
+                    getattr(mapping, "refusal_kind", "")
+                    or "mapping_unavailable"
+                ),
+                explanation=getattr(mapping, "explanation", ""),
             )
             return held(record)
         corroboration = cleanup_checks.read_sound_corroboration(
@@ -13324,6 +16313,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -13341,6 +16332,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -13363,6 +16356,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -13384,6 +16379,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -13428,6 +16425,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="write_failed",
                 failed_check=gate.failed_check,
                 detail=say_plainly(failure.plain, failure.detail),
@@ -13453,6 +16452,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="written_and_proved",
                 after_exact=result.exact,
                 detail=result.detail,
@@ -13479,6 +16480,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="proof_unavailable",
                 failed_check=result.failed_check or gate.failed_check,
                 after_exact=result.exact,
@@ -13497,6 +16500,8 @@ class DayCleanup:
             route=route,
             original_refusal=original_refusal,
             baseline_exact=baseline_exact,
+            source_path=source_path,
+            final_path=final_path,
             outcome="replacement_refused",
             failed_check=result.failed_check or gate.failed_check,
             after_exact=result.exact,
@@ -14317,6 +17322,7 @@ class DayCleanup:
                     encoder,
                     day_box,
                     batch,
+                    final_path=final_path,
                 )
             except clip_normalizer.NoEncoderAvailable as error:
                 build_error = Failure(
@@ -14500,6 +17506,8 @@ class DayCleanup:
         encoder,
         day_box,
         batch: "CopyBatch",
+        *,
+        final_path: str = "",
     ) -> None:
         """Write and check one copy per unit, with at most one sound correction.
 
@@ -14700,6 +17708,7 @@ class DayCleanup:
                         creation_time=creation_moment,
                         verify_candidate=verify_candidate,
                         checked_problem=review.problem,
+                        final_path=final_path,
                     )
                 except BaseException:
                     self._remove_quietly(candidate_path)
@@ -14859,7 +17868,8 @@ class DayCleanup:
                     f"{person_name}: the copy of '{relative}' was refused at the "
                     f"{review.stage} ({review.original_refusal}); its exact "
                     f"{review.route} sound-end proof passed in band on the same "
-                    f"bytes without a rewrite (deciding check: exact F4 passed), "
+                    f"bytes without a rewrite (deciding check: exact F4 passed; "
+                    f"no-write pass, source={unit.path}, final={final_path}), "
                     f"so the verified copy enters the join and the joined file "
                     f"will be proved again with exact joined D4."
                 )
@@ -14895,15 +17905,18 @@ class DayCleanup:
                         f"rewrite was attempted and the join was not built"
                     ),
                     detail=(
-                        review.problem.detail
-                        if review.problem is not None
-                        and review.problem.detail
-                        else (
-                            review.exact.problem
-                            if review.exact is not None
-                            and not getattr(review.exact, "available", False)
-                            else review.deciding
+                        (
+                            review.problem.detail
+                            if review.problem is not None
+                            and review.problem.detail
+                            else (
+                                review.exact.problem
+                                if review.exact is not None
+                                and not getattr(review.exact, "available", False)
+                                else review.deciding
+                            )
                         )
+                        + f"; source={unit.path}; final={final_path}"
                     ),
                     names_expected=True,
                     no_retry=True,
@@ -15551,10 +18564,19 @@ class DayCleanup:
         if self._note is None:
             return ()
         prefix = person_name + "/"
+        active_keys = {
+            exact_path_key(path) for path in self._active_group_paths
+        }
         found: List[str] = []
         for record in self._note.records(NOTE_EMPTY):
             relative = record.path.replace("\\", "/") if record.path else ""
-            if not relative or not relative.startswith(prefix):
+            if not relative:
+                continue
+            if active_keys:
+                path = self._path_of(relative)
+                if exact_path_key(path) not in active_keys:
+                    continue
+            elif not relative.startswith(prefix):
                 continue
             path = self._path_of(relative)
             if not os.path.isfile(path):
@@ -15630,6 +18652,7 @@ class DayCleanup:
                 remaining.append((relative, _one_line(str(error))))
         return recycled, remaining
 
+    @_guarded_mutation("recycling Originals")
     def _recycle_and_record(self, originals: Sequence[str]) -> None:
         """Recycle every Original, and write the note's own lines for what happened.
 
@@ -15683,6 +18706,8 @@ class DayCleanup:
             # the moves that really happened, and absence is never a move mark.
             if self._note is not None:
                 self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+            if self._defer_folder_closeout:
+                self._note_affected_folder(os.path.dirname(original))
     def _fail_merge(
         self,
         person_name: str,
@@ -15792,19 +18817,45 @@ class DayCleanup:
                 f"'{os.path.basename(self._day_folder)}' does not end in a date, "
                 f"so it is not a Day Folder"
             )
+        self._layout_day = day
+        self._folder_records = {}
 
         people: List[str] = []
         screen_clips: List[str] = []
         promoted_day_files: List[str] = []
         unrecorded_day_files: List[str] = []
+        unsafe_folders: List[str] = []
+        folder_records: List[FolderRecord] = []
         recorded = self._recorded_day_file_names()
         with os.scandir(self._day_folder) as entries:
             for entry in sorted(entries, key=lambda item: item.name.casefold()):
                 if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
                     continue
-                if entry.is_dir():
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        info = os.lstat(entry.path)
+                    except OSError:
+                        unsafe_folders.append(entry.path)
+                        continue
+                    if is_reparse_point(info):
+                        unsafe_folders.append(entry.path)
+                        continue
                     people.append(entry.name)
-                elif entry.is_file() and is_clip_file_name(entry.name):
+                    folder_records.append(
+                        FolderRecord(
+                            name=entry.name,
+                            path=entry.path,
+                            device=int(info.st_dev),
+                            inode=int(info.st_ino),
+                        )
+                    )
+                    continue
+                if entry.is_dir(follow_symlinks=True):
+                    # A symlink or junction dressed as a Person Folder is not a
+                    # safe ordinary folder; its contents are never inventoried.
+                    unsafe_folders.append(entry.path)
+                    continue
+                if entry.is_file(follow_symlinks=False) and is_clip_file_name(entry.name):
                     # The four kinds are told apart here, once: a name with no
                     # person part is a screen Clip, a name with one is a day file
                     # only when the note's own record names it at the top.
@@ -15819,6 +18870,10 @@ class DayCleanup:
         clips: Dict[str, Tuple[ClipFile, ...]] = {}
         strays: List[str] = []
         mismatched: List[str] = []
+        wrong_day: List[str] = []
+        group_clips: Dict[str, List[ClipFile]] = {}
+        group_identities: Dict[str, List[Tuple[str, Tuple[int, int]]]] = {}
+        all_identities: Dict[Tuple[int, int], List[str]] = {}
         for person in people:
             folder = day_folders.person_folder_path(self._day_folder, person)
             found: List[ClipFile] = []
@@ -15826,19 +18881,111 @@ class DayCleanup:
                 for entry in sorted(entries, key=lambda item: item.name.casefold()):
                     if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
                         continue
-                    if not entry.is_file():
+                    if entry.is_dir(follow_symlinks=False):
                         continue
                     name = parse_clip_name(entry.name)
                     if name is None:
-                        strays.append(entry.path)
+                        if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                            strays.append(entry.path)
                         continue
+                    linked = False
+                    identity: Optional[Tuple[int, int]] = None
+                    try:
+                        info = os.lstat(entry.path)
+                        linked = (
+                            entry.is_symlink()
+                            or is_reparse_point(info)
+                            or int(getattr(info, "st_nlink", 1) or 1) > 1
+                        )
+                        if int(info.st_ino or 0):
+                            identity = (int(info.st_dev), int(info.st_ino))
+                    except OSError:
+                        linked = True
+                    clip = ClipFile(path=entry.path, name=name, linked=linked)
                     if name.person and name.person != person:
                         mismatched.append(entry.path)
+                    else:
+                        found.append(clip)
+                    if name.date != day:
+                        wrong_day.append(entry.path)
                         continue
-                    found.append(ClipFile(path=entry.path, name=name))
+                    # A nameless Clip inside a folder keeps its old place in
+                    # that folder's folder-named work; a named Clip belongs to
+                    # the exact Clean Name written in its own file name.
+                    key = name.person if name.person else person
+                    group_clips.setdefault(key, []).append(clip)
+                    if identity is not None:
+                        group_identities.setdefault(key, []).append(
+                            (clip.path, identity)
+                        )
+                        all_identities.setdefault(identity, []).append(key)
             found.sort(key=lambda clip: clip_moment(clip.name))
             clips[person] = tuple(found)
 
+        groups: List[ClipGroup] = []
+        for key in sorted(group_clips, key=lambda item: (item.casefold(), item)):
+            members = sorted(
+                group_clips[key],
+                key=lambda clip: (
+                    clip_moment(clip.name),
+                    os.path.basename(clip.path).casefold(),
+                    clip.path.casefold(),
+                ),
+            )
+            folders: List[str] = []
+            for clip in members:
+                parent = os.path.dirname(clip.path)
+                if parent not in folders:
+                    folders.append(parent)
+            hold = ""
+            for index, first in enumerate(members):
+                for second in members[index + 1 :]:
+                    if names_alias(
+                        os.path.basename(first.path), os.path.basename(second.path)
+                    ):
+                        hold = (
+                            "two Clips share one basename, so their order and "
+                            "ownership are ambiguous"
+                        )
+                        break
+                    if clip_moment(first.name) == clip_moment(second.name):
+                        hold = (
+                            "two Clips claim the same start time, so their order "
+                            "is ambiguous"
+                        )
+                        break
+                if hold:
+                    break
+            if not hold and any(clip.linked for clip in members):
+                hold = (
+                    "a Clip is a link, junction or hard-linked entry, so it is "
+                    "not an ordinary single input"
+                )
+            if not hold:
+                identities_here = {
+                    path: identity
+                    for path, identity in group_identities.get(key, ())
+                }
+                for clip in members:
+                    identity = identities_here.get(clip.path)
+                    if identity is not None and len(all_identities[identity]) > 1:
+                        hold = (
+                            "two paths alias one physical input file, so it was "
+                            "not used twice"
+                        )
+                        break
+            groups.append(
+                ClipGroup(
+                    person=key,
+                    clips=tuple(members),
+                    folders=tuple(folders),
+                    hold=hold,
+                )
+            )
+
+        self._folder_records = {
+            exact_path_key(record.path): record for record in folder_records
+        }
         return DayLayout(
             day=day,
             people=tuple(people),
@@ -15848,6 +18995,10 @@ class DayCleanup:
             promoted_day_files=tuple(promoted_day_files),
             unrecorded_day_files=tuple(unrecorded_day_files),
             mismatched=tuple(mismatched),
+            groups=tuple(groups),
+            wrong_day=tuple(wrong_day),
+            unsafe_folders=tuple(unsafe_folders),
+            folder_records=tuple(folder_records),
         )
 
     def _has_pending_work(self, layout: DayLayout) -> bool:
@@ -15860,6 +19011,30 @@ class DayCleanup:
         finishing leftovers: the day was done, but the folder still holds a copy
         that belongs in the bin.
         """
+        if self._file_ops is None:
+            if layout.wrong_day or layout.unsafe_folders:
+                return True
+            if any(
+                os.path.exists(clip.path) and not self._is_handled(clip.path)
+                for group in layout.groups
+                for clip in group.clips
+            ):
+                return True
+            if any(
+                group.hold
+                and any(os.path.exists(clip.path) for clip in group.clips)
+                for group in layout.groups
+            ):
+                return True
+            for person in layout.people:
+                if self._legacy_day_file_for(person) is not None:
+                    return True
+                if (
+                    self._stale_handled_originals(person)
+                    and self._named_day_file_for(person) is not None
+                ):
+                    return True
+            return False
         if layout.mismatched:
             return True
         for person in layout.people:
@@ -15889,6 +19064,10 @@ class DayCleanup:
             logger.warning(
                 f"'{relative}' is not a Clip name; it was left untouched."
             )
+        if self._file_ops is None:
+            # Named foreign Clips are exact groups now; wrong-day and unsafe
+            # entries are reported by the exact-group run itself.
+            return
         for path in layout.mismatched:
             if self._mismatch_may_be_disposed(path, layout):
                 continue
@@ -16017,11 +19196,12 @@ class DayCleanup:
 
     @staticmethod
     def _is_bookkeeping(path: str) -> bool:
-        """Return True for the note, recovery records, and own scratch files."""
+        """Return True for the note, records, own scratch and identity CSV."""
         name = os.path.basename(path)
         return (
             name == DAY_NOTE_NAME
             or name == RECOVERY_LEDGER_NAME
+            or name == IDENTITY_CSV_NAME
             or name.startswith(TEMP_PREFIX)
         )
 
@@ -16105,6 +19285,26 @@ class DayCleanup:
             machine_fault=bool(machine_fault) and not complete,
             pictures=pictures,
             kept=kept,
+            group_outcomes=tuple(self._group_outcomes),
+            folder_outcomes=tuple(self._folder_outcomes),
+            pending_originals=tuple(
+                sorted(self._pending_original_paths, key=str.casefold)
+            ),
+            protected_originals=tuple(
+                sorted(self._protected_original_paths, key=str.casefold)
+            ),
+            stubs=tuple(
+                sorted(
+                    {
+                        record.path.replace("\\", "/")
+                        for record in note.records(NOTE_STUB)
+                        if record.path
+                    },
+                    key=str.casefold,
+                )
+                if note
+                else ()
+            ),
         )
 
     def _kept_summary(self, note: Optional[DayNote]) -> Tuple[str, ...]:
@@ -16163,7 +19363,15 @@ class DayCleanup:
                 order.append(key)
             return found
 
-        for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST, NOTE_BLACK, NOTE_EMPTY):
+        for kind in (
+            NOTE_REBUILT,
+            NOTE_SALVAGED,
+            NOTE_LOST,
+            NOTE_BLACK,
+            NOTE_EMPTY,
+            NOTE_PICTURELESS,
+            NOTE_STUB,
+        ):
             for record in note.records(kind):
                 person = record.path.split("/", 1)[0] if record.path else ""
                 if not person:
@@ -16180,6 +19388,12 @@ class DayCleanup:
                     entry.rescued += 1
                 elif kind == NOTE_EMPTY:
                     entry.dropped += 1
+                    entry.verdicts += 1
+                elif kind == NOTE_PICTURELESS:
+                    entry.protected += 1
+                    entry.verdicts += 1
+                elif kind == NOTE_STUB:
+                    entry.stubs += 1
                     entry.verdicts += 1
 
         healed: List[HealedDayReport] = []
@@ -16214,6 +19428,8 @@ class DayCleanup:
                         person=entry.person,
                         lost=entry.lost,
                         dropped=entry.dropped,
+                        protected=entry.protected,
+                        stubs=entry.stubs,
                     )
                 )
 
@@ -16294,10 +19510,18 @@ class DayCleanup:
             return True
         if entry.verdicts == 0:
             return False
+        stub_paths = {
+            record.path.replace("\\", "/")
+            for record in (
+                self._note.records(NOTE_STUB) if self._note is not None else ()
+            )
+            if record.path
+        }
         waiting = [
             clip
             for clip in layout.clips.get(entry.person, ())
             if not self._is_handled(clip.path)
+            and self._relative(clip.path).replace("\\", "/") not in stub_paths
         ]
         return not waiting
 
@@ -16504,6 +19728,7 @@ class DayCleanup:
         ending is a machine that stopped working rather than a verdict about
         Clips; only such an ending may ask for another run.
         """
+        self._close_out_affected_folders()
         summary = self._summarise(
             layout,
             complete=False,

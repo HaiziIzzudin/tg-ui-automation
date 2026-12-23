@@ -11,6 +11,8 @@ import os
 import sys
 import time
 
+from core import handoff
+from core import terminal_color
 from core.legacy_apply import (
     BLOCKED_LINE,
     CANCELLED_LINE,
@@ -42,6 +44,13 @@ EXIT_PROBLEM = 1
 EXIT_BAD_INPUT = 2
 
 PROMPT_TEXT = "Folder path: "
+
+terminal_color.prepare_console()
+
+
+def _write_status(stream, text: str) -> None:
+    """Write status text to *stream*, accenting labels only on a console."""
+    stream.write(terminal_color.colorize_text(text, stream))
 
 
 def _positive_minutes(text: str) -> int:
@@ -124,8 +133,9 @@ def _resolve_source(args, stdin, stdout, stderr, interactive: bool):
     if args.source is not None:
         return args.source, None
     if not interactive:
-        stderr.write(
-            "A folder path is required when running noninteractively.\n"
+        _write_status(
+            stderr,
+            "A folder path is required when running noninteractively.\n",
         )
         return None, EXIT_BAD_INPUT
     while True:
@@ -137,21 +147,23 @@ def _resolve_source(args, stdin, stdout, stderr, interactive: bool):
         try:
             line = stdin.readline()
         except KeyboardInterrupt:
-            stdout.write("\n" + CANCELLED_LINE + "\n")
+            stdout.write("\n")
+            _write_status(stdout, CANCELLED_LINE + "\n")
             return None, EXIT_OK
         stdout.write("\n")
         if line == "":
-            stdout.write(CANCELLED_LINE + "\n")
+            _write_status(stdout, CANCELLED_LINE + "\n")
             return None, EXIT_OK
         path_text = _strip_prompt_quotes(line)
         if not path_text:
-            stdout.write(CANCELLED_LINE + "\n")
+            _write_status(stdout, CANCELLED_LINE + "\n")
             return None, EXIT_OK
         if os.path.isdir(path_text):
             return path_text, None
-        stdout.write(
+        _write_status(
+            stdout,
             "That folder does not exist or is not a folder. "
-            "Enter an existing folder path, or press Enter to cancel.\n"
+            "Enter an existing folder path, or press Enter to cancel.\n",
         )
 
 
@@ -201,8 +213,16 @@ def main(
 
     option_error = _mode_option_error(args)
     if option_error is not None:
-        stderr.write(f"Invalid input: {option_error}\n")
+        _write_status(stderr, f"Invalid input: {option_error}\n")
         return EXIT_BAD_INPUT
+
+    if handoff.handoff_blocks_new_work("sort_legacy_participant_recordings"):
+        _write_status(
+            stderr,
+            "A planned Windows reboot handoff is in progress; refusing to start "
+            "the legacy participant sorter.\n",
+        )
+        return EXIT_PROBLEM
 
     try:
         if args.person_folder is not None:
@@ -226,10 +246,10 @@ def main(
             output_observation = source_observation
             scan = scan_archive(source_root, source_observation)
     except InvalidInputError as exc:
-        stderr.write(f"Invalid input: {exc}\n")
+        _write_status(stderr, f"Invalid input: {exc}\n")
         return EXIT_BAD_INPUT
     except ScanError as exc:
-        stderr.write(f"Could not plan from an incomplete scan: {exc}\n")
+        _write_status(stderr, f"Could not plan from an incomplete scan: {exc}\n")
         return EXIT_PROBLEM
 
     source_observed_at = clock()
@@ -237,7 +257,10 @@ def main(
     try:
         approved_state = load_approved_state(output_root, source_root)
     except ApprovedStateError as exc:
-        stderr.write(f"Could not plan from the saved approval record: {exc}\n")
+        _write_status(
+            stderr,
+            f"Could not plan from the saved approval record: {exc}\n",
+        )
         return EXIT_PROBLEM
     restored = restore_approved_state(
         approved_state, single_person=single_person
@@ -267,35 +290,38 @@ def main(
             extra_held_appearances=restored.extra_held,
         )
     except ValueError as exc:
-        stderr.write(f"Invalid input: {exc}\n")
+        _write_status(stderr, f"Invalid input: {exc}\n")
         return EXIT_BAD_INPUT
 
-    stdout.write(render_summary(plan, show_files=args.show_files) + "\n")
+    _write_status(stdout, render_summary(plan, show_files=args.show_files) + "\n")
 
     has_eligible = bool(plan.eligible_clips)
     if plan.global_blockers or (plan.held_appearances and not has_eligible):
-        stdout.write(BLOCKED_LINE + "\n")
+        _write_status(stdout, BLOCKED_LINE + "\n")
         return EXIT_PROBLEM
     if plan.held_appearances:
         if args.preview:
-            stdout.write(PARTIAL_PREVIEW_LINE + "\n")
+            _write_status(stdout, PARTIAL_PREVIEW_LINE + "\n")
             return EXIT_OK
         if not interactive:
-            stdout.write(PARTIAL_NONINTERACTIVE_LINE + "\n")
+            _write_status(stdout, PARTIAL_NONINTERACTIVE_LINE + "\n")
             return EXIT_PROBLEM
     else:
         if args.preview:
-            stdout.write(NOTHING_MOVED_LINE + "\n")
+            _write_status(stdout, NOTHING_MOVED_LINE + "\n")
             return EXIT_OK
         if not plan.clips:
-            stdout.write(NO_WORK_LINE + "\n")
+            _write_status(stdout, NO_WORK_LINE + "\n")
             return EXIT_OK
         if not interactive:
-            stdout.write(NONINTERACTIVE_LINE + "\n")
+            _write_status(stdout, NONINTERACTIVE_LINE + "\n")
             return EXIT_PROBLEM
 
+    # The approval prompt, its warning and the typed answer stay plain and
+    # behave exactly as before; only status lines around it are colored at the
+    # final destination.
     if not ask_for_approval(plan, stdin, stdout):
-        stdout.write(CANCELLED_LINE + "\n")
+        _write_status(stdout, CANCELLED_LINE + "\n")
         return EXIT_OK
 
     result = apply_plan(
@@ -309,7 +335,7 @@ def main(
         recycle_folder=recycle_folder,
     )
     for line in result.lines():
-        stdout.write(line + "\n")
+        _write_status(stdout, line + "\n")
     return result.exit_code
 
 

@@ -236,10 +236,10 @@ class TestDecember10Example:
         assert bin_names(bin_folder) == ["adam", clip.name]
 
 
-class TestNamedMismatchInPersonFolder:
-    """A matching Clip is handled; mismatched names stay and are reported."""
+class TestNamedGroupsAcrossFolders:
+    """Exact Clip names own their groups even inside a differently named folder."""
 
-    def test_matching_clip_is_processed_and_mismatched_clips_stay_reported(
+    def test_each_exact_name_in_a_mixed_folder_finishes_separately(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alice"
@@ -250,26 +250,23 @@ class TestNamedMismatchInPersonFolder:
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert (day_folder / "Alice_20260105_230000.mp4").is_file()
+        assert (day_folder / "alice_20260105_233000.mp4").is_file()
+        assert (day_folder / "Bob_20260105_234000.mp4").is_file()
         assert not matching.exists()
-        assert wrong_case.read_bytes() == b"clip bytes"
-        assert other.read_bytes() == b"clip bytes"
-        assert bin_names(bin_folder) == [matching.name]
-        assert any("Alice" in line for line in result.summary.unfinished)
+        assert not wrong_case.exists()
+        assert not other.exists()
+        assert not person.exists()
+        assert bin_names(bin_folder) == sorted(
+            ["Alice", matching.name, wrong_case.name, other.name]
+        )
         note = "\n".join(note_lines(day_folder))
-        assert "Alice/alice_260105_233000.mp4" in note
-        assert "Alice/Bob_260105_234000.mp4" in note
-        assert "not this folder's exact name" in note
-        left = [
-            line
-            for line in note_lines(day_folder)
-            if line.startswith("SUMMARY") and "Left behind:" in line
-        ]
-        assert any("Alice/alice_260105_233000.mp4" in line for line in left)
-        assert any("Alice/Bob_260105_234000.mp4" in line for line in left)
+        assert "FIXED     Alice_20260105_230000.mp4" in note
+        assert "FIXED     alice_20260105_233000.mp4" in note
+        assert "FIXED     Bob_20260105_234000.mp4" in note
 
-    def test_a_folder_with_only_mismatched_names_is_held_without_a_build(
+    def test_a_folder_with_only_foreign_names_finishes_its_exact_group(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alice"
@@ -279,12 +276,12 @@ class TestNamedMismatchInPersonFolder:
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
-        assert wrong_case.read_bytes() == b"clip bytes"
-        assert bin_names(bin_folder) == []
-        assert not list(day_folder.glob("Alice_20260105_*.mp4"))
-        assert "not this folder's exact name" in "\n".join(note_lines(day_folder))
-        assert "complete=no" in summary_payloads(day_folder)[-1]
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert wrong_case.exists() is False
+        assert (day_folder / "alice_20260105_233000.mp4").is_file()
+        assert not person.exists()
+        assert bin_names(bin_folder) == sorted(["Alice", wrong_case.name])
+        assert "complete=yes" in summary_payloads(day_folder)[-1]
 
 
 class TestExactPublicationAndConflict:

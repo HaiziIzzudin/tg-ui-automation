@@ -224,14 +224,12 @@ def obs_running() -> bool:
         return False
 
 
-def launch_obs(settings: BroadcastSettings) -> bool:
-    """Start OBS folded into the tray; return whether it was started.
+def _launch_obs_with_identity(settings: BroadcastSettings):
+    """Start OBS and return ``(started, launched_process_identity)``.
 
-    OBS must run with its own program folder as the working folder, or it
-    fails to start properly. The child is detached and its output is discarded,
-    so the call returns as soon as the process exists and the automator is
-    never blocked by an OBS window. A missing program file or a failed launch
-    is one error and False; this never raises.
+    The identity is only for a process this call itself started; a process
+    that was already running before the Automator started is never returned,
+    so it can never be force-closed by the reboot handoff. This never raises.
     """
     path = (settings.obs_path or "").strip()
     if not path or not os.path.isfile(path):
@@ -239,11 +237,11 @@ def launch_obs(settings: BroadcastSettings) -> bool:
             f"Cannot open OBS: the program file '{path}' was not found. "
             "Set BROADCAST_OBS_PATH to the OBS program file."
         )
-        return False
+        return False, None
 
     folder = os.path.dirname(path) or "."
     try:
-        subprocess.Popen(
+        child = subprocess.Popen(
             [path, *OBS_LAUNCH_FLAGS],
             cwd=folder,
             stdin=subprocess.DEVNULL,
@@ -253,8 +251,30 @@ def launch_obs(settings: BroadcastSettings) -> bool:
         )
     except Exception as error:
         logger.error(f"Could not open OBS from '{path}': {error}")
-        return False
-    return True
+        return False, None
+    try:
+        from . import handoff as _handoff
+
+        identity = _handoff.identity_for_handle(child)
+    except Exception:
+        identity = None
+    return True, identity
+
+
+def launch_obs(settings: BroadcastSettings) -> bool:
+    """Start OBS folded into the tray; return whether it was started.
+
+    OBS must run with its own program folder as the working folder, or it
+    fails to start properly. The child is detached and its output is discarded,
+    so the call returns as soon as the process exists and the automator is
+    never blocked by an OBS window. A missing program file or a failed launch
+    is one error and False; this never raises.
+    """
+    started, _identity = _launch_obs_with_identity(settings)
+    return started
+
+
+_ORIGINAL_LAUNCH_OBS = launch_obs
 
 
 def quit_obs(settings: BroadcastSettings) -> None:
@@ -378,6 +398,7 @@ class Broadcaster:
         self._exhausted = False
         self._trouble = None
         self._disabled_for_run = False
+        self._owned_obs_identities = []
         # Whether the stop work of this episode is already done. An episode is
         # one stretch of "no stream wanted"; a wanted check starts a new one.
         self._stop_done = False
@@ -439,6 +460,33 @@ class Broadcaster:
         """Return the last known state of the stream."""
         return bool(self._live)
 
+    def owned_obs_identities(self):
+        """Return positive identities of OBS processes this run itself started."""
+        return tuple(self._owned_obs_identities)
+
+    def forget_owned_obs_identity(self, identity) -> None:
+        """Drop one proved-gone owned OBS identity from the tracking list."""
+        if identity is None:
+            return
+        self._owned_obs_identities = [
+            item
+            for item in self._owned_obs_identities
+            if not (
+                item.pid == identity.pid
+                and item.create_time == identity.create_time
+            )
+        ]
+
+    def _launch_owned_obs(self, settings: BroadcastSettings) -> bool:
+        if launch_obs is _ORIGINAL_LAUNCH_OBS:
+            started, identity = _launch_obs_with_identity(settings)
+        else:
+            started = launch_obs(settings)
+            identity = None
+        if started and identity is not None and getattr(identity, "pid", None) is not None:
+            self._owned_obs_identities.append(identity)
+        return started
+
     # ------------------------------------------------------------------
     # Startup
     # ------------------------------------------------------------------
@@ -473,7 +521,7 @@ class Broadcaster:
             logger.debug("Broadcast: OBS is already running; leaving it alone.")
             return
 
-        if launch_obs(self._settings):
+        if self._launch_owned_obs(self._settings):
             logger.info("Broadcast: opened OBS and left it in the tray.")
         else:
             # launch_obs already said why; the next wanted check tries again.
@@ -588,7 +636,7 @@ class Broadcaster:
             return
 
         self._restarts += 1
-        if launch_obs(self._settings):
+        if self._launch_owned_obs(self._settings):
             logger.info(
                 "Broadcast: OBS was not running; opened it "
                 f"({self._restarts} of {limit})."
@@ -687,7 +735,7 @@ class Broadcaster:
 
         quit_obs(self._settings)
         self._restarts += 1
-        reopened = launch_obs(self._settings)
+        reopened = self._launch_owned_obs(self._settings)
         # A fresh clock: the new OBS gets its own two minutes before anything
         # else is killed. The trouble memory stays, because the same reason is
         # still the same reason and the log only speaks on change.

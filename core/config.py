@@ -796,6 +796,29 @@ class Config:
             os.getenv("BROADCAST_OBS_PATH", DEFAULT_OBS_PATH),
             DEFAULT_OBS_PATH,
         )
+        # Planned Windows reboot settings. Read once here; only the long-running
+        # Windows Automator acts on them. The full settings object keeps the
+        # raw requested switch and any invalid-companion reason so the
+        # Automator can report why reboot was disarmed for the run.
+        from .planned_reboot import load_reboot_settings
+
+        self.windows_reboot_settings = load_reboot_settings(
+            os.environ, report_logger=logger
+        )
+        self.windows_reboot_enabled = self.windows_reboot_settings.enabled
+        self.windows_reboot_after_days = self.windows_reboot_settings.after_days
+        self.windows_reboot_window_start = (
+            self.windows_reboot_settings.window_start
+        )
+        self.windows_reboot_allow_during_allowed_period = (
+            self.windows_reboot_settings.allow_during_allowed_period
+        )
+        self.windows_reboot_force_hung_workers = (
+            self.windows_reboot_settings.force_hung_workers
+        )
+        self.windows_reboot_invalid_reason = (
+            self.windows_reboot_settings.invalid_reason
+        )
         self.scale_factor: float = get_scale_factor()
 
     def refresh_scale_factor(self) -> float:

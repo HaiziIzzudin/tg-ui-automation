@@ -283,7 +283,7 @@ class TestWindowsCleanupExactNamesThroughEntryPoints:
         )
         assert note_kinds(day_folder, "FIXED") == []
 
-    def test_mixed_prefixes_in_one_folder_stay_together_and_report_mismatch(
+    def test_mixed_prefixes_in_one_folder_become_separate_exact_groups(
         self, mode, tmp_path, tool, bin_folder, clock, monkeypatch
     ):
         day_folder = tmp_path / "Clips-20260105"
@@ -298,16 +298,21 @@ class TestWindowsCleanupExactNamesThroughEntryPoints:
             mode, day_folder, tool, bin_folder, clock, monkeypatch
         )
 
-        assert code == EXIT_STOPPED
+        assert code == EXIT_COMPLETE
         assert (day_folder / "Alice_20260105_230000.mp4").is_file()
+        assert (day_folder / "alice_20260105_233000.mp4").is_file()
+        assert (day_folder / "Bob_20260105_234000.mp4").is_file()
         assert not matching.exists()
-        assert wrong_case.read_bytes() == b"clip bytes"
-        assert other.read_bytes() == b"clip bytes"
-        assert bin_names(bin_folder) == [matching.name]
+        assert not wrong_case.exists()
+        assert not other.exists()
+        assert not person.exists()
+        assert bin_names(bin_folder) == sorted(
+            ["Alice", matching.name, wrong_case.name, other.name]
+        )
         note = "\n".join(note_lines(day_folder))
-        assert "Alice/alice_260105_233000.mp4" in note
-        assert "Alice/Bob_260105_234000.mp4" in note
-        assert "not this folder's exact name" in note
+        assert "FIXED     Alice_20260105_230000.mp4" in note
+        assert "FIXED     alice_20260105_233000.mp4" in note
+        assert "FIXED     Bob_20260105_234000.mp4" in note
 
     def test_two_exact_owners_finish_separately_on_case_sensitive_day_folder(
         self, mode, tmp_path, tool, clock, monkeypatch

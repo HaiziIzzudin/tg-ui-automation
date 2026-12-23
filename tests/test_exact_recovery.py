@@ -546,14 +546,14 @@ class TestInterruptionRecoveryControls:
         final = put_day_file(
             day_folder,
             tool,
-            "adam_20261210_180543.mp4",
+            "adam_20260105_180543.mp4",
             frames=300,
             seconds=10.0,
         )
         person = day_folder / "adam"
         person.mkdir()
         clip = write_clip(
-            person, "adam_20261210_180543.mp4", tool, frames=300, seconds=10.0
+            person, "adam_20260105_180543.mp4", tool, frames=300, seconds=10.0
         )
 
         result = make_engine(
@@ -565,7 +565,7 @@ class TestInterruptionRecoveryControls:
         assert not clip.exists()
         assert not person.exists()
         assert bin_names(bin_folder) == ["adam", clip.name]
-        assert "FIXED     adam_20261210_180543.mp4" in "\n".join(
+        assert "FIXED     adam_20260105_180543.mp4" in "\n".join(
             note_kinds(day_folder, "FIXED")
         )
 
@@ -575,18 +575,18 @@ class TestInterruptionRecoveryControls:
         final = put_day_file(
             day_folder,
             tool,
-            "adam_20261210_180543.mp4",
+            "adam_20260105_180543.mp4",
             frames=300,
             seconds=10.0,
         )
         person = day_folder / "adam"
         person.mkdir()
         clip = write_clip(
-            person, "adam_20261210_180543.mp4", tool, frames=300, seconds=10.0
+            person, "adam_20260105_180543.mp4", tool, frames=300, seconds=10.0
         )
         write_note(
             day_folder,
-            "FIXED     adam_20261210_180543.mp4  single-clip, 10.0 seconds",
+            "FIXED     adam_20260105_180543.mp4  single-clip, 10.0 seconds",
         )
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()

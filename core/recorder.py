@@ -39,6 +39,7 @@ import datetime
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -50,8 +51,12 @@ from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Tuple
 
 from . import day_folders
+from . import handoff
+from . import recording_identity
+from .file_safety import is_reparse_point
 from .paths import PROJECT_ROOT
 from .recording_claims import RecordingClaimBook
+from .stream_list import canonical_telegram_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +134,13 @@ STATUS_DISK_STOP = "disk-stop"
 # Reported while the Retry Limit is exhausted and no child runs. Only an
 # explicit start by the caller clears it.
 STATUS_GAVE_UP = "gave-up"
+
+# Internal outcomes of one real child launch attempt.  A policy hold is
+# deliberately distinct from a failed launch: a hold neither consumes nor
+# resets the Retry Limit or failure count.
+_LAUNCH_LAUNCHED = "launched"
+_LAUNCH_FAILED = "failed"
+_LAUNCH_HELD = "held"
 
 # The automator's own folder, used as the child's working directory exactly as
 # the old script ran next to the Recordings folder.
@@ -381,6 +393,15 @@ class RecorderSettings:
     retry_limit: Optional[int] = None
     retry_reset_seconds: float = 120.0
     stream_username: str = ""
+    # Publisher identity frozen for this List Recording engine. Unknown is None
+    # or empty; a List Recorder engine turns the identity CSV book on. Screen
+    # recording and legacy callers keep it off.
+    telegram_user_id: Optional[str] = None
+    recording_identity_enabled: bool = False
+    # A last-instant launch gate: called immediately before every real child
+    # launch (and again after a slow Stream Check); None allows the launch, a
+    # safe text reason holds it without spending or resetting retry attempts.
+    launch_admission: Optional[Callable[[], Optional[str]]] = None
 
 
 def _first_clip_filename(
@@ -755,6 +776,7 @@ class Recorder:
     def __init__(self, settings: RecorderSettings):
         self._settings = settings
         self._child = None
+        self._child_identity: Optional[handoff.ProcessIdentity] = None
         self._reader: Optional[ChildOutputReader] = None
         self._started_at: Optional[datetime.datetime] = None
         self._retry_at: Optional[datetime.datetime] = None
@@ -776,6 +798,18 @@ class Recorder:
         self._claim_book_instance: Optional[RecordingClaimBook] = None
         self._active_claim = None
         self._clip_owner = uuid.uuid4().hex
+        # The current List Recording child attempt and its frozen publisher
+        # identity. Only List Recording turns this on.
+        self._identity_book_instance = None
+        self._active_identity_attempt = None
+        self._identity_attempt_confirmed = False
+        # The exact first-Clip path reserved for the active child attempt. Only
+        # this child's own output counts as evidence for the identity CSV.
+        self._reserved_first_clip_path: Optional[str] = None
+        # Publicly readable outcome of the last launch attempt, so the caller
+        # can tell a policy hold from a real failure.
+        self._last_launch_held = False
+        self._last_launch_hold_reason: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Process lifecycle
@@ -799,29 +833,65 @@ class Recorder:
         one moment the folder ever changes. A failed spawn is logged loudly and
         leaves the recorder ``stopped``; it never raises.
         """
+        recording_day = recording_day_for(self._settings, moment)
+        folder = clip_folder_for(self._settings, recording_day)
+
+        if self.is_running() and recording_day == self._recording_day:
+            logger.debug(
+                "The Recording Day has not changed; the current Clip keeps "
+                "recording into the folder it started in."
+            )
+            return True
+
+        # Check the launch gate before closing a running child or clearing
+        # retry state, so a held launch neither stops the current child,
+        # consumes attempts, nor resets a Given Up state.
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return False
+
+        saved = (
+            self._disk_stop,
+            self._retry_at,
+            self._gave_up,
+            self._failed_attempts,
+            self._recording_day,
+            self._clip_folder,
+            self._active_claim,
+        )
         self._disk_stop = False
         self._retry_at = None
         self._gave_up = False
         self._failed_attempts = 0
 
-        recording_day = recording_day_for(self._settings, moment)
-        folder = clip_folder_for(self._settings, recording_day)
-
+        had_running_day_change = False
         if self.is_running():
-            if recording_day == self._recording_day:
-                logger.debug(
-                    "The Recording Day has not changed; the current Clip keeps "
-                    "recording into the folder it started in."
-                )
-                return True
+            had_running_day_change = True
             self._close_clip_for_new_day(recording_day, folder)
 
         prepared = self._prepare_person_folder(recording_day)
         if prepared is None:
+            self._last_launch_held = False
+            self._last_launch_hold_reason = None
             return False
         self._recording_day = recording_day
         self._clip_folder = prepared
-        return self._start_child(moment)
+        outcome = self._launch_child(moment)
+        if outcome == _LAUNCH_HELD:
+            # Restore the attempt state a policy hold must never reset.
+            (
+                self._disk_stop,
+                self._retry_at,
+                self._gave_up,
+                self._failed_attempts,
+            ) = saved[:4]
+            if not had_running_day_change:
+                self._recording_day = saved[4]
+                self._clip_folder = saved[5]
+                self._active_claim = saved[6]
+            return False
+        return outcome == _LAUNCH_LAUNCHED
 
     def begin_new_day_if_needed(self, moment: datetime.datetime) -> bool:
         """Move a running recorder into a new Recording Day's folder.
@@ -848,6 +918,12 @@ class Recorder:
         if recording_day == self._recording_day:
             return False
 
+        # If policy holds the fresh day's child, keep the current child running.
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return False
+
         folder = clip_folder_for(self._settings, recording_day)
         self._close_clip_for_new_day(recording_day, folder)
         prepared = self._prepare_person_folder(recording_day)
@@ -855,7 +931,7 @@ class Recorder:
             return False
         self._recording_day = recording_day
         self._clip_folder = prepared
-        return self._start_child(moment)
+        return self._launch_child(moment) == _LAUNCH_LAUNCHED
 
     def use_recording_day_rule(self, rule) -> None:
         """Adopt *rule* as this recorder's answer to "which day is it?".
@@ -874,6 +950,88 @@ class Recorder:
                 self._settings.output_dir, self._settings.folder_prefix
             )
         return self._claim_book_instance
+
+    def _identity_book(self):
+        if self._identity_book_instance is None:
+            self._identity_book_instance = recording_identity.RecordingIdentityBook(
+                self._settings.output_dir,
+                self._settings.folder_prefix,
+                claim_book=self._claim_book(),
+            )
+        return self._identity_book_instance
+
+    def _identity_enabled(self) -> bool:
+        return bool(self._settings.recording_identity_enabled)
+
+    def _frozen_telegram_user_id(self) -> Optional[str]:
+        raw = self._settings.telegram_user_id
+        if raw is None or raw == "":
+            return None
+        return canonical_telegram_user_id(raw)
+
+    def _confirm_identity_output(self) -> None:
+        """Confirm one attempt's own reserved first Clip when it has bytes.
+
+        A process start, a guessed timestamp name, or any file that happened to
+        appear in the folder is never evidence. Only the exact first-Clip path
+        this attempt reserved before spawning may become the CSV row.
+        """
+        if not self._identity_enabled():
+            return
+        attempt = self._active_identity_attempt
+        if attempt is None or self._identity_attempt_confirmed:
+            return
+        clip_path = self._reserved_first_clip_path
+        if not clip_path:
+            return
+        try:
+            entry_stat = os.lstat(clip_path)
+        except OSError:
+            return
+        if is_reparse_point(entry_stat) or not stat.S_ISREG(entry_stat.st_mode):
+            return
+        if entry_stat.st_size <= 0:
+            return
+        day_folder = self._identity_book().day_folder_path(attempt.recording_day)
+        try:
+            relative = os.path.relpath(clip_path, day_folder)
+        except ValueError:
+            return
+        if os.path.isabs(relative) or relative == ".." or relative.startswith(".." + os.sep):
+            return
+        relative = relative.replace(os.sep, "/").replace("\\", "/")
+        try:
+            result = self._identity_book().confirm_attempt(attempt, relative)
+        except Exception as error:
+            logger.warning(
+                f"Could not record the confirmed Clip for {attempt.username!r}: {error}"
+            )
+            return
+        if result.event_durable:
+            self._identity_attempt_confirmed = True
+            if not result.published and result.reason:
+                logger.warning(result.reason)
+        else:
+            logger.warning(
+                result.reason
+                or f"Could not confirm the Clip output for {attempt.username!r}."
+            )
+
+    def _finish_identity_attempt(self) -> None:
+        attempt = self._active_identity_attempt
+        if attempt is None:
+            return
+        if not self._identity_attempt_confirmed:
+            try:
+                self._identity_book().finish_unconfirmed(attempt)
+            except Exception as error:
+                logger.warning(
+                    f"Could not record the unconfirmed attempt for "
+                    f"{attempt.username!r}: {error}"
+                )
+        self._active_identity_attempt = None
+        self._identity_attempt_confirmed = False
+        self._reserved_first_clip_path = None
 
     def _person_username(self) -> str:
         return self._settings.stream_username or self._settings.person_name
@@ -904,16 +1062,22 @@ class Recorder:
         return claim.folder_path
 
     def _reserve_first_clip(self, folder: str, moment: datetime.datetime):
+        self._reserved_first_clip_path = None
         filename = _first_clip_filename(
             self._settings, self._recording_day, moment
         )
-        return self._claim_book().reserve_clip(
+        result = self._claim_book().reserve_clip(
             self._recording_day or moment.date(),
             folder,
             filename,
             self._clip_owner,
             self._person_username() if self._settings.person_name else "",
         )
+        if result.ok:
+            self._reserved_first_clip_path = os.path.abspath(
+                os.path.join(folder, filename)
+            )
+        return result
 
     def _close_clip_for_new_day(
         self, recording_day: datetime.date, folder: str
@@ -933,25 +1097,58 @@ class Recorder:
         )
         self.stop()
 
-    def _start_child(self, moment: datetime.datetime) -> bool:
-        """Spawn the child in the folder this run already holds, and report it.
+    def _note_launch_held(self, reason: str) -> None:
+        self._last_launch_held = True
+        self._last_launch_hold_reason = reason or "launch held by the recording policy"
+        logger.debug(f"Recording launch held: {self._last_launch_hold_reason}")
 
-        Reconnection uses this too, and must keep its failed-attempt count, so
-        the caller owns the counting and the state around it. The folder is
-        the one the explicit start latched: a reconnection never moves a run to
-        another day. The folder is created here, just before the child starts,
-        so a Day Folder appears only when recording really begins.
-        """
+    def _admission_hold_reason(self) -> Optional[str]:
+        """Return a safe hold reason from the caller's launch gate, or None."""
+        check = self._settings.launch_admission
+        if check is None:
+            return None
+        try:
+            reason = check()
+        except Exception as error:
+            # Never expose a raw exception text that might carry a secret or
+            # body; hold safely instead.
+            logger.error(
+                "Could not check the recording policy before launch (%s); "
+                "holding the launch.",
+                type(error).__name__,
+            )
+            return "the recording policy check failed"
+        if reason:
+            return str(reason)
+        return None
+
+    @property
+    def last_launch_held(self) -> bool:
+        return self._last_launch_held
+
+    @property
+    def last_launch_hold_reason(self) -> Optional[str]:
+        return self._last_launch_hold_reason
+
+    def _launch_child(self, moment: datetime.datetime) -> str:
+        """Spawn one child or return launched, failed, or held."""
+        self._last_launch_held = False
+        self._last_launch_hold_reason = None
         if not self._settings.stream_url:
             logger.error(
                 "Cannot start recording: the stream address is empty. "
                 "Set RECORD_STREAM_URL to the stream address."
             )
-            return False
+            return _LAUNCH_FAILED
 
         if self.is_running():
             logger.debug("Recorder is already running; not starting a second one.")
-            return True
+            return _LAUNCH_LAUNCHED
+
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return _LAUNCH_HELD
 
         folder = self._clip_folder or self._settings.output_dir
         if self._settings.person_name:
@@ -959,23 +1156,44 @@ class Recorder:
                 logger.error(
                     "Could not start recording: the Person Folder claim is missing."
                 )
-                return False
+                return _LAUNCH_FAILED
             ok, reason = self._claim_book().verify(self._active_claim)
             if not ok:
                 logger.error(reason)
-                return False
+                return _LAUNCH_FAILED
             folder = self._active_claim.folder_path
         else:
             try:
                 os.makedirs(folder, exist_ok=True)
             except OSError as error:
                 logger.error(f"Could not create the folder '{folder}': {error}")
-                return False
+                return _LAUNCH_FAILED
 
-        reservation = self._reserve_first_clip(folder, moment)
-        if not reservation.ok:
-            logger.error(reservation.reason)
-            return False
+        identity_day = self._recording_day or recording_day_for(
+            self._settings, moment
+        )
+        if self._identity_enabled():
+            raw_id = self._settings.telegram_user_id
+            if raw_id not in (None, "") and canonical_telegram_user_id(raw_id) is None:
+                logger.error(
+                    "Cannot start recording: the Publisher ID is malformed."
+                )
+                return _LAUNCH_FAILED
+            telegram_user_id = self._frozen_telegram_user_id()
+            username = self._person_username()
+            if telegram_user_id is not None:
+                claim_result = self._claim_book().reserve_identity(
+                    identity_day, username, telegram_user_id
+                )
+                if not claim_result.ok:
+                    logger.error(claim_result.reason)
+                    return _LAUNCH_FAILED
+            try:
+                self._identity_book().reconcile_day(identity_day)
+            except Exception as error:
+                logger.warning(
+                    f"Could not reconcile the recording identity CSV: {error}"
+                )
 
         # Note what is already in the folder: those files belong to an earlier
         # run and are never announced. One closing scan builds the set directly,
@@ -990,6 +1208,46 @@ class Recorder:
         command = build_ffmpeg_command(
             self._settings, start_index, folder, self._recording_day
         )
+        # Recheck the launch gate immediately before launching, even after a
+        # slow Stream Check or a background policy change.
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return _LAUNCH_HELD
+        launch_wall = None
+        if self._identity_enabled():
+            try:
+                launch_wall = recording_identity.local_now()
+            except Exception as error:
+                logger.warning(
+                    f"Could not read the local launch time: {error}"
+                )
+        reservation = self._reserve_first_clip(
+            folder, launch_wall if launch_wall is not None else moment
+        )
+        if not reservation.ok:
+            logger.error(reservation.reason)
+            return _LAUNCH_FAILED
+        identity_attempt = None
+        if self._identity_enabled():
+            try:
+                started_at = recording_identity.format_started_at(
+                    launch_wall if launch_wall is not None
+                    else recording_identity.local_now()
+                )
+                day_folder = self._identity_book().day_folder_path(identity_day)
+                identity_attempt = self._identity_book().begin_attempt(
+                    identity_day,
+                    self._person_username(),
+                    self._frozen_telegram_user_id(),
+                    started_at,
+                    day_folder,
+                )
+            except Exception as error:
+                logger.warning(
+                    f"Could not begin the recording identity attempt: {error}"
+                )
+                identity_attempt = None
         try:
             child = subprocess.Popen(
                 command,
@@ -999,14 +1257,22 @@ class Recorder:
                 cwd=_START_DIRECTORY,
             )
         except Exception as error:
+            if identity_attempt is not None:
+                try:
+                    self._identity_book().mark_attempt_failed(identity_attempt)
+                except Exception:
+                    pass
             logger.error(
                 f"Could not start the recorder program "
                 f"'{self._settings.ffmpeg_path}': {error}"
             )
             self._child = None
-            return False
+            return _LAUNCH_FAILED
 
+        self._active_identity_attempt = identity_attempt
+        self._identity_attempt_confirmed = False
         self._child = child
+        self._child_identity = handoff.identity_for_handle(child)
         # Straight after the spawn: this child must end when this program
         # ends, however it ends, including a hard kill.
         _children_job.place(child)
@@ -1016,7 +1282,11 @@ class Recorder:
             f"Recording started: a new Clip every {self._settings.clip_seconds} "
             f"seconds in '{folder}'."
         )
-        return True
+        return _LAUNCH_LAUNCHED
+
+    def _start_child(self, moment: datetime.datetime) -> bool:
+        """Spawn the child in the folder this run already holds, and report it."""
+        return self._launch_child(moment) == _LAUNCH_LAUNCHED
 
     def stop(self) -> bool:
         """Stop the recorder gracefully and never raise.
@@ -1030,21 +1300,161 @@ class Recorder:
         file once more.
         """
         self._retry_at = None
+        self._confirm_identity_output()
+
+        child = self._child
+        self._child = None
+        self._child_identity = None
+        closed = False
+        if child is not None:
+            try:
+                closed = self._shut_down(child)
+            except Exception as error:
+                logger.error(
+                    f"Unexpected problem while stopping the recorder: {error}"
+                )
+                closed = False
+            self._confirm_identity_output()
+        self._finish_identity_attempt()
+        self._flush_identity_attempts()
         self._last_clip = None
         self._clips_at_start = set()
         # A normal stop never dumps the child's last words; forget the reader.
         self._reader = None
+        return closed
 
-        child = self._child
-        self._child = None
-        if child is None:
-            return False
+    # ------------------------------------------------------------------
+    # Planned Windows reboot handoff: verified cooperative stop
+    # ------------------------------------------------------------------
 
+    def child_identity(self) -> Optional[handoff.ProcessIdentity]:
+        """Return the positive identity of the live child, or None."""
+        if self._child is None:
+            return None
+        return self._child_identity
+
+    def _flush_identity_attempts(self) -> bool:
+        """Retry the identity CSV for the active day; events stay durable."""
+        if not self._identity_enabled() or self._recording_day is None:
+            return True
         try:
-            return self._shut_down(child)
+            return bool(self._identity_book().retry_publish(self._recording_day))
         except Exception as error:
-            logger.error(f"Unexpected problem while stopping the recorder: {error}")
+            logger.warning(
+                f"Could not flush the recording identity CSV: {error}. "
+                "Confirmed events stay durable for replay."
+            )
             return False
+
+    def flush_identity(self) -> bool:
+        """Confirm any output and publish the CSV, preserving durable events."""
+        self._confirm_identity_output()
+        self._finish_identity_attempt()
+        self._flush_identity_attempts()
+        return True
+
+    def forced_stop_interruption(self) -> dict:
+        """Describe the work a forced stop interrupts, without inventing output."""
+        attempt = self._active_identity_attempt
+        day = self._recording_day or (
+            attempt.recording_day if attempt is not None else None
+        )
+        return {
+            "recorder": "screen/long-living recording"
+            if not self._settings.person_name
+            else "List Recording child",
+            "recording_day": day.isoformat() if day is not None else "",
+            "clip_folder": self._clip_folder or "",
+            "current_clip": self._last_clip or "",
+            "username": (
+                attempt.username
+                if attempt is not None
+                else self._person_username()
+            ),
+        }
+
+    def prepare_forced_stop(self) -> None:
+        """Persist interrupted-work status without claiming a clean Clip close.
+
+        A still-unconfirmed attempt is recorded as unconfirmed (no CSV row is
+        fabricated); any previously confirmed event stays durable and its CSV
+        publication is retried without harming the last complete CSV.
+        """
+        try:
+            self._finish_identity_attempt()
+        except Exception as error:
+            logger.warning(
+                f"Could not record the interrupted recording attempt: {error}"
+            )
+        try:
+            self._flush_identity_attempts()
+        except Exception as error:
+            logger.warning(
+                f"Could not retry the recording identity CSV: {error}"
+            )
+
+    def finish_forced_stop(self) -> None:
+        """Forget the handle only after a verified forced exit."""
+        self._child = None
+        self._child_identity = None
+        self._reader = None
+        self._last_clip = None
+        self._clips_at_start = set()
+        self._retry_at = None
+        self._active_identity_attempt = None
+        self._identity_attempt_confirmed = False
+        self._reserved_first_clip_path = None
+
+    def stop_cooperatively(self, timeout_seconds: float) -> bool:
+        """Ask the child to quit and verify it actually left; never force-kill.
+
+        This is the planned-reboot clean stop: it writes the recorder's own quit
+        key and waits no longer than *timeout_seconds*. It never falls back to
+        terminate or kill. On success the child handle and identity are cleared
+        and the identity CSV is flushed or its confirmed events left durable; on
+        failure the live handle is kept so ordinary work can still observe the
+        surviving child and never starts a duplicate.
+        """
+        self._retry_at = None
+        self._confirm_identity_output()
+        child = self._child
+        if child is None:
+            self._finish_identity_attempt()
+            self._flush_identity_attempts()
+            return True
+
+        identity = self._child_identity
+        exited = child.poll() is not None
+        if not exited:
+            try:
+                timeout = max(0.0, float(timeout_seconds))
+                self._request_quit(child, timeout=timeout)
+            except Exception as error:
+                logger.debug(f"Could not ask the recorder to quit: {error}")
+            exited = child.poll() is not None
+
+        if not exited:
+            self._confirm_identity_output()
+            return False
+
+        if identity is not None and identity.create_time is not None:
+            gone, reason = handoff.identity_is_gone(identity)
+            if not gone:
+                logger.warning(
+                    f"The recorder child has not left yet: {reason}."
+                )
+                return False
+
+        self._child = None
+        self._child_identity = None
+        self._confirm_identity_output()
+        self._finish_identity_attempt()
+        self._flush_identity_attempts()
+        self._last_clip = None
+        self._clips_at_start = set()
+        self._reader = None
+        logger.info("Recorder stopped cooperatively; the current Clip is closed.")
+        return True
 
     def stop_for_disk(self) -> bool:
         """Stop for critically low disk space and block reconnection.
@@ -1086,6 +1496,16 @@ class Recorder:
         This is also the call the monitor cycle makes every cycle while
         recording, so the Current Clip is announced from here.
         """
+        self._confirm_identity_output()
+        if not self.is_running():
+            self._finish_identity_attempt()
+        if self._identity_enabled() and self._recording_day is not None:
+            try:
+                self._identity_book().retry_publish(self._recording_day)
+            except Exception as error:
+                logger.debug(
+                    f"Could not retry the recording identity CSV: {error}"
+                )
         self._announce_current_clip()
 
         if self._disk_stop:
@@ -1132,7 +1552,13 @@ class Recorder:
             return
 
         self._retry_at = None
-        if not self._start_child(moment):
+        outcome = self._launch_child(moment)
+        if outcome == _LAUNCH_HELD:
+            # Stay due and recheck next cycle: a policy hold neither spends
+            # nor resets failure attempts.
+            self._retry_at = moment
+            return
+        if outcome == _LAUNCH_FAILED:
             self._failed_attempts += 1
             if self._reached_retry_limit():
                 # One line only, here, where the limit is reached; later
@@ -1361,8 +1787,8 @@ class Recorder:
         return True
 
     @staticmethod
-    def _request_quit(child) -> bool:
-        """Ask the child to quit and wait briefly. True once it has left."""
+    def _request_quit(child, timeout: Optional[float] = None) -> bool:
+        """Ask the child to quit and wait up to *timeout*. True once it left."""
         try:
             if child.stdin is not None:
                 child.stdin.write(b"q")
@@ -1370,8 +1796,9 @@ class Recorder:
         except Exception as error:
             logger.debug(f"Could not ask the recorder to quit: {error}")
 
+        wait_seconds = QUIT_TIMEOUT_SECONDS if timeout is None else timeout
         try:
-            child.wait(timeout=QUIT_TIMEOUT_SECONDS)
+            child.wait(timeout=wait_seconds)
             return True
         except Exception:
             return False

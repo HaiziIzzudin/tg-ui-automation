@@ -37,7 +37,6 @@ from core.cleanup_engine import (
     EXIT_COMPLETE,
     EXIT_STOPPED,
     PICTURE_LABEL,
-    SOUND_ONLY_PICTURE_SAID,
     STRETCHED_SAID,
     TEMP_PREFIX,
 )
@@ -939,6 +938,31 @@ class TestOneRunOneBuild:
                    for line in lines), lines
         assert any(", picture H.264" in line for line in lines), lines
 
+    def test_counted_shapes_accept_entry_objects_without_optional_outcome_fields(
+        self,
+    ):
+        class MinimalEntry:
+            empty = False
+            picture_rescue_seconds = None
+            shape = clip_normalizer.LANDSCAPE
+
+        assert cleanup_engine.DayCleanup._counted_shapes([MinimalEntry()]) == [
+            clip_normalizer.LANDSCAPE
+        ]
+
+        # Explicit settled outcomes still abstain from the Day Box survey.
+        stub = type(
+            "StubEntry",
+            (),
+            {
+                "empty": False,
+                "picture_rescue_seconds": None,
+                "shape": None,
+                "stub": True,
+            },
+        )()
+        assert cleanup_engine.DayCleanup._counted_shapes([stub]) == []
+
     def test_every_run_decides_its_own_box_from_the_clips_it_has(self):
         wide = [
             type("Entry", (), {"empty": False, "picture_rescue_seconds": None,
@@ -1030,6 +1054,8 @@ class TestThePictureLine:
     def test_a_sound_only_day_reads_no_picture(
         self, day_folder, tool, bin_folder, clock
     ):
+        # Windows picture-first: a sound-only input is omitted and retained,
+        # and the day is recorded as Settled without building a day file.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(
@@ -1043,10 +1069,21 @@ class TestThePictureLine:
         ).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert source.is_file()
+        assert not list(day_folder.glob("Alif_20260105_*.mp4"))
+        assert picture_lines(day_folder) == []
+        block = summary_block(day_folder)
         assert any(
-            line == f"{PICTURE_LABEL}Alif - {SOUND_ONLY_PICTURE_SAID}"
-            for line in picture_lines(day_folder)
-        ), picture_lines(day_folder)
+            line.startswith("Settled days:") and line.strip().endswith(" 1")
+            for line in block
+        ), block
+        assert any(
+            "Settled Day without output" in line for line in block
+        ), block
+        assert any(
+            line.startswith("PICTURELESS Alif/Alif_260105_230000.mp4")
+            for line in note_lines(day_folder)
+        ), note_lines(day_folder)
 
     def test_the_stretch_warning_fires_when_a_picture_really_changed_shape(
         self, day_folder, tool, bin_folder, clock
