@@ -9,14 +9,31 @@ This module is pure: text in, values out. It never records, never opens a
 socket, and never reads the clock. ``.env`` is loaded by the program before the
 settings are built, not here.
 """
+import datetime
 import logging
 import math
+import ntpath
 import os
 import re
-from dataclasses import dataclass
-from typing import Mapping, Optional
+from dataclasses import dataclass, field
+from typing import List, Mapping, Optional
 
 from . import config
+from .paths import PROJECT_ROOT
+from .recording_policy import (
+    DEFAULT_POLICY_GITHUB_API_VERSION,
+    DEFAULT_POLICY_MAX_AGE_SECONDS,
+    DEFAULT_POLICY_MAX_BYTES,
+    DEFAULT_POLICY_REFRESH_SECONDS,
+    DEFAULT_POLICY_SOURCE,
+    DEFAULT_POLICY_TIMEOUT_SECONDS,
+    POLICY_SOURCE_GITHUB,
+    POLICY_SOURCE_INVALID,
+    POLICY_SOURCE_LOCAL,
+    POLICY_SOURCE_OFF,
+    VALID_POLICY_SOURCES,
+    PolicySettings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +93,8 @@ class StreamsSettings:
     folder_prefix: str = ""
     # True bypasses every free-space guard (recording stops and cleanup gates).
     ignore_disk_constraints: bool = False
+    # Live List Recording policy settings, read once at startup; defaults off.
+    policy: PolicySettings = field(default_factory=PolicySettings)
 
 
 def load_streams_settings(env: Optional[Mapping[str, str]] = None) -> StreamsSettings:
@@ -123,7 +142,280 @@ def load_streams_settings(env: Optional[Mapping[str, str]] = None) -> StreamsSet
             False,
             "IGNORE_DISK_CONSTRAINTS",
         ),
+        policy=load_policy_settings(env),
     )
+
+
+def load_policy_settings(env: Optional[Mapping[str, str]] = None) -> PolicySettings:
+    """Read the live List Recording policy settings once at startup.
+
+    In off mode no other policy setting is read or validated.  In enabled
+    modes every applicable invalid value holds new List Recordings and the
+    warning names the setting to fix, never its value, path, token or any
+    selector.
+    """
+    if env is None:
+        env = os.environ
+
+    raw_source = env.get("STREAMS_POLICY_SOURCE")
+    if raw_source is None:
+        source = POLICY_SOURCE_OFF
+    else:
+        source = str(raw_source).strip()
+        if source not in VALID_POLICY_SOURCES:
+            message = (
+                "STREAMS_POLICY_SOURCE is invalid; accepted values are off, "
+                "local, and github. New List Recordings are held."
+            )
+            logger.warning(message)
+            return PolicySettings(
+                source=POLICY_SOURCE_INVALID,
+                valid=False,
+                error=message,
+            )
+    if source == POLICY_SOURCE_OFF:
+        return PolicySettings(source=POLICY_SOURCE_OFF)
+
+    invalid_messages: List[str] = []
+
+    def invalid(key: str, rule: str) -> None:
+        message = (
+            f"{key} {rule}. New List Recordings are held until this setting "
+            "is corrected."
+        )
+        logger.warning(message)
+        invalid_messages.append(message)
+
+    refresh_seconds = _policy_float_setting(
+        env, "STREAMS_POLICY_REFRESH_SECONDS", DEFAULT_POLICY_REFRESH_SECONDS,
+        invalid,
+        lambda value: value >= 1.0,
+        "must be a finite number of seconds, at least 1",
+    )
+    timeout_seconds = _policy_float_setting(
+        env, "STREAMS_POLICY_TIMEOUT_SECONDS", DEFAULT_POLICY_TIMEOUT_SECONDS,
+        invalid,
+        lambda value: value >= 1.0 and value <= refresh_seconds,
+        "must be a finite number of seconds, at least 1 and no more than STREAMS_POLICY_REFRESH_SECONDS",
+    )
+    max_age_seconds = _policy_float_setting(
+        env, "STREAMS_POLICY_MAX_AGE_SECONDS", DEFAULT_POLICY_MAX_AGE_SECONDS,
+        invalid,
+        lambda value: value >= refresh_seconds + timeout_seconds,
+        "must be a finite number of seconds, at least STREAMS_POLICY_REFRESH_SECONDS plus STREAMS_POLICY_TIMEOUT_SECONDS",
+    )
+    max_bytes = _policy_max_bytes_setting(env, invalid)
+
+    local_path = ""
+    github_owner = ""
+    github_repo = ""
+    github_path = ""
+    github_ref = ""
+    github_token = ""
+    github_api_version = DEFAULT_POLICY_GITHUB_API_VERSION
+    cache_path = ""
+
+    if source == POLICY_SOURCE_LOCAL:
+        local_path = _policy_local_path(env, invalid)
+    elif source == POLICY_SOURCE_GITHUB:
+        github_owner = _policy_github_component(
+            env, "STREAMS_POLICY_GITHUB_OWNER", invalid
+        )
+        github_repo = _policy_github_component(
+            env, "STREAMS_POLICY_GITHUB_REPO", invalid
+        )
+        github_path = _policy_github_repo_path(env, invalid)
+        raw_ref = _policy_required_text(env, "STREAMS_POLICY_GITHUB_REF", invalid)
+        if raw_ref:
+            github_ref = raw_ref
+        raw_token = _policy_required_text(
+            env, "STREAMS_POLICY_GITHUB_TOKEN", invalid
+        )
+        if raw_token:
+            github_token = raw_token
+        github_api_version = _policy_api_version(env, invalid)
+        cache_path = _policy_cache_path(env, invalid)
+
+    return PolicySettings(
+        source=source,
+        valid=not invalid_messages,
+        error=" ".join(invalid_messages),
+        local_path=local_path,
+        github_owner=github_owner,
+        github_repo=github_repo,
+        github_path=github_path,
+        github_ref=github_ref,
+        github_token=github_token,
+        github_api_version=github_api_version,
+        cache_path=cache_path,
+        refresh_seconds=refresh_seconds,
+        timeout_seconds=timeout_seconds,
+        max_age_seconds=max_age_seconds,
+        max_bytes=max_bytes,
+    )
+
+
+def _policy_float_setting(
+    env: Mapping[str, str],
+    key: str,
+    default: float,
+    invalid,
+    check,
+    rule: str,
+) -> float:
+    if key not in env:
+        return default
+    raw = str(env.get(key)).strip()
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = float("nan")
+    if not math.isfinite(value) or not check(value):
+        invalid(key, rule)
+        return default
+    return value
+
+
+def _policy_max_bytes_setting(env: Mapping[str, str], invalid) -> int:
+    key = "STREAMS_POLICY_MAX_BYTES"
+    if key not in env:
+        return DEFAULT_POLICY_MAX_BYTES
+    raw = str(env.get(key)).strip()
+    if not re.fullmatch(r"[0-9]+", raw or ""):
+        invalid(key, "must be a whole number from 1 to 1048576")
+        return DEFAULT_POLICY_MAX_BYTES
+    value = int(raw)
+    if value < 1 or value > 1048576:
+        invalid(key, "must be a whole number from 1 to 1048576")
+        return DEFAULT_POLICY_MAX_BYTES
+    return value
+
+
+def _policy_local_path(env: Mapping[str, str], invalid) -> str:
+    key = "STREAMS_POLICY_LOCAL_PATH"
+    raw = env.get(key)
+    if raw is None or not str(raw).strip():
+        invalid(key, "is required in local mode and must be an absolute file path outside the repository")
+        return ""
+    path = str(raw).strip()
+    if not ntpath.isabs(path):
+        invalid(key, "must be an absolute Windows file path outside the repository")
+        return ""
+    if path.endswith("\\") or path.endswith("/"):
+        invalid(key, "must name a file, not a folder")
+        return ""
+    if os.path.isdir(path):
+        invalid(key, "must name a file, not a folder")
+        return ""
+    if _path_is_within_repo(path):
+        invalid(key, "must be outside the repository")
+        return ""
+    return path
+
+
+def _path_is_within_repo(path: str) -> bool:
+    try:
+        candidate = ntpath.normcase(ntpath.abspath(path))
+        roots = [PROJECT_ROOT]
+        parent = os.path.dirname(PROJECT_ROOT)
+        if os.path.basename(parent) == ".worktrees":
+            roots.append(os.path.dirname(parent))
+        for root in roots:
+            repo = ntpath.normcase(ntpath.abspath(root))
+            if candidate == repo:
+                return True
+            if not repo.endswith("\\"):
+                repo = repo + "\\"
+            if candidate.startswith(repo):
+                return True
+        return False
+    except (TypeError, ValueError):
+        return True
+
+
+def _policy_required_text(env: Mapping[str, str], key: str, invalid) -> str:
+    raw = env.get(key)
+    if raw is None or not str(raw).strip():
+        invalid(key, "is required in GitHub mode")
+        return ""
+    return str(raw).strip()
+
+
+def _policy_github_component(env: Mapping[str, str], key: str, invalid) -> str:
+    text = _policy_required_text(env, key, invalid)
+    if not text:
+        return ""
+    if (
+        text in (".", "..")
+        or "/" in text
+        or "\\" in text
+        or any(character.isspace() or ord(character) < 32 for character in text)
+    ):
+        invalid(key, "must be one path component")
+        return ""
+    return text
+
+
+def _policy_github_repo_path(env: Mapping[str, str], invalid) -> str:
+    key = "STREAMS_POLICY_GITHUB_PATH"
+    text = _policy_required_text(env, key, invalid)
+    if not text:
+        return ""
+    if "\\" in text or "\x00" in text:
+        invalid(key, "must be a repository-relative path using / with no empty, . or .. components")
+        return ""
+    if text.startswith("/") or text.endswith("/"):
+        invalid(key, "must be a repository-relative path using / with no empty, . or .. components")
+        return ""
+    components = text.split("/")
+    if any(part in ("", ".", "..") for part in components):
+        invalid(key, "must be a repository-relative path using / with no empty, . or .. components")
+        return ""
+    if any(any(ord(character) < 32 for character in part) for part in components):
+        invalid(key, "must be a repository-relative path using / with no empty, . or .. components")
+        return ""
+    return text
+
+
+def _policy_api_version(env: Mapping[str, str], invalid) -> str:
+    key = "STREAMS_POLICY_GITHUB_API_VERSION"
+    if key not in env:
+        return DEFAULT_POLICY_GITHUB_API_VERSION
+    text = str(env.get(key)).strip()
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text or ""):
+        invalid(key, "must be an ISO version date such as 2026-03-10")
+        return DEFAULT_POLICY_GITHUB_API_VERSION
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        invalid(key, "must be an ISO version date such as 2026-03-10")
+        return DEFAULT_POLICY_GITHUB_API_VERSION
+    return text
+
+
+def _policy_cache_path(env: Mapping[str, str], invalid) -> str:
+    key = "STREAMS_POLICY_CACHE_PATH"
+    raw = env.get(key)
+    if raw is None:
+        local_app_data = (
+            env.get("LOCALAPPDATA")
+            or os.environ.get("LOCALAPPDATA")
+            or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        )
+        return ntpath.join(
+            str(local_app_data), "tg-ui-automation", "stream-policy-cache.json"
+        )
+    if not str(raw).strip():
+        invalid(key, "must be an absolute private local file path")
+        return ""
+    path = str(raw).strip()
+    if not ntpath.isabs(path) or path.endswith("\\") or path.endswith("/"):
+        invalid(key, "must be an absolute private local file path")
+        return ""
+    if os.path.isdir(path):
+        invalid(key, "must be a file, not a folder")
+        return ""
+    return path
 
 
 def clean_name(raw: str, taken: set[str]) -> str:

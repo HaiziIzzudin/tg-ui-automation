@@ -42,6 +42,8 @@ def is_canonical_telegram_user_id(value) -> bool:
         return False
     if value.startswith("0"):
         return False
+    if len(value) > len(str(MAX_TELEGRAM_USER_ID)):
+        return False
     return int(value) <= MAX_TELEGRAM_USER_ID
 
 

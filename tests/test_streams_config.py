@@ -83,6 +83,7 @@ class TestStreamsSettingsShape:
             "log_level",
             "folder_prefix",
             "ignore_disk_constraints",
+            "policy",
         ]
 
     def test_settings_cannot_be_changed(self):
@@ -106,6 +107,8 @@ class TestStreamsSettingsShape:
         assert settings.log_level == "INFO"
         assert settings.folder_prefix == ""
         assert settings.ignore_disk_constraints is False
+        assert settings.policy.source == "off"
+        assert settings.policy.enabled is False
 
     def test_the_module_defaults_match_the_table(self):
         assert DEFAULT_LIST_URL == "http://127.0.0.1:8479/"
