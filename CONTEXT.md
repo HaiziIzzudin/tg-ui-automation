@@ -96,6 +96,10 @@ _Avoid_: Orientation, tilt
 The screen's Rotation and size as they were when the automator started. Read once, before the first screen fix can change anything, and put back on the way out, so the user's own screen settings return when the run ends. Not read at all while the Screen Fix Switch is off.
 _Avoid_: Default screen, original settings
 
+**Console Accent**:
+Windows-only terminal coloring applied at the final console destination to severity/status labels only: green ready/success, yellow warning/hold, red error/refusal. Each stream is detected independently, nonempty `NO_COLOR` disables both, and redirected/unsupported streams, logs, notes, reports and CSV stay plain. It never changes text, routing, prompts or exit codes; Android has no color dependency.
+_Avoid_: Colored log, ANSI output
+
 ## Scheduling
 
 **Schedule**:
@@ -105,6 +109,18 @@ _Avoid_: Timetable, whitelist
 **Schedule Entry**:
 One item in the Schedule: a day key (a single day name, a day span, or "all") mapped to one or more Time Ranges. Every entry needs at least one Time Range; an empty list is a broken file, not a whole-day entry.
 _Avoid_: Rule, slot
+
+**Special Date**:
+A Schedule key naming one local calendar date (day-first numeric or English month wording, plus the literal `N|nov 16` alias). It replaces that date's ordinary starts and incoming overnight tails; an empty range list is a Holiday Closure. Yearless dates roll locally; explicit years never roll.
+_Avoid_: Holiday key, date exception
+
+**Date Override**:
+The effective ranges a Special Date supplies for its local date. An override replaces all ordinary starts on that date and suppresses every incoming tail; a following date's override clips a crossing range at midnight.
+_Avoid_: Date rule, override
+
+**Holiday Closure**:
+A Special Date with an empty range list: no Allowed Period and no outgoing range on that date. It uses normal Shutdown/Suspend and never exits or reboots the Automator, overrides the Broadcast Switch, or stops Long-living or List Recording.
+_Avoid_: Day off, closed schedule
 
 **Time Range**:
 A start and end clock time inside one Schedule Entry, using the computer's own clock. Start counts as inside; end counts as outside. May cross midnight.
@@ -121,6 +137,18 @@ _Avoid_: Exit, quit, close the app (they wrongly suggest the automator stops)
 **Suspend**:
 The quiet state while outside any Allowed Period: no Primary Window running, no window work, only clock checks.
 _Avoid_: Sleep mode, idle
+
+**Planned Windows Reboot**:
+An opt-in Automator-requested restart of the whole computer, separate from Schedule Shutdown/Suspend, Recovery, OBS and helper restarts. It waits for elapsed Windows boot uptime and a Maintenance Window, performs a verified Reboot Handoff, and requests Windows restart at most once per boot identity. The ordinary Schedule contract of ADR-0002 is unchanged: this is the sole separately opted-in exception, and the logon task brings back a visible process after sign-in, never after ordinary Suspend.
+_Avoid_: Auto restart, scheduled exit
+
+**Maintenance Window**:
+A fixed 30-minute local wall-clock interval, inclusive start and exclusive end, wrapping midnight if needed; intervals under one day get a second window 12 wall-clock hours later. It limits when a Planned Windows Reboot may be requested and never changes an Allowed Period or names a Recording Day.
+_Avoid_: Allowed Period, reboot hour
+
+**Reboot Handoff**:
+The durable preparation, cooperative stop (with optional bounded force-close of provably owned hung workers), submission, refusal/uncertainty and new-boot recovery path for a Planned Windows Reboot. It never forcibly stops foreign, manual or uncertain workers, never completes a Recording Day or creates a cleanup offer, and holds affected starts after an accepted or uncertain request until a new boot identity clears the hold.
+_Avoid_: Shutdown, stop task
 
 ## Recording
 
@@ -229,6 +257,18 @@ _Avoid_: Max tries, backoff cap
 A Listed Person whose recording stopped after the Retry Limit and is no longer retried while they stay listed. They are recorded again only after leaving the Stream List and coming back, or after their stream address changes.
 _Avoid_: Failed, dead, errored
 
+**Publisher ID**:
+The optional Telegram account ID from the Stream List, a canonical decimal string (`1`–`1099511627775`) or unknown. It is evidence for policy matching and the Recording Identity CSV only: it never appears in media names, transfers a claim, adopts an unclaimed folder, backfills old media, or overrides exact-name ownership. A malformed ID makes that item ineligible; conflicting known IDs for one exact name hold that name.
+_Avoid_: User number, account key
+
+**Recording Identity CSV**:
+The fixed UTF-8 file `recording-identity.csv` at the top of a Day Folder, written only by List Recording when an authorized child first confirms its own nonempty Clip. Rows carry the latched Recording Day, local start timestamp with offset, validated ID or blank, exact username and first-Clip relative path; confirmed events are durable and published atomically. Cleanup ignores it; it is observation evidence, not media or a roster, and its fields should be imported as text in spreadsheets.
+_Avoid_: Roster, user list, metadata file
+
+**Recording Policy**:
+The optional live allow/deny rules document for List Recording, selected as off, one explicit local absolute file outside the repository, or one private GitHub file with a validated cache. Deny matches on exact username globs or canonical account IDs; otherwise empty allow lists admit everyone and nonempty allow lists need a match. Username selectors are whole, case-sensitive, trimmed globs (`*`, `?`, backslash escapes only); policy cannot bypass path/identity holds, disk guards, Schedule rules, absence or Retry Limit. Edits apply on refresh; stale or invalid data holds new starts, never stops a running child for failure alone, and expiry never clears an exclusion.
+_Avoid_: Whitelist, block list, filter file
+
 **List Recorder**:
 The separate program that keeps one List Recording per Listed Person. It reads no Recording Mode, and reads the Schedule file only to answer which Recording Day a Clip belongs to — never to decide when recording runs. It shares the Clips folder, the Day Folder prefix, and the log level with the automator. While the List Recorder Switch is on, the automator starts it, keeps it alive, and stops it when its own run ends; with the switch off a person starts it by hand, exactly as before.
 _Avoid_: Multi recorder, stream farm, bulk recorder
@@ -240,7 +280,7 @@ _Avoid_: List mode, list recording switch, streams toggle
 ## Daily organization
 
 **Recording Day**:
-The day a Clip belongs to, set by the Schedule and not by the calendar: a Clip that lands after midnight inside a Time Range that started the previous day belongs to that previous day. A moment outside every Time Range, and every moment with no Schedule file, takes its plain calendar date. Latched by the recorder at each recording start, so a Schedule edited mid-day never moves a Clip that is already open.
+The day a Clip belongs to, set by the effective Schedule (including Special Dates and clipped tails) and not by the calendar: a Clip that lands after midnight inside a surviving Time Range that started the previous day belongs to that previous day, and among overlapping ranges the earliest actual start owns the day. A moment outside every effective Time Range, and every moment with no Schedule file, takes its plain calendar date. Latched by the recorder at each recording start, so a Schedule edited mid-day never moves a Clip that is already open. The identity CSV never replaces this latch.
 _Avoid_: Calendar day, folder date
 
 **Day Folder**:
@@ -289,8 +329,12 @@ _Avoid_: Combined file, daily video
 _Parked swap (ticket 04, Variant A): this rule block and the codec sentence change — a wide one-Clip day keeps its own shape and the recorder's H.264, and the day file's shape depends on how many Clips it came from; one rule block plus one codec clause._
 
 **Original Clip**:
-A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful day — whether clean or healed — and after a one-Clip day is closed, it goes to the Windows recycle bin; so does the person's folder once it is empty. A Clip that could not be read, or that could not be moved to the bin, stays exactly where it lies and is named in the day note.
+A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful day — whether clean or healed — and after a one-Clip day is closed, it goes to the Windows recycle bin; so does the person's folder once it is empty. A proved payload-free Stub is the explicit exception: on Windows it may be recycled only after recorded final-name success or a recorded no-output Settled Day where every input settled, and re-proved before any later move. A pictureless Original with real sound/other payload is retained as settled protected evidence. A Clip that could not be read, or that could not be moved to the bin, stays exactly where it lies and is named in the day note.
 _Avoid_: Raw file, source file
+
+**Cleanup Group**:
+The Windows Daily Cleanup unit of existing named inputs: exact written Clean Name plus Recording Day parsed from the Clip filename, even across folders. Clip-name authority replaces containing-folder authority only for grouping existing named Windows cleanup inputs; it does not authorize legacy moves, Android changes, recorder claims or automatic historical reassignment. Ambiguous roles, duplicate starts/basenames, linked inputs, wrong days and unproved historical overlap hold the group.
+_Avoid_: Person Folder group, same-name folder
 
 **Fixed Copy**:
 The temporary, properly closed file the Daily Cleanup writes under a temporary name and verifies before it takes the day file's real name. It is the cleanup's own scratch, hard-deleted or renamed away once it passes, and never the only copy of anything. Compared with its Original's count measured the same way the copy was made: a copied picture is checked on its exact native count, while a re-timed picture is admitted only against a proved converted count (the count through the day's 30-a-second conversion) and a sound target proved on that same converted picture end; when either converted count is unavailable the proof is unavailable, never guessed from the native fallback.
@@ -329,15 +373,15 @@ A Clip holding nothing that was ever recorded: a picture that is black and never
 _Avoid_: empty file, blank Clip, placeholder Clip
 
 **Picture Rescue**:
-Keeping a Clip's real sound and building a black picture at its length when no picture of it can be kept. It is the last step before any drop, so a Clip whose picture cannot be kept at all but whose sound is real still reaches the day; only a Clip with neither a real picture nor real sound is an Empty Clip.
+On Android, keeping a Clip's real sound and building a black picture at its length when no picture of it can be kept. On Windows, picture-first cleanup supersedes this: a proved no-recoverable-picture Clip with real sound or other payload is omitted from the result and its Original is retained and reported protected, never given invented black picture or a sound-only result. Only a Clip with neither a real picture nor real payload is an Empty Clip or Stub as applicable.
 _Avoid_: audio-only fix, black-video workaround
 
 **Built Picture**:
-The black picture a Picture Rescue writes under the kept sound: a placeholder of the day's own box and rate, exactly as built silence is a placeholder for missing sound. It is never a recovered picture — nothing was captured, so nothing is invented.
+The Android placeholder black picture written under kept sound: a placeholder of the day's own box and rate, never a recovered picture. On Windows it is removed from the Healed Day definition and never built over saved sound.
 _Avoid_: fake frame, blank video, filler picture
 
 **Settled Day**:
-A day with no day file because nothing in it was ever recorded or readable: every Clip in it was settled — an Empty Clip, or a Clip nothing could be read from. The day is finished rather than unfinished, the Originals are kept exactly where they lie, and the run says the day is settled, never healed.
+A day with no day file because nothing in it was ever recorded or readable: every Clip in it was settled — an Empty Clip, a proved payload-free Stub, a proved Pictureless Clip, or a Clip nothing could be read from. The day is finished rather than unfinished; Originals otherwise stay where they lie, except proved stubs may be recycled only on the explicit recorded all-settled no-output exception, and the run says the day is settled, never healed.
 _Avoid_: empty day, failed day, skipped day
 
 **Group File**:
@@ -345,7 +389,7 @@ One intermediate file the copying join writes for a group of **copies** before t
 _Avoid_: piece, part file
 
 **Healed Day**:
-A day whose day file contains at least one unit that came from a Damaged Clip, that carries a Built Picture, or that lost at least one Clip as `LOST`. A day whose Clips were all healthy is a clean day, and a day that produced no day file is a Settled Day, never a healed one.
+A day whose day file contains at least one unit that came from a Damaged Clip or that lost at least one Clip as `LOST`. On Windows a Built Picture is not part of a Healed Day because picture-first cleanup omits and protects proved pictureless Clips; Android keeps its own rule. A day whose Clips were all healthy is a clean day, and a day that produced no day file is a Settled Day, never a healed one.
 _Avoid_: repaired day, salvaged day
 
 **Done Day**:
@@ -353,7 +397,7 @@ A day whose day file passed every check: every piece in it passed its own check,
 _Avoid_: finished day, complete day
 
 **Day File Promotion**:
-The last step of a finished person's day: the day file is moved from the person's folder to the top of the Recording Day's Day Folder, proved readable there, recorded in the day note, and only then are the Original Clips and the emptied Person Folder sent to the Windows recycle bin. Nothing is sent to the bin unless the move and the read-back both succeeded, and a folder that still holds any file is never sent.
+The last step of a finished person's day: the day file is moved from the person's folder to the top of the Recording Day's Day Folder, proved readable there, recorded in the day note, and only then are the Original Clips and the emptied Person Folder sent to the Windows recycle bin. Nothing is sent to the bin unless the move and the read-back both succeeded, paths and identities are revalidated, and a folder that still holds any file or active recording reservation is never sent. A proved payload-free Stub is the sole explicit exception allowed to recycle on a recorded all-settled no-output day without a day file, after final-name proof or that settled record and fresh re-proof.
 _Avoid_: Export, upload, archive
 
 **Recovery Record**:
