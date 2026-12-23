@@ -159,6 +159,7 @@ import shutil
 import stat as stat_module
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -4484,6 +4485,16 @@ class DayNote:
         self._sync_dir = None
         self._scratch_register = None
         self._scratch_forget = None
+        self._mutation_guard = None
+
+    def set_mutation_guard(self, guard) -> None:
+        """Attach the worker mutation guard around note writes."""
+        self._mutation_guard = guard
+
+    def _guard(self, detail: str):
+        if self._mutation_guard is None:
+            return nullcontext()
+        return self._mutation_guard(detail)
 
     def configure_durability(
         self,
@@ -4657,32 +4668,34 @@ class DayNote:
 
     def _rewrite(self, records: Sequence[NoteRecord]) -> None:
         """Write *records* as the whole note, atomically, and adopt them."""
-        temporary = os.path.join(
-            os.path.dirname(self._path), TEMP_PREFIX + os.path.basename(self._path)
-        )
-        if self._scratch_register is not None:
-            self._scratch_register(temporary)
-        with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-            for record in records:
-                handle.write(record.line() + "\n")
-            handle.flush()
-            if self._sync_file is not None:
-                self._sync_file(temporary)
-        os.replace(temporary, self._path)
-        if self._scratch_forget is not None:
-            self._scratch_forget(temporary)
-        if self._sync_dir is not None:
-            self._sync_dir(os.path.dirname(self._path))
-        self._records = list(records)
+        with self._guard("writing the day note"):
+            temporary = os.path.join(
+                os.path.dirname(self._path), TEMP_PREFIX + os.path.basename(self._path)
+            )
+            if self._scratch_register is not None:
+                self._scratch_register(temporary)
+            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                for record in records:
+                    handle.write(record.line() + "\n")
+                handle.flush()
+                if self._sync_file is not None:
+                    self._sync_file(temporary)
+            os.replace(temporary, self._path)
+            if self._scratch_forget is not None:
+                self._scratch_forget(temporary)
+            if self._sync_dir is not None:
+                self._sync_dir(os.path.dirname(self._path))
+            self._records = list(records)
 
     def _append_lines(self, lines: Sequence[str]) -> None:
-        with open(self._path, "a", encoding="utf-8", newline="\n") as handle:
-            for line in lines:
-                handle.write(line + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        if self._sync_dir is not None:
-            self._sync_dir(os.path.dirname(self._path))
+        with self._guard("appending to the day note"):
+            with open(self._path, "a", encoding="utf-8", newline="\n") as handle:
+                for line in lines:
+                    handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if self._sync_dir is not None:
+                self._sync_dir(os.path.dirname(self._path))
 
 
 # ---------------------------------------------------------------------------
@@ -5915,6 +5928,7 @@ class DayCleanup:
         staging_root: Optional[str] = None,
         scratch_ledger=None,
         scratch_sweeper=None,
+        mutation_guard=None,
     ) -> None:
         self._gate = gate
         # Optional cooperative stop check for a planned reboot handoff. It is
@@ -5940,6 +5954,35 @@ class DayCleanup:
         self._recovery_handled: set = set()
         self._receipt_claim_problems: Dict[str, str] = {}
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
+        self._mutation_callback = mutation_guard
+        self._mutation_depth = 0
+        self._initial_safe_hook = None
+        if self._mutation_callback is None and os.environ.get(
+            "TGUI_HANDOFF_STATE_DIR"
+        ):
+            try:
+                from . import handoff as _handoff
+
+                _ident = _handoff.current_process_identity()
+                _folder = self._day_folder or ""
+                self._mutation_callback = (
+                    lambda detail: _handoff.worker_mutation_guard(
+                        "daily_cleanup",
+                        detail,
+                        identity=_ident,
+                        day_folder=_folder,
+                    )
+                )
+                self._initial_safe_hook = lambda: _handoff.record_worker_checkpoint(
+                    "daily_cleanup",
+                    safe=True,
+                    identity=_ident,
+                    phase="boundary",
+                    day_folder=_folder,
+                )
+            except Exception:
+                self._mutation_callback = None
+                self._initial_safe_hook = None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
         raw_run = runner or run_bounded_cleanup_command
@@ -6335,6 +6378,32 @@ class DayCleanup:
             if record.path and record.detail in _KEPT_DETAILS
         }
         return kept | self._intentionally_kept
+
+    @contextmanager
+    def _guard_mutation(self, detail: str):
+        """Mark a publication/disposal/note-write step as an unsafe mutation.
+
+        Nested guards share one outer lock, so a worker that is merely reading
+        or building scratch files is outside this guard and remains eligible
+        for a forced stop at a recoverable boundary.
+        """
+        callback = self._mutation_callback
+        if callback is None:
+            yield
+            return
+        if self._mutation_depth > 0:
+            self._mutation_depth += 1
+            try:
+                yield
+            finally:
+                self._mutation_depth -= 1
+            return
+        self._mutation_depth = 1
+        try:
+            with callback(detail):
+                yield
+        finally:
+            self._mutation_depth = 0
 
     # ------------------------------------------------------------------
     # Is this machine ready?
@@ -6843,6 +6912,11 @@ class DayCleanup:
                 reason="no Day Folder was given",
             )
 
+        if self._initial_safe_hook is not None:
+            try:
+                self._initial_safe_hook()
+            except Exception:
+                pass
         # A run starts with no opinion about the drive; only this run's own
         # findings put the reminder in its report.
         self._space_was_tight = False
@@ -6939,6 +7013,7 @@ class DayCleanup:
                     reason="the day note holds an unsafe relative path",
                 )
         self._note = note
+        note.set_mutation_guard(self._guard_mutation)
         # How much the note held when this run arrived. A run that changes
         # nothing must leave the folder exactly as it was, which includes not
         # adding a summary of its own refusal.
@@ -8405,6 +8480,10 @@ class DayCleanup:
         return None
 
     def _reconcile_recovery(self, layout: DayLayout) -> RecoveryOutcome:
+        with self._guard_mutation("reconciling cleanup recovery records"):
+            return self._reconcile_recovery_inner(layout)
+
+    def _reconcile_recovery_inner(self, layout: DayLayout) -> RecoveryOutcome:
         if self._disposition is None:
             return RecoveryOutcome()
         hook = getattr(self._disposition, "reconcile", None)
@@ -9157,7 +9236,11 @@ class DayCleanup:
     # D6: Originals left after the record, proved and finished off
     # ------------------------------------------------------------------
 
-    def _finish_leftover_originals(
+    def _finish_leftover_originals(self, *args, **kwargs):
+        with self._guard_mutation("disposing leftover Originals"):
+            return self._finish_leftover_originals_inner(*args, **kwargs)
+
+    def _finish_leftover_originals_inner(
         self, person_name: str, day_file: str, pending: Sequence[str]
     ) -> PersonResult:
         """Prove the Clips a crash left behind against the recorded day file.
@@ -9517,7 +9600,11 @@ class DayCleanup:
             found.append(path)
         return found
 
-    def _recover_legacy_day_file(
+    def _recover_legacy_day_file(self, *args, **kwargs):
+        with self._guard_mutation("recovering a legacy day file"):
+            return self._recover_legacy_day_file_inner(*args, **kwargs)
+
+    def _recover_legacy_day_file_inner(
         self, person_name: str, legacy: Tuple[NoteRecord, str]
     ) -> PersonResult:
         """Move an older in-folder finished day file to the top and dispose.
@@ -9832,6 +9919,10 @@ class DayCleanup:
         return None
 
     def _recycle_legacy_day_files(self, person_name: str) -> None:
+        with self._guard_mutation("recycling legacy day file Originals"):
+            return self._recycle_legacy_day_files_inner(person_name)
+
+    def _recycle_legacy_day_files_inner(self, person_name: str) -> None:
         """Recycle older finished day files left in her folder beside the day.
 
         Called only once the finished day file is safely recorded at the top.
@@ -9877,6 +9968,10 @@ class DayCleanup:
                 )
 
     def _recycle_stale_handled_originals(self, person_name: str) -> None:
+        with self._guard_mutation("recycling stale handled Originals"):
+            return self._recycle_stale_handled_originals_inner(person_name)
+
+    def _recycle_stale_handled_originals_inner(self, person_name: str) -> None:
         """Clear stale handled Originals only with independent disposal proof.
 
         The day file is already recorded at the top, and an old note record says
@@ -9948,7 +10043,11 @@ class DayCleanup:
             if self._defer_folder_closeout:
                 self._note_affected_folder(os.path.dirname(path))
 
-    def _finish_stale_handled_originals(
+    def _finish_stale_handled_originals(self, *args, **kwargs):
+        with self._guard_mutation("finishing handled Originals"):
+            return self._finish_stale_handled_originals_inner(*args, **kwargs)
+
+    def _finish_stale_handled_originals_inner(
         self, person_name: str, day_file: str
     ) -> PersonResult:
         """Clear a finished person's stale leftovers and dispose of the folder."""
@@ -9990,7 +10089,11 @@ class DayCleanup:
     # D5: a day file at the top the note does not name, proved and adopted
     # ------------------------------------------------------------------
 
-    def _adopt_stray_day_file(
+    def _adopt_stray_day_file(self, *args, **kwargs):
+        with self._guard_mutation("adopting an unrecorded day file"):
+            return self._adopt_stray_day_file_inner(*args, **kwargs)
+
+    def _adopt_stray_day_file_inner(
         self, person_name: str, stray: str, pending: Sequence[str]
     ) -> PersonResult:
         """Prove the file at the top, and adopt it only when every step agrees.
@@ -10456,7 +10559,11 @@ class DayCleanup:
         self._register_owned_scratch(temporary)
         return temporary
 
-    def _promote_day_file(
+    def _promote_day_file(self, *args, **kwargs):
+        with self._guard_mutation("publishing a day file or disposing Originals"):
+            return self._promote_day_file_inner(*args, **kwargs)
+
+    def _promote_day_file_inner(
         self,
         person_name: str,
         healed: HealedPerson,
@@ -11084,6 +11191,10 @@ class DayCleanup:
         return None
 
     def _dispose_person_folder(self, promoted: PromotedDay) -> PersonResult:
+        with self._guard_mutation("disposing a Person Folder"):
+            return self._dispose_person_folder_inner(promoted)
+
+    def _dispose_person_folder_inner(self, promoted: PromotedDay) -> PersonResult:
         """P6: send the folder to the bin, and only when it holds nothing.
 
         The file is already at the top and recorded, so this step can lose
@@ -11144,6 +11255,10 @@ class DayCleanup:
         return PersonResult(person=promoted.person)
 
     def _close_out_affected_folders(self) -> None:
+        with self._guard_mutation("closing out affected folders"):
+            return self._close_out_affected_folders_inner()
+
+    def _close_out_affected_folders_inner(self) -> None:
         """Revisit every affected physical folder once and recycle only safe empties."""
         if not self._defer_folder_closeout or self._closed_out:
             return
@@ -11738,7 +11853,11 @@ class DayCleanup:
         ]
         return self._recyclable_stub_subset(candidates, person_name)
 
-    def _recycle_settled_stubs(
+    def _recycle_settled_stubs(self, *args, **kwargs):
+        with self._guard_mutation("recycling settled stub Originals"):
+            return self._recycle_settled_stubs_inner(*args, **kwargs)
+
+    def _recycle_settled_stubs_inner(
         self, person_name: str, pending: Sequence[str]
     ) -> None:
         """Recycle proved stubs after a settled no-output day is recorded."""
@@ -17860,6 +17979,10 @@ class DayCleanup:
         return recycled, remaining
 
     def _recycle_and_record(self, originals: Sequence[str]) -> None:
+        with self._guard_mutation("recycling Originals"):
+            return self._recycle_and_record_inner(originals)
+
+    def _recycle_and_record_inner(self, originals: Sequence[str]) -> None:
         """Recycle every Original, and write the note's own lines for what happened.
 
         One owner for the three steps that finish a day's disposal, because the

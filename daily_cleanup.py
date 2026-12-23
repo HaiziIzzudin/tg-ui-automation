@@ -244,6 +244,23 @@ if PROFILE == platform_entry.WINDOWS:
         def stop_for_handoff() -> bool:
             return handoff.handoff_stop_requested("daily_cleanup")
 
+        worker_identity = handoff.current_process_identity()
+        handoff.record_worker_checkpoint(
+            "daily_cleanup",
+            safe=True,
+            identity=worker_identity,
+            phase="boundary",
+            day_folder=str(day_folder),
+        )
+
+        def mutation_guard(detail: str):
+            return handoff.worker_mutation_guard(
+                "daily_cleanup",
+                detail,
+                identity=worker_identity,
+                day_folder=str(day_folder),
+            )
+
         gate = ProcessingGate(
             mode=settings.cleanup_gate,
             threshold=settings.cleanup_gate_count,
@@ -265,6 +282,7 @@ if PROFILE == platform_entry.WINDOWS:
             leftover_originals=settings.leftover_originals,
             gate=gate,
             stop_requested=stop_for_handoff,
+            mutation_guard=mutation_guard,
             **({"requested_encoder": encoder} if encoder is not None else {}),
         )
         result = engine.run()
