@@ -39,6 +39,7 @@ from core.broadcaster import BroadcastSettings, Broadcaster, check_report
 from core import cleanup_trigger
 from core import clip_normalizer
 from core import day_folders
+from core import terminal_color
 from core import window_raise
 from core.window_raise import (
     NOT_ON_SCREEN,
@@ -94,6 +95,9 @@ DEFAULT_SCHEDULE_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), SCHEDULE_FILENAME
 )
 
+# Prepare the Windows console before binding it to the logging handlers below.
+terminal_color.prepare_console()
+
 # Ensure stdout/stderr support UTF-8 (emoji in window titles, etc.)
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -111,13 +115,17 @@ def log_level_value() -> int:
     return getattr(logging, config.log_level, logging.INFO)
 
 
+_log_formatter = logging.Formatter(
+    '%(asctime)s [%(levelname)s] %(message)s'
+)
+_file_handler = logging.FileHandler(log_file, encoding="utf-8")
+_file_handler.setFormatter(_log_formatter)
+_console_handler = terminal_color.make_console_handler(
+    sys.stderr, _log_formatter
+)
 logging.basicConfig(
     level=log_level_value(),
-    format='%(asctime)s [%(levelname)s] %(message)s',
-    handlers=[
-        logging.FileHandler(log_file, encoding="utf-8"),
-        logging.StreamHandler()
-    ]
+    handlers=[_file_handler, _console_handler],
 )
 logger = logging.getLogger(__name__)
 

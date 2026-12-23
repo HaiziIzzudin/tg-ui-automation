@@ -75,6 +75,7 @@ from dotenv import load_dotenv
 
 from core import day_folders
 from core import logging_setup
+from core import terminal_color
 from core.clip_names import read_clip_name
 from core.file_safety import (
     identity_matches,
@@ -87,6 +88,8 @@ from core.file_safety import (
 from core.streams_config import load_streams_settings
 
 logger = logging.getLogger(__name__)
+
+terminal_color.prepare_console()
 
 # The report note left in the old folder. It is this program's own artifact,
 # so a re-run overwrites it and never reports it as an unrelated file.
@@ -1798,6 +1801,14 @@ def _print_summary(outcome: MoveOutcome) -> None:
     )
 
 
+def _print_help() -> None:
+    """Print the short help line, always plain."""
+    print(
+        "Usage: python move_old_recordings.py [SAVE FOLDER]\n"
+        "Moves old Clips into Day Folders once. Safe to run again."
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Run the move for the folder named on the command line, or the setting.
 
@@ -1808,10 +1819,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     configure_logging()
 
     if any(argument in ("-h", "--help") for argument in arguments):
-        print(
-            "Usage: python move_old_recordings.py [SAVE FOLDER]\n"
-            "Moves old Clips into Day Folders once. Safe to run again."
-        )
+        _print_help()
         return EXIT_DONE
 
     load_dotenv()

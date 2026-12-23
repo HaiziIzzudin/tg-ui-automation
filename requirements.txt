@@ -6,3 +6,4 @@ send2trash
 pytest
 rotate-screen
 obsws-python
+colorama>=0.4.6
