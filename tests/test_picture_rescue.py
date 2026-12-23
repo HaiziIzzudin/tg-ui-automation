@@ -90,6 +90,10 @@ def black_lines(day_folder):
     return [line for line in note_lines(day_folder) if line.startswith(NOTE_BLACK)]
 
 
+def note_kinds(day_folder, kind):
+    return [line for line in note_lines(day_folder) if line.startswith(kind)]
+
+
 def commands_saying(tool, needle):
     return [command for command in tool.commands if needle in " ".join(command)]
 
@@ -244,10 +248,11 @@ class TestTheBlackPictureCommand:
 # ---------------------------------------------------------------------------
 
 class TestAPicturelessDayIsRescued:
-    def test_the_measured_pictureless_day_ends_with_a_black_picture(
+    """Windows picture-first supersedes the black-picture rescue."""
+
+    def test_the_measured_pictureless_day_is_omitted_and_retained(
         self, day_folder, tool, bin_folder, clock
     ):
-        # `---_dot_dot_dot_---`: 67.6 seconds of live voice, no picture track.
         person = day_folder / "Alif"
         person.mkdir()
         voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool)
@@ -255,68 +260,59 @@ class TestAPicturelessDayIsRescued:
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
-        final = day_folder / "Alif_20260105_231500.mp4"
-        assert final.is_file()
-        # The picture is the day's box, the day's rate, and the sound's length.
-        frames = round(67.63 * clip_normalizer.TARGET_FRAME_RATE)
-        media = written_media(tool, final.name)
-        assert media[0] == frames
-        assert media[1] == pytest.approx(frames / clip_normalizer.TARGET_FRAME_RATE)
-        assert commands_saying(tool, "color=c=black")
-        assert commands_saying(tool, "black-")
-        # The rescue was answered at the health read: the Clip never entered the
-        # healing ladder.
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+        assert not commands_saying(tool, "color=c=black")
+        assert not commands_saying(tool, "black-")
         assert engine.ladder_steps(voice) == ("R0",)
-        # It is named once, in the client's words, and it is not Empty.
-        lines = black_lines(day_folder)
-        assert len(lines) == 1
-        assert "Alif/Alif_260105_231500.mp4" in lines[0]
-        assert BLACK_PICTURE_NOTE in lines[0]
-        assert [line for line in note_lines(day_folder) if line.startswith(NOTE_EMPTY)] == []
+        assert black_lines(day_folder) == []
+        assert voice.is_file()
+        assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
+        assert note_kinds(day_folder, NOTE_EMPTY) == []
+        assert note_kinds(day_folder, NOTE_LOST) == []
         payload = summary_payloads(day_folder)[-1]
         assert "complete=yes" in payload
         assert "lost=0" in payload
         assert "missing=0" in payload
-        # The Original went to the bin, and the folder could end empty.
-        assert (bin_folder / voice.name).is_file()
-        assert not person.exists()
+        assert list(bin_folder.iterdir()) == []
+        assert person.is_dir()
 
-    def test_a_zero_picture_clip_with_real_sound_is_rescued_too(
+    def test_a_zero_picture_clip_with_real_sound_is_omitted_too(
         self, day_folder, tool, bin_folder, clock
     ):
-        # A picture track is there but it produced no picture at all; the voice is
-        # real. That is the same rescue, not damage.
         person = day_folder / "Alif"
         person.mkdir()
         path = write_clip(person, "Alif_260105_231500.mp4", tool, frames=0, seconds=12.0)
         tool.peaks[str(path)] = -20.0
+        tool.tolerant_reads_return_nothing.add(str(path))
+        tool.cut_plan[str(path)] = []
 
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
-        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
-        assert len(black_lines(day_folder)) == 1
-        assert engine.ladder_steps(path) == ("R0",)
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+        assert path.is_file()
+        assert black_lines(day_folder) == []
+        assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
 
-    def test_the_black_picture_is_in_the_days_own_orientation(
+    def test_a_mixed_picture_day_keeps_only_the_real_picture_unit(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
         upright = write_clip(person, "Alif_260105_231500.mp4", tool)
         tool.shapes[str(upright)] = clip_normalizer.PORTRAIT
-        write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.0)
+        voice = write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.0)
 
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert (day_folder / "Alif_20260105_231500.mp4").is_file()
-        built = commands_saying(tool, "color=c=black")
-        assert built and "s=720x1280" in " ".join(built[0])
-        assert len(black_lines(day_folder)) == 1
+        assert voice.is_file()
+        assert not commands_saying(tool, "color=c=black")
+        assert black_lines(day_folder) == []
 
 
 # ---------------------------------------------------------------------------
@@ -324,71 +320,54 @@ class TestAPicturelessDayIsRescued:
 # ---------------------------------------------------------------------------
 
 class TestTheBuiltPictureCountsInTheDay:
-    def test_a_mixed_day_holds_the_real_pictures_and_the_built_ones(
+    """On Windows sound-only Clips add no unit and no built black picture."""
+
+    def test_a_mixed_day_holds_only_the_real_pictures(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0)
-        write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.0)
+        voice = write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.0)
 
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         final = day_folder / "Alif_20260105_231500.mp4"
         assert final.is_file()
-        # 300 real pictures and 150 built ones: nothing was dropped and nothing
-        # was invented beyond the black picture the note declares.
-        assert written_media(
-            tool, final.name
-        )[0] == 300 + round(5.0 * clip_normalizer.TARGET_FRAME_RATE)
+        assert written_media(tool, final.name)[0] == 300
         payload = summary_payloads(day_folder)[-1]
         assert "complete=yes" in payload
         assert "missing=0" in payload
-        assert len(black_lines(day_folder)) == 1
+        assert black_lines(day_folder) == []
+        assert voice.is_file()
 
-    def test_a_mixed_day_rounds_a_rescued_tail_up_to_whole_day_frames(
+    def test_a_mixed_day_recording_order_ignores_the_omitted_voice_clip(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
-        write_clip(person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0)
-        write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.01)
+        voice = write_voice_clip(person, "Alif_260105_230000.mp4", tool, seconds=5.01)
+        real = write_clip(person, "Alif_260105_232000.mp4", tool, frames=300, seconds=10.0)
 
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        final = day_folder / "Alif_20260105_231500.mp4"
+        # The first contributing unit names the day, not the omitted voice Clip.
+        final = day_folder / "Alif_20260105_232000.mp4"
         assert final.is_file()
-        # 300 real pictures + 151 built ones: the 5.01 s sound spans 151 day
-        # frames, so the built picture is not rounded down to 150.
-        assert written_media(tool, final.name)[0] == 300 + 151
-        assert len(black_lines(day_folder)) == 1
+        assert written_media(tool, final.name)[0] == 300
+        assert voice.is_file() and not real.exists()
+        assert black_lines(day_folder) == []
 
-    def test_a_wholly_pictureless_black_day_rounds_up_too(
+    def test_a_wholly_pictureless_day_builds_no_output_even_with_switch(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
-        write_voice_clip(person, "Alif_260105_231500.mp4", tool, seconds=5.01)
-
-        engine = make_engine(day_folder, tool, bin_folder, clock)
-        result = engine.run()
-
-        assert result.exit_code == EXIT_COMPLETE, result.reason
-        final = day_folder / "Alif_20260105_231500.mp4"
-        assert final.is_file()
-        assert written_media(tool, final.name)[0] == 151
-        assert len(black_lines(day_folder)) == 1
-
-    def test_the_sound_only_control_keeps_a_rescued_tail_without_inventing_a_picture(
-        self, day_folder, tool, bin_folder, clock
-    ):
-        person = day_folder / "Alif"
-        person.mkdir()
-        write_voice_clip(person, "Alif_260105_231500.mp4", tool, seconds=5.01)
+        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool, seconds=5.01)
 
         engine = make_engine(
             day_folder, tool, bin_folder, clock, pictureless_day_file="sound-only"
@@ -396,16 +375,10 @@ class TestTheBuiltPictureCountsInTheDay:
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        final = day_folder / "Alif_20260105_231500.mp4"
-        assert final.is_file()
-        assert written_media(tool, final.name)[0] == 0
+        assert not list(day_folder.glob("Alif_20260105_*.mp4"))
+        assert voice.is_file()
+        assert _sound_only_builds(tool) == []
         assert black_lines(day_folder) == []
-        sound_only = _sound_only_builds(tool)
-        assert sound_only
-        # The sound-only route keeps the whole sound, padded to the same 151
-        # frame span the black picture control would have used.
-        length = 151 / clip_normalizer.TARGET_FRAME_RATE
-        assert f"apad=whole_dur={length:.6f}" in " ".join(sound_only[-1])
 
     def test_a_mixed_day_never_turns_into_sound_only(
         self, day_folder, tool, bin_folder, clock
@@ -413,7 +386,7 @@ class TestTheBuiltPictureCountsInTheDay:
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0)
-        write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.01)
+        voice = write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.01)
 
         engine = make_engine(
             day_folder, tool, bin_folder, clock, pictureless_day_file="sound-only"
@@ -423,25 +396,10 @@ class TestTheBuiltPictureCountsInTheDay:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         final = day_folder / "Alif_20260105_231500.mp4"
         assert final.is_file()
-        assert written_media(tool, final.name)[0] == 300 + 151
+        assert written_media(tool, final.name)[0] == 300
         assert _sound_only_builds(tool) == []
-        assert len(black_lines(day_folder)) == 1
-
-    def test_the_good_clips_still_join_the_rescued_one_in_recording_order(
-        self, day_folder, tool, bin_folder, clock
-    ):
-        person = day_folder / "Alif"
-        person.mkdir()
-        write_voice_clip(person, "Alif_260105_231500.mp4", tool, seconds=5.0)
-        write_clip(person, "Alif_260105_232000.mp4", tool)
-
-        engine = make_engine(day_folder, tool, bin_folder, clock)
-        result = engine.run()
-
-        assert result.exit_code == EXIT_COMPLETE
-        # The day file takes the first Clip's clock (the rescued one), so the
-        # black unit really sits first in the assembly.
-        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+        assert black_lines(day_folder) == []
+        assert voice.is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +453,9 @@ def _refuse_rewrite_write(tool):
 
 
 class TestARefusedBuiltPicture:
-    def test_a_sub_millisecond_u4_mismatch_is_rewritten_once_to_the_proved_end(
+    """Windows picture-first never writes the Built Picture these used to test."""
+
+    def test_windows_never_writes_a_built_picture_even_when_proof_fails(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -508,50 +468,16 @@ class TestARefusedBuiltPicture:
         ).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        final = day_folder / "Alif_20260105_231500.mp4"
-        assert final.is_file()
-        # One write and exactly one targeted rewrite, both keeping the picture
-        # at the whole-frame length while retargeting only the sound.
-        assert len(runner.builds) == 2
-        length = 151 / clip_normalizer.TARGET_FRAME_RATE
-        for command in runner.builds:
-            text = " ".join(command)
-            assert f"d={length:.6f}" in text
-            assert "atrim=" not in text
-        assert f"apad=whole_dur={length:.6f}" in " ".join(runner.builds[1])
-        assert any("rewritten once" in message for message in result.messages)
-        assert len(black_lines(day_folder)) == 1
-        assert (bin_folder / voice.name).is_file()
-
-    def test_a_written_but_still_refused_rescue_keeps_the_original_and_unfinished(
-        self, day_folder, tool, bin_folder, clock
-    ):
-        person = day_folder / "Alif"
-        person.mkdir()
-        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool, seconds=5.01)
-        runner = _shorten_built_sound(tool, every=True)
-
-        result = make_engine(
-            day_folder, tool, bin_folder, clock, runner=runner
-        ).run()
-
-        assert result.exit_code == EXIT_STOPPED
-        # Initial build plus at most one targeted rewrite, never a loop.
-        assert len(runner.builds) == 2
+        assert runner.builds == []
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
         assert voice.is_file() and voice.read_bytes() == b"clip bytes"
         assert list(bin_folder.iterdir()) == []
-        lines = note_lines(day_folder)
-        assert not any(
-            line.startswith(("FIXED", "MERGED", "RECYCLED", "LOST", "EMPTY", NOTE_BLACK))
-            for line in lines
-        )
-        unfinished = result.summary.unfinished[0]
-        assert "written but refused its own check" in unfinished
-        assert "could not be written" not in unfinished
-        assert "after one targeted rewrite" in unfinished
+        assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
+        assert note_kinds(day_folder, NOTE_BLACK) == []
+        assert note_kinds(day_folder, "LOST") == []
+        assert note_kinds(day_folder, "EMPTY") == []
 
-    def test_a_failed_built_picture_write_is_reported_as_a_write_failure(
+    def test_a_failing_built_picture_write_cannot_block_a_pictureless_day(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -568,34 +494,12 @@ class TestARefusedBuiltPicture:
             day_folder, tool, bin_folder, clock, runner=rescue_write_fails
         ).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert voice.is_file() and voice.read_bytes() == b"clip bytes"
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
-        unfinished = result.summary.unfinished[0]
-        assert "could not be written" in unfinished
-        assert "refused its own check" not in unfinished
+        assert result.summary.unfinished == ()
 
-    def test_a_failed_rewrite_write_is_distinguished_from_a_refused_result(
-        self, day_folder, tool, bin_folder, clock
-    ):
-        person = day_folder / "Alif"
-        person.mkdir()
-        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool, seconds=5.01)
-        runner = _refuse_rewrite_write(tool)
-
-        result = make_engine(
-            day_folder, tool, bin_folder, clock, runner=runner
-        ).run()
-
-        assert result.exit_code == EXIT_STOPPED
-        assert len(runner.builds) == 2
-        assert voice.is_file() and voice.read_bytes() == b"clip bytes"
-        assert not (day_folder / "Alif_20260105_231500.mp4").exists()
-        unfinished = result.summary.unfinished[0]
-        assert "could not be written" in unfinished
-        assert "refused its own check after one targeted rewrite" not in unfinished
-
-    def test_an_unavailable_sound_clock_proof_allows_no_rewrite(
+    def test_an_unavailable_sound_clock_proof_does_not_rewrite_or_block(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -618,13 +522,10 @@ class TestARefusedBuiltPicture:
             day_folder, tool, bin_folder, clock, runner=runner
         ).run()
 
-        assert result.exit_code == EXIT_STOPPED
-        assert len(base.builds) == 1
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert base.builds == []
         assert voice.is_file() and voice.read_bytes() == b"clip bytes"
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
-        unfinished = result.summary.unfinished[0]
-        assert "unavailable" in unfinished
-        assert "no targeted rewrite was attempted" in unfinished
 
 
 # ---------------------------------------------------------------------------
@@ -632,7 +533,7 @@ class TestARefusedBuiltPicture:
 # ---------------------------------------------------------------------------
 
 class TestTheRescueIsTheLastStepBeforeADrop:
-    def test_a_picture_that_cannot_be_kept_but_has_real_sound_becomes_black(
+    def test_a_picture_that_cannot_be_kept_but_has_real_sound_is_omitted(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -645,10 +546,11 @@ class TestTheRescueIsTheLastStepBeforeADrop:
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
-        assert (day_folder / "Alif_20260105_231500.mp4").is_file()
-        assert len(black_lines(day_folder)) == 1
-        # A rescued Clip is not `LOST`: its sound was real and is in the day.
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+        assert black_lines(day_folder) == []
+        assert rotten.is_file()
+        assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
         assert [line for line in note_lines(day_folder) if line.startswith(NOTE_LOST)] == []
 
     def test_a_clip_with_neither_picture_nor_real_sound_is_lost_not_rescued(
@@ -846,21 +748,23 @@ def test_generated_mixed_day_retains_the_known_tail_and_full_sound_span(tmp_path
     assert result.exit_code == EXIT_COMPLETE, result.reason
     final = day_folder / "Alif_20261106_230000.mp4"
     assert final.is_file()
-    assert "Alif/Alif_261106_231000.mp4" in black_lines(day_folder)[0]
+    # Windows picture-first omits the voice-only Clip and retains its Original.
+    assert voice.is_file()
+    assert black_lines(day_folder) == []
+    assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
 
     streams = _stream_facts(final)
     video = streams["video"]
     assert int(video["width"]) == clip_normalizer.LANDSCAPE.width
     assert int(video["height"]) == clip_normalizer.LANDSCAPE.height
     assert video["r_frame_rate"] == "30/1"
-    # 15 real pictures + 31 built ones: the rounding tail added one real frame.
-    assert int(video["nb_frames"]) == 15 + 31
-    expected_picture_seconds = 46 / clip_normalizer.TARGET_FRAME_RATE
-    assert float(video["duration"]) == pytest.approx(expected_picture_seconds, abs=0.02)
+    # Only the healthy Clip's 15 real pictures are in the day file.
+    assert int(video["nb_frames"]) == 15
+    expected_picture_seconds = 15 / clip_normalizer.TARGET_FRAME_RATE
+    assert float(video["duration"]) == pytest.approx(expected_picture_seconds, abs=0.05)
 
     audio_seconds = float(streams["audio"]["duration"])
-    assert audio_seconds >= healthy_seconds + voice_seconds - 0.02
-    assert audio_seconds <= expected_picture_seconds + 0.06
+    assert audio_seconds == pytest.approx(healthy_seconds, abs=0.06)
 
     samples = _decode_mono_samples(final)
     rate = 48000
@@ -878,21 +782,9 @@ def test_generated_mixed_day_retains_the_known_tail_and_full_sound_span(tmp_path
             label = max(magnitudes, key=magnitudes.get)
         labels.append((start / rate, label, rms))
 
-    heard_220 = [time for time, label, _ in labels if label == 220]
-    heard_440 = [time for time, label, _ in labels if label == 440]
-    heard_880 = [time for time, label, _ in labels if label == 880]
-    assert heard_220, "the healthy Clip's own sound was lost"
-    assert heard_440, "the rescued sound body was lost"
-    # The recognizable 880 Hz tail is present near the end for about 62 ms.
-    assert len(heard_880) * (window / rate) >= 0.04
-    assert min(heard_880) > max(heard_440) - 0.03
-
-    last_audible = max(time + window / rate for time, _, rms in labels if rms > 1500)
-    assert last_audible >= healthy_seconds + voice_seconds - 0.02
-    assert last_audible <= expected_picture_seconds + 0.06
-    # Only the added rounding tail (and the join's own sound frame) is silent:
-    # once the real tail ends, the file continues with near-zero sound.
-    assert len(samples) / rate - last_audible >= 0.015
+    assert any(label == 220 for _, label, _ in labels)
+    assert not any(label == 440 for _, label, _ in labels)
+    assert not any(label == 880 for _, label, _ in labels)
 
 
 # ---------------------------------------------------------------------------
@@ -949,54 +841,30 @@ class TestThePicturelessDayFileSwitch:
         monkeypatch.delenv("CLEANUP_PICTURELESS_DAY_FILE")
         assert config.Config().pictureless_day_file == "black"
 
-    def test_sound_only_delivers_an_all_pictureless_day_with_no_picture(
+    def test_sound_only_switch_builds_no_output_on_windows(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
-        write_voice_clip(person, "Alif_260105_231500.mp4", tool)
+        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool)
 
         engine = make_engine(
             day_folder, tool, bin_folder, clock, pictureless_day_file="sound-only"
         )
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
-        final = day_folder / "Alif_20260105_231500.mp4"
-        assert final.is_file()
-        # No picture track was invented for this file: the fake answered zero
-        # pictures for the delivered bytes.
-        assert written_media(tool, final.name)[0] == 0
-        # The rescued sound is still named nowhere as a black picture, because
-        # this day file carries none.
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not list(day_folder.glob("Alif_20260105_*.mp4"))
+        assert _sound_only_builds(tool) == []
         assert black_lines(day_folder) == []
+        assert voice.is_file()
 
-    def test_a_sound_only_day_is_judged_by_the_shared_sound_end_rule(
+    def test_a_sound_only_switch_day_never_writes_or_blocks(
         self, day_folder, tool, bin_folder, clock
     ):
-        # A sound cut 60 ms short of the length the Clips' sound really fills is
-        # a fault by the one sound-end rule every other day file obeys. A check
-        # keeping its own wider band would have waved it through.
         person = day_folder / "Alif"
         person.mkdir()
-        write_voice_clip(person, "Alif_260105_231500.mp4", tool)
-        expected = round(67.63 * clip_normalizer.TARGET_FRAME_RATE) / (
-            clip_normalizer.TARGET_FRAME_RATE
-        )
-        real = tool.__call__
-
-        def sound_ends_short(command):
-            outcome = real(command)
-            written = command[-1]
-            if (
-                outcome.return_code == 0
-                and "-y" in command
-                and "-show_entries" not in command
-                and written in tool.media
-                and tool.media[written][0] == 0
-            ):
-                tool.sound_ends[written] = expected - 0.06
-            return outcome
+        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool)
 
         result = make_engine(
             day_folder,
@@ -1004,29 +872,29 @@ class TestThePicturelessDayFileSwitch:
             bin_folder,
             clock,
             pictureless_day_file="sound-only",
-            runner=sound_ends_short,
         ).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+        assert voice.is_file()
 
-    def test_a_mixed_day_is_unaffected_by_the_switch(
+    def test_a_mixed_day_omits_the_sound_only_clip_with_switch(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
         write_clip(person, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0)
-        write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.0)
+        voice = write_voice_clip(person, "Alif_260105_232000.mp4", tool, seconds=5.0)
 
         engine = make_engine(
             day_folder, tool, bin_folder, clock, pictureless_day_file="sound-only"
         )
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         final = day_folder / "Alif_20260105_231500.mp4"
         assert final.is_file()
-        assert written_media(
-            tool, final.name
-        )[0] == 300 + round(5.0 * clip_normalizer.TARGET_FRAME_RATE)
-        assert len(black_lines(day_folder)) == 1
+        assert written_media(tool, final.name)[0] == 300
+        assert black_lines(day_folder) == []
+        assert _sound_only_builds(tool) == []
+        assert voice.is_file()

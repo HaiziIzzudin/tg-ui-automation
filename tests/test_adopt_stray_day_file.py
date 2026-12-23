@@ -243,19 +243,24 @@ class TestAProvedStrayDayFileIsAdopted:
         assert stub.name in note_kinds(day_folder, EMPTY_LINE)[0]
         assert bin_names(bin_folder) == ["Alif", CLIP_NAME, stub.name]
 
-    def test_a_clip_with_no_picture_is_counted_as_the_black_picture_the_day_carries(
+    def test_a_clip_with_no_picture_is_not_counted_as_a_built_black_picture(
         self, day_folder, tool, bin_folder, clock
     ):
+        # Windows picture-first: a sound-only Clip is omitted and retained, so
+        # an unrecorded day file claiming a black picture for it is never
+        # adopted and every file stays where it lies.
         person = day_folder / "Alif"
         person.mkdir()
         silent = write_clip(person, CLIP_NAME, tool, frames=0, seconds=10.0)
         tool.pictureless.add(str(silent))
-        put_day_file(day_folder, tool, frames=300, seconds=10.0)
+        stray = put_day_file(day_folder, tool, frames=300, seconds=10.0)
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert note_kinds(day_folder, FIXED_LINE)
+        assert result.exit_code == EXIT_STOPPED
+        assert not note_kinds(day_folder, FIXED_LINE)
+        assert stray.is_file() and silent.is_file()
+        assert list(bin_folder.iterdir()) == []
 
     def test_the_day_is_named_after_its_first_real_clip_not_an_empty_one(
         self, day_folder, tool, bin_folder, clock
