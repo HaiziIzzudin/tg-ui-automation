@@ -60,6 +60,7 @@ from core.schedule import (
     load_schedule,
     recording_day,
 )
+from core import terminal_color
 from core.recording_claims import RecordingClaimBook
 from core.stream_list import (
     ListedStream,
@@ -69,6 +70,9 @@ from core.stream_list import (
 from core.streams_config import StreamsSettings, clean_name, load_streams_settings
 
 logger = logging.getLogger(__name__)
+
+# Prepare the Windows console before any handler or helper binds its streams.
+terminal_color.prepare_console()
 
 # The Schedule file, one fixed name next to this program, the same file the
 # automator reads. Its absence means the Recording Day is the plain calendar
@@ -691,13 +695,14 @@ def configure_logging(level_name: str) -> None:
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+    terminal_color.prepare_console()
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    console_handler = terminal_color.make_console_handler(sys.stderr, formatter)
     logging.basicConfig(
         level=getattr(logging, level_name, logging.INFO),
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            logging.FileHandler(log_file, encoding="utf-8"),
-            logging.StreamHandler(),
-        ],
+        handlers=[file_handler, console_handler],
     )
 
 

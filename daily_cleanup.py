@@ -62,6 +62,9 @@ if PROFILE == platform_entry.WINDOWS:
     from core import index_rebuild
     from core import logging_setup
     from core import streams_config
+    from core import terminal_color
+
+    terminal_color.prepare_console()
     from core.cleanup_engine import (
         EXIT_BAD_INPUT,
         EXIT_COMPLETE,
@@ -118,7 +121,7 @@ if PROFILE == platform_entry.WINDOWS:
         """Log one required outcome line and keep it visible at any level."""
         logger.info(message)
         if not logger.isEnabledFor(logging.INFO):
-            print(message)
+            print(terminal_color.colorize_text(message, sys.stdout))
 
     def build_parser() -> argparse.ArgumentParser:
         """Return the command-line parser for the hand run.
@@ -405,6 +408,7 @@ if __name__ == "__main__":
     if PROFILE == platform_entry.WINDOWS:
         from core import cleanup_gate
 
+        terminal_color.prepare_console()
         cleanup_gate.install_stop_signal()
         load_dotenv()
         sys.exit(main())

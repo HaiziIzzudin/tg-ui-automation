@@ -62,6 +62,19 @@ def configure_logging(
     if any(getattr(handler, "_log_setup_tag", None) == tag for handler in root.handlers):
         return
 
+    # The Windows console must be prepared before the logging handler binds
+    # the stream.  This module also ships in the Android bundle without the
+    # Windows color module, so the lookup is optional and harmless there.
+    terminal_color = None
+    if sys.platform == "win32":
+        try:
+            from core import terminal_color as terminal_color_module
+        except Exception:
+            terminal_color = None
+        else:
+            terminal_color = terminal_color_module
+            terminal_color.prepare_console()
+
     root.setLevel(level)
     formatter = logging.Formatter(LOG_FORMAT)
 
@@ -84,9 +97,15 @@ def configure_logging(
 
     # The report is the program's output, so the mirror goes to standard output:
     # a person running it by hand reads it, and a script that captures standard
-    # output gets the same summary the note holds.
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
+    # output gets the same summary the note holds.  The file handler above is
+    # always plain; only the console handler may add labels' accents.
+    if terminal_color is not None:
+        console_handler = terminal_color.make_console_handler(
+            sys.stdout, formatter
+        )
+    else:
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setFormatter(formatter)
     console_handler._log_setup_tag = tag
     root.addHandler(console_handler)
 
