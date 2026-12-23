@@ -2106,6 +2106,30 @@ def build_picture_sequence_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
+def build_source_audio_frames_command(tool_path: str, path: str) -> List[str]:
+    """Return the complete selected-stream decode read of the source sound.
+
+    The source tool decodes its first sound stream to the null sink through
+    ``ashowinfo``. Each decoded frame prints its effective presentation
+    timestamp in sample units, its sample rate and its decoded sample count.
+    That is a complete, read-only, selected-stream read of the actual presented
+    sample timing and decoded frame/sample counts, independent of the header's
+    rounded duration and of the packet interval summary.
+    """
+    return [
+        tool_path,
+        "-hide_banner",
+        "-nostdin",
+        "-v", "info",
+        "-nostats",
+        "-i", path,
+        "-map", "0:a:0",
+        "-af", "ashowinfo",
+        "-f", "null",
+        "-",
+    ]
+
+
 def build_normalized_sound_count_command(tool_path: str, path: str) -> List[str]:
     """Return the read-only probe that counts the normalized source sound.
 
@@ -2476,6 +2500,36 @@ class SourcePacketsEvidence(_FailureMarkers):
     unsafe: bool = False
     sequence_digest: str = ""
     payload_hash_seen: bool = False
+
+
+@dataclass(frozen=True)
+class SourceAudioFramesEvidence(_FailureMarkers):
+    """Complete decoded source sound frames on the effective sample timeline.
+
+    Every decoded frame contributes its effective presentation start time
+    (``pts`` in sample units at its own sample rate) and its exact decoded
+    sample count. The summary folds the ordered frame run without keeping a
+    per-frame list: total decoded samples, first start, last end, total frame
+    duration, net gap/overlap and the largest consecutive gap/overlap. A
+    malformed, cut-short or mixed-rate report proves nothing.
+    """
+
+    seen: bool = False
+    frame_count: int = 0
+    total_samples: int = 0
+    sample_rate: int = 0
+    first_start: Optional[Fraction] = None
+    end: Optional[Fraction] = None
+    total_duration: Fraction = Fraction(0)
+    gap: Fraction = Fraction(0)
+    overlap: Fraction = Fraction(0)
+    max_gap: Fraction = Fraction(0)
+    max_overlap: Fraction = Fraction(0)
+    mixed_rate: bool = False
+    out_of_order: bool = False
+    truncated: bool = False
+    malformed: bool = False
+    unsafe: bool = False
 
 
 @dataclass(frozen=True)
@@ -3169,6 +3223,125 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         return super().retained_bytes() + 480
 
 
+class SourceAudioFramesReducer(_ToolEvidenceReducer):
+    """Fold the complete ``ashowinfo`` decoded source sound frame report."""
+
+    _PTS = re.compile(r"\bpts:(-?\d+)")
+    _RATE = re.compile(r"\brate:(\d+)")
+    _SAMPLES = re.compile(r"\bnb_samples:(\d+)")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen = False
+        self._count = 0
+        self._total_samples = 0
+        self._rate: Optional[int] = None
+        self._mixed_rate = False
+        self._first_start: Optional[Fraction] = None
+        self._min_start: Optional[Fraction] = None
+        self._max_end: Optional[Fraction] = None
+        self._total_duration = Fraction(0)
+        self._prev_start: Optional[Fraction] = None
+        self._prev_end: Optional[Fraction] = None
+        self._max_gap = Fraction(0)
+        self._max_overlap = Fraction(0)
+        self._out_of_order = False
+        self._truncated = False
+        self._malformed = False
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            if any(
+                token in text
+                for token in ("ashowinfo", "nb_samples", "pts:", "rate:")
+            ):
+                self._truncated = True
+            return
+        if "nb_samples:" not in text or "pts:" not in text:
+            if "ashowinfo" in text:
+                self._malformed = True
+            return
+        matched_pts = self._PTS.search(text)
+        matched_rate = self._RATE.search(text)
+        matched_samples = self._SAMPLES.search(text)
+        if matched_pts is None or matched_rate is None or matched_samples is None:
+            self._malformed = True
+            return
+        try:
+            pts = int(matched_pts.group(1))
+            rate = int(matched_rate.group(1))
+            samples = int(matched_samples.group(1))
+        except ValueError:
+            self._malformed = True
+            return
+        if rate <= 0 or samples <= 0:
+            self._malformed = True
+            return
+        if self._rate is None:
+            self._rate = rate
+        elif rate != self._rate:
+            self._mixed_rate = True
+        start = Fraction(pts, rate)
+        end = start + Fraction(samples, rate)
+        if self._first_start is None:
+            self._first_start = start
+        if self._min_start is None or start < self._min_start:
+            self._min_start = start
+        if self._max_end is None or end > self._max_end:
+            self._max_end = end
+        if self._prev_end is not None:
+            delta = start - self._prev_end
+            if delta > self._max_gap:
+                self._max_gap = delta
+            if -delta > self._max_overlap:
+                self._max_overlap = -delta
+        if self._prev_start is not None and start < self._prev_start:
+            self._out_of_order = True
+        self._prev_start = start
+        self._prev_end = end
+        self._seen = True
+        self._count += 1
+        self._total_samples += samples
+        self._total_duration += Fraction(samples, rate)
+
+    def facts(self) -> SourceAudioFramesEvidence:
+        if self._seen and self._min_start is not None and self._max_end is not None:
+            span = self._max_end - self._min_start
+            gap = max(Fraction(0), span - self._total_duration)
+            overlap = max(Fraction(0), self._total_duration - span)
+        else:
+            gap = overlap = Fraction(0)
+        return SourceAudioFramesEvidence(
+            seen=self._seen,
+            frame_count=self._count,
+            total_samples=self._total_samples,
+            sample_rate=self._rate or 0,
+            first_start=self._first_start,
+            end=self._max_end,
+            total_duration=self._total_duration,
+            gap=gap,
+            overlap=overlap,
+            max_gap=self._max_gap,
+            max_overlap=self._max_overlap,
+            mixed_rate=self._mixed_rate,
+            out_of_order=self._out_of_order,
+            truncated=self._truncated,
+            malformed=self._malformed,
+            unsafe=(
+                self._truncated
+                or self._malformed
+                or self._mixed_rate
+                or self._markers.disk_full
+                or self._markers.empty_sound
+            ),
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 384
+
+
 class NormalizedSoundReducer(_ToolEvidenceReducer):
     """Parse the final normalized sample count from an astats report."""
 
@@ -3266,6 +3439,15 @@ class SoundOverlapReducer(_ToolEvidenceReducer):
 def parse_sound_overlap(output: str) -> SoundOverlapEvidence:
     """Parse overlap sound metrics from a legacy astats text report."""
     reducer = SoundOverlapReducer()
+    reducer.stream(output or "")
+    for line in (output or "").splitlines():
+        reducer.record(line, False)
+    return reducer.facts()
+
+
+def parse_source_audio_frames(output: str) -> SourceAudioFramesEvidence:
+    """Parse a legacy full-text decoded source sound frame report."""
+    reducer = SourceAudioFramesReducer()
     reducer.stream(output or "")
     for line in (output or "").splitlines():
         reducer.record(line, False)
@@ -3376,6 +3558,8 @@ def reducer_for_command(command: Sequence[str]):
         for argument in arguments
     ):
         return SoundPeakReducer()
+    if any("ashowinfo" in argument for argument in arguments):
+        return SourceAudioFramesReducer()
     if any(
         "astats=metadata=1:reset=0" in argument for argument in arguments
     ):
@@ -3575,6 +3759,16 @@ def source_packets_from_outcome(outcome) -> SourcePacketsEvidence:
     """Return exact packet-interval summary from a bounded or legacy outcome."""
     return _source_facts_from_outcome(
         outcome, SourcePacketsEvidence, "source packet report", parse_source_packets
+    )
+
+
+def source_audio_frames_from_outcome(outcome) -> SourceAudioFramesEvidence:
+    """Return the complete decoded source sound frame summary."""
+    return _source_facts_from_outcome(
+        outcome,
+        SourceAudioFramesEvidence,
+        "decoded source sound report",
+        parse_source_audio_frames,
     )
 
 
@@ -13339,6 +13533,7 @@ class DayCleanup:
                     creation_time=clip_moment(clip),
                     verify_candidate=verify_candidate,
                     checked_problem=review.problem,
+                    final_path=final_path,
                 )
             except BaseException:
                 self._remove_quietly(temporary_path)
@@ -13494,7 +13689,8 @@ class DayCleanup:
                 f"day, but the exact {exact_review.route} presentation proof "
                 f"passed on the same bytes without a rewrite; the old refusal "
                 f"was not confirmed by the exact timing, and the day file will "
-                f"be proved again at its final name."
+                f"be proved again at its final name (no-write pass, "
+                f"source={unit.path}, final={final_path})."
             )
             logger.info(message)
             self._run_messages.append(message)
@@ -13531,9 +13727,13 @@ class DayCleanup:
                     f"sound rewrite was attempted"
                 ),
                 detail=(
-                    exact_review.problem.detail
-                    if exact_review.problem is not None and exact_review.problem.detail
-                    else exact_review.deciding
+                    (
+                        exact_review.problem.detail
+                        if exact_review.problem is not None
+                        and exact_review.problem.detail
+                        else exact_review.deciding
+                    )
+                    + f"; source={unit.path}; final={final_path}"
                 ),
             )
             logger.error(
@@ -14417,6 +14617,7 @@ class DayCleanup:
         creation_time: datetime.datetime,
         verify_candidate: Callable[[str, object, object], ReplacementAttemptResult],
         checked_problem: Optional[ProofProblem] = None,
+        final_path: str = "",
     ) -> ScratchAttemptOutcome:
         """Run the shared one-write sample correction for one refused artifact."""
         from . import cleanup_checks
@@ -14453,12 +14654,23 @@ class DayCleanup:
                 before_picture_end=getattr(baseline_exact, "picture_end", None),
                 before_sound_end=getattr(baseline_exact, "sound_end", None),
                 failed_check=gate.failed_check,
+                source_path=source_path,
+                final_path=final_path,
+                refusal_cause=gate.reason_kind,
             )
             return held(record)
 
-        mapping = cleanup_checks.read_sound_source_mapping(
-            self._tool_path, source_path, self._watch
-        )
+        if self._android_policy():
+            mapping = cleanup_checks.read_sound_source_mapping(
+                self._tool_path, source_path, self._watch
+            )
+        else:
+            mapping = cleanup_checks.read_sound_source_mapping_with_fallback(
+                self._tool_path,
+                source_path,
+                self._watch,
+                picture_end=getattr(baseline_exact, "picture_end", None),
+            )
         if not mapping.available:
             record = cleanup_checks.SoundCorrectionRecord(
                 stage=stage,
@@ -14470,6 +14682,14 @@ class DayCleanup:
                 before_picture_end=getattr(baseline_exact, "picture_end", None),
                 before_sound_end=getattr(baseline_exact, "sound_end", None),
                 failed_check=gate.failed_check,
+                source_path=source_path,
+                final_path=final_path,
+                mapping_route=getattr(mapping, "evidence_route", ""),
+                refusal_cause=(
+                    getattr(mapping, "refusal_kind", "")
+                    or "mapping_unavailable"
+                ),
+                explanation=getattr(mapping, "explanation", ""),
             )
             return held(record)
         corroboration = cleanup_checks.read_sound_corroboration(
@@ -14494,6 +14714,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -14511,6 +14733,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -14533,6 +14757,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -14554,6 +14780,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="held_no_write",
                 failed_check=gate.failed_check,
             )
@@ -14598,6 +14826,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="write_failed",
                 failed_check=gate.failed_check,
                 detail=say_plainly(failure.plain, failure.detail),
@@ -14623,6 +14853,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="written_and_proved",
                 after_exact=result.exact,
                 detail=result.detail,
@@ -14649,6 +14881,8 @@ class DayCleanup:
                 route=route,
                 original_refusal=original_refusal,
                 baseline_exact=baseline_exact,
+                source_path=source_path,
+                final_path=final_path,
                 outcome="proof_unavailable",
                 failed_check=result.failed_check or gate.failed_check,
                 after_exact=result.exact,
@@ -14667,6 +14901,8 @@ class DayCleanup:
             route=route,
             original_refusal=original_refusal,
             baseline_exact=baseline_exact,
+            source_path=source_path,
+            final_path=final_path,
             outcome="replacement_refused",
             failed_check=result.failed_check or gate.failed_check,
             after_exact=result.exact,
@@ -15487,6 +15723,7 @@ class DayCleanup:
                     encoder,
                     day_box,
                     batch,
+                    final_path=final_path,
                 )
             except clip_normalizer.NoEncoderAvailable as error:
                 build_error = Failure(
@@ -15670,6 +15907,8 @@ class DayCleanup:
         encoder,
         day_box,
         batch: "CopyBatch",
+        *,
+        final_path: str = "",
     ) -> None:
         """Write and check one copy per unit, with at most one sound correction.
 
@@ -15870,6 +16109,7 @@ class DayCleanup:
                         creation_time=creation_moment,
                         verify_candidate=verify_candidate,
                         checked_problem=review.problem,
+                        final_path=final_path,
                     )
                 except BaseException:
                     self._remove_quietly(candidate_path)
@@ -16029,7 +16269,8 @@ class DayCleanup:
                     f"{person_name}: the copy of '{relative}' was refused at the "
                     f"{review.stage} ({review.original_refusal}); its exact "
                     f"{review.route} sound-end proof passed in band on the same "
-                    f"bytes without a rewrite (deciding check: exact F4 passed), "
+                    f"bytes without a rewrite (deciding check: exact F4 passed; "
+                    f"no-write pass, source={unit.path}, final={final_path}), "
                     f"so the verified copy enters the join and the joined file "
                     f"will be proved again with exact joined D4."
                 )
@@ -16065,15 +16306,18 @@ class DayCleanup:
                         f"rewrite was attempted and the join was not built"
                     ),
                     detail=(
-                        review.problem.detail
-                        if review.problem is not None
-                        and review.problem.detail
-                        else (
-                            review.exact.problem
-                            if review.exact is not None
-                            and not getattr(review.exact, "available", False)
-                            else review.deciding
+                        (
+                            review.problem.detail
+                            if review.problem is not None
+                            and review.problem.detail
+                            else (
+                                review.exact.problem
+                                if review.exact is not None
+                                and not getattr(review.exact, "available", False)
+                                else review.deciding
+                            )
                         )
+                        + f"; source={unit.path}; final={final_path}"
                     ),
                     names_expected=True,
                     no_retry=True,
