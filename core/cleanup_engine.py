@@ -174,7 +174,14 @@ from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
 from .day_folders import recording_day_from_folder_name
-from .file_safety import exact_path_key, identity_matches
+from .file_safety import (
+    directory_is_case_sensitive,
+    exact_path_key,
+    identity_matches,
+    is_reparse_point,
+    names_alias,
+)
+from .recording_claims import RecordingClaimBook
 from .recovery_ledger import (
     RECOVERY_LEDGER_NAME,
     RECOVERY_LEDGER_VERSION,
@@ -4236,6 +4243,46 @@ class ClipFile:
 
     path: str
     name: ClipName
+    linked: bool = False
+
+
+@dataclass(frozen=True)
+class FolderRecord:
+    """One safe ordinary Person Folder and the physical identity seen at discovery."""
+
+    name: str
+    path: str
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True)
+class ClipGroup:
+    """Every eligible direct Original of one exact Clean Name and Recording Day.
+
+    The group belongs to the written Clip name, never to the containing folder.
+    ``folders`` lists every physical Person Folder its Clips came from, in
+    discovery order. ``hold`` is non-empty when the group cannot be built
+    safely (duplicate starts/basenames, linked or aliased inputs, ambiguous
+    roles); the files stay exactly where they lie.
+    """
+
+    person: str
+    clips: Tuple[ClipFile, ...]
+    folders: Tuple[str, ...]
+    hold: str = ""
+
+
+@dataclass
+class GroupPlan:
+    """One exact group's resolved work for this run."""
+
+    group: ClipGroup
+    pending: List[str] = field(default_factory=list)
+    hold: str = ""
+    recorded: List[str] = field(default_factory=list)
+    unrecorded: List[str] = field(default_factory=list)
+    planned_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -4302,6 +4349,10 @@ class DayLayout:
     promoted_day_files: Tuple[str, ...] = ()
     unrecorded_day_files: Tuple[str, ...] = ()
     mismatched: Tuple[str, ...] = ()
+    groups: Tuple[ClipGroup, ...] = ()
+    wrong_day: Tuple[str, ...] = ()
+    unsafe_folders: Tuple[str, ...] = ()
+    folder_records: Tuple[FolderRecord, ...] = ()
 
     @property
     def person_names(self) -> Tuple[str, ...]:
@@ -4602,13 +4653,16 @@ class PromotedDay:
     sentence of 3.6 has to say, and is zero for a clean day.
 
     ``day_file`` is the path the file now owns at the top, so the record and the
-    sentence both name the file where a human will find it.
+    sentence both name the file where a human will find it. ``folders`` lists
+    every physical Person Folder the group's Clips came from, because an exact
+    Clip-name group can span more than one folder.
     """
 
     person: str
     person_folder: str
     day_file: str
     missing_seconds: float = 0.0
+    folders: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -4963,6 +5017,10 @@ class DaySummary:
     machine_fault: bool = False
     pictures: Tuple["PictureReport", ...] = ()
     kept: Tuple[str, ...] = ()
+    group_outcomes: Tuple[str, ...] = ()
+    folder_outcomes: Tuple[str, ...] = ()
+    pending_originals: Tuple[str, ...] = ()
+    protected_originals: Tuple[str, ...] = ()
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -5039,6 +5097,27 @@ class DaySummary:
                 lines.append(f"  {item} was left in place on purpose")
         lines.append(f"screen Clips left untouched: {self.screen_clips}")
         lines.append(f"{DAY_FILES_AT_TOP_LABEL}{self.promoted}")
+        if self.group_outcomes:
+            lines.append(f"Exact groups:   {len(self.group_outcomes)}")
+            for item in self.group_outcomes:
+                lines.append(f"Group:          {item}")
+        if self.folder_outcomes:
+            recycled_folders = sum(
+                1 for item in self.folder_outcomes if item.endswith("folder recycled")
+            )
+            lines.append(f"Folders recycled: {recycled_folders}")
+            for item in self.folder_outcomes:
+                lines.append(f"Folder closeout: {item}")
+        if self.pending_originals:
+            lines.append(f"Pending Originals: {len(self.pending_originals)}")
+            for item in self.pending_originals:
+                lines.append(f"  pending Original: {item}")
+        if self.protected_originals:
+            lines.append(
+                f"Settled Originals kept: {len(self.protected_originals)}"
+            )
+            for item in self.protected_originals:
+                lines.append(f"  settled Original: {item}")
         for item in self.left_behind:
             lines.append(f"Left behind:    {item}")
         for item in self.unfinished:
@@ -5468,6 +5547,22 @@ class DayCleanup:
         # nothing left to do. The report reads it from here, never from a note
         # mark, so a day built by a later run is never still called settled.
         self._settled_people: set = set()
+        # Exact Windows Clip-name grouping state. A group can span several
+        # physical Person Folders, so folder closeout is deferred until every
+        # group has had its turn and each affected folder is revisited once.
+        self._layout_day: Optional[datetime.date] = None
+        self._active_group_paths: Tuple[str, ...] = ()
+        self._active_group_folders: Tuple[str, ...] = ()
+        self._defer_folder_closeout = False
+        self._folder_records: Dict[str, FolderRecord] = {}
+        self._affected_folders: List[str] = []
+        self._pending_closeouts: Dict[str, PromotedDay] = {}
+        self._closed_out = False
+        self._folder_outcomes: List[str] = []
+        self._group_outcomes: List[str] = []
+        self._group_outcome_counts: Dict[str, int] = {}
+        self._pending_original_paths: set = set()
+        self._protected_original_paths: set = set()
         # The numbers each file's own decode already reported in this run, keyed
         # by its absolute path, and the lengths its headers declared. A settled
         # file does not change, so a question already answered (the Original
@@ -6208,6 +6303,19 @@ class DayCleanup:
         self._receipt_claim_problems = {}
         self._disposition_identities = {}
         self._held_original_reports = set()
+        self._layout_day = None
+        self._active_group_paths = ()
+        self._active_group_folders = ()
+        self._defer_folder_closeout = self._file_ops is None
+        self._folder_records = {}
+        self._affected_folders = []
+        self._pending_closeouts = {}
+        self._closed_out = False
+        self._folder_outcomes = []
+        self._group_outcomes = []
+        self._group_outcome_counts = {}
+        self._pending_original_paths = set()
+        self._protected_original_paths = set()
         # A run walks each Person Folder once and takes each Clip through the
         # ladder once; both guards start empty on every run.
         self._people_visited = set()
@@ -6342,6 +6450,8 @@ class DayCleanup:
         # again with its complete line last.
         pending_work = self._has_pending_work(layout)
         if note.complete and not pending_work and not self._recovery_failed:
+            if self._defer_folder_closeout:
+                self._prepopulate_existing_outcomes(layout)
             summary = self._summarise(layout, complete=True)
             if recovery.changed:
                 self._write_summary_block(summary)
@@ -6453,6 +6563,9 @@ class DayCleanup:
             for person, reason in recovery.failed
         ]
         failed_key = {item.person for item in left}
+
+        if self._defer_folder_closeout:
+            return self._run_exact_group_day(layout, left)
 
         for person in layout.people:
             if person in failed_key:
@@ -6716,6 +6829,674 @@ class DayCleanup:
             messages=tuple(self._run_messages),
         )
 
+    def _prepopulate_existing_outcomes(self, layout: DayLayout) -> None:
+        """Report each exact group's already-finished outcome on a repeat run."""
+        seen = set()
+        for group in layout.groups:
+            seen.add(group.person)
+            recorded = self._recorded_results_for_group(group.person)
+            if len(recorded) == 1:
+                self._record_group_outcome(
+                    group.person, "already", os.path.basename(recorded[0])
+                )
+                continue
+            clips = [
+                clip for clip in group.clips if os.path.exists(clip.path)
+            ]
+            if clips and all(
+                any(
+                    record.kind in (NOTE_LOST, NOTE_EMPTY)
+                    and record.path
+                    and record.path.replace("\\", "/")
+                    == self._relative(clip.path).replace("\\", "/")
+                    for record in self._note.all_records()
+                )
+                for clip in clips
+            ):
+                self._record_group_outcome(group.person, "settled", "")
+        for path in layout.promoted_day_files:
+            parsed = parse_clip_name(os.path.basename(path))
+            if (
+                parsed is not None
+                and parsed.person
+                and parsed.date == layout.day
+                and parsed.person not in seen
+            ):
+                seen.add(parsed.person)
+                self._record_group_outcome(
+                    parsed.person, "already", os.path.basename(path)
+                )
+
+    def _same_destination_slot(self, first: str, second: str) -> bool:
+        """Return True when two filenames would occupy one actual destination slot."""
+        if first == second:
+            return True
+        if directory_is_case_sensitive(self._day_folder):
+            return False
+        return names_alias(first, second)
+
+    def _record_group_outcome(self, person: str, kind: str, detail: str) -> None:
+        """Record one exact group's outcome and keep its per-kind tally."""
+        labels = {
+            "new": "new result",
+            "already": "already verified result",
+            "settled": "Settled Day without output",
+            "unfinished": "unfinished",
+        }
+        label = labels.get(kind, kind)
+        self._group_outcome_counts[kind] = (
+            self._group_outcome_counts.get(kind, 0) + 1
+        )
+        if person:
+            line = f"{person} - {label}"
+            if detail:
+                line += f" ({detail})"
+        else:
+            line = detail
+        if line not in self._group_outcomes:
+            self._group_outcomes.append(line)
+
+    def _plan_exact_groups(self, layout: DayLayout) -> List[GroupPlan]:
+        """Resolve pending sets, result claims, holds and destination conflicts."""
+        plans: List[GroupPlan] = []
+        known_people = set()
+        for group in layout.groups:
+            known_people.add(group.person)
+            pending = [
+                clip.path
+                for clip in group.clips
+                if not self._is_handled(clip.path)
+            ]
+            recorded = self._recorded_results_for_group(group.person)
+            unrecorded = self._unrecorded_results_for_group(group.person)
+            hold = group.hold
+            if len(recorded) > 1:
+                hold = (
+                    "two recorded results claim this exact group, so it is "
+                    "ambiguous which result is the group's day"
+                )
+            if not hold and len(unrecorded) > 1:
+                hold = (
+                    "two unrecorded files claim this exact group, so it is "
+                    "ambiguous which one is the result"
+                )
+            if not hold:
+                legacy_all = {
+                    record.path.replace("\\", "/")
+                    for record in self._legacy_records_all()
+                    if record.path
+                }
+                for clip in group.clips:
+                    relative = self._relative(clip.path).replace("\\", "/")
+                    if relative in legacy_all and "/" in relative:
+                        folder_part = relative.split("/", 1)[0]
+                        if folder_part != group.person:
+                            hold = (
+                                "an old finished-output record names this file "
+                                "inside a differently-named folder, so it was "
+                                "not relocated or rewritten"
+                            )
+                            break
+            planned_name = ""
+            if group.clips:
+                planned_name = day_file_name(group.person, group.clips[0].name)
+            plans.append(
+                GroupPlan(
+                    group=group,
+                    pending=pending,
+                    hold=hold,
+                    recorded=recorded,
+                    unrecorded=unrecorded,
+                    planned_name=planned_name,
+                )
+            )
+        # A recorded top-level result can exist with no clip of that exact name
+        # left in any folder (for example after all its Originals were already
+        # disposed of historically). Keep a plan for it so a foreign group that
+        # shares its old source folder is still checked for mixed coverage.
+        for path in layout.promoted_day_files:
+            parsed = parse_clip_name(os.path.basename(path))
+            if parsed is None or not parsed.person:
+                continue
+            if parsed.date != layout.day or parsed.person in known_people:
+                continue
+            known_people.add(parsed.person)
+            plans.append(
+                GroupPlan(
+                    group=ClipGroup(person=parsed.person, clips=(), folders=()),
+                    recorded=[path],
+                )
+            )
+
+        # Two new exact groups whose planned outputs map to one actual Windows
+        # destination slot are both held before either is built.
+        attempting = [
+            plan
+            for plan in plans
+            if plan.planned_name
+            and plan.pending
+            and not plan.recorded
+            and not plan.hold
+        ]
+        for index, first in enumerate(attempting):
+            for second in attempting[index + 1 :]:
+                if self._same_destination_slot(
+                    first.planned_name, second.planned_name
+                ):
+                    reason = (
+                        f"its planned result \"{first.planned_name}\" and "
+                        f"\"{second.planned_name}\" reach one destination slot"
+                    )
+                    first.hold = first.hold or reason
+                    second.hold = second.hold or reason
+
+        # Check actual occupants, including differently-cased aliases, before
+        # any publication. A wrong-case recorded result or unrelated file holds
+        # the new group; the group's own exact unrecorded candidate is left to
+        # the existing adoption path.
+        try:
+            with os.scandir(self._day_folder) as entries:
+                occupants = sorted(
+                    (entry.name, entry.path) for entry in entries
+                )
+        except OSError:
+            occupants = []
+        for plan in plans:
+            if plan.hold or not plan.planned_name or not plan.pending:
+                continue
+            if plan.recorded:
+                continue
+            own_candidates = {exact_path_key(path) for path in plan.unrecorded}
+            for name, path in occupants:
+                if not self._same_destination_slot(name, plan.planned_name):
+                    continue
+                if exact_path_key(path) in own_candidates:
+                    continue
+                reason = (
+                    f"its destination slot \"{plan.planned_name}\" is already "
+                    f"occupied by \"{name}\", so nothing was overwritten"
+                )
+                plan.hold = reason
+                break
+
+        # An old in-folder finished-output record for a folder whose exact file
+        # is missing (or differently cased) leaves that folder's role unresolved:
+        # foreign-name groups inside it are held rather than given a new result.
+        clipped = []
+        for plan in plans:
+            for clip in plan.group.clips:
+                clipped.append((plan, clip))
+        for record in self._legacy_records_all():
+            folder_name = record.path.replace("\\", "/").split("/", 1)[0]
+            folder_path = day_folders.person_folder_path(
+                self._day_folder, folder_name
+            )
+            folder_key = exact_path_key(folder_path)
+            if folder_key not in self._folder_records:
+                continue
+            for other in plans:
+                if other.group.person == folder_name or other.hold:
+                    continue
+                if any(
+                    exact_path_key(os.path.dirname(path)) == folder_key
+                    for path in other.pending
+                ):
+                    other.hold = (
+                        f"the folder holds an old finished-output record for "
+                        f"'{folder_name}' whose exact file is missing, so this "
+                        f"foreign-name group is held"
+                    )
+
+        # Unresolved leftovers beside a recorded result are a specific sign of
+        # historical mixed coverage: foreign groups sharing that source folder
+        # are held too until exact evidence excludes them.
+        for owner in plans:
+            if not owner.recorded:
+                continue
+            source_folders = set(owner.group.folders)
+            natural = day_folders.person_folder_path(
+                self._day_folder, owner.group.person
+            )
+            if exact_path_key(natural) in self._folder_records:
+                source_folders.add(natural)
+            pending_inside = any(
+                os.path.dirname(path) in source_folders for path in owner.pending
+            )
+            for folder in source_folders:
+                folder_key = exact_path_key(folder)
+                stale_inside = any(
+                    exact_path_key(os.path.dirname(clip.path)) == folder_key
+                    and self._is_handled(clip.path)
+                    and os.path.exists(clip.path)
+                    for _plan, clip in clipped
+                )
+                if not (pending_inside or stale_inside):
+                    continue
+                for other in plans:
+                    if other.group.person == owner.group.person:
+                        continue
+                    if not any(
+                        exact_path_key(os.path.dirname(path)) == folder_key
+                        for path in other.pending
+                    ):
+                        continue
+                    if other.hold:
+                        continue
+                    other.hold = (
+                        f"the recorded result \"{os.path.basename(owner.recorded[0])}\" "
+                        f"shares its source folder with unresolved Originals, "
+                        f"so historical mixed coverage is unresolved"
+                    )
+        return plans
+
+    def _group_result_kind(
+        self, person: str, result: PersonResult, results_before: set
+    ) -> Tuple[str, str]:
+        after = self._recorded_results_for_group(person)
+        new = [path for path in after if path not in results_before]
+        if new:
+            return "new", os.path.basename(new[0])
+        if result.settled:
+            return "settled", ""
+        if after:
+            return "already", os.path.basename(after[0])
+        return "settled", ""
+
+    def _run_exact_group_day(
+        self, layout: DayLayout, left: List[PersonResult]
+    ) -> DayResult:
+        """Clean one Windows day through exact Clip-name groups."""
+        note = self._note
+        plans = self._plan_exact_groups(layout)
+        failed_key = {item.person for item in left}
+
+        for plan in plans:
+            person = plan.group.person
+            if person in failed_key or person in self._recovery_handled:
+                continue
+            pending = [
+                clip.path
+                for clip in plan.group.clips
+                if not self._is_handled(clip.path)
+            ]
+            clip_paths = [clip.path for clip in plan.group.clips]
+            folders = plan.group.folders
+            held_existing = [
+                clip.path
+                for clip in plan.group.clips
+                if os.path.exists(clip.path)
+            ]
+            if plan.hold and (pending or held_existing):
+                self._record_group_outcome(person, "unfinished", plan.hold)
+                for path in pending or held_existing:
+                    relative = self._relative(path).replace("\\", "/")
+                    detail = plan.hold
+                    claim_problem = self._receipt_claim_problems.get(relative)
+                    if claim_problem:
+                        detail += (
+                            "; the recovery record claim was not accepted: "
+                            f"{claim_problem}"
+                        )
+                    note.append_once(
+                        NoteRecord(
+                            NOTE_SKIPPED,
+                            path=relative,
+                            detail=detail,
+                        )
+                    )
+                    self._pending_original_paths.add(relative)
+                logger.error(f"{person}: {plan.hold}.")
+                left.append(PersonResult.failed(person, plan.hold))
+                continue
+
+            if not pending:
+                promoted_result = (
+                    plan.recorded[0]
+                    if plan.recorded
+                    else self._named_day_file_for(person)
+                )
+                legacy = self._legacy_day_file_for(person)
+                if legacy is not None and promoted_result is None:
+                    if not self._gate_before_person(person):
+                        return self._stopped_at_gate(layout, left)
+                    self._gate_person_started(person)
+                    self._active_group_folders = folders or (
+                        os.path.dirname(legacy[1]),
+                    )
+                    self._active_group_paths = tuple(clip_paths)
+                    try:
+                        result = self._recover_legacy_day_file(person, legacy)
+                    finally:
+                        self._gate_person_ended(person)
+                        self._active_group_folders = ()
+                        self._active_group_paths = ()
+                    if not result.handled:
+                        left.append(result)
+                        self._record_group_outcome(
+                            person, "unfinished", result.reason
+                        )
+                    else:
+                        self._record_group_outcome(
+                            person,
+                            "already",
+                            os.path.basename(legacy[1]),
+                        )
+                    continue
+                if promoted_result is not None and (
+                    legacy is not None or self._stale_handled_originals(person)
+                ):
+                    if not self._gate_before_person(person):
+                        return self._stopped_at_gate(layout, left)
+                    self._gate_person_started(person)
+                    self._active_group_folders = folders or (
+                        day_folders.person_folder_path(self._day_folder, person),
+                    )
+                    self._active_group_paths = tuple(clip_paths)
+                    try:
+                        finished = self._finish_stale_handled_originals(
+                            person, promoted_result
+                        )
+                    finally:
+                        self._gate_person_ended(person)
+                        self._active_group_folders = ()
+                        self._active_group_paths = ()
+                    if not finished.handled:
+                        left.append(finished)
+                        self._record_group_outcome(
+                            person, "unfinished", finished.reason
+                        )
+                    else:
+                        self._record_group_outcome(
+                            person,
+                            "already",
+                            os.path.basename(promoted_result),
+                        )
+                    continue
+                if promoted_result is not None:
+                    self._record_group_outcome(
+                        person,
+                        "already",
+                        os.path.basename(promoted_result),
+                    )
+                    continue
+                # Every Clip is already in the note (for example a protected
+                # settled verdict). Report it without inventing a result.
+                verdicts = [
+                    clip.path
+                    for clip in plan.group.clips
+                    if any(
+                        record.kind in (NOTE_LOST, NOTE_EMPTY)
+                        and record.path
+                        and record.path.replace("\\", "/")
+                        == self._relative(clip.path).replace("\\", "/")
+                        for record in note.all_records()
+                    )
+                ]
+                if verdicts:
+                    self._record_group_outcome(person, "settled", "")
+                for clip in plan.group.clips:
+                    relative = self._relative(clip.path).replace("\\", "/")
+                    if os.path.exists(clip.path) and any(
+                        record.kind in (NOTE_LOST, NOTE_EMPTY)
+                        and record.path
+                        and record.path.replace("\\", "/") == relative
+                        for record in note.all_records()
+                    ):
+                        self._protected_original_paths.add(relative)
+                continue
+
+            if self._input_guard is not None and (
+                pending
+                or self._named_day_file_for(person) is not None
+                or self._unrecorded_day_file_for(person) is not None
+                or self._legacy_day_file_for(person) is not None
+                or self._stale_handled_originals(person)
+            ):
+                guard_problem = self._guard_recheck("processing")
+                if guard_problem is not None:
+                    left.append(
+                        PersonResult.failed(
+                            person, guard_problem, machine_fault=True
+                        )
+                    )
+                    self._record_group_outcome(
+                        person, "unfinished", guard_problem
+                    )
+                    continue
+            if self._strict_prior_results:
+                prior_problem = self._strict_prior_problem(person, pending)
+                if prior_problem is not None:
+                    left.append(PersonResult.failed(person, prior_problem))
+                    self._record_group_outcome(
+                        person, "unfinished", prior_problem
+                    )
+                    continue
+
+            recorded_result = (
+                plan.recorded[0]
+                if plan.recorded
+                else self._named_day_file_for(person)
+            )
+            if recorded_result is not None:
+                if not self._gate_before_person(person):
+                    return self._stopped_at_gate(layout, left)
+                self._gate_person_started(person)
+                self._active_group_folders = folders
+                self._active_group_paths = tuple(clip_paths)
+                try:
+                    finished = self._finish_leftover_originals(
+                        person, recorded_result, pending
+                    )
+                finally:
+                    self._gate_person_ended(person)
+                    self._active_group_folders = ()
+                    self._active_group_paths = ()
+                if not finished.handled:
+                    left.append(finished)
+                    self._record_group_outcome(
+                        person, "unfinished", finished.reason
+                    )
+                else:
+                    detail = os.path.basename(recorded_result)
+                    still = [
+                        path
+                        for path in pending
+                        if os.path.exists(path)
+                    ]
+                    if still:
+                        detail += ", pending Originals kept"
+                    self._record_group_outcome(person, "already", detail)
+                continue
+
+            logger.info(
+                f"{person}: {len(pending)} Clip(s) to handle, "
+                f"{len(clip_paths)} Clip(s) in the group."
+            )
+            gate_problem = self.person_disk_gate(person, pending)
+            if gate_problem is not None:
+                return self._stopped(
+                    layout,
+                    reason=f"not enough room for {person}'s day",
+                    messages=(gate_problem,),
+                    problem=f"not enough disk room for {person}'s day",
+                    unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
+                )
+            if not self._gate_before_person(person):
+                return self._stopped_at_gate(layout, left)
+            self._gate_person_started(person)
+            self._active_group_folders = folders
+            self._active_group_paths = tuple(clip_paths)
+            results_before = set(self._recorded_results_for_group(person))
+            try:
+                result = self.finish_person(person, clip_paths)
+            finally:
+                self._gate_person_ended(person)
+                self._active_group_folders = ()
+                self._active_group_paths = ()
+            if not result.handled:
+                if result.refuses_run:
+                    return self._stopped(
+                        layout,
+                        reason=(
+                            f"not enough disk room to repair {person}'s damaged "
+                            f"Clips"
+                        ),
+                        messages=(result.reason,),
+                        unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
+                    )
+                disk_problem = self._disk_below_floor_problem(
+                    f"while finishing {person}'s day"
+                )
+                if disk_problem is not None:
+                    left.append(result)
+                    return self._stopped(
+                        layout,
+                        reason=f"{person} was not finished because the disk filled",
+                        messages=(disk_problem,),
+                        problem=(
+                            f"{person} was not finished because the disk filled"
+                        ),
+                        unfinished=self._unfinished_lines(left),
+                        machine_fault=True,
+                    )
+                left.append(result)
+                self._record_group_outcome(
+                    person, "unfinished", result.reason
+                )
+                if self._defer_folder_closeout:
+                    for path in pending:
+                        self._pending_original_paths.add(
+                            self._relative(path).replace("\\", "/")
+                        )
+                logger.error(
+                    f"{person}: the day was left unfinished; the run carries on "
+                    f"with the next person. {result.reason}"
+                )
+                continue
+            kind, detail = self._group_result_kind(
+                person, result, results_before
+            )
+            self._record_group_outcome(person, kind, detail)
+            for path in pending:
+                if os.path.exists(path):
+                    relative = self._relative(path).replace("\\", "/")
+                    verdict = any(
+                        record.kind in (NOTE_LOST, NOTE_EMPTY)
+                        and record.path
+                        and record.path.replace("\\", "/") == relative
+                        for record in note.all_records()
+                    )
+                    if verdict:
+                        self._protected_original_paths.add(relative)
+                    else:
+                        self._pending_original_paths.add(relative)
+            below_floor = self._disk_below_floor_problem(
+                f"after {person}'s day"
+            )
+            if below_floor is not None and self._has_pending_work(layout):
+                return self._stopped(
+                    layout,
+                    reason="the disk filled after a person's day was finished",
+                    messages=(below_floor,),
+                    unfinished=self._unfinished_lines(left),
+                    machine_fault=True,
+                )
+
+        # Wrong-day named Clips are left and reported, never moved across days.
+        for path in layout.wrong_day:
+            if not os.path.exists(path):
+                continue
+            relative = self._relative(path).replace("\\", "/")
+            parsed = parse_clip_name(os.path.basename(path))
+            said = parsed.person if parsed is not None and parsed.person else ""
+            carried = parsed.date if parsed is not None else None
+            detail = (
+                f"its Clip name carries Recording Day "
+                f"{carried.isoformat() if carried else 'unknown'}, not this Day "
+                f"Folder's {layout.day.isoformat()}, so it was left where it is "
+                f"and never moved across days"
+            )
+            note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
+            )
+            self._pending_original_paths.add(relative)
+            if said:
+                left.append(PersonResult.failed(said, detail))
+                self._record_group_outcome(said, "unfinished", detail)
+        for path in layout.unsafe_folders:
+            relative = self._relative(path).replace("\\", "/")
+            detail = (
+                "it is a link, junction or other redirected entry, not a safe "
+                "ordinary Person Folder, so it was left untouched"
+            )
+            note.append_once(
+                NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
+            )
+            name = os.path.basename(path)
+            left.append(PersonResult.failed(name, detail))
+            self._record_group_outcome(name, "unfinished", detail)
+
+        self._close_out_affected_folders()
+
+        # Any surviving Original that is not a settled protected verdict is
+        # pending work, even when a valid result already exists beside it.
+        for plan in plans:
+            for clip in plan.group.clips:
+                if not os.path.exists(clip.path):
+                    continue
+                relative = self._relative(clip.path).replace("\\", "/")
+                verdict = any(
+                    record.kind in (NOTE_LOST, NOTE_EMPTY)
+                    and record.path
+                    and record.path.replace("\\", "/") == relative
+                    for record in note.all_records()
+                )
+                if verdict:
+                    self._protected_original_paths.add(relative)
+                else:
+                    self._pending_original_paths.add(relative)
+        for path in note.records(NOTE_LOST) + note.records(NOTE_EMPTY):
+            if path.path and os.path.exists(self._path_of(path.path)):
+                self._protected_original_paths.add(path.path.replace("\\", "/"))
+
+        if left:
+            stopped = next((item for item in left if item.stopped), None)
+            if stopped is not None:
+                return self._stopped(
+                    layout,
+                    reason=stopped.stopped,
+                    messages=(),
+                    unfinished=self._unfinished_lines(left),
+                    action=stopped.action,
+                    always_report=True,
+                    machine_fault=True,
+                )
+            reason = self._unfinished_reason(left)
+            return self._stopped(
+                layout,
+                reason=reason,
+                messages=(),
+                unfinished=self._unfinished_lines(left),
+                always_report=True,
+                machine_fault=any(item.machine_fault for item in left),
+            )
+
+        summary = self._summarise(layout, complete=True)
+        self._write_summary_block(summary)
+        note.append(
+            NoteRecord(
+                NOTE_COMPLETE,
+                detail=self._wall_clock().isoformat(timespec="seconds"),
+            )
+        )
+        return DayResult(
+            exit_code=EXIT_COMPLETE,
+            summary=summary,
+            messages=tuple(self._run_messages),
+        )
+
     def _validate_android_note_paths(self, note: DayNote) -> None:
         from . import termux_storage
 
@@ -6919,6 +7700,26 @@ class DayCleanup:
             if "/" not in final_relative and final_relative == final_name
             else ""
         )
+        def allow_original_relative(relative: str) -> bool:
+            parts = relative.split("/")
+            if len(parts) != 2:
+                return False
+            if parts[0] == person_name:
+                return True
+            if self._file_ops is not None:
+                return False
+            if not self._layout_day:
+                return False
+            folder = os.path.join(self._day_folder, parts[0])
+            try:
+                info = os.lstat(folder)
+            except OSError:
+                return False
+            if not stat_module.S_ISDIR(info.st_mode) or is_reparse_point(info):
+                return False
+            parsed = parse_clip_name(parts[1])
+            return parsed is not None and parsed.person == person_name
+
         return ledger.proven_originals(
             receipts,
             person_name=person_name,
@@ -6928,6 +7729,9 @@ class DayCleanup:
             note_kind=note_kind,
             actual_file_in_folder=self._actual_file_in_folder,
             report_problem=self._record_claim_problem,
+            allow_original_relative=(
+                allow_original_relative if self._file_ops is None else None
+            ),
         )
 
     def _receipt_proven_mismatches(
@@ -7608,9 +8412,55 @@ class DayCleanup:
             name = parse_clip_name(os.path.basename(path))
             if name is None or name.person != person_name:
                 continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
+                continue
             if self._relative(path).replace("\\", "/") in named:
                 return path
         return None
+
+    def _recorded_results_for_group(
+        self, person_name: str
+    ) -> List[str]:
+        """Return every recorded top-level result bearing this exact group name."""
+        named = self._recorded_day_file_names()
+        found: List[str] = []
+        for path in self._top_level_clip_files():
+            name = parse_clip_name(os.path.basename(path))
+            if name is None or name.person != person_name:
+                continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
+                continue
+            if self._relative(path).replace("\\", "/") in named:
+                found.append(path)
+        return found
+
+    def _unrecorded_results_for_group(
+        self, person_name: str
+    ) -> List[str]:
+        """Return every unrecorded top-level person-part file for this group."""
+        named = self._recorded_day_file_names()
+        found: List[str] = []
+        for path in self._top_level_clip_files():
+            name = parse_clip_name(os.path.basename(path))
+            if name is None or not name.person or name.person != person_name:
+                continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
+                continue
+            if self._relative(path).replace("\\", "/") not in named:
+                found.append(path)
+        return found
 
     def _unrecorded_day_file_for(self, person_name: str) -> Optional[str]:
         """Return a person-part file at the top the day note does not name.
@@ -7625,6 +8475,12 @@ class DayCleanup:
         for path in self._top_level_clip_files():
             name = parse_clip_name(os.path.basename(path))
             if name is None or not name.person or name.person != person_name:
+                continue
+            if (
+                self._file_ops is None
+                and self._layout_day is not None
+                and name.date != self._layout_day
+            ):
                 continue
             if self._relative(path).replace("\\", "/") not in named:
                 return path
@@ -7771,7 +8627,15 @@ class DayCleanup:
         from . import cleanup_checks
 
         combined = list(pending)
-        for claimed in self._receipt_proven_mismatches(person_name, day_file):
+        if self._defer_folder_closeout:
+            claimed_paths = list(
+                self._receipt_proven_originals(person_name, day_file).values()
+            )
+        else:
+            claimed_paths = list(
+                self._receipt_proven_mismatches(person_name, day_file)
+            )
+        for claimed in claimed_paths:
             if exact_path_key(claimed) not in {exact_path_key(path) for path in combined}:
                 combined.append(claimed)
         for path in combined:
@@ -7830,6 +8694,7 @@ class DayCleanup:
             person=person_name,
             person_folder=os.path.dirname(combined[0]),
             day_file=day_file,
+            folders=self._active_folders(os.path.dirname(combined[0])),
         )
         return self._dispose_person_folder(promoted)
 
@@ -7935,6 +8800,18 @@ class DayCleanup:
                 relative = self._relative(path).replace("\\", "/")
                 if relative in receipt_proven:
                     stale.append(path)
+        if self._defer_folder_closeout and self._active_group_paths:
+            seen = {exact_path_key(path) for path in stale}
+            for path in self._active_group_paths:
+                if exact_path_key(path) in seen:
+                    continue
+                if not os.path.isfile(path) or not is_clip_file_name(
+                    os.path.basename(path)
+                ):
+                    continue
+                relative = self._relative(path).replace("\\", "/")
+                if relative in handled and relative not in finished:
+                    stale.append(path)
         return sorted(stale, key=lambda path: os.path.basename(path).casefold())
 
     def _finished_day_file_paths(self) -> set:
@@ -7947,6 +8824,22 @@ class DayCleanup:
             for record in self._note.records(kind)
             if record.path
         }
+
+    def _legacy_records_all(self) -> Tuple[NoteRecord, ...]:
+        """Return every old in-folder finished-output record, exact or not."""
+        if self._note is None:
+            return ()
+        found: List[NoteRecord] = []
+        for kind in (NOTE_FIXED, NOTE_MERGED):
+            for record in self._note.records(kind):
+                if not record.path:
+                    continue
+                relative = record.path.replace("\\", "/")
+                parts = relative.split("/")
+                if len(parts) != 2 or not is_clip_file_name(parts[1]):
+                    continue
+                found.append(record)
+        return tuple(found)
 
     def _legacy_day_records(self, person_name: str) -> Tuple[NoteRecord, ...]:
         """Return the old-style finished records for one person's folder.
@@ -8071,6 +8964,7 @@ class DayCleanup:
             person=person_name,
             person_folder=os.path.dirname(source_path),
             day_file=target,
+            folders=self._active_folders(os.path.dirname(source_path)),
         )
         return self._dispose_person_folder(promoted)
 
@@ -8446,6 +9340,8 @@ class DayCleanup:
                         detail=STALE_ORIGINAL_RECYCLED_DETAIL,
                     )
                 )
+            if self._defer_folder_closeout:
+                self._note_affected_folder(os.path.dirname(path))
 
     def _finish_stale_handled_originals(
         self, person_name: str, day_file: str
@@ -8476,12 +9372,12 @@ class DayCleanup:
             self._say_already_at_the_top(person_name, day_file)
             return PersonResult(person=person_name)
         self._recycle_stale_handled_originals(person_name)
+        folder = day_folders.person_folder_path(self._day_folder, person_name)
         promoted = PromotedDay(
             person=person_name,
-            person_folder=day_folders.person_folder_path(
-                self._day_folder, person_name
-            ),
+            person_folder=folder,
             day_file=day_file,
+            folders=self._active_folders(folder),
         )
         return self._dispose_person_folder(promoted)
 
@@ -8599,6 +9495,7 @@ class DayCleanup:
             person=person_name,
             person_folder=os.path.dirname(pending[0]),
             day_file=stray,
+            folders=self._active_folders(os.path.dirname(pending[0])),
         )
         return self._dispose_person_folder(promoted)
 
@@ -8951,6 +9848,30 @@ class DayCleanup:
             auxiliary_records=auxiliary_records,
         )
 
+        parent = os.path.dirname(os.path.abspath(final_path))
+        parent_problem = ""
+        if not os.path.isdir(parent):
+            parent_problem = "its destination parent folder is missing"
+        else:
+            try:
+                parent_info = os.lstat(parent)
+                if is_reparse_point(parent_info):
+                    parent_problem = (
+                        "its destination parent folder is a link or redirect"
+                    )
+            except OSError as error:
+                parent_problem = (
+                    f"its destination parent folder could not be read "
+                    f"({_one_line(str(error))})"
+                )
+        if parent_problem:
+            return self._promotion_failed(
+                person_name,
+                DAY_FILE_NOT_MOVED_SAID.format(
+                    person=person_name, reason=parent_problem
+                ),
+                self._relative(final_path),
+            )
         if os.path.lexists(final_path):
             return self._promotion_failed(
                 person_name,
@@ -9180,6 +10101,7 @@ class DayCleanup:
             person_folder=folder,
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
+            folders=self._active_folders(folder),
         )
 
     def _rollback_publication(
@@ -9301,6 +10223,7 @@ class DayCleanup:
                     person_folder=folder,
                     day_file=final_path,
                     missing_seconds=healed.missing_seconds,
+                    folders=self._active_folders(folder),
                 )
             )
         self._note.append_once(
@@ -9315,6 +10238,7 @@ class DayCleanup:
             person_folder=folder,
             day_file=final_path,
             missing_seconds=healed.missing_seconds,
+            folders=self._active_folders(folder),
         )
 
     def _record_kept_intentionally(
@@ -9422,6 +10346,85 @@ class DayCleanup:
         )
         return PersonResult.failed(person_name, reason)
 
+    def _active_folders(self, fallback: Optional[str] = None) -> Tuple[str, ...]:
+        """Return the physical folders of the group being handled right now."""
+        if self._active_group_folders:
+            return tuple(self._active_group_folders)
+        if fallback:
+            return (fallback,)
+        return ()
+
+    def _note_affected_folder(self, path: str) -> None:
+        """Remember one physical Person Folder to revisit after dispositions."""
+        key = exact_path_key(path)
+        if key not in {
+            exact_path_key(item) for item in self._affected_folders
+        }:
+            self._affected_folders.append(path)
+
+    def _folder_recording_hold(self, folder: str) -> Optional[str]:
+        """Return why *folder* is reserved or claimed for recording, else None."""
+        parent = os.path.dirname(self._day_folder)
+        if not os.path.isdir(parent):
+            return None
+        name = os.path.basename(self._day_folder)
+        prefix = name[:-9] if len(name) > 8 and name[-9] == "-" else ""
+        day = self._layout_day or recording_day_from_folder_name(name)
+        if day is None:
+            return None
+        book = RecordingClaimBook(parent, prefix)
+        folder_key = os.path.normcase(os.path.abspath(folder))
+        try:
+            users = book._users_dir(day)
+            with os.scandir(users) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json") or not entry.is_file():
+                        continue
+                    try:
+                        with open(entry.path, "r", encoding="utf-8") as handle:
+                            record = json.load(handle)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    claimed = record.get("folder_path")
+                    if isinstance(claimed, str) and os.path.normcase(
+                        os.path.abspath(claimed)
+                    ) == folder_key:
+                        return "it is claimed for recording"
+                    recorded_folder = self._folder_records.get(
+                        exact_path_key(folder)
+                    )
+                    if (
+                        recorded_folder is not None
+                        and record.get("folder_device") == recorded_folder.device
+                        and record.get("folder_inode") == recorded_folder.inode
+                    ):
+                        return "it is claimed for recording"
+        except OSError:
+            pass
+        try:
+            clips = book._clips_dir(day)
+            with os.scandir(clips) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json") or not entry.is_file():
+                        continue
+                    try:
+                        with open(entry.path, "r", encoding="utf-8") as handle:
+                            record = json.load(handle)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    clip_path = record.get("clip_path")
+                    if isinstance(clip_path, str) and os.path.normcase(
+                        os.path.dirname(os.path.abspath(clip_path))
+                    ) == folder_key:
+                        return "it has a reserved Clip slot for recording"
+        except OSError:
+            pass
+        return None
+
     def _dispose_person_folder(self, promoted: PromotedDay) -> PersonResult:
         """P6: send the folder to the bin, and only when it holds nothing.
 
@@ -9431,7 +10434,17 @@ class DayCleanup:
         is, and the sentence says how many files a human will find inside it. The
         number is read from the folder itself, never from a count of what this run
         expected to be there.
+
+        On Windows the exact-group run revisits every affected folder once after
+        all dispositions, so this method only records the folders for that final
+        closeout. Android and other callers keep the immediate single-folder
+        behaviour unchanged.
         """
+        if self._defer_folder_closeout:
+            self._pending_closeouts[promoted.person] = promoted
+            for folder in promoted.folders or (promoted.person_folder,):
+                self._note_affected_folder(folder)
+            return PersonResult(person=promoted.person)
         left_inside = self._files_inside(promoted.person_folder)
         if left_inside:
             # The folder still holds something before its own trip to the bin.
@@ -9471,6 +10484,162 @@ class DayCleanup:
             )
         )
         return PersonResult(person=promoted.person)
+
+    def _close_out_affected_folders(self) -> None:
+        """Revisit every affected physical folder once and recycle only safe empties."""
+        if not self._defer_folder_closeout or self._closed_out:
+            return
+        self._closed_out = True
+        if not self._affected_folders:
+            return
+        folders = list(self._affected_folders)
+        pending_by_folder: Dict[str, List[PromotedDay]] = {}
+        for promoted in self._pending_closeouts.values():
+            for folder in promoted.folders or (promoted.person_folder,):
+                pending_by_folder.setdefault(exact_path_key(folder), []).append(
+                    promoted
+                )
+        results: Dict[str, str] = {}
+        for folder in folders:
+            key = exact_path_key(folder)
+            promoted_here = pending_by_folder.get(key, [])
+            person = promoted_here[0].person if promoted_here else ""
+            if person:
+                exact_folder = day_folders.person_folder_path(
+                    self._day_folder, person
+                )
+                if exact_path_key(exact_folder) == key:
+                    self._recycle_legacy_day_files(person)
+            relative = self._relative(folder).replace("\\", "/")
+            if not os.path.exists(folder):
+                results[key] = "gone"
+                continue
+            try:
+                with os.scandir(folder) as entries:
+                    remaining = list(entries)
+            except OSError as error:
+                reason = f"could not be read ({_one_line(str(error))})"
+                results[key] = "retained:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because it {reason}"
+                )
+                logger.warning(
+                    f"'{relative}' was left in place because it {reason}."
+                )
+                continue
+            if remaining:
+                count = len(remaining)
+                results[key] = f"left:{count}"
+                self._folder_outcomes.append(
+                    f"{relative} - folder left because it still holds {count} "
+                    f"{'entry' if count == 1 else 'entries'}"
+                )
+                continue
+            record = self._folder_records.get(key)
+            try:
+                current = os.lstat(folder)
+            except OSError as error:
+                reason = f"could not be read ({_one_line(str(error))})"
+                results[key] = "retained:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because it {reason}"
+                )
+                continue
+            if (
+                not stat_module.S_ISDIR(current.st_mode)
+                or is_reparse_point(current)
+                or record is None
+                or int(current.st_dev) != record.device
+                or int(current.st_ino) != record.inode
+            ):
+                reason = "it is not the same safe folder seen when the run began"
+                results[key] = "retained:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because {reason}"
+                )
+                logger.warning(
+                    f"'{relative}' was left in place because {reason}."
+                )
+                continue
+            reservation = self._folder_recording_hold(folder)
+            if reservation is not None:
+                results[key] = "retained:" + reservation
+                self._folder_outcomes.append(
+                    f"{relative} - folder left in place because {reservation}"
+                )
+                logger.info(
+                    f"'{relative}' was left in place because {reservation}."
+                )
+                continue
+            try:
+                self._recycle(folder)
+            except Exception as error:
+                reason = _one_line(str(error))
+                results[key] = "stuck:" + reason
+                self._folder_outcomes.append(
+                    f"{relative} - folder could not be moved to the recycle "
+                    f"bin ({reason})"
+                )
+                continue
+            results[key] = "recycled"
+            self._folder_outcomes.append(f"{relative} - folder recycled")
+
+        # Write one PROMOTED sentence per finished day, in the wording existing
+        # notes already use for a single folder.
+        for person, promoted in self._pending_closeouts.items():
+            its_folders = list(
+                promoted.folders or (promoted.person_folder,)
+            )
+            its_results = [
+                results.get(exact_path_key(folder), "gone")
+                for folder in its_folders
+            ]
+            left_total = sum(
+                int(item.split(":", 1)[1])
+                for item in its_results
+                if item.startswith("left:")
+            )
+            held = next(
+                (
+                    item.split(":", 1)[1]
+                    for item in its_results
+                    if item.startswith("retained:")
+                ),
+                "",
+            )
+            stuck = next(
+                (
+                    item.split(":", 1)[1]
+                    for item in its_results
+                    if item.startswith("stuck:")
+                ),
+                "",
+            )
+            if left_total:
+                sentence = TOP_OF_DAY_FOLDER_LEFT_SAID.format(
+                    person=promoted.person,
+                    count=left_total,
+                    files=file_word(left_total),
+                )
+            elif stuck:
+                sentence = TOP_OF_DAY_FOLDER_STUCK_SAID.format(
+                    person=promoted.person, reason=stuck
+                )
+            elif held:
+                sentence = (
+                    f"{promoted.person}: her folder was left in place because "
+                    f"{held}."
+                )
+            else:
+                sentence = self._top_of_day_folder_sentence(promoted)
+            logger.info(sentence)
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_PROMOTED,
+                    path=self._relative(promoted.day_file),
+                    detail=sentence,
+                )
+            )
 
     def _top_of_day_folder_sentence(self, promoted: PromotedDay) -> str:
         """Return the sentence for a day file at the top whose folder is in the bin."""
@@ -15551,10 +16720,19 @@ class DayCleanup:
         if self._note is None:
             return ()
         prefix = person_name + "/"
+        active_keys = {
+            exact_path_key(path) for path in self._active_group_paths
+        }
         found: List[str] = []
         for record in self._note.records(NOTE_EMPTY):
             relative = record.path.replace("\\", "/") if record.path else ""
-            if not relative or not relative.startswith(prefix):
+            if not relative:
+                continue
+            if active_keys:
+                path = self._path_of(relative)
+                if exact_path_key(path) not in active_keys:
+                    continue
+            elif not relative.startswith(prefix):
                 continue
             path = self._path_of(relative)
             if not os.path.isfile(path):
@@ -15683,6 +16861,8 @@ class DayCleanup:
             # the moves that really happened, and absence is never a move mark.
             if self._note is not None:
                 self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+            if self._defer_folder_closeout:
+                self._note_affected_folder(os.path.dirname(original))
     def _fail_merge(
         self,
         person_name: str,
@@ -15792,19 +16972,45 @@ class DayCleanup:
                 f"'{os.path.basename(self._day_folder)}' does not end in a date, "
                 f"so it is not a Day Folder"
             )
+        self._layout_day = day
+        self._folder_records = {}
 
         people: List[str] = []
         screen_clips: List[str] = []
         promoted_day_files: List[str] = []
         unrecorded_day_files: List[str] = []
+        unsafe_folders: List[str] = []
+        folder_records: List[FolderRecord] = []
         recorded = self._recorded_day_file_names()
         with os.scandir(self._day_folder) as entries:
             for entry in sorted(entries, key=lambda item: item.name.casefold()):
                 if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
                     continue
-                if entry.is_dir():
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        info = os.lstat(entry.path)
+                    except OSError:
+                        unsafe_folders.append(entry.path)
+                        continue
+                    if is_reparse_point(info):
+                        unsafe_folders.append(entry.path)
+                        continue
                     people.append(entry.name)
-                elif entry.is_file() and is_clip_file_name(entry.name):
+                    folder_records.append(
+                        FolderRecord(
+                            name=entry.name,
+                            path=entry.path,
+                            device=int(info.st_dev),
+                            inode=int(info.st_ino),
+                        )
+                    )
+                    continue
+                if entry.is_dir(follow_symlinks=True):
+                    # A symlink or junction dressed as a Person Folder is not a
+                    # safe ordinary folder; its contents are never inventoried.
+                    unsafe_folders.append(entry.path)
+                    continue
+                if entry.is_file(follow_symlinks=False) and is_clip_file_name(entry.name):
                     # The four kinds are told apart here, once: a name with no
                     # person part is a screen Clip, a name with one is a day file
                     # only when the note's own record names it at the top.
@@ -15819,6 +17025,10 @@ class DayCleanup:
         clips: Dict[str, Tuple[ClipFile, ...]] = {}
         strays: List[str] = []
         mismatched: List[str] = []
+        wrong_day: List[str] = []
+        group_clips: Dict[str, List[ClipFile]] = {}
+        group_identities: Dict[str, List[Tuple[str, Tuple[int, int]]]] = {}
+        all_identities: Dict[Tuple[int, int], List[str]] = {}
         for person in people:
             folder = day_folders.person_folder_path(self._day_folder, person)
             found: List[ClipFile] = []
@@ -15826,19 +17036,111 @@ class DayCleanup:
                 for entry in sorted(entries, key=lambda item: item.name.casefold()):
                     if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
                         continue
-                    if not entry.is_file():
+                    if entry.is_dir(follow_symlinks=False):
                         continue
                     name = parse_clip_name(entry.name)
                     if name is None:
-                        strays.append(entry.path)
+                        if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                            strays.append(entry.path)
                         continue
+                    linked = False
+                    identity: Optional[Tuple[int, int]] = None
+                    try:
+                        info = os.lstat(entry.path)
+                        linked = (
+                            entry.is_symlink()
+                            or is_reparse_point(info)
+                            or int(getattr(info, "st_nlink", 1) or 1) > 1
+                        )
+                        if int(info.st_ino or 0):
+                            identity = (int(info.st_dev), int(info.st_ino))
+                    except OSError:
+                        linked = True
+                    clip = ClipFile(path=entry.path, name=name, linked=linked)
                     if name.person and name.person != person:
                         mismatched.append(entry.path)
+                    else:
+                        found.append(clip)
+                    if name.date != day:
+                        wrong_day.append(entry.path)
                         continue
-                    found.append(ClipFile(path=entry.path, name=name))
+                    # A nameless Clip inside a folder keeps its old place in
+                    # that folder's folder-named work; a named Clip belongs to
+                    # the exact Clean Name written in its own file name.
+                    key = name.person if name.person else person
+                    group_clips.setdefault(key, []).append(clip)
+                    if identity is not None:
+                        group_identities.setdefault(key, []).append(
+                            (clip.path, identity)
+                        )
+                        all_identities.setdefault(identity, []).append(key)
             found.sort(key=lambda clip: clip_moment(clip.name))
             clips[person] = tuple(found)
 
+        groups: List[ClipGroup] = []
+        for key in sorted(group_clips, key=lambda item: (item.casefold(), item)):
+            members = sorted(
+                group_clips[key],
+                key=lambda clip: (
+                    clip_moment(clip.name),
+                    os.path.basename(clip.path).casefold(),
+                    clip.path.casefold(),
+                ),
+            )
+            folders: List[str] = []
+            for clip in members:
+                parent = os.path.dirname(clip.path)
+                if parent not in folders:
+                    folders.append(parent)
+            hold = ""
+            for index, first in enumerate(members):
+                for second in members[index + 1 :]:
+                    if names_alias(
+                        os.path.basename(first.path), os.path.basename(second.path)
+                    ):
+                        hold = (
+                            "two Clips share one basename, so their order and "
+                            "ownership are ambiguous"
+                        )
+                        break
+                    if clip_moment(first.name) == clip_moment(second.name):
+                        hold = (
+                            "two Clips claim the same start time, so their order "
+                            "is ambiguous"
+                        )
+                        break
+                if hold:
+                    break
+            if not hold and any(clip.linked for clip in members):
+                hold = (
+                    "a Clip is a link, junction or hard-linked entry, so it is "
+                    "not an ordinary single input"
+                )
+            if not hold:
+                identities_here = {
+                    path: identity
+                    for path, identity in group_identities.get(key, ())
+                }
+                for clip in members:
+                    identity = identities_here.get(clip.path)
+                    if identity is not None and len(all_identities[identity]) > 1:
+                        hold = (
+                            "two paths alias one physical input file, so it was "
+                            "not used twice"
+                        )
+                        break
+            groups.append(
+                ClipGroup(
+                    person=key,
+                    clips=tuple(members),
+                    folders=tuple(folders),
+                    hold=hold,
+                )
+            )
+
+        self._folder_records = {
+            exact_path_key(record.path): record for record in folder_records
+        }
         return DayLayout(
             day=day,
             people=tuple(people),
@@ -15848,6 +17150,10 @@ class DayCleanup:
             promoted_day_files=tuple(promoted_day_files),
             unrecorded_day_files=tuple(unrecorded_day_files),
             mismatched=tuple(mismatched),
+            groups=tuple(groups),
+            wrong_day=tuple(wrong_day),
+            unsafe_folders=tuple(unsafe_folders),
+            folder_records=tuple(folder_records),
         )
 
     def _has_pending_work(self, layout: DayLayout) -> bool:
@@ -15860,6 +17166,30 @@ class DayCleanup:
         finishing leftovers: the day was done, but the folder still holds a copy
         that belongs in the bin.
         """
+        if self._file_ops is None:
+            if layout.wrong_day or layout.unsafe_folders:
+                return True
+            if any(
+                os.path.exists(clip.path) and not self._is_handled(clip.path)
+                for group in layout.groups
+                for clip in group.clips
+            ):
+                return True
+            if any(
+                group.hold
+                and any(os.path.exists(clip.path) for clip in group.clips)
+                for group in layout.groups
+            ):
+                return True
+            for person in layout.people:
+                if self._legacy_day_file_for(person) is not None:
+                    return True
+                if (
+                    self._stale_handled_originals(person)
+                    and self._named_day_file_for(person) is not None
+                ):
+                    return True
+            return False
         if layout.mismatched:
             return True
         for person in layout.people:
@@ -15889,6 +17219,10 @@ class DayCleanup:
             logger.warning(
                 f"'{relative}' is not a Clip name; it was left untouched."
             )
+        if self._file_ops is None:
+            # Named foreign Clips are exact groups now; wrong-day and unsafe
+            # entries are reported by the exact-group run itself.
+            return
         for path in layout.mismatched:
             if self._mismatch_may_be_disposed(path, layout):
                 continue
@@ -16105,6 +17439,14 @@ class DayCleanup:
             machine_fault=bool(machine_fault) and not complete,
             pictures=pictures,
             kept=kept,
+            group_outcomes=tuple(self._group_outcomes),
+            folder_outcomes=tuple(self._folder_outcomes),
+            pending_originals=tuple(
+                sorted(self._pending_original_paths, key=str.casefold)
+            ),
+            protected_originals=tuple(
+                sorted(self._protected_original_paths, key=str.casefold)
+            ),
         )
 
     def _kept_summary(self, note: Optional[DayNote]) -> Tuple[str, ...]:
@@ -16504,6 +17846,7 @@ class DayCleanup:
         ending is a machine that stopped working rather than a verdict about
         Clips; only such an ending may ask for another run.
         """
+        self._close_out_affected_folders()
         summary = self._summarise(
             layout,
             complete=False,
