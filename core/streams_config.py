@@ -33,6 +33,7 @@ from .recording_policy import (
     POLICY_SOURCE_OFF,
     VALID_POLICY_SOURCES,
     PolicySettings,
+    default_policy_cache_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -228,11 +229,7 @@ def load_policy_settings(env: Optional[Mapping[str, str]] = None) -> PolicySetti
         raw_ref = _policy_required_text(env, "STREAMS_POLICY_GITHUB_REF", invalid)
         if raw_ref:
             github_ref = raw_ref
-        raw_token = _policy_required_text(
-            env, "STREAMS_POLICY_GITHUB_TOKEN", invalid
-        )
-        if raw_token:
-            github_token = raw_token
+        github_token = _policy_github_token(env, invalid)
         github_api_version = _policy_api_version(env, invalid)
         cache_path = _policy_cache_path(env, invalid)
 
@@ -356,6 +353,19 @@ def _policy_github_component(env: Mapping[str, str], key: str, invalid) -> str:
     return text
 
 
+def _policy_github_token(env: Mapping[str, str], invalid) -> str:
+    key = "STREAMS_POLICY_GITHUB_TOKEN"
+    raw = env.get(key)
+    if raw is None or not str(raw).strip():
+        invalid(key, "is required in GitHub mode")
+        return ""
+    token = str(raw).strip()
+    if any(character.isspace() or ord(character) < 32 for character in token):
+        invalid(key, "must be one token with no whitespace or control characters")
+        return ""
+    return token
+
+
 def _policy_github_repo_path(env: Mapping[str, str], invalid) -> str:
     key = "STREAMS_POLICY_GITHUB_PATH"
     text = _policy_required_text(env, key, invalid)
@@ -386,8 +396,11 @@ def _policy_api_version(env: Mapping[str, str], invalid) -> str:
         invalid(key, "must be an ISO version date such as 2026-03-10")
         return DEFAULT_POLICY_GITHUB_API_VERSION
     try:
-        datetime.date.fromisoformat(text)
+        parsed = datetime.date.fromisoformat(text)
     except ValueError:
+        invalid(key, "must be an ISO version date such as 2026-03-10")
+        return DEFAULT_POLICY_GITHUB_API_VERSION
+    if parsed.year < 2000:
         invalid(key, "must be an ISO version date such as 2026-03-10")
         return DEFAULT_POLICY_GITHUB_API_VERSION
     return text
@@ -397,14 +410,7 @@ def _policy_cache_path(env: Mapping[str, str], invalid) -> str:
     key = "STREAMS_POLICY_CACHE_PATH"
     raw = env.get(key)
     if raw is None:
-        local_app_data = (
-            env.get("LOCALAPPDATA")
-            or os.environ.get("LOCALAPPDATA")
-            or os.path.join(os.path.expanduser("~"), "AppData", "Local")
-        )
-        return ntpath.join(
-            str(local_app_data), "tg-ui-automation", "stream-policy-cache.json"
-        )
+        return default_policy_cache_path(env)
     if not str(raw).strip():
         invalid(key, "must be an absolute private local file path")
         return ""
@@ -414,6 +420,9 @@ def _policy_cache_path(env: Mapping[str, str], invalid) -> str:
         return ""
     if os.path.isdir(path):
         invalid(key, "must be a file, not a folder")
+        return ""
+    if _path_is_within_repo(path):
+        invalid(key, "must be outside the repository")
         return ""
     return path
 

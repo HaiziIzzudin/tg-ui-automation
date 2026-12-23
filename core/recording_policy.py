@@ -16,10 +16,19 @@ the admission rules used by the List Recorder.
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import json
 import math
+import os
+import re
+import socket
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 
@@ -35,6 +44,11 @@ DEFAULT_POLICY_TIMEOUT_SECONDS = 5.0
 DEFAULT_POLICY_MAX_AGE_SECONDS = 900.0
 DEFAULT_POLICY_MAX_BYTES = 65536
 DEFAULT_POLICY_GITHUB_API_VERSION = "2026-03-10"
+
+GITHUB_API_ORIGIN = "https://api.github.com"
+GITHUB_ACCEPT = "application/vnd.github.raw+json"
+GITHUB_USER_AGENT = "tg-ui-automation-list-recorder"
+_POLICY_CACHE_VERSION = 1
 
 POLICY_SOURCE_OFF = "off"
 POLICY_SOURCE_LOCAL = "local"
@@ -382,6 +396,18 @@ class PolicyRefreshResult:
     document: Optional[PolicyDocument] = None
     not_modified: bool = False
     reason: str = ""
+    retry_after: float = 0.0
+
+
+def default_policy_cache_path(env=None) -> str:
+    """Return the private default GitHub cache path for this account."""
+    source = env if env is not None else os.environ
+    local_app_data = (
+        source.get("LOCALAPPDATA")
+        or os.environ.get("LOCALAPPDATA")
+        or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    )
+    return os.path.join(str(local_app_data), "tg-ui-automation", "stream-policy-cache.json")
 
 
 class LocalPolicySource:
@@ -423,6 +449,737 @@ class LocalPolicySource:
         return PolicyRefreshResult(True, document=document)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect so the bearer token is never sent elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirects are not followed", headers, fp
+        )
+
+
+def _default_github_transport(url: str, headers: dict, timeout: float):
+    """Issue one bare HTTPS GET with no redirects and no proxy forwarding."""
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        urllib.request.ProxyHandler({}),
+    )
+    try:
+        return opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        # HTTPError is response-like (status, headers, read, close).
+        return error
+
+
+def _response_status(response) -> Optional[int]:
+    for attribute in ("status", "code"):
+        value = getattr(response, attribute, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    getcode = getattr(response, "getcode", None)
+    if callable(getcode):
+        try:
+            value = getcode()
+        except Exception:
+            return None
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _response_headers(response) -> dict:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        getheaders = getattr(response, "getheaders", None)
+        if callable(getheaders):
+            try:
+                headers = getheaders()
+            except Exception:
+                headers = None
+    result = {}
+    if headers is None:
+        return result
+    items = getattr(headers, "items", None)
+    if callable(items):
+        try:
+            for name, value in items():
+                result[str(name).lower()] = str(value)
+            return result
+        except Exception:
+            return result
+    if isinstance(headers, dict):
+        for name, value in headers.items():
+            result[str(name).lower()] = str(value)
+    return result
+
+
+def _close_response(response) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _read_limited_body(response, max_bytes: int):
+    reader = getattr(response, "read", None)
+    if not callable(reader):
+        return None, "invalid"
+    try:
+        data = reader(max_bytes + 1)
+    except TypeError:
+        try:
+            data = reader()
+        except Exception:
+            return None, "invalid"
+    except Exception:
+        return None, "invalid"
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return None, "invalid"
+    data = bytes(data)
+    if len(data) > max_bytes:
+        return None, "too_large"
+    return data, ""
+
+
+def _safe_error_type(error: BaseException) -> str:
+    name = type(error).__name__
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""):
+        return name
+    return "error"
+
+
+def _utc_from_wall(wall_clock: Callable[[], float]) -> datetime.datetime:
+    value = wall_clock()
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=datetime.timezone.utc)
+        return value.astimezone(datetime.timezone.utc)
+    return datetime.datetime.fromtimestamp(
+        float(value), tz=datetime.timezone.utc
+    )
+
+
+def _parse_utc_timestamp(value) -> datetime.datetime:
+    if not isinstance(value, str) or not value or value.strip() != value:
+        raise ValueError("timestamp is not text")
+    text = value
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError("timestamp is not ISO 8601") from None
+    if parsed.tzinfo is None:
+        raise ValueError("timestamp has no UTC offset")
+    if parsed.utcoffset() != datetime.timedelta(0):
+        raise ValueError("timestamp is not UTC")
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def _format_utc_timestamp(value: datetime.datetime) -> str:
+    return value.astimezone(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+
+
+def _cache_pairs_without_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _safe_etag(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > 1024:
+        return ""
+    if any(ord(character) < 32 or ord(character) == 127 for character in text):
+        return ""
+    return text
+
+
+class GitHubPolicySource:
+    """Read one private policy file from GitHub with a validated private cache.
+
+    The source is bounded: at most one request thread is in flight, the whole
+    response is read under the configured deadline limit, redirects are never
+    followed, and the bearer token stays only in the request header.  Errors,
+    logs and cache entries never carry the token, response bodies or selector
+    values.  The shared runtime owns cadence, ETag renewal, stale grace and
+    admission decisions.
+    """
+
+    def __init__(
+        self,
+        policy_settings: PolicySettings,
+        transport=None,
+        clock: Optional[Callable[[], float]] = None,
+        wall_clock: Optional[Callable[[], float]] = None,
+    ):
+        self.settings = policy_settings
+        self._transport = transport or _default_github_transport
+        self._clock = clock or (lambda: time.monotonic())
+        self._wall_clock = wall_clock or (lambda: time.time())
+        self._lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
+        self._request_in_flight = False
+        self._retry_not_before = 0.0
+        self._snapshot_doc: Optional[PolicyDocument] = None
+        self._snapshot_body = ""
+        self._snapshot_etag = ""
+        self._snapshot_source = None
+        self._snapshot_confirmed_at: Optional[datetime.datetime] = None
+        self._restore_slot = None
+        self._startup_issue = ""
+        self._cache_warning = ""
+        if self.settings.valid and self.settings.source == POLICY_SOURCE_GITHUB:
+            self._load_cache_on_start()
+
+    # -- cache path / source identity ------------------------------------
+
+    def _cache_path(self) -> str:
+        return self.settings.cache_path or default_policy_cache_path()
+
+    def _source_coordinates(self) -> dict:
+        return {
+            "owner": self.settings.github_owner,
+            "repo": self.settings.github_repo,
+            "path": self.settings.github_path,
+            "ref": self.settings.github_ref,
+            "api_version": self.settings.github_api_version,
+        }
+
+    def _source_matches(self, source) -> bool:
+        expected = self._source_coordinates()
+        if not isinstance(source, dict) or set(source.keys()) != set(expected.keys()):
+            return False
+        for key, value in expected.items():
+            if source.get(key) != value:
+                return False
+        return True
+
+    def _url(self) -> str:
+        owner = urllib.parse.quote(self.settings.github_owner, safe="")
+        repo = urllib.parse.quote(self.settings.github_repo, safe="")
+        path = "/".join(
+            urllib.parse.quote(part, safe="")
+            for part in self.settings.github_path.split("/")
+        )
+        ref = urllib.parse.quote(self.settings.github_ref, safe="")
+        return f"{GITHUB_API_ORIGIN}/repos/{owner}/{repo}/contents/{path}?ref={ref}"
+
+    # -- startup restore -------------------------------------------------
+
+    def take_restored_cache(self):
+        with self._lock:
+            slot = self._restore_slot
+            self._restore_slot = None
+            return slot
+
+    def take_startup_issue(self) -> str:
+        with self._lock:
+            issue = self._startup_issue
+            self._startup_issue = ""
+            return issue
+
+    def _load_cache_on_start(self) -> None:
+        path = self._cache_path()
+        read_limit = max(65536, int(self.settings.max_bytes) * 8 + 65536)
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read(read_limit + 1)
+        except FileNotFoundError:
+            return
+        except IsADirectoryError:
+            self._startup_issue = "the cache path is not a file"
+            return
+        except OSError:
+            self._startup_issue = "the cache file could not be read"
+            return
+        if len(raw) > read_limit:
+            self._startup_issue = "the cache file is too large"
+            return
+        try:
+            payload = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_cache_pairs_without_duplicates,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError, RecursionError):
+            self._startup_issue = "the cache is malformed"
+            return
+        expected_top = {"version", "source", "etag", "confirmed_at", "body"}
+        if not isinstance(payload, dict) or set(payload.keys()) != expected_top:
+            self._startup_issue = "the cache is malformed"
+            return
+        version = payload.get("version")
+        if type(version) is not int or version != _POLICY_CACHE_VERSION:
+            self._startup_issue = "the cache has an unsupported version"
+            return
+        source = payload.get("source")
+        if not self._source_matches(source):
+            self._startup_issue = "the cache belongs to a different source"
+            return
+        etag = payload.get("etag")
+        if not isinstance(etag, str) or _safe_etag(etag) != etag:
+            self._startup_issue = "the cache ETag is invalid"
+            return
+        try:
+            confirmed_at = _parse_utc_timestamp(payload.get("confirmed_at"))
+        except ValueError:
+            self._startup_issue = "the cache confirmation time is invalid"
+            return
+        body_text = payload.get("body")
+        if not isinstance(body_text, str):
+            self._startup_issue = "the cache policy body is invalid"
+            return
+        body_bytes = body_text.encode("utf-8")
+        try:
+            document = parse_policy_document(body_bytes, self.settings.max_bytes)
+        except PolicyDocumentError as error:
+            self._startup_issue = f"the cache policy body is invalid ({error})"
+            return
+        now = _utc_from_wall(self._wall_clock)
+        if confirmed_at > now:
+            self._startup_issue = "the cache confirmation time is in the future"
+            return
+        age = (now - confirmed_at).total_seconds()
+        if not math.isfinite(age) or age < 0:
+            self._startup_issue = "the cache confirmation time is invalid"
+            return
+        if age >= float(self.settings.max_age_seconds):
+            self._startup_issue = "the restored cache is expired"
+            return
+        with self._lock:
+            self._snapshot_doc = document
+            self._snapshot_body = body_text
+            self._snapshot_etag = etag
+            self._snapshot_source = dict(source)
+            self._snapshot_confirmed_at = confirmed_at
+            self._restore_slot = (
+                document,
+                age,
+                "restored cache pending revalidation",
+            )
+
+    # -- cache write -----------------------------------------------------
+
+    def _atomic_write_cache(
+        self,
+        document: PolicyDocument,
+        body_text: str,
+        etag: str,
+        confirmed_at: datetime.datetime,
+    ) -> None:
+        payload = {
+            "version": _POLICY_CACHE_VERSION,
+            "source": self._source_coordinates(),
+            "etag": etag,
+            "confirmed_at": _format_utc_timestamp(confirmed_at),
+            "body": body_text,
+        }
+        encoded = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        path = self._cache_path()
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        file_descriptor, temporary = tempfile.mkstemp(
+            prefix=".stream-policy-", suffix=".tmp", dir=directory
+        )
+        try:
+            with os.fdopen(file_descriptor, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+            except OSError:
+                pass
+            raise
+
+    def _write_cache_safely(
+        self,
+        document: PolicyDocument,
+        body_text: str,
+        etag: str,
+        confirmed_at: datetime.datetime,
+    ) -> None:
+        try:
+            self._atomic_write_cache(document, body_text, etag, confirmed_at)
+        except Exception as error:
+            reason = (
+                "the GitHub policy cache could not be written "
+                f"({_safe_error_type(error)})"
+            )
+            if self._cache_warning == reason:
+                return
+            self._cache_warning = reason
+            _logger().warning(
+                "Recording policy mode github: %s; the accepted policy is "
+                "still used in memory.",
+                reason,
+            )
+            return
+        self._cache_warning = ""
+
+    # -- retry delay parsing --------------------------------------------
+
+    def _retry_delay(self, status: int, headers: dict) -> float:
+        now = _utc_from_wall(self._wall_clock).timestamp()
+        delay = 0.0
+        retry_after = headers.get("retry-after", "").strip()
+        if retry_after:
+            seconds = None
+            try:
+                seconds = float(retry_after)
+            except ValueError:
+                try:
+                    parsed = email.utils.parsedate_to_datetime(retry_after)
+                    if parsed is not None:
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                        seconds = parsed.timestamp() - now
+                except (TypeError, ValueError, OverflowError):
+                    seconds = None
+            if seconds is not None and math.isfinite(seconds) and seconds > 0:
+                delay = max(delay, seconds)
+        remaining = headers.get("x-ratelimit-remaining", "").strip()
+        reset = headers.get("x-ratelimit-reset", "").strip()
+        if reset and (remaining == "0" or status in (403, 429)):
+            try:
+                reset_time = float(reset)
+            except ValueError:
+                reset_time = None
+            if reset_time is not None and math.isfinite(reset_time):
+                reset_delay = reset_time - now
+                if reset_delay > 0:
+                    delay = max(delay, reset_delay)
+        if not math.isfinite(delay) or delay < 0:
+            return 0.0
+        return delay
+
+    def _is_rate_limited(self, status: int, headers: dict) -> bool:
+        if status == 429:
+            return True
+        if status == 403:
+            if headers.get("x-ratelimit-remaining", "").strip() == "0":
+                return True
+            if headers.get("retry-after", "").strip():
+                return True
+            if headers.get("x-ratelimit-reset", "").strip():
+                return True
+        return False
+
+    def _set_retry_after(self, delay: float) -> None:
+        if delay <= 0:
+            return
+        deadline = self._clock() + delay
+        with self._lock:
+            if deadline > self._retry_not_before:
+                self._retry_not_before = deadline
+
+    # -- bounded request -------------------------------------------------
+
+    def _perform_request(
+        self, url: str, headers: dict
+    ) -> dict:
+        response = None
+        try:
+            response = self._transport(url, headers, self.settings.timeout_seconds)
+            status = _response_status(response)
+            response_headers = _response_headers(response)
+            if status == 200:
+                body, error = _read_limited_body(
+                    response, int(self.settings.max_bytes)
+                )
+                if error:
+                    return {
+                        "status": status,
+                        "headers": response_headers,
+                        "error": error,
+                    }
+                return {
+                    "status": status,
+                    "headers": response_headers,
+                    "body": body,
+                }
+            return {"status": status, "headers": response_headers}
+        except urllib.error.HTTPError as error:
+            try:
+                status_value = _response_status(error)
+                header_values = _response_headers(error)
+            finally:
+                _close_response(error)
+            return {"status": status_value, "headers": header_values}
+        except Exception as error:
+            return {
+                "exception": _safe_error_type(error),
+                "timeout": isinstance(error, (TimeoutError, socket.timeout)),
+            }
+        finally:
+            if response is not None:
+                _close_response(response)
+
+    def _bounded_request(self, url: str, headers: dict) -> dict:
+        holder = {}
+        done = threading.Event()
+
+        def worker():
+            try:
+                holder["raw"] = self._perform_request(url, headers)
+            except BaseException as error:
+                holder["raw"] = {
+                    "exception": _safe_error_type(error),
+                    "timeout": isinstance(error, (TimeoutError, socket.timeout)),
+                }
+            finally:
+                with self._lock:
+                    self._request_in_flight = False
+                done.set()
+
+        thread = threading.Thread(
+            target=worker,
+            name="recording-policy-github-request",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except Exception as error:
+            with self._lock:
+                self._request_in_flight = False
+            return {
+                "exception": _safe_error_type(error),
+                "timeout": False,
+            }
+        if not done.wait(float(self.settings.timeout_seconds)):
+            return {"timeout": True}
+        return holder.get(
+            "raw", {"exception": "error", "timeout": False}
+        )
+
+    # -- refresh ---------------------------------------------------------
+
+    def refresh(self) -> PolicyRefreshResult:
+        with self._refresh_lock:
+            return self._refresh_locked()
+
+    def _refresh_locked(self) -> PolicyRefreshResult:
+        if not self.settings.valid:
+            return PolicyRefreshResult(
+                False,
+                reason=self.settings.error or "the GitHub policy settings are invalid",
+            )
+        if (
+            not self.settings.github_owner
+            or not self.settings.github_repo
+            or not self.settings.github_path
+            or not self.settings.github_ref
+            or not self.settings.github_token
+        ):
+            return PolicyRefreshResult(
+                False, reason="the GitHub policy settings are incomplete"
+            )
+        now_clock = self._clock()
+        with self._lock:
+            if self._retry_not_before > now_clock:
+                remaining = self._retry_not_before - now_clock
+                return PolicyRefreshResult(
+                    False,
+                    reason="waiting for the GitHub retry delay to pass",
+                    retry_after=remaining,
+                )
+            if self._request_in_flight:
+                return PolicyRefreshResult(
+                    False,
+                    reason="a GitHub policy request is already in flight",
+                )
+            coordinates = self._source_coordinates()
+            headers = {
+                "Accept": GITHUB_ACCEPT,
+                "X-GitHub-Api-Version": self.settings.github_api_version,
+                "Authorization": "Bearer " + self.settings.github_token,
+                "User-Agent": GITHUB_USER_AGENT,
+            }
+            send_conditional = False
+            if (
+                self._snapshot_doc is not None
+                and self._snapshot_etag
+                and self._source_matches(self._snapshot_source)
+                and self._snapshot_source == coordinates
+            ):
+                headers["If-None-Match"] = self._snapshot_etag
+                send_conditional = True
+            url = self._url()
+            self._request_in_flight = True
+        try:
+            raw = self._bounded_request(url, headers)
+        except Exception as error:
+            with self._lock:
+                self._request_in_flight = False
+            return PolicyRefreshResult(
+                False,
+                reason=f"the GitHub policy request failed ({_safe_error_type(error)})",
+            )
+        if raw.get("timeout"):
+            return PolicyRefreshResult(
+                False, reason="the GitHub policy request timed out"
+            )
+        if "exception" in raw and raw.get("status") is None:
+            return PolicyRefreshResult(
+                False,
+                reason=(
+                    "the GitHub policy request failed "
+                    f"({raw.get('exception') or 'error'})"
+                ),
+            )
+        status = raw.get("status")
+        if not isinstance(status, int) or isinstance(status, bool):
+            return PolicyRefreshResult(
+                False, reason="the GitHub policy response was invalid"
+            )
+        response_headers = raw.get("headers") or {}
+        delay = self._retry_delay(status, response_headers)
+        self._set_retry_after(delay)
+
+        if status == 304:
+            with self._lock:
+                if (
+                    not send_conditional
+                    or self._snapshot_doc is None
+                    or self._snapshot_body == ""
+                    or not self._source_matches(self._snapshot_source)
+                ):
+                    return PolicyRefreshResult(
+                        False,
+                        reason=(
+                            "GitHub returned not-modified without a matching "
+                            "validated policy copy"
+                        ),
+                    )
+                confirmed_at = _utc_from_wall(self._wall_clock)
+                document = self._snapshot_doc
+                body_text = self._snapshot_body
+                etag = self._snapshot_etag
+                self._snapshot_confirmed_at = confirmed_at
+            self._write_cache_safely(document, body_text, etag, confirmed_at)
+            return PolicyRefreshResult(
+                True, not_modified=True, retry_after=delay
+            )
+
+        if 300 <= status < 400:
+            return PolicyRefreshResult(
+                False,
+                reason="GitHub redirected the policy request; redirects are not followed",
+            )
+        if self._is_rate_limited(status, response_headers):
+            return PolicyRefreshResult(
+                False,
+                reason="the GitHub API rate limit prevented the policy refresh",
+                retry_after=delay,
+            )
+        if status == 200:
+            if raw.get("error") == "too_large":
+                return PolicyRefreshResult(
+                    False,
+                    reason="the policy document is too large",
+                    retry_after=delay,
+                )
+            if raw.get("error"):
+                return PolicyRefreshResult(
+                    False,
+                    reason="the GitHub response body could not be read",
+                    retry_after=delay,
+                )
+            body = raw.get("body")
+            if not isinstance(body, bytes):
+                return PolicyRefreshResult(
+                    False,
+                    reason="the GitHub response had no body",
+                    retry_after=delay,
+                )
+            if len(body) > int(self.settings.max_bytes):
+                return PolicyRefreshResult(
+                    False,
+                    reason="the policy document is too large",
+                    retry_after=delay,
+                )
+            try:
+                document = parse_policy_document(
+                    body, int(self.settings.max_bytes)
+                )
+            except PolicyDocumentError as error:
+                return PolicyRefreshResult(
+                    False, reason=str(error), retry_after=delay
+                )
+            try:
+                body_text = body.decode("utf-8")
+            except UnicodeDecodeError:
+                return PolicyRefreshResult(
+                    False,
+                    reason="policy document is not valid UTF-8",
+                    retry_after=delay,
+                )
+            etag = _safe_etag(response_headers.get("etag", ""))
+            confirmed_at = _utc_from_wall(self._wall_clock)
+            coordinates = self._source_coordinates()
+            with self._lock:
+                self._snapshot_doc = document
+                self._snapshot_body = body_text
+                self._snapshot_etag = etag
+                self._snapshot_source = coordinates
+                self._snapshot_confirmed_at = confirmed_at
+            self._write_cache_safely(document, body_text, etag, confirmed_at)
+            return PolicyRefreshResult(
+                True, document=document, retry_after=delay
+            )
+
+        if status == 401:
+            return PolicyRefreshResult(
+                False,
+                reason="GitHub rejected the policy request credentials (HTTP 401)",
+                retry_after=delay,
+            )
+        if status == 403:
+            return PolicyRefreshResult(
+                False,
+                reason="GitHub refused the policy request (HTTP 403)",
+                retry_after=delay,
+            )
+        if status == 404:
+            return PolicyRefreshResult(
+                False,
+                reason="the GitHub policy file was not found (HTTP 404)",
+                retry_after=delay,
+            )
+        if 500 <= status < 600:
+            return PolicyRefreshResult(
+                False,
+                reason=f"GitHub service error (HTTP {status})",
+                retry_after=delay,
+            )
+        return PolicyRefreshResult(
+            False,
+            reason=f"GitHub returned HTTP {status}",
+            retry_after=delay,
+        )
+
+
 class UnavailablePolicySource:
     """Placeholder source used when a mode has no implemented transport yet."""
 
@@ -433,15 +1190,23 @@ class UnavailablePolicySource:
         return PolicyRefreshResult(False, reason=self._reason)
 
 
-def build_policy_source(policy_settings: PolicySettings):
-    """Build the source for *policy_settings*; GitHub is added by its ticket."""
+def build_policy_source(
+    policy_settings: PolicySettings,
+    transport=None,
+    clock: Optional[Callable[[], float]] = None,
+    wall_clock: Optional[Callable[[], float]] = None,
+):
+    """Build the policy source selected by *policy_settings*."""
     if policy_settings.source == POLICY_SOURCE_LOCAL:
         return LocalPolicySource(
             policy_settings.local_path, policy_settings.max_bytes
         )
     if policy_settings.source == POLICY_SOURCE_GITHUB:
-        return UnavailablePolicySource(
-            "the GitHub policy source is not available in this build"
+        return GitHubPolicySource(
+            policy_settings,
+            transport=transport,
+            clock=clock,
+            wall_clock=wall_clock,
         )
     return None
 
@@ -519,6 +1284,48 @@ class PolicyRuntime:
         self._mode_logged = False
         if auto_log_mode:
             self._log_mode()
+        self._restore_source_cache()
+
+    def _restore_source_cache(self) -> None:
+        source = self._source
+        if (
+            source is None
+            or not self.settings.enabled
+            or not self.settings.valid
+        ):
+            return
+        slot = None
+        issue = ""
+        try:
+            take_slot = getattr(source, "take_restored_cache", None)
+            if callable(take_slot):
+                slot = take_slot()
+        except Exception:
+            slot = None
+        try:
+            take_issue = getattr(source, "take_startup_issue", None)
+            if callable(take_issue):
+                issue = take_issue() or ""
+        except Exception:
+            issue = ""
+        if slot:
+            try:
+                document, age, reason = slot
+                self.restore_stale_document(document, age, reason)
+            except Exception:
+                pass
+        if issue:
+            logger = _logger()
+            logger.warning(
+                "Recording policy mode %s: GitHub policy cache was ignored "
+                "(%s); new List Recordings are held until a valid policy is "
+                "read.",
+                self.settings.source,
+                issue,
+            )
+            with self._lock:
+                if self._document is None:
+                    self._last_error = issue
 
     # -- diagnostics -----------------------------------------------------
 
@@ -666,9 +1473,16 @@ class PolicyRuntime:
         interval = float(self.settings.refresh_seconds)
         while not self._stop_event.is_set():
             started = time.monotonic()
-            self._refresh_once(from_worker=True)
+            result = self._refresh_once(from_worker=True)
             elapsed = time.monotonic() - started
-            delay = max(0.0, interval - elapsed)
+            retry_after = 0.0
+            try:
+                retry_after = float(getattr(result, "retry_after", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                retry_after = 0.0
+            if not math.isfinite(retry_after) or retry_after < 0:
+                retry_after = 0.0
+            delay = max(0.0, max(interval, retry_after) - elapsed)
             if delay <= 0:
                 continue
             self._stop_event.wait(delay)
