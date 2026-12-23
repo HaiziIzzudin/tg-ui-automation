@@ -419,7 +419,8 @@ class TestRealMaterialIsNeverEmpty:
         self, day_folder, tool, bin_folder, clock
     ):
         # `---_dot_dot_dot_---`'s shape: 67.6 seconds of live voice and no
-        # picture. It is never Empty; its day is a rescue, never a throw-away.
+        # picture. It is never Empty; Windows picture-first omits it and keeps
+        # the exact Original, with no sound-only result and no black picture.
         person = day_folder / "Alif"
         person.mkdir()
         voice = write_empty_clip(
@@ -436,13 +437,16 @@ class TestRealMaterialIsNeverEmpty:
         engine = make_engine(day_folder, tool, bin_folder, clock)
         result = engine.run()
 
-        assert result.exit_code == EXIT_COMPLETE
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert empty_lines(day_folder) == []
-        # The rescue is answered at the health read, so the Clip never enters the
-        # ladder: its sound is kept and a black picture stands in for the picture
-        # that was never recorded.
         assert engine.ladder_steps(voice) == ("R0",)
-        assert len(black_lines(day_folder)) == 1
+        assert black_lines(day_folder) == []
+        assert voice.is_file()
+        assert any(
+            line.startswith(cleanup_engine.NOTE_PICTURELESS)
+            for line in note_lines(day_folder)
+        )
+        assert "missing=0" in summary_payloads(day_folder)[-1]
 
 
 # ---------------------------------------------------------------------------

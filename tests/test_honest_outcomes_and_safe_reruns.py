@@ -740,10 +740,11 @@ def _shorten_built(tool, *, every):
     return runner
 
 
-def test_failed_rescue_write_and_refused_rescue_output_differ_through_entry(
+def test_pictureless_voice_settles_without_black_rescue_through_entry(
     tmp_path, monkeypatch, clock, bin_folder, capsys
 ):
-    # A failed write is a write failure, not a refused check.
+    # Windows picture-first: a sound-only Clip is omitted and retained, with no
+    # Built Picture write at all, and the entry reports a settled day.
     tool = FakeRecordingTool()
     write_root = tmp_path / "write"
     write_root.mkdir()
@@ -760,38 +761,15 @@ def test_failed_rescue_write_and_refused_rescue_output_differ_through_entry(
 
     drive_entry(monkeypatch, tool, bin_folder, clock, runner=rescue_write_fails)
     code = daily_cleanup.main([str(day_folder)])
-    assert code == EXIT_STOPPED
+    assert code == EXIT_COMPLETE
     assert voice.read_bytes() == b"clip bytes"
     block = "\n".join(summary_block(day_folder))
-    assert "could not be written" in block
-    assert "refused its own check" not in block
-    assert "Alif" in block and ALIF_CLIP in block
-    assert "Built Picture" in block
-    assert "Day complete:   NO" in block
-
-    # A written but refused rescue is a refusal, not a write failure, and it
-    # does not promise that another run alone will fix it.
-    other = tmp_path / "refused"
-    other.mkdir()
-    tool2 = FakeRecordingTool()
-    day2 = day_folder_for(other)
-    alif2 = day2 / "Alif"
-    alif2.mkdir()
-    voice2 = _voice_clip(alif2, ALIF_CLIP, tool2)
-    runner2 = _shorten_built(tool2, every=True)
-    drive_entry(monkeypatch, tool2, bin_folder, clock, runner=runner2)
-    capsys.readouterr()
-    code2 = daily_cleanup.main([str(day2)])
-    assert code2 == EXIT_STOPPED
-    assert voice2.read_bytes() == b"clip bytes"
-    block2 = "\n".join(summary_block(day2))
-    assert "written but refused its own check" in block2
-    assert "could not be written" not in block2
-    assert "after one targeted rewrite" in block2
-    assert "Built Picture" in block2
-    assert "check U4 at the Built Picture check" in block2
-    assert "clock basis: presentation clock" in block2
-    assert "cleanup again" not in block2.lower()
+    assert "Settled days:   1" in block
+    assert "no recoverable picture" in block
+    assert "Original was kept" in block
+    assert "Built Picture" not in block
+    assert "black picture" not in block
+    assert "Day complete:   yes" in block
     assert "cleanup again" not in capsys.readouterr().out.lower()
 
 

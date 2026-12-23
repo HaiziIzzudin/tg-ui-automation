@@ -840,7 +840,9 @@ def test_direct_picture_rescue_does_not_hide_healthy_time_disagreement(
     assert result.exit_code == EXIT_STOPPED
     assert healthy.is_file()
     assert not list(day_folder.glob("Alif_2026*.mp4"))
-    assert "against the day's 18.50" in result.summary.unfinished[0]
+    # Windows picture-first omits the voice-only Clip entirely, so the healthy
+    # Clip's own 10.00 s picture span is compared with its 8.50 s declaration.
+    assert "against the day's 8.50" in result.summary.unfinished[0]
 
 
 def test_a_lost_clip_does_not_hide_another_healthy_clips_missing_proof(

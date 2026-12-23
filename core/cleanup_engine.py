@@ -313,6 +313,141 @@ EMPTY_CLIP_NOTE = (
     "missing because of it"
 )
 
+# Windows picture-first notes. The pictureless note is written when complete
+# selected-media evidence proves no recoverable picture while real sound or
+# other payload is present: the Clip is omitted and its Original kept. The stub
+# note is a report only, never a done mark: every later run proves a remaining
+# stub again.
+PICTURELESS_CLIP_NOTE = (
+    "no recoverable picture was recorded in this Clip, but it holds real sound "
+    "or other payload, so it was left out and its Original was kept"
+)
+STUB_CLIP_NOTE = (
+    "this Clip is a proved payload-free broken stub, so it was left out and "
+    "nothing is missing because of it"
+)
+
+# A payload-free stub may be at most this many bytes: the complete bounded read
+# the stub proof requires. Bigger files are never proved stubs.
+STUB_MAX_BYTES = 4096
+
+# The tool words accepted as a completed no-media refusal for an unchanged
+# zero-byte file, and as a completed corrupt-container/premature-EOF refusal for
+# a nonzero metadata-only stub. Size or an EOF string alone never qualifies:
+# the structural proof below must also accept every byte.
+ZERO_STUB_REFUSAL_MARKERS = (
+    "no such file",
+    "cannot open",
+    "could not open",
+    "failed to open",
+    "error opening input",
+    "moov atom",
+    "no moov",
+    "invalid data",
+    "unrecognized file format",
+    "matches no streams",
+    "does not contain any stream",
+    "header missing",
+    "no header",
+    "corrupt",
+    "end of file",
+    "premature",
+    "truncated",
+)
+NONZERO_STUB_REFUSAL_MARKERS = (
+    "moov atom",
+    "no moov",
+    "invalid data",
+    "unrecognized file format",
+    "header missing",
+    "no header",
+    "corrupt",
+    "end of file",
+    "premature",
+    "truncated",
+)
+
+# Recorder MP4 metadata boxes that can appear in an empty or incomplete header.
+# Sample/fragment boxes are deliberately absent, and explicitly refused, so a
+# file that could carry media payload can never be proved a payload-free stub.
+_MP4_TOP_METADATA_BOXES = frozenset(
+    {b"ftyp", b"moov", b"free", b"skip", b"wide"}
+)
+_MP4_METADATA_BOXES = _MP4_TOP_METADATA_BOXES | frozenset(
+    {
+        b"mvhd",
+        b"tkhd",
+        b"mdhd",
+        b"hdlr",
+        b"vmhd",
+        b"smhd",
+        b"hmhd",
+        b"nmhd",
+        b"dinf",
+        b"dref",
+        b"url ",
+        b"urn ",
+        b"stbl",
+        b"stsd",
+        b"stts",
+        b"ctts",
+        b"stsc",
+        b"stsz",
+        b"stz2",
+        b"stco",
+        b"co64",
+        b"stss",
+        b"sdtp",
+        b"sgpd",
+        b"sbgp",
+        b"elst",
+        b"edts",
+        b"trak",
+        b"mdia",
+        b"minf",
+        b"mvex",
+        b"mehd",
+        b"trex",
+        b"udta",
+        b"meta",
+        b"ilst",
+        b"iods",
+        b"pasp",
+        b"colr",
+        b"avcC",
+        b"hvcC",
+        b"esds",
+        b"btrt",
+        b"clip",
+        b"crgn",
+        b"tref",
+        b"trgr",
+        b"sinf",
+        b"frma",
+        b"schm",
+        b"schi",
+        b"tenc",
+        b"kind",
+        b"data",
+    }
+)
+_MP4_FORBIDDEN_PAYLOAD_BOXES = frozenset(
+    {
+        b"mdat",
+        b"moof",
+        b"traf",
+        b"tfhd",
+        b"tfdt",
+        b"trun",
+        b"mfhd",
+        b"sidx",
+        b"styp",
+        b"mfra",
+        b"tfra",
+        b"mdat",
+    }
+)
+
 # How the note declares the picture a rescued Clip's day carries in place of a
 # picture that could never be kept. It mirrors the built-silence sentence: the
 # black picture is built at the kept sound's own length. It is written only when
@@ -420,6 +555,13 @@ NOTE_EMPTY = "EMPTY"
 # written and read in this same release, because a kind the note reader does not
 # know makes the whole note unreadable by design.
 NOTE_ATTEMPT = "ATTEMPT"
+# Windows picture-first outcomes. PICTURELESS is a conclusive verdict that a
+# Clip has real sound or other payload but no recoverable picture: it is omitted
+# from any day file and its Original is protected. STUB is a report that a file
+# was proved payload-free; it is deliberately not a done mark, so a later run
+# re-proves any stub that is still on disk.
+NOTE_PICTURELESS = "PICTURELESS"
+NOTE_STUB = "STUB"
 
 NOTE_KINDS = (
     NOTE_FIXED,
@@ -437,6 +579,8 @@ NOTE_KINDS = (
     NOTE_LOST,
     NOTE_EMPTY,
     NOTE_ATTEMPT,
+    NOTE_PICTURELESS,
+    NOTE_STUB,
 )
 
 # The record kinds that mean "this file is finished, do not touch it again".
@@ -466,6 +610,7 @@ _DONE_KINDS = (
     NOTE_SALVAGED,
     NOTE_LOST,
     NOTE_EMPTY,
+    NOTE_PICTURELESS,
 )
 
 # The records that say an Original was meant to leave the folder once the day
@@ -3721,6 +3866,133 @@ def outcome_is_recognized_media_refusal(outcome) -> bool:
     return False
 
 
+def _mp4_printable_brand(data: bytes) -> bool:
+    return bool(data) and all(0x20 <= byte <= 0x7E for byte in data)
+
+
+def _mp4_partial_header_ok(data: bytes, *, top: bool) -> bool:
+    """True when a sub-eight-byte tail could be an incomplete box header."""
+    if not data:
+        return True
+    if all(byte == 0 for byte in data):
+        return True
+    if len(data) <= 4:
+        # A partial size field: only zeros are safe at this point. A nonzero
+        # size alone names no box type, so it is empty metadata only if zero.
+        return all(byte == 0 for byte in data)
+    type_part = data[4:]
+    if not type_part:
+        return False
+    if any(byte < 0x20 or byte > 0x7E for byte in type_part):
+        return False
+    allowed = _MP4_TOP_METADATA_BOXES if top else _MP4_METADATA_BOXES
+    return any(box.startswith(type_part) for box in allowed)
+
+
+def _mp4_boxes_metadata_only(
+    data: bytes, *, top: bool, require_first_ftyp: bool = False
+) -> bool:
+    """Return True only when every byte belongs to empty/incomplete MP4 metadata."""
+    if not data:
+        return not require_first_ftyp
+    size = len(data)
+    position = 0
+    first = True
+    while position < size:
+        remaining = size - position
+        if remaining < 8:
+            return _mp4_partial_header_ok(data[position:], top=top)
+        box_size = int.from_bytes(data[position : position + 4], "big")
+        box_type = data[position + 4 : position + 8]
+        if len(box_type) != 4:
+            return False
+        if top:
+            allowed = _MP4_TOP_METADATA_BOXES
+        else:
+            allowed = _MP4_METADATA_BOXES
+        if box_type in _MP4_FORBIDDEN_PAYLOAD_BOXES:
+            return False
+        if box_type not in allowed:
+            return False
+        if require_first_ftyp and first and box_type != b"ftyp":
+            return False
+        header = 8
+        if box_size == 1:
+            if remaining < 16:
+                return False
+            box_size = int.from_bytes(data[position + 8 : position + 16], "big")
+            header = 16
+            if box_size < 16:
+                return False
+        elif box_size == 0:
+            if box_type in (b"ftyp", b"moov"):
+                return False
+            box_size = remaining
+        if box_size < header:
+            return False
+        if box_size > remaining:
+            body = data[position + header :]
+            return _mp4_incomplete_box_ok(box_type, body, top=top)
+        body = data[position + header : position + box_size]
+        if not _mp4_complete_box_ok(box_type, body, top=top):
+            return False
+        position += box_size
+        first = False
+    return position == size
+
+
+def _mp4_complete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
+    if box_type == b"ftyp":
+        if len(body) < 8 or (len(body) - 8) % 4 != 0:
+            return False
+        major = body[:4]
+        if not _mp4_printable_brand(major):
+            return False
+        for index in range(8, len(body), 4):
+            if not _mp4_printable_brand(body[index : index + 4]):
+                return False
+        return True
+    if box_type == b"moov":
+        if not body:
+            return True
+        return _mp4_boxes_metadata_only(body, top=False)
+    if box_type in (b"free", b"skip", b"wide"):
+        return all(byte == 0 for byte in body)
+    # A known metadata leaf box carries only its own fields. Its box type is
+    # proof it is metadata, never sample/fragment payload.
+    return True
+
+
+def _mp4_incomplete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
+    if box_type == b"ftyp":
+        if len(body) < 4:
+            return all(byte == 0 for byte in body)
+        if not _mp4_printable_brand(body[:4]):
+            return False
+        return all(byte == 0 or 0x20 <= byte <= 0x7E for byte in body[4:])
+    if box_type == b"moov":
+        if not body:
+            return True
+        # Available bytes must themselves be complete valid metadata children,
+        # plus at most an incomplete child header/box. This refuses arbitrary
+        # bytes hidden inside a prematurely ended moov box.
+        if not _mp4_boxes_metadata_only(body, top=False):
+            return False
+        return True
+    if box_type in (b"free", b"skip", b"wide"):
+        return all(byte == 0 for byte in body)
+    # Any other metadata box that runs to EOF is an incomplete metadata box;
+    # its body cannot be fragment/sample payload because its type is metadata.
+    return True
+
+
+def mp4_metadata_only_stub_bytes(data: bytes) -> bool:
+    """Structural proof for a nonzero payload-free recorder MP4 stub."""
+    if not data or len(data) > STUB_MAX_BYTES:
+        return False
+    return _mp4_boxes_metadata_only(data, top=True, require_first_ftyp=True)
+
+
 def _guard_tool_runner(runner: Callable) -> Callable:
     """Turn a raw launch OSError into a typed machine fault at the boundary."""
 
@@ -4477,6 +4749,16 @@ class PersonResult:
 
 
 @dataclass(frozen=True)
+class StubProof:
+    """One proved payload-free stub and the bytes/identity rechecked before a move."""
+
+    path: str
+    relative: str
+    identity: dict
+    kind: str
+
+
+@dataclass(frozen=True)
 class ClipSurvey:
     """What the ladder's read-only opening found for one Clip.
 
@@ -4517,15 +4799,25 @@ class ClipSurvey:
     empty: bool = False
     picture_rescue_seconds: Optional[float] = None
     shape: Optional[clip_normalizer.PictureShape] = None
+    # Windows picture-first outcomes: a proved payload-free stub, or a Clip
+    # with real sound/other payload and no recoverable picture. Both yield no
+    # unit; a pictureless Original is protected, a stub may be recycled only
+    # after recorded success or a recorded settled day.
+    stub: bool = False
+    pictureless: bool = False
 
     @property
     def damaged(self) -> bool:
         """True when this Clip has to be healed rather than used as it is.
 
         An Empty Clip is answered, not damaged: it is left out of the day and
-        never taken through a rung, so it asks for no repair room either.
+        never taken through a rung, so it asks for no repair room either. A stub
+        and a pictureless Clip are settled outcomes too, not ladder work.
         """
-        return self.healthy is None and not self.empty
+        return (
+            self.healthy is None
+            and not (self.empty or self.stub or self.pictureless)
+        )
 
 
 @dataclass(frozen=True)
@@ -4566,6 +4858,10 @@ class HealedClip:
     # A Clip whose contribution to the day is a built black picture. The BLACK
     # line is written by the promotion, because it is not a done mark.
     picture_built: bool = False
+    # Windows picture-first outcomes: omitted completely from the day. A stub
+    # is reported separately; a pictureless Clip keeps its Original protected.
+    stub: bool = False
+    pictureless: bool = False
 
 
 @dataclass(frozen=True)
@@ -4693,6 +4989,11 @@ class DayFileExpectation:
     empties: Tuple[str, ...] = ()
     problem: str = ""
     admitted_exact: Optional[object] = None
+    # Windows pending paths omitted from the expectation: verified stubs are
+    # disposable only after the result is proved; pictureless Originals are
+    # protected and never removed by this path.
+    stubs: Tuple[str, ...] = ()
+    pictureless: Tuple[str, ...] = ()
 
     @property
     def measured(self) -> bool:
@@ -4780,13 +5081,17 @@ class SettledDayReport:
 
     ``lost`` and ``dropped`` are read from the note's own ``LOST`` and ``EMPTY``
     records, so the sentence says what was in the Clips and what was done with
-    it. The ending itself is the note's one settled sentence, quoted here
+    it. ``protected`` counts pictureless Clips whose Originals are kept, and
+    ``stubs`` counts proved payload-free stubs, reported apart from EMPTY and
+    LOST. The ending itself is the note's one settled sentence, quoted here
     unchanged, so the note and the summary cannot drift apart.
     """
 
     person: str
     lost: int = 0
     dropped: int = 0
+    protected: int = 0
+    stubs: int = 0
 
     def sentence(self) -> str:
         """Return the one sentence a human reads about this person's day."""
@@ -4799,6 +5104,17 @@ class SettledDayReport:
             clauses.append(
                 f"{self.dropped} {clip_word(self.dropped)}: nothing was ever "
                 f"recorded in {'it' if self.dropped == 1 else 'them'}"
+            )
+        if self.protected:
+            clauses.append(
+                f"{self.protected} {clip_word(self.protected)} had no recoverable "
+                f"picture and held real sound or other payload, so "
+                f"{'its Original was' if self.protected == 1 else 'their Originals were'} kept"
+            )
+        if self.stubs:
+            clauses.append(
+                f"{self.stubs} {clip_word(self.stubs)} "
+                f"{'was' if self.stubs == 1 else 'were'} a proved payload-free stub"
             )
         if not clauses:
             clauses.append("nothing in it could be read")
@@ -4826,6 +5142,8 @@ class PersonDay:
     lost: int = 0
     rescued: int = 0
     dropped: int = 0
+    protected: int = 0
+    stubs: int = 0
     verdicts: int = 0
 
 
@@ -5022,6 +5340,7 @@ class DaySummary:
     folder_outcomes: Tuple[str, ...] = ()
     pending_originals: Tuple[str, ...] = ()
     protected_originals: Tuple[str, ...] = ()
+    stubs: Tuple[str, ...] = ()
 
     def payload(self) -> str:
         """Return ``key=value`` pairs, the shape the note's SUMMARY line uses.
@@ -5047,6 +5366,8 @@ class DaySummary:
             f" healed={self.healed} missing={int(round(self.missing_seconds))} "
             f"lost={self.lost} promoted={self.promoted}"
         )
+        if self.stubs:
+            text += f" stubs={len(self.stubs)}"
         if self.reminder:
             text += f" reminder=\"{self.reminder}\""
         return text
@@ -5113,6 +5434,10 @@ class DaySummary:
             lines.append(f"Pending Originals: {len(self.pending_originals)}")
             for item in self.pending_originals:
                 lines.append(f"  pending Original: {item}")
+        if self.stubs:
+            lines.append(f"Confirmed stubs: {len(self.stubs)}")
+            for item in self.stubs:
+                lines.append(f"  confirmed stub: {item}")
         if self.protected_originals:
             lines.append(
                 f"Settled Originals kept: {len(self.protected_originals)}"
@@ -5564,6 +5889,7 @@ class DayCleanup:
         self._group_outcome_counts: Dict[str, int] = {}
         self._pending_original_paths: set = set()
         self._protected_original_paths: set = set()
+        self._stub_proofs: Dict[str, StubProof] = {}
         # The numbers each file's own decode already reported in this run, keyed
         # by its absolute path, and the lengths its headers declared. A settled
         # file does not change, so a question already answered (the Original
@@ -6846,7 +7172,7 @@ class DayCleanup:
             ]
             if clips and all(
                 any(
-                    record.kind in (NOTE_LOST, NOTE_EMPTY)
+                    record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
                     and record.path
                     and record.path.replace("\\", "/")
                     == self._relative(clip.path).replace("\\", "/")
@@ -6855,6 +7181,9 @@ class DayCleanup:
                 for clip in clips
             ):
                 self._record_group_outcome(group.person, "settled", "")
+                for clip in clips:
+                    relative = self._relative(clip.path).replace("\\", "/")
+                    self._protected_original_paths.add(relative)
         for path in layout.promoted_day_files:
             parsed = parse_clip_name(os.path.basename(path))
             if (
@@ -7226,7 +7555,7 @@ class DayCleanup:
                     clip.path
                     for clip in plan.group.clips
                     if any(
-                        record.kind in (NOTE_LOST, NOTE_EMPTY)
+                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
                         and record.path
                         and record.path.replace("\\", "/")
                         == self._relative(clip.path).replace("\\", "/")
@@ -7238,7 +7567,7 @@ class DayCleanup:
                 for clip in plan.group.clips:
                     relative = self._relative(clip.path).replace("\\", "/")
                     if os.path.exists(clip.path) and any(
-                        record.kind in (NOTE_LOST, NOTE_EMPTY)
+                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
                         and record.path
                         and record.path.replace("\\", "/") == relative
                         for record in note.all_records()
@@ -7380,11 +7709,13 @@ class DayCleanup:
                 person, result, results_before
             )
             self._record_group_outcome(person, kind, detail)
+            if result.settled:
+                self._recycle_settled_stubs(person, pending)
             for path in pending:
                 if os.path.exists(path):
                     relative = self._relative(path).replace("\\", "/")
                     verdict = any(
-                        record.kind in (NOTE_LOST, NOTE_EMPTY)
+                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
                         and record.path
                         and record.path.replace("\\", "/") == relative
                         for record in note.all_records()
@@ -7449,7 +7780,7 @@ class DayCleanup:
                     continue
                 relative = self._relative(clip.path).replace("\\", "/")
                 verdict = any(
-                    record.kind in (NOTE_LOST, NOTE_EMPTY)
+                    record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
                     and record.path
                     and record.path.replace("\\", "/") == relative
                     for record in note.all_records()
@@ -7458,7 +7789,11 @@ class DayCleanup:
                     self._protected_original_paths.add(relative)
                 else:
                     self._pending_original_paths.add(relative)
-        for path in note.records(NOTE_LOST) + note.records(NOTE_EMPTY):
+        for path in (
+            note.records(NOTE_LOST)
+            + note.records(NOTE_EMPTY)
+            + note.records(NOTE_PICTURELESS)
+        ):
             if path.path and os.path.exists(self._path_of(path.path)):
                 self._protected_original_paths.add(path.path.replace("\\", "/"))
 
@@ -8205,7 +8540,8 @@ class DayCleanup:
                 return PersonResult.failed(person_name, coverage)
 
             if (
-                self.pictureless_day_file == PICTURELESS_SOUND_ONLY
+                self._android_policy()
+                and self.pictureless_day_file == PICTURELESS_SOUND_ONLY
                 and self._day_holds_no_picture(healed)
             ):
                 built = self._finish_sound_only_day(person_name, healed)
@@ -8644,6 +8980,24 @@ class DayCleanup:
         expectation = self._day_file_expectation(person_name, combined)
         if not expectation.measured:
             self._say_already_at_the_top(person_name, day_file, pending)
+            stubs = self._recyclable_stub_subset(
+                expectation.stubs, person_name
+            )
+            # A stub beside undecided work stays. Only when every combined path
+            # is conclusively resolved as a stub or a protected pictureless
+            # Clip may the recorded result's success authorize moving stubs.
+            resolved = {
+                exact_path_key(path) for path in expectation.stubs
+            } | {
+                exact_path_key(path) for path in expectation.pictureless
+            }
+            unresolved = [
+                path
+                for path in combined
+                if exact_path_key(path) not in resolved
+            ]
+            if stubs and not unresolved:
+                self._recycle_and_record(stubs)
             self._recycle_stale_handled_originals(person_name)
             return PersonResult(person=person_name)
 
@@ -8687,15 +9041,34 @@ class DayCleanup:
         for original in expectation.silenced:
             self._note_silence_fill(original)
 
+        protected_keys = {
+            exact_path_key(path) for path in expectation.pictureless
+        }
+        disposable: List[str] = []
+        for path in combined:
+            key = exact_path_key(path)
+            if key in protected_keys:
+                continue
+            if key in self._stub_proofs:
+                verified = self._recyclable_stub_subset((path,), person_name)
+                if not verified:
+                    continue
+                disposable.extend(verified)
+                continue
+            disposable.append(path)
+        if not disposable:
+            self._say_already_at_the_top(person_name, day_file, pending)
+            self._recycle_stale_handled_originals(person_name)
+            return PersonResult(person=person_name)
         self._recycle_and_record(
-            tuple(combined) + self._empty_originals_for(person_name)
+            tuple(disposable) + self._empty_originals_for(person_name)
         )
         self._recycle_stale_handled_originals(person_name)
         promoted = PromotedDay(
             person=person_name,
-            person_folder=os.path.dirname(combined[0]),
+            person_folder=os.path.dirname(disposable[0]),
             day_file=day_file,
-            folders=self._active_folders(os.path.dirname(combined[0])),
+            folders=self._active_folders(os.path.dirname(disposable[0])),
         )
         return self._dispose_person_folder(promoted)
 
@@ -9488,15 +9861,31 @@ class DayCleanup:
                     folder, ADOPTED_ORIGINALS_KEPT_DETAIL
                 )
             return PersonResult(person=person_name)
+        protected_keys = {
+            exact_path_key(path) for path in expectation.pictureless
+        }
+        disposable: List[str] = []
+        for path in pending:
+            key = exact_path_key(path)
+            if key in protected_keys:
+                continue
+            if key in self._stub_proofs:
+                verified = self._recyclable_stub_subset((path,), person_name)
+                if not verified:
+                    continue
+                disposable.extend(verified)
+                continue
+            disposable.append(path)
         self._recycle_and_record(
-            tuple(pending) + self._empty_originals_for(person_name)
+            tuple(disposable) + self._empty_originals_for(person_name)
         )
         self._recycle_stale_handled_originals(person_name)
+        anchor = disposable[0] if disposable else pending[0]
         promoted = PromotedDay(
             person=person_name,
-            person_folder=os.path.dirname(pending[0]),
+            person_folder=os.path.dirname(anchor),
             day_file=stray,
-            folders=self._active_folders(os.path.dirname(pending[0])),
+            folders=self._active_folders(os.path.dirname(anchor)),
         )
         return self._dispose_person_folder(promoted)
 
@@ -9562,6 +9951,8 @@ class DayCleanup:
         pieces: List[object] = []
         silenced: List[str] = []
         empties: List[str] = []
+        stub_paths: List[str] = []
+        pictureless_paths: List[str] = []
         contributing = 0
         admitted_exact = None
         wanted = ""
@@ -9570,6 +9961,15 @@ class DayCleanup:
             for path in ordered:
                 file_name = os.path.basename(path)
                 relative = self._relative(path)
+                if not self._android_policy():
+                    proof = self._stub_proofs.get(exact_path_key(path))
+                    if proof is None:
+                        proof = self._prove_stub(path, relative)
+                        if proof is not None:
+                            self._remember_stub_proof(proof)
+                    if proof is not None:
+                        stub_paths.append(path)
+                        continue
                 measured = self._measured_unit(path)
 
                 if measured is not None and measured.damaged:
@@ -9619,6 +10019,25 @@ class DayCleanup:
                             name=wanted,
                             problem=f'"{file_name}" could not be read whole in her folder',
                         )
+                    if not self._android_policy():
+                        # Windows picture-first: no recoverable picture with real
+                        # sound/other payload is omitted and retained, never
+                        # counted as a black picture. Unknown payload blocks the
+                        # expectation rather than being guessed.
+                        if self._windows_pictureless_state(
+                            path, relative, kinds
+                        ):
+                            pictureless_paths.append(path)
+                            continue
+                        return DayFileExpectation(
+                            name=wanted,
+                            problem=(
+                                f'"{file_name}" could not be read whole in her '
+                                f"folder"
+                            ),
+                            stubs=tuple(stub_paths),
+                            pictureless=tuple(pictureless_paths),
+                        )
                     reading = self._sound_reading(path)
                     if reading is None:
                         return DayFileExpectation(
@@ -9665,6 +10084,8 @@ class DayCleanup:
                     "her Clips hold nothing that was ever recorded, so no day "
                     "file could have been built from them"
                 ),
+                stubs=tuple(stub_paths),
+                pictureless=tuple(pictureless_paths),
             )
         return DayFileExpectation(
             name=wanted,
@@ -9673,6 +10094,8 @@ class DayCleanup:
             silenced=tuple(silenced),
             empties=tuple(empties),
             admitted_exact=admitted_exact,
+            stubs=tuple(stub_paths),
+            pictureless=tuple(pictureless_paths),
         )
 
     def _park_stray_day_file(self, person_name: str, stray: str) -> bool:
@@ -10091,9 +10514,12 @@ class DayCleanup:
                 person_name, healed, context, final_path, folder
             )
 
-        # P5: the Windows recycle bin and folder disposal, unchanged.
+        # P5: the Windows recycle bin and folder disposal, with verified
+        # payload-free stubs recycled only now that the final-name result is
+        # recorded. Pictureless Originals are deliberately absent and stay kept.
+        stubs = self._verified_stub_paths(person_name)
         self._recycle_and_record(
-            healed.originals + self._empty_originals_for(person_name)
+            healed.originals + self._empty_originals_for(person_name) + stubs
         )
         self._recycle_stale_handled_originals(person_name)
 
@@ -10856,6 +11282,275 @@ class DayCleanup:
             )
         return survey
 
+    def _exact_entry_exists(self, path: str) -> bool:
+        """True only when the exact spelling is a direct ordinary file entry."""
+        absolute = os.path.abspath(path)
+        directory = os.path.dirname(absolute)
+        wanted = os.path.basename(absolute)
+        try:
+            with os.scandir(directory) as entries:
+                return any(
+                    entry.name == wanted
+                    and entry.is_file(follow_symlinks=False)
+                    for entry in entries
+                )
+        except OSError:
+            return False
+
+    def _remember_stub_proof(self, proof: StubProof) -> None:
+        key = exact_path_key(proof.path)
+        self._stub_proofs[key] = proof
+        self._disposition_identities[key] = proof.identity
+        if self._note is not None:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_STUB,
+                    path=proof.relative.replace("\\", "/"),
+                    detail=STUB_CLIP_NOTE,
+                )
+            )
+
+    def _prove_stub(self, path: str, relative: str) -> Optional[StubProof]:
+        """Return a StubProof only when every stub condition is conclusively met.
+
+        A zero-byte file needs the completed no-media refusal and physical EOF.
+        A nonzero file needs a complete bounded read (at most 4 KiB), a specific
+        completed corrupt-container/premature-EOF refusal, and structural proof
+        that every byte is empty/incomplete recorder MP4 metadata. Any fault or
+        incomplete answer raises :class:`ClipUnreadable`, so an undecided input
+        can never become an automatic omission or a loss.
+        """
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            raise ClipUnreadable(
+                f"'" + self._relative(path) + "' could not be checked as a stub: "
+                f"{_one_line(str(error))}"
+            ) from error
+        if (
+            not stat_module.S_ISREG(info.st_mode)
+            or is_reparse_point(info)
+            or int(getattr(info, "st_nlink", 1) or 1) > 1
+        ):
+            return None
+        if not self._exact_entry_exists(path):
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be matched to its exact file "
+                "entry, so it was not decided"
+            )
+        size = int(info.st_size)
+        if size > STUB_MAX_BYTES:
+            return None
+        try:
+            before = file_content_identity(path)
+        except Exception as error:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be identified before its "
+                f"stub check: {_one_line(str(error))}"
+            ) from error
+        if before is None:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be identified before its "
+                "stub check, so nothing was decided"
+            )
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(STUB_MAX_BYTES + 1)
+        except OSError as error:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' could not be read for its stub check: "
+                f"{_one_line(str(error))}"
+            ) from error
+        if len(data) != size:
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' changed while its stub proof was "
+                "being read, so it was left undecided"
+            )
+        if size == 0:
+            if data:
+                return None
+            stub_kind = "zero"
+        else:
+            if not mp4_metadata_only_stub_bytes(data):
+                return None
+            stub_kind = "metadata"
+        command = build_declared_span_command(self._tool_path, path)
+        try:
+            outcome = self._run(command)
+            complete = outcome_feed_complete(outcome)
+        except (MachineToolFault, ClipUnreadable):
+            raise
+        except Exception as error:
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' could not be run "
+                f"({_one_line(str(error))}), so nothing was decided"
+            ) from error
+        if not complete:
+            try:
+                detail = _one_line(
+                    outcome_read_error(outcome) or "output ended early"
+                )
+            except Exception:
+                detail = "output ended early"
+            raise EvidenceUnavailable(
+                f"the stub check of '{self._relative(path)}' was not complete "
+                f"({detail}), so nothing was decided"
+            )
+        try:
+            status = outcome_return_code(outcome)
+            text = outcome_diagnostic(outcome).casefold()
+        except Exception as error:
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' gave an unusable "
+                f"answer ({_one_line(str(error))}), so nothing was decided"
+            ) from error
+        if status == 0:
+            return None
+        if not outcome_is_recognized_media_refusal(outcome):
+            detail = _one_line(outcome_diagnostic(outcome))
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' ended with an "
+                f"unclassified status {status}"
+                + (f' ("{detail}")' if detail else "")
+                + ", so nothing was decided"
+            )
+        markers = (
+            ZERO_STUB_REFUSAL_MARKERS
+            if size == 0
+            else NONZERO_STUB_REFUSAL_MARKERS
+        )
+        if not any(marker in text for marker in markers):
+            raise ClipUnreadable(
+                f"the stub check of '{self._relative(path)}' refused the file "
+                "without the specific no-media or corrupt-container/premature-EOF "
+                "answer the stub rule requires, so it was left undecided"
+            )
+        try:
+            after = file_content_identity(path)
+        except Exception:
+            after = None
+        if after is None or not identity_matches(before, after):
+            raise ClipUnreadable(
+                f"'{self._relative(path)}' changed during its stub proof, so it "
+                "was left undecided and in place"
+            )
+        return StubProof(
+            path=path,
+            relative=relative.replace("\\", "/"),
+            identity=before,
+            kind=stub_kind,
+        )
+
+    def _stub_identity_problem(self, proof: StubProof) -> Optional[str]:
+        """Return why a proved stub must not be moved now, or None."""
+        path = proof.path
+        if not self._exact_entry_exists(path):
+            return "its exact path is no longer the ordinary file that was proved"
+        try:
+            info = os.lstat(path)
+        except OSError as error:
+            return f"it could not be read before moving it ({_one_line(str(error))})"
+        if (
+            not stat_module.S_ISREG(info.st_mode)
+            or is_reparse_point(info)
+            or int(getattr(info, "st_nlink", 1) or 1) > 1
+        ):
+            return "it is no longer an ordinary single-link file"
+        try:
+            current = file_content_identity(path)
+        except Exception:
+            current = None
+        if current is None:
+            return "its identity could not be checked before moving it"
+        if not identity_matches(proof.identity, current):
+            return CHANGED_ORIGINAL_HELD_DETAIL
+        return None
+
+    def _recyclable_stub_subset(
+        self, paths: Sequence[str], person_name: str
+    ) -> Tuple[str, ...]:
+        """Recheck exact path/identity/bytes for each proved stub before moving."""
+        if self._android_policy():
+            return ()
+        found: List[str] = []
+        seen: set = set()
+        for path in paths:
+            key = exact_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            proof = self._stub_proofs.get(key)
+            if proof is None or not os.path.exists(path):
+                continue
+            problem = self._stub_identity_problem(proof)
+            if problem is not None:
+                self._report_held_original(person_name, path, problem)
+                continue
+            found.append(path)
+        return tuple(found)
+
+    def _verified_stub_paths(
+        self, person_name: str, *, only_active_group: bool = True
+    ) -> Tuple[str, ...]:
+        """Return proved stubs safe to recycle now, after identity recheck."""
+        if self._android_policy():
+            return ()
+        active = (
+            {exact_path_key(path) for path in self._active_group_paths}
+            if only_active_group and self._active_group_paths
+            else None
+        )
+        candidates = [
+            proof.path
+            for key, proof in list(self._stub_proofs.items())
+            if active is None or key in active
+        ]
+        return self._recyclable_stub_subset(candidates, person_name)
+
+    def _recycle_settled_stubs(
+        self, person_name: str, pending: Sequence[str]
+    ) -> None:
+        """Recycle proved stubs after a settled no-output day is recorded."""
+        if self._android_policy():
+            return
+        pending_keys = {exact_path_key(path) for path in pending}
+        stubs = [
+            path
+            for path in self._verified_stub_paths(person_name)
+            if exact_path_key(path) in pending_keys
+        ]
+        if not stubs:
+            return
+        for path in stubs:
+            proof = self._stub_proofs.get(exact_path_key(path))
+            if proof is not None:
+                self._disposition_identities[exact_path_key(path)] = proof.identity
+        self._recycle_and_record(tuple(stubs))
+
+    def _windows_pictureless_state(
+        self, path: str, relative: str, kinds: frozenset
+    ) -> bool:
+        """Return True when Windows proves this Clip has no recoverable picture.
+
+        A complete header naming no picture stream, with any non-picture stream
+        or usable real sound, is conclusive. When the header names no streams at
+        all and the bytes were not a proved stub, the payload is unknown and
+        undecided: it blocks the group instead of becoming a loss or omission.
+        """
+        if "Video" in kinds:
+            return False
+        if kinds:
+            self._note_byte_verdict(relative, NOTE_PICTURELESS)
+            return True
+        reading = self._sound_reading(path)
+        if reading is not None and reading.usable:
+            self._note_byte_verdict(relative, NOTE_PICTURELESS)
+            return True
+        # No picture stream, no sound stream, and not a proved stub: let the
+        # existing ladder complete its classified reads and reach the existing
+        # LOST verdict, or block on a fault/incomplete answer.
+        return False
+
     def _survey_clip(
         self, person_name: str, path: str, name: ClipName, relative: str
     ) -> "ClipSurvey":
@@ -10896,6 +11591,45 @@ class DayCleanup:
                 shape=self._surveyed_shape(path),
             )
 
+        if not self._android_policy():
+            # Windows picture-first: prove payload-free stubs, then apply the
+            # complete no-picture-stream evidence. A picture that exists, even
+            # damaged, keeps the ordinary ladder below.
+            proof = self._prove_stub(path, relative)
+            if proof is not None:
+                self._remember_stub_proof(proof)
+                logger.info(
+                    f'{person_name}: "{os.path.basename(path)}" is a proved '
+                    f"payload-free stub, so it is left out of the day and "
+                    f"nothing is missing because of it."
+                )
+                return ClipSurvey(
+                    path=path,
+                    relative=relative,
+                    name=name,
+                    healthy=healthy,
+                    stub=True,
+                )
+            kinds = self._stream_kinds(path)
+            if kinds is None:
+                raise ClipUnreadable(
+                    f"'{relative}' could not say what streams it holds, so the "
+                    "run could not classify its picture"
+                )
+            if self._windows_pictureless_state(path, relative, kinds):
+                logger.info(
+                    f'{person_name}: "{os.path.basename(path)}" has real sound '
+                    f"or other payload and no recoverable picture, so it is "
+                    f"left out of the day and its Original is kept."
+                )
+                return ClipSurvey(
+                    path=path,
+                    relative=relative,
+                    name=name,
+                    healthy=healthy,
+                    pictureless=True,
+                )
+
         if self._android_policy() and self._sound_reader is not None:
             reading = self._sound_reading(path)
             if reading is not None and reading.broken:
@@ -10903,20 +11637,21 @@ class DayCleanup:
                 if picture is not None and picture.frame_count > 0:
                     raise CorruptSoundClip(relative, CORRUPT_SOUND_REASON)
 
-        rescue_seconds = self._picture_rescue_seconds(path, healthy)
-        if rescue_seconds is not None:
-            logger.info(
-                f'{person_name}: "{os.path.basename(path)}" holds '
-                f"{spoken_seconds(rescue_seconds)} of real sound and no picture "
-                f"that can be kept, so it is rescued: the day file carries a black "
-                f"picture in its place."
-            )
-            return ClipSurvey(
-                path=path,
-                relative=relative,
-                name=name,
-                picture_rescue_seconds=rescue_seconds,
-            )
+        if self._android_policy():
+            rescue_seconds = self._picture_rescue_seconds(path, healthy)
+            if rescue_seconds is not None:
+                logger.info(
+                    f'{person_name}: "{os.path.basename(path)}" holds '
+                    f"{spoken_seconds(rescue_seconds)} of real sound and no picture "
+                    f"that can be kept, so it is rescued: the day file carries a black "
+                    f"picture in its place."
+                )
+                return ClipSurvey(
+                    path=path,
+                    relative=relative,
+                    name=name,
+                    picture_rescue_seconds=rescue_seconds,
+                )
 
         logger.info(
             f'{person_name}: "{os.path.basename(path)}" is damaged, so it is '
@@ -10980,7 +11715,8 @@ class DayCleanup:
         return [
             entry.shape
             for entry in survey
-            if not entry.empty and entry.picture_rescue_seconds is None
+            if not (entry.empty or entry.stub or entry.pictureless)
+            and entry.picture_rescue_seconds is None
         ]
 
     def _box_and_stretch(
@@ -11087,6 +11823,12 @@ class DayCleanup:
                 # the day file has passed. Its Original is carried here so it can
                 # go to the bin with the day's other Originals.
                 clips.append(HealedClip(relative=entry.relative, empty=True))
+                continue
+            if entry.stub:
+                clips.append(HealedClip(relative=entry.relative, stub=True))
+                continue
+            if entry.pictureless:
+                clips.append(HealedClip(relative=entry.relative, pictureless=True))
                 continue
             if entry.picture_rescue_seconds is not None:
                 # The health read's rescue answer: real sound, no picture that can
@@ -11306,6 +12048,22 @@ class DayCleanup:
         seconds = self._real_sound_seconds(path)
         if seconds is None:
             return None
+        if not self._android_policy():
+            # Windows picture-first: real sound with no recoverable picture is
+            # omitted and retained, never turned into a black picture, and it
+            # contributes no Missing Time because no recorded picture is proved
+            # lost.
+            self._note_byte_verdict(relative, NOTE_PICTURELESS)
+            logger.info(
+                f'{person_name}: "{os.path.basename(path)}" holds '
+                f"{spoken_seconds(seconds)} of real sound and no picture that can "
+                f"be kept, so it is left out of the day and its Original is kept."
+            )
+            return HealedClip(
+                relative=relative,
+                missing_seconds=0.0,
+                pictureless=True,
+            )
         if declared is None:
             declared = self._declared_span(path)
         missing = 0.0
@@ -12740,9 +13498,9 @@ class DayCleanup:
         :meth:`_note_byte_verdict`. A Clip that carries one is skipped here.
         """
         for clip in healed.clips:
-            if clip.empty or clip.lost:
-                # Both were settled when the ladder decided them, whether or not
-                # the day file was ever built.
+            if clip.empty or clip.lost or clip.stub or clip.pictureless:
+                # All were settled when the ladder/survey decided them, whether
+                # or not the day file was ever built.
                 continue
             if clip.picture_built:
                 # A Picture Rescue says its own sentence, and that sentence is
@@ -12791,7 +13549,12 @@ class DayCleanup:
         if self._note is None:
             return
         self._guard_commit_or_raise()
-        detail = EMPTY_CLIP_NOTE if kind == NOTE_EMPTY else LOST_REASON
+        if kind == NOTE_EMPTY:
+            detail = EMPTY_CLIP_NOTE
+        elif kind == NOTE_PICTURELESS:
+            detail = PICTURELESS_CLIP_NOTE
+        else:
+            detail = LOST_REASON
         self._note.append_once(NoteRecord(kind, path=relative, detail=detail))
 
     def _settle_day(self, person_name: str) -> PersonResult:
@@ -12894,13 +13657,19 @@ class DayCleanup:
     def _day_holds_no_picture(healed: HealedPerson) -> bool:
         """True when every unit this day holds is a built black picture.
 
-        This is the `sound-only` switch's question: a day whose Clips hold no
-        picture at all. An Empty Clip says nothing either way — it is in no unit —
-        so it never decides the answer by itself.
+        This is the `sound-only` switch's question on Android: a day whose Clips
+        hold no picture at all. An Empty Clip says nothing either way — it is in
+        no unit — so it never decides the answer by itself.
         """
         if not healed.units:
             return False
-        return all(clip.empty or clip.picture_built for clip in healed.clips)
+        return all(
+            clip.empty
+            or clip.stub
+            or clip.pictureless
+            or clip.picture_built
+            for clip in healed.clips
+        )
 
     def _finish_sound_only_day(
         self, person_name: str, healed: HealedPerson
@@ -17449,6 +18218,18 @@ class DayCleanup:
             protected_originals=tuple(
                 sorted(self._protected_original_paths, key=str.casefold)
             ),
+            stubs=tuple(
+                sorted(
+                    {
+                        record.path.replace("\\", "/")
+                        for record in note.records(NOTE_STUB)
+                        if record.path
+                    },
+                    key=str.casefold,
+                )
+                if note
+                else ()
+            ),
         )
 
     def _kept_summary(self, note: Optional[DayNote]) -> Tuple[str, ...]:
@@ -17507,7 +18288,15 @@ class DayCleanup:
                 order.append(key)
             return found
 
-        for kind in (NOTE_REBUILT, NOTE_SALVAGED, NOTE_LOST, NOTE_BLACK, NOTE_EMPTY):
+        for kind in (
+            NOTE_REBUILT,
+            NOTE_SALVAGED,
+            NOTE_LOST,
+            NOTE_BLACK,
+            NOTE_EMPTY,
+            NOTE_PICTURELESS,
+            NOTE_STUB,
+        ):
             for record in note.records(kind):
                 person = record.path.split("/", 1)[0] if record.path else ""
                 if not person:
@@ -17524,6 +18313,12 @@ class DayCleanup:
                     entry.rescued += 1
                 elif kind == NOTE_EMPTY:
                     entry.dropped += 1
+                    entry.verdicts += 1
+                elif kind == NOTE_PICTURELESS:
+                    entry.protected += 1
+                    entry.verdicts += 1
+                elif kind == NOTE_STUB:
+                    entry.stubs += 1
                     entry.verdicts += 1
 
         healed: List[HealedDayReport] = []
@@ -17558,6 +18353,8 @@ class DayCleanup:
                         person=entry.person,
                         lost=entry.lost,
                         dropped=entry.dropped,
+                        protected=entry.protected,
+                        stubs=entry.stubs,
                     )
                 )
 
@@ -17638,10 +18435,18 @@ class DayCleanup:
             return True
         if entry.verdicts == 0:
             return False
+        stub_paths = {
+            record.path.replace("\\", "/")
+            for record in (
+                self._note.records(NOTE_STUB) if self._note is not None else ()
+            )
+            if record.path
+        }
         waiting = [
             clip
             for clip in layout.clips.get(entry.person, ())
             if not self._is_handled(clip.path)
+            and self._relative(clip.path).replace("\\", "/") not in stub_paths
         ]
         return not waiting
 

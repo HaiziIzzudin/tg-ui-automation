@@ -256,9 +256,12 @@ def write_voice_clip(folder, name, tool, *, seconds=10.0, peak_db=-20.0):
     return path
 
 
-def test_a_picture_rescue_keeps_its_black_picture_treatment(
+def test_a_pictureless_clip_with_real_sound_is_omitted_and_kept(
     day_folder, tool, bin_folder, clock, day_checks
 ):
+    # Windows picture-first supersedes the old black-picture rescue: no output
+    # is built, the sound-only Original is retained, and no time is reported
+    # missing because no recorded picture is proved lost.
     person = day_folder / "Alif"
     person.mkdir()
     voice = write_voice_clip(
@@ -269,18 +272,16 @@ def test_a_picture_rescue_keeps_its_black_picture_treatment(
     result = engine.run()
 
     assert result.exit_code == EXIT_COMPLETE, result.reason
-    assert (day_folder / "Alif_20260105_231500.mp4").is_file()
-    assert (bin_folder / voice.name).is_file()
-    black = note_starts(day_folder, "BLACK")
-    assert len(black) == 1
-    assert cleanup_engine.BLACK_PICTURE_NOTE in black[0]
+    assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+    assert voice.is_file()
+    assert list(bin_folder.iterdir()) == []
+    assert note_starts(day_folder, "BLACK") == []
+    assert len(note_starts(day_folder, cleanup_engine.NOTE_PICTURELESS)) == 1
     assert note_starts(day_folder, "LOST") == []
     assert note_starts(day_folder, "EMPTY") == []
     assert engine.ladder_steps(voice) == ("R0",)
-    assert day_checks
-    for call in day_checks:
-        assert call.measurement.source_time_problem == ""
-        assert call.verdict.passed, call.verdict.reason
+    assert result.summary.missing_seconds == 0.0
+    assert not day_checks
 
 
 def test_an_empty_clip_owes_no_time_and_the_healthy_clip_is_still_measured(

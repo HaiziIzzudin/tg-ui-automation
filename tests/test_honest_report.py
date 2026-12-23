@@ -409,23 +409,25 @@ class TestDroppedAndRescuedMaterialIsSaidPlainly:
         assert "Settled days:   0" in block
         assert "Healed days:    0" in block
 
-    def test_a_rescued_clip_is_named_and_the_footnote_stays(
+    def test_a_pictureless_clip_is_reported_settled_and_retained(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
         person.mkdir()
-        write_voice_clip(person, "Alif_260105_231500.mp4", tool)
+        voice = write_voice_clip(person, "Alif_260105_231500.mp4", tool)
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         block = summary_block(day_folder)
-        assert "Healed days:    1" in block
-        healed = [line for line in block if line.startswith("Healed:")]
-        assert len(healed) == 1
-        assert "no picture" in healed[0]
-        assert "black picture in its place" in healed[0]
-        assert "nothing is missing from her day file" in healed[0]
+        assert "Healed days:    0" in block
+        assert "Settled days:   1" in block
+        settled = [line for line in block if line.startswith("Settled:")]
+        assert len(settled) == 1
+        assert "no recoverable picture" in settled[0]
+        assert "Original was kept" in settled[0]
+        assert voice.is_file()
+        assert "missing=0" in summary_payloads(day_folder)[-1]
         # The footnote and the accepted limit both stay.
         assert HEALED_FOOTNOTE_SAID in block
         assert HEALED_FOOTNOTE in block
@@ -455,8 +457,10 @@ class TestTheFinalNoteSentences:
 
         text = "\n".join(note_lines(day_folder))
         assert text.count(EMPTY_SENTENCE) == 1
-        assert text.count(BLACK_SENTENCE) == 1
-        assert note_lines(day_folder) and any(
-            line.startswith(NOTE_EMPTY) for line in note_lines(day_folder)
-        )
-        assert any(line.startswith(NOTE_BLACK) for line in note_lines(day_folder))
+        # Windows picture-first leaves out the sound-only Clip without a BLACK
+        # line; its own pictureless sentence is written once.
+        from core.cleanup_engine import PICTURELESS_CLIP_NOTE
+
+        assert text.count(PICTURELESS_CLIP_NOTE) == 1
+        assert not any(line.startswith(NOTE_BLACK) for line in note_lines(day_folder))
+        assert any(line.startswith(NOTE_EMPTY) for line in note_lines(day_folder))
