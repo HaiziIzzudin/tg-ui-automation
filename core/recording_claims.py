@@ -95,7 +95,7 @@ IDENTITY_CLAIM_FORMAT_VERSION = 1
 
 @dataclass(frozen=True)
 class IdentityClaimResult:
-    """The answer to the per-day account-ID continuity check for one name."""
+    """The answer to the per-day Publisher ID continuity check for one name."""
 
     ok: bool
     telegram_user_id: Optional[str] = None
@@ -900,7 +900,7 @@ class RecordingClaimBook:
             return ClaimResult(True)
 
     # ------------------------------------------------------------------
-    # Per-day Telegram account-ID continuity check
+    # Per-day Publisher ID continuity check
     # ------------------------------------------------------------------
 
     def reserve_identity(
@@ -909,7 +909,7 @@ class RecordingClaimBook:
         username: str,
         telegram_user_id: Optional[str],
     ) -> IdentityClaimResult:
-        """Reserve or check a known account ID for one exact name and day.
+        """Reserve or check a known Publisher ID for one exact name and day.
 
         Unknown (``None``) is never checked and never borrows a saved ID. A
         known ID is durably tied to the exact username and Recording Day under
@@ -924,7 +924,7 @@ class RecordingClaimBook:
         if not is_canonical_telegram_user_id(telegram_user_id):
             return IdentityClaimResult(
                 False,
-                reason="The Telegram account ID is not a canonical account ID.",
+                reason="The Publisher ID is not in canonical decimal form.",
             )
         path = self._identity_claim_file(recording_day, username)
         try:
@@ -955,17 +955,37 @@ class RecordingClaimBook:
             except OSError as exc:
                 return IdentityClaimResult(
                     False,
-                    reason=f"Could not reserve the Telegram account ID for {username!r}: {exc}",
+                    reason=f"Could not reserve the Publisher ID for {username!r}: {exc}",
                 )
 
-    def check_identity(
+    def _identity_claim_result(
         self,
+        path: str,
         recording_day: datetime.date,
         username: str,
-        telegram_user_id: Optional[str],
+        telegram_user_id: str,
     ) -> IdentityClaimResult:
-        """Alias for :meth:`reserve_identity` used by launch paths."""
-        return self.reserve_identity(recording_day, username, telegram_user_id)
+        """Read one existing identity claim and compare it with this start."""
+        stored, problem = self._read_identity_claim(path, recording_day, username)
+        if stored is None:
+            return IdentityClaimResult(
+                False,
+                reason=(
+                    f"The Publisher ID claim for exact username "
+                    f"{username!r} on {recording_day} is incomplete: {problem}"
+                ),
+            )
+        if stored == telegram_user_id:
+            return IdentityClaimResult(True, stored)
+        return IdentityClaimResult(
+            False,
+            stored,
+            reason=(
+                f"Conflicting Publisher ID for exact username "
+                f"{username!r} on {recording_day}; starts are held."
+            ),
+            conflict=True,
+        )
 
     def _reserve_identity_locked(
         self,
@@ -975,27 +995,8 @@ class RecordingClaimBook:
         path: str,
     ) -> IdentityClaimResult:
         if os.path.lexists(path):
-            stored, problem = self._read_identity_claim(
-                path, recording_day, username
-            )
-            if stored is None:
-                return IdentityClaimResult(
-                    False,
-                    reason=(
-                        f"The Telegram account-ID claim for exact username "
-                        f"{username!r} on {recording_day} is incomplete: {problem}"
-                    ),
-                )
-            if stored == telegram_user_id:
-                return IdentityClaimResult(True, stored)
-            return IdentityClaimResult(
-                False,
-                stored,
-                reason=(
-                    f"Conflicting Telegram account ID for exact username "
-                    f"{username!r} on {recording_day}; starts are held."
-                ),
-                conflict=True,
+            return self._identity_claim_result(
+                path, recording_day, username, telegram_user_id
             )
         record = {
             "version": IDENTITY_CLAIM_FORMAT_VERSION,
@@ -1006,25 +1007,8 @@ class RecordingClaimBook:
         try:
             self._write_new_json(path, record)
         except FileExistsError:
-            stored, problem = self._read_identity_claim(path, recording_day, username)
-            if stored is None:
-                return IdentityClaimResult(
-                    False,
-                    reason=(
-                        f"The Telegram account-ID claim for exact username "
-                        f"{username!r} on {recording_day} is incomplete: {problem}"
-                    ),
-                )
-            if stored == telegram_user_id:
-                return IdentityClaimResult(True, stored)
-            return IdentityClaimResult(
-                False,
-                stored,
-                reason=(
-                    f"Conflicting Telegram account ID for exact username "
-                    f"{username!r} on {recording_day}; starts are held."
-                ),
-                conflict=True,
+            return self._identity_claim_result(
+                path, recording_day, username, telegram_user_id
             )
         return IdentityClaimResult(True, telegram_user_id)
 
@@ -1059,18 +1043,12 @@ class RecordingClaimBook:
             return None, "the stored Recording Day does not match this folder's day"
         value = payload.get("telegram_user_id")
         if not is_canonical_telegram_user_id(value):
-            return None, "the stored Telegram account ID is malformed"
+            return None, "the stored Publisher ID is malformed"
         return value, ""
 
     # ------------------------------------------------------------------
     # Locking
     # ------------------------------------------------------------------
-
-    @contextmanager
-    def lock_day(self, recording_day: datetime.date):
-        """Public per-day lock shared by claims and identity bookkeeping."""
-        with self._day_lock(recording_day) as acquired:
-            yield acquired
 
     @contextmanager
     def _day_lock(self, recording_day: datetime.date):

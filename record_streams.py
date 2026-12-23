@@ -217,6 +217,8 @@ class _Person:
         self.policy_stopped = False
         self.closure_pending = False
         self.closure_warned = False
+        self.conflict_closing = False
+        self.conflict_warned = False
 
 
 class ListRecorderFarm:
@@ -273,7 +275,7 @@ class ListRecorderFarm:
         # People currently held by disk ownership or a claim conflict, keyed
         # by exact username, with the last reason reported.
         self._held = {}
-        # Exact usernames held by conflicting Telegram account IDs for the same
+        # Exact usernames held by conflicting Publisher IDs for the same
         # name in one reply. Survives unreadable replies until a later usable
         # unambiguous row for that exact name arrives.
         self._conflict_held = {}
@@ -359,6 +361,7 @@ class ListRecorderFarm:
 
         if entries is None:
             self._log_unreadable_reply()
+            self._retry_conflict_closures()
             self._apply_policy(moment, usable_reply=False)
             self._supervise_all(moment)
             self._announce_running_count()
@@ -469,6 +472,8 @@ class ListRecorderFarm:
         except Exception:
             pass
         for person in list(self._people.values()):
+            if person.conflict_closing:
+                continue
             try:
                 check = self._policy_check(person.username, person.telegram_user_id)
             except Exception as error:
@@ -697,22 +702,51 @@ class ListRecorderFarm:
             result = reserve(recording_day, username, telegram_user_id)
         except Exception as error:
             return (
-                f"Could not check the Telegram account ID for {username!r}: {error}"
+                f"Could not check the Publisher ID for {username!r}: {error}"
             )
         if getattr(result, "ok", False):
             return None
         return getattr(result, "reason", "") or (
-            f"The Telegram account ID for {username!r} conflicts with an earlier "
+            f"The Publisher ID for {username!r} conflicts with an earlier "
             f"recording on {recording_day}; starts are held."
         )
 
-    def _drop_conflicted_person(self, key: str, reason: str) -> None:
-        person = self._people.get(key)
-        if person is not None:
-            self._stop_person(person)
+    def _close_conflicted_person(
+        self, key: str, person: _Person
+    ) -> bool:
+        """Close one conflicted child and keep its name until exit is confirmed."""
+        person.conflict_closing = True
+        person.policy_stopped = True
+        closed = self._stop_person(person)
+        if closed and not self._is_running(person):
+            person.conflict_closing = False
+            person.closure_pending = False
+            person.closure_warned = False
             self._people.pop(key, None)
             self._taken_names.discard(person.clean_name)
+            return True
+        person.closure_pending = True
+        if not person.conflict_warned:
+            person.conflict_warned = True
+            logger.warning(
+                f"Could not confirm that the List Recording for "
+                f"{person.clean_name} has stopped after an identity conflict; "
+                f"no replacement will start until its exit is confirmed, and "
+                f"the stop will be retried."
+            )
+        return False
+
+    def _drop_conflicted_person(self, key: str, reason: str) -> None:
         self._hold_conflict(key, reason)
+        person = self._people.get(key)
+        if person is not None:
+            self._close_conflicted_person(key, person)
+
+    def _retry_conflict_closures(self) -> None:
+        for key in list(self._people):
+            person = self._people.get(key)
+            if person is not None and person.conflict_closing:
+                self._close_conflicted_person(key, person)
 
     def _reconcile(self, moment, entries) -> None:
         """Start, update, and forget people so they match one reply."""
@@ -728,7 +762,7 @@ class ListRecorderFarm:
 
         for key in sorted(conflict_names):
             reason = (
-                f"The Stream List has conflicting Telegram account IDs for "
+                f"The Stream List has conflicting Publisher IDs for "
                 f"{key!r}; that exact name is held and any active recording is "
                 "closed."
             )
@@ -761,6 +795,12 @@ class ListRecorderFarm:
                     "clearing its identity conflict hold."
                 )
             person = self._people.get(key)
+            if person is not None and person.conflict_closing:
+                # The conflict hold cleared on this usable row, but the old
+                # child must still exit before a replacement may start.
+                if not self._close_conflicted_person(key, person):
+                    continue
+                person = None
             if person is None:
                 self._add_person(key, entry, moment)
             else:
@@ -938,6 +978,28 @@ class ListRecorderFarm:
         person.given_up = False
         self._start_person(person, moment)
 
+    def _identity_change_hold(
+        self, person: _Person, telegram_user_id: Optional[str]
+    ) -> Optional[str]:
+        """Return a safe hold reason when a new identity observation is blocked."""
+        if self._work_blocked is not None:
+            try:
+                if self._work_blocked():
+                    return "a planned Windows reboot handoff is in progress"
+            except Exception:
+                pass
+        check = self._policy_check(person.username, telegram_user_id)
+        if check.excluded or not check.allowed:
+            return check.reason or "the recording policy is not usable"
+        if person.closure_pending:
+            if self._is_running(person):
+                self._stop_person(person)
+            if self._is_running(person):
+                return "waiting for the previous recording to exit"
+            person.closure_pending = False
+            person.closure_warned = False
+        return None
+
     def _change_identity(
         self,
         person: _Person,
@@ -953,15 +1015,24 @@ class ListRecorderFarm:
         if identity_problem is not None:
             self._drop_conflicted_person(person.username, identity_problem)
             return
+        hold = self._identity_change_hold(person, telegram_user_id)
+        if hold is not None:
+            # Starts are held: keep the old child and its frozen identity, and
+            # do not record a metadata-only identity change.
+            person.misses = 0
+            self._note_policy_hold(person.username, person.clean_name, hold)
+            return
+        self._note_policy_hold(person.username, person.clean_name, None)
+        if person.given_up:
+            # A presence-only change never resets an exhausted Retry Limit.
+            person.misses = 0
+            person.telegram_user_id = telegram_user_id
+            return
         logger.info(
-            f"The Telegram account ID for {person.clean_name} changed; closing "
+            f"The Publisher ID for {person.clean_name} changed; closing "
             "the old Clip and starting a new observation."
         )
         self._stop_person(person)
-        if person.given_up:
-            # A presence-only change never resets an exhausted Retry Limit.
-            person.telegram_user_id = telegram_user_id
-            return
         if self._is_running(person):
             person.closure_pending = True
             logger.warning(
@@ -998,6 +1069,11 @@ class ListRecorderFarm:
         """Count one missing reply and stop the person at the Absence Grace."""
         person = self._people[key]
         person.misses += 1
+        if person.conflict_closing:
+            # A conflicting child stays tracked until its exit is confirmed
+            # even if the name is absent from usable replies.
+            self._close_conflicted_person(key, person)
+            return
         if person.misses < ABSENCE_GRACE:
             logger.debug(
                 f"{person.clean_name} was missing from the Stream List once; "
@@ -1044,6 +1120,7 @@ class ListRecorderFarm:
                 or person.policy_awaiting_membership
                 or person.policy_stopped
                 or person.closure_pending
+                or person.conflict_closing
             ):
                 # A policy-excluded or awaiting-confirmation entry is started
                 # only by the farm's own reconciliation, never by engine
@@ -1078,6 +1155,7 @@ class ListRecorderFarm:
                 person.policy_excluded
                 or person.policy_awaiting_membership
                 or person.closure_pending
+                or person.conflict_closing
             ):
                 continue
             if self._policy_runtime is not None:

@@ -1,7 +1,7 @@
 """Shared live List Recording policy: document rules, freshness, and local reads.
 
 One validated UTF-8 JSON document (version 1) lists allow and deny selectors for
-exact publisher usernames and canonical Telegram account IDs.  Deny always wins;
+exact publisher usernames and canonical Publisher IDs.  Deny always wins;
 otherwise an empty allow side admits everyone, and a nonempty allow side needs
 one matching selector.  Username selectors are whole-string, case-sensitive
 globs where only ``*``, ``?`` and backslash escapes have meaning.
@@ -23,7 +23,6 @@ import math
 import os
 import re
 import socket
-import tempfile
 import threading
 import time
 import urllib.error
@@ -231,7 +230,7 @@ class PolicyDocument:
     Selector tuples are collapsed (first occurrence order) and retain their
     original validated text.  Matching is whole-selector against the exact
     trimmed publisher username (case-sensitive) and the exact canonical
-    account ID; an unknown ID never matches an ID selector.
+    Publisher ID; an unknown ID never matches an ID selector.
     """
 
     allow_usernames: Tuple[str, ...] = ()
@@ -310,7 +309,7 @@ def _validate_rule_section(payload, section_name: str):
         if not is_canonical_telegram_user_id(selector):
             raise PolicyDocumentError(
                 f"policy {section_name} telegram_user_id selector is not a "
-                "canonical account ID"
+                "canonical Publisher ID"
             )
         validated_ids.append(selector)
     return _unique(validated_names), _unique(validated_ids)
@@ -780,6 +779,8 @@ class GitHubPolicySource:
         etag: str,
         confirmed_at: datetime.datetime,
     ) -> None:
+        from . import atomic_json
+
         payload = {
             "version": _POLICY_CACHE_VERSION,
             "source": self._source_coordinates(),
@@ -787,31 +788,15 @@ class GitHubPolicySource:
             "confirmed_at": _format_utc_timestamp(confirmed_at),
             "body": body_text,
         }
-        encoded = json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-        path = self._cache_path()
-        directory = os.path.dirname(path) or "."
-        os.makedirs(directory, exist_ok=True)
-        file_descriptor, temporary = tempfile.mkstemp(
-            prefix=".stream-policy-", suffix=".tmp", dir=directory
+        atomic_json.atomic_write_json(
+            self._cache_path(),
+            payload,
+            sort_keys=False,
+            temp_prefix=".stream-policy-",
+            temp_suffix=".tmp",
+            use_mkstemp=True,
+            ignore_fsync_error=True,
         )
-        try:
-            with os.fdopen(file_descriptor, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                try:
-                    os.fsync(handle.fileno())
-                except OSError:
-                    pass
-            os.replace(temporary, path)
-        except BaseException:
-            try:
-                if os.path.exists(temporary):
-                    os.remove(temporary)
-            except OSError:
-                pass
-            raise
 
     def _write_cache_safely(
         self,

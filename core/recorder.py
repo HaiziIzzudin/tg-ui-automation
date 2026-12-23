@@ -803,6 +803,9 @@ class Recorder:
         self._identity_book_instance = None
         self._active_identity_attempt = None
         self._identity_attempt_confirmed = False
+        # The exact first-Clip path reserved for the active child attempt. Only
+        # this child's own output counts as evidence for the identity CSV.
+        self._reserved_first_clip_path: Optional[str] = None
         # Publicly readable outcome of the last launch attempt, so the caller
         # can tell a policy hold from a real failure.
         self._last_launch_held = False
@@ -967,46 +970,29 @@ class Recorder:
         return canonical_telegram_user_id(raw)
 
     def _confirm_identity_output(self) -> None:
-        """Confirm one attempt's first real nonempty Clip, if it exists."""
+        """Confirm one attempt's own reserved first Clip when it has bytes.
+
+        A process start, a guessed timestamp name, or any file that happened to
+        appear in the folder is never evidence. Only the exact first-Clip path
+        this attempt reserved before spawning may become the CSV row.
+        """
         if not self._identity_enabled():
             return
         attempt = self._active_identity_attempt
         if attempt is None or self._identity_attempt_confirmed:
             return
-        folder = self._clip_folder or self._settings.output_dir
-        prefix = self._settings.clip_name_prefix
-        candidates = []
+        clip_path = self._reserved_first_clip_path
+        if not clip_path:
+            return
         try:
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    name = entry.name
-                    if name in self._clips_at_start:
-                        continue
-                    if prefix and not name.startswith(prefix):
-                        continue
-                    if prefix and not name.lower().endswith(".mp4"):
-                        continue
-                    try:
-                        entry_stat = os.lstat(entry.path)
-                    except OSError:
-                        continue
-                    if is_reparse_point(entry_stat):
-                        continue
-                    if not stat.S_ISREG(entry_stat.st_mode):
-                        continue
-                    if entry_stat.st_size <= 0:
-                        continue
-                    candidates.append(name)
-        except OSError as error:
-            logger.debug(
-                f"Could not look for confirmed output in '{folder}': {error}"
-            )
+            entry_stat = os.lstat(clip_path)
+        except OSError:
             return
-        if not candidates:
+        if is_reparse_point(entry_stat) or not stat.S_ISREG(entry_stat.st_mode):
             return
-        first_name = min(candidates)
+        if entry_stat.st_size <= 0:
+            return
         day_folder = self._identity_book().day_folder_path(attempt.recording_day)
-        clip_path = os.path.join(folder, first_name)
         try:
             relative = os.path.relpath(clip_path, day_folder)
         except ValueError:
@@ -1045,6 +1031,7 @@ class Recorder:
                 )
         self._active_identity_attempt = None
         self._identity_attempt_confirmed = False
+        self._reserved_first_clip_path = None
 
     def _person_username(self) -> str:
         return self._settings.stream_username or self._settings.person_name
@@ -1075,16 +1062,22 @@ class Recorder:
         return claim.folder_path
 
     def _reserve_first_clip(self, folder: str, moment: datetime.datetime):
+        self._reserved_first_clip_path = None
         filename = _first_clip_filename(
             self._settings, self._recording_day, moment
         )
-        return self._claim_book().reserve_clip(
+        result = self._claim_book().reserve_clip(
             self._recording_day or moment.date(),
             folder,
             filename,
             self._clip_owner,
             self._person_username() if self._settings.person_name else "",
         )
+        if result.ok:
+            self._reserved_first_clip_path = os.path.abspath(
+                os.path.join(folder, filename)
+            )
+        return result
 
     def _close_clip_for_new_day(
         self, recording_day: datetime.date, folder: str
@@ -1183,7 +1176,7 @@ class Recorder:
             raw_id = self._settings.telegram_user_id
             if raw_id not in (None, "") and canonical_telegram_user_id(raw_id) is None:
                 logger.error(
-                    "Cannot start recording: the Telegram account ID is malformed."
+                    "Cannot start recording: the Publisher ID is malformed."
                 )
                 return _LAUNCH_FAILED
             telegram_user_id = self._frozen_telegram_user_id()
@@ -1201,11 +1194,6 @@ class Recorder:
                 logger.warning(
                     f"Could not reconcile the recording identity CSV: {error}"
                 )
-
-        reservation = self._reserve_first_clip(folder, moment)
-        if not reservation.ok:
-            logger.error(reservation.reason)
-            return _LAUNCH_FAILED
 
         # Note what is already in the folder: those files belong to an earlier
         # run and are never announced. One closing scan builds the set directly,
@@ -1226,11 +1214,26 @@ class Recorder:
         if hold is not None:
             self._note_launch_held(hold)
             return _LAUNCH_HELD
+        launch_wall = None
+        if self._identity_enabled():
+            try:
+                launch_wall = recording_identity.local_now()
+            except Exception as error:
+                logger.warning(
+                    f"Could not read the local launch time: {error}"
+                )
+        reservation = self._reserve_first_clip(
+            folder, launch_wall if launch_wall is not None else moment
+        )
+        if not reservation.ok:
+            logger.error(reservation.reason)
+            return _LAUNCH_FAILED
         identity_attempt = None
         if self._identity_enabled():
             try:
                 started_at = recording_identity.format_started_at(
-                    recording_identity.local_now()
+                    launch_wall if launch_wall is not None
+                    else recording_identity.local_now()
                 )
                 day_folder = self._identity_book().day_folder_path(identity_day)
                 identity_attempt = self._identity_book().begin_attempt(
@@ -1398,6 +1401,9 @@ class Recorder:
         self._last_clip = None
         self._clips_at_start = set()
         self._retry_at = None
+        self._active_identity_attempt = None
+        self._identity_attempt_confirmed = False
+        self._reserved_first_clip_path = None
 
     def stop_cooperatively(self, timeout_seconds: float) -> bool:
         """Ask the child to quit and verify it actually left; never force-kill.

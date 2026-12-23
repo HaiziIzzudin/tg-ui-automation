@@ -56,6 +56,68 @@ MEDIA_PAYLOAD_36 = FTYP_24 + b"\x00\x00\x00\x0cmdat\x00\x00\x00\x00"
 UNKNOWN_36 = b"X" * 36
 
 
+class TestStubStructuralProof:
+    def _box(self, box_type, body, declared_size=None):
+        size = declared_size if declared_size is not None else 8 + len(body)
+        return size.to_bytes(4, "big") + box_type + body
+
+    def test_valid_36_byte_metadata_stub_is_accepted(self):
+        assert cleanup_engine.mp4_metadata_only_stub_bytes(METADATA_STUB_36) is True
+
+    def test_metadata_box_with_arbitrary_payload_body_is_rejected(self):
+        payload = self._box(b"mvhd", b"PAYLOAD-PAYLOAD-PAYLOAD")
+        assert cleanup_engine.mp4_metadata_only_stub_bytes(FTYP_24 + payload) is False
+
+    def test_incomplete_metadata_box_with_arbitrary_body_is_rejected(self):
+        incomplete_mvhd = self._box(
+            b"mvhd", b"B" * 24, declared_size=4096
+        )
+        assert (
+            cleanup_engine.mp4_metadata_only_stub_bytes(
+                FTYP_24 + incomplete_mvhd
+            )
+            is False
+        )
+
+    def test_recognized_leaf_metadata_boxes_validate_their_structure(self):
+        def moov_with(child):
+            return self._box(b"moov", child)
+
+        assert (
+            cleanup_engine.mp4_metadata_only_stub_bytes(
+                FTYP_24 + self._box(b"free", b"\x00" * 8)
+            )
+            is True
+        )
+        assert (
+            cleanup_engine.mp4_metadata_only_stub_bytes(
+                FTYP_24 + moov_with(self._box(b"stts", b"\x00" * 8))
+            )
+            is True
+        )
+        assert (
+            cleanup_engine.mp4_metadata_only_stub_bytes(
+                FTYP_24 + self._box(b"free", b"NOT EMPTY")
+            )
+            is False
+        )
+        assert (
+            cleanup_engine.mp4_metadata_only_stub_bytes(
+                FTYP_24 + moov_with(self._box(b"stts", b"PAYLOAD!"))
+            )
+            is False
+        )
+        assert (
+            cleanup_engine.mp4_metadata_only_stub_bytes(
+                FTYP_24
+                + moov_with(
+                    self._box(b"url ", b"\x00\x00\x00\x00PAYLOAD")
+                )
+            )
+            is False
+        )
+
+
 @pytest.fixture
 def day_folder(tmp_path):
     folder = tmp_path / "Clips-20260105"

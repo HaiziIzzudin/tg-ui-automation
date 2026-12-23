@@ -1375,14 +1375,16 @@ class TestLongDays:
         assert all("-copyts" not in command for command in tool.joins())
 
         # A multi-group day opts every one of its group joins and its final
-        # group join into -copyts so nested group timelines tile.
-        multi_day = day_folder.parent / "Clips-20260106"
-        multi_day.mkdir()
+        # group join into -copyts so nested group timelines tile. Its Clips
+        # belong to the same Recording Day as its Day Folder.
+        multi_root = day_folder.parent / "multi"
+        multi_day = multi_root / "Clips-20260105"
+        multi_day.mkdir(parents=True)
         multi_person = multi_day / "Alif"
         multi_person.mkdir()
         multi_tool = type(tool)()
         make_day_clips(multi_person, multi_tool, MERGE_GROUP_MAX_CLIPS + 1)
-        multi_bin = day_folder.parent / "recycle-bin-multi"
+        multi_bin = multi_root / "recycle-bin-multi"
         multi_bin.mkdir()
         make_engine(multi_day, multi_tool, multi_bin, type(clock)()).run()
         multi_joins = multi_tool.joins()

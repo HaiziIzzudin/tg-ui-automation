@@ -1,7 +1,7 @@
 """Durable publisher-identity observations and the Day Folder CSV.
 
 List Recording keeps exact usernames in charge of recording paths. Alongside
-that ownership it records the publisher's Telegram account ID as evidence in a
+that ownership it records the Publisher ID as evidence in a
 fixed CSV at the top of the actual Day Folder. This module owns that CSV, the
 durable attempt/confirmed-event bookkeeping outside every Person Folder, and the
 atomic publication of a complete snapshot.
@@ -186,30 +186,9 @@ def _parse_existing_csv(text: str) -> Tuple[Optional[List[List[str]]], str]:
 
 
 def _write_json_atomic(path: str, payload: dict) -> None:
-    directory = os.path.dirname(path)
-    os.makedirs(directory, exist_ok=True)
-    temp = os.path.join(directory, f".tmp-{uuid.uuid4().hex}.json")
-    data = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    fd = os.open(
-        temp,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-        0o600,
-    )
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.replace(temp, path)
-    finally:
-        if os.path.lexists(temp):
-            try:
-                os.unlink(temp)
-            except OSError:
-                pass
+    from . import atomic_json
+
+    atomic_json.atomic_write_json(path, payload)
 
 
 class RecordingIdentityBook:
@@ -273,9 +252,9 @@ class RecordingIdentityBook:
 
     @contextlib.contextmanager
     def _locked_day(self, recording_day: datetime.date):
-        lock_day = getattr(self._claim_book, "lock_day", None)
-        if lock_day is not None:
-            with lock_day(recording_day) as acquired:
+        day_lock = getattr(self._claim_book, "_day_lock", None)
+        if day_lock is not None:
+            with day_lock(recording_day) as acquired:
                 yield acquired
             return
         # Stand-in for an injected claim book in tests: still bound/thread safe.
@@ -422,8 +401,33 @@ class RecordingIdentityBook:
             self._ensure_bookkeeping_dirs(day)
             with self._locked_day(day) as acquired:
                 if not acquired:
+                    # The confirmed event is the durable evidence a short-lived
+                    # child existed: save it under its own unique name now so the
+                    # next locked reconciliation publishes it instead of losing it.
+                    try:
+                        _write_json_atomic(event_path, event.payload())
+                    except OSError as exc:
+                        return IdentityConfirmResult(
+                            False,
+                            False,
+                            f"Could not save the confirmed event: {exc}",
+                        )
+                    self._active_attempt_ids.discard(attempt.attempt_id)
+                    self._events_by_day.setdefault(day, {})[
+                        event.event_id
+                    ] = event
+                    self._loaded_days.discard(day)
+                    self._dirty_days.add(day)
+                    logger.warning(
+                        "The recording identity bookkeeping was busy; the "
+                        f"confirmed event for {attempt.username!r} was saved "
+                        "durably and publication will retry."
+                    )
                     return IdentityConfirmResult(
-                        False, False, "The recording identity bookkeeping is busy."
+                        True,
+                        False,
+                        "The recording identity bookkeeping is busy; the "
+                        "confirmed event is saved and publication will retry.",
                     )
                 try:
                     _write_json_atomic(event_path, event.payload())

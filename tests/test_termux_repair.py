@@ -538,13 +538,19 @@ class TestDisabledIndexRepairInTheLadder:
         # The index is gone, but the sound decodes cleanly for five seconds.
         tool.sounds[str(broken)] = (0, 5_000_000)
 
-        result = make_engine(
+        engine = make_engine(
             day_folder,
             tool,
             bin_folder,
             clock,
             repair=termux_repair.DisabledIndexRepair(),
-        ).run()
+        )
+        # Android/local sound rescue is kept: attach the Android file adapter
+        # for this run so the Windows picture-first omission rule does not apply.
+        from core import termux_day, termux_storage
+
+        engine._file_ops = termux_day.TermuxFileOps(termux_storage.LocalStorageOS())
+        result = engine.run()
 
         assert result.exit_code == cleanup_engine.EXIT_COMPLETE, result.reason
         assert (day_folder / "Alif_20260105_233000.mp4").is_file()
