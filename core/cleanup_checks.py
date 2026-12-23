@@ -2414,6 +2414,40 @@ class NormalizedSoundObservation:
     sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE
 
 
+MAPPING_ROUTE_PACKET_SPAN = "packet_span"
+MAPPING_ROUTE_SOURCE_RANGE = "source_range"
+MAPPING_REFUSAL_DECODED_COVERAGE = "decoded_sample_coverage"
+MAPPING_REFUSAL_PACKET_BOUNDARY = "packet_declaration_boundary"
+MAPPING_REFUSAL_MISSING_EVIDENCE = "missing_evidence"
+MAPPING_REFUSAL_NON_CONTIGUOUS = "non_contiguous_packets"
+MAPPING_REFUSAL_TOOL_READ = "tool_read_failed"
+MAPPING_REFUSAL_MALFORMED = "malformed_evidence"
+MAPPING_REFUSAL_OBSERVATION = "observation_unavailable"
+MAPPING_REFUSAL_NO_SAMPLES = "no_real_samples"
+MAPPING_REFUSAL_NO_SOUND = "no_sound_stream"
+MAPPING_FALLBACK_REFUSALS = (
+    MAPPING_REFUSAL_DECODED_COVERAGE,
+    MAPPING_REFUSAL_PACKET_BOUNDARY,
+)
+NORMALIZED_RATE_TOLERANCE_SAMPLES = 1
+
+
+def _boundary_refusal_kind(problem: str) -> str:
+    """Classify one exact stream-bound refusal as boundary or missing evidence."""
+    lowered = (problem or "").casefold()
+    if any(
+        phrase in lowered
+        for phrase in (
+            "declared presentation origin",
+            "declared final duration",
+            "movie's final duration",
+            "movie origin",
+        )
+    ):
+        return MAPPING_REFUSAL_PACKET_BOUNDARY
+    return MAPPING_REFUSAL_MISSING_EVIDENCE
+
+
 @dataclass(frozen=True)
 class SoundSourceMapping:
     """How the admitted source's normalized sound maps to the movie timeline.
@@ -2422,6 +2456,11 @@ class SoundSourceMapping:
     movie timeline; ``real_samples`` is the contiguous observed normalized
     sample count starting there. Any gap, overlap, discard/edit contradiction
     or observation mismatch leaves ``available`` false with a plain reason.
+    ``evidence_route`` records whether the ordinary packet-span mapping or the
+    Windows-only complete decoded source-range fallback proved the range;
+    ``explanation`` says what resolved the original disagreement when fallback
+    proved it, and ``refusal_kind`` classifies an unavailable mapping so a
+    caller can tell an eligible coverage/boundary refusal from other faults.
     """
 
     available: bool = False
@@ -2430,12 +2469,59 @@ class SoundSourceMapping:
     real_samples: int = 0
     sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE
     end: Optional[Fraction] = None
+    refusal_kind: str = ""
+    evidence_route: str = MAPPING_ROUTE_PACKET_SPAN
+    explanation: str = ""
+    explanation_kind: str = ""
+    fallback_attempted: bool = False
 
     @property
     def real_end(self) -> Optional[Fraction]:
         if self.origin is None:
             return None
         return self.origin + Fraction(self.real_samples, self.sample_rate)
+
+
+@dataclass(frozen=True)
+class DecodedSoundFrames:
+    """The complete selected-stream decoded source sound frame observation."""
+
+    available: bool = False
+    problem: str = ""
+    seen: bool = False
+    frame_count: int = 0
+    total_samples: int = 0
+    sample_rate: int = 0
+    first_start: Optional[Fraction] = None
+    end: Optional[Fraction] = None
+    total_duration: Fraction = Fraction(0)
+    gap: Fraction = Fraction(0)
+    overlap: Fraction = Fraction(0)
+    max_gap: Fraction = Fraction(0)
+    max_overlap: Fraction = Fraction(0)
+    mixed_rate: bool = False
+    out_of_order: bool = False
+    unsafe: bool = False
+
+
+def _mapping_unavailable(
+    problem: str,
+    refusal_kind: str,
+    *,
+    evidence_route: str = MAPPING_ROUTE_PACKET_SPAN,
+    explanation: str = "",
+    explanation_kind: str = "",
+    fallback_attempted: bool = False,
+) -> SoundSourceMapping:
+    return SoundSourceMapping(
+        available=False,
+        problem=problem,
+        refusal_kind=refusal_kind,
+        evidence_route=evidence_route,
+        explanation=explanation,
+        explanation_kind=explanation_kind,
+        fallback_attempted=fallback_attempted,
+    )
 
 
 def build_sound_source_mapping(
@@ -2449,33 +2535,39 @@ def build_sound_source_mapping(
     if getattr(header, "unsafe", False) or getattr(
         header, "truncated", False
     ) or getattr(header, "malformed", False):
-        return SoundSourceMapping(
-            problem="the source header report was incomplete or malformed"
+        return _mapping_unavailable(
+            "the source header report was incomplete or malformed",
+            MAPPING_REFUSAL_MALFORMED,
         )
     if not getattr(header, "audio_seen", False):
-        return SoundSourceMapping(
-            problem="the admitted source had no usable sound stream to correct"
+        return _mapping_unavailable(
+            "the admitted source had no usable sound stream to correct",
+            MAPPING_REFUSAL_NO_SOUND,
         )
     container_start = getattr(header, "container_start", None)
     container_duration = getattr(header, "container_duration", None)
     if container_start is None or container_duration is None or container_duration <= 0:
-        return SoundSourceMapping(
-            problem="the source container's origin or duration was missing"
+        return _mapping_unavailable(
+            "the source container's origin or duration was missing",
+            MAPPING_REFUSAL_MISSING_EVIDENCE,
         )
     audio_tb = getattr(header, "audio_time_base", None)
     if audio_tb is None or audio_tb <= 0:
-        return SoundSourceMapping(
-            problem="the source sound stream's time base was missing or invalid"
+        return _mapping_unavailable(
+            "the source sound stream's time base was missing or invalid",
+            MAPPING_REFUSAL_MISSING_EVIDENCE,
         )
     if audio_packets is None or getattr(audio_packets, "unsafe", False):
-        return SoundSourceMapping(
-            problem="the source sound packet timing was unavailable or incomplete"
+        return _mapping_unavailable(
+            "the source sound packet timing was unavailable or incomplete",
+            MAPPING_REFUSAL_MALFORMED,
         )
     if not getattr(audio_packets, "seen", False) or getattr(
         audio_packets, "count", 0
     ) <= 0:
-        return SoundSourceMapping(
-            problem="the source sound packet timing held no presented packets"
+        return _mapping_unavailable(
+            "the source sound packet timing held no presented packets",
+            MAPPING_REFUSAL_MISSING_EVIDENCE,
         )
     if (
         getattr(audio_packets, "non_tiling", False)
@@ -2483,18 +2575,18 @@ def build_sound_source_mapping(
         or Fraction(getattr(audio_packets, "overlap_ticks", 0)) * audio_tb
         > SOURCE_TIME_SLOP
     ):
-        return SoundSourceMapping(
-            problem=(
-                "the source sound packet run is not contiguous (it holds a hole "
-                "or overlapping intervals), so its sample range cannot be mapped"
-            )
+        return _mapping_unavailable(
+            "the source sound packet run is not contiguous (it holds a hole "
+            "or overlapping intervals), so its sample range cannot be mapped",
+            MAPPING_REFUSAL_NON_CONTIGUOUS,
         )
     if (
         getattr(audio_packets, "min_start_ticks", None) is None
         or getattr(audio_packets, "max_end_ticks", None) is None
     ):
-        return SoundSourceMapping(
-            problem="the source sound packet timing held no presented interval"
+        return _mapping_unavailable(
+            "the source sound packet timing held no presented interval",
+            MAPPING_REFUSAL_MISSING_EVIDENCE,
         )
     container_end = container_start + container_duration
     sound_start, sound_end, problem = _exact_stream_bounds(
@@ -2509,15 +2601,17 @@ def build_sound_source_mapping(
         pre_roll=SOUND_FRAME_EXACT,
     )
     if problem:
-        return SoundSourceMapping(problem=problem)
+        return _mapping_unavailable(problem, _boundary_refusal_kind(problem))
     if not observation.available or observation.samples is None:
-        return SoundSourceMapping(
-            problem=observation.problem
-            or "the normalized source sound's sample count could not be observed"
+        return _mapping_unavailable(
+            observation.problem
+            or "the normalized source sound's sample count could not be observed",
+            MAPPING_REFUSAL_OBSERVATION,
         )
     if observation.samples <= 0:
-        return SoundSourceMapping(
-            problem="the normalized source sound held no real samples"
+        return _mapping_unavailable(
+            "the normalized source sound held no real samples",
+            MAPPING_REFUSAL_NO_SAMPLES,
         )
     expected = (sound_end - sound_start) * sample_rate
     # The decoder can emit padding beyond the presented packet span (for
@@ -2527,12 +2621,11 @@ def build_sound_source_mapping(
     # safe to keep as trimmable material. A stream that is short of the
     # presented span has lost samples and cannot be mapped.
     if Fraction(observation.samples) + 1 < expected:
-        return SoundSourceMapping(
-            problem=(
-                "the observed normalized sample count "
-                f"{observation.samples} does not cover the source timing span "
-                f"({expected})"
-            )
+        return _mapping_unavailable(
+            "the observed normalized sample count "
+            f"{observation.samples} does not cover the source timing span "
+            f"({expected})",
+            MAPPING_REFUSAL_DECODED_COVERAGE,
         )
     return SoundSourceMapping(
         available=True,
@@ -2540,17 +2633,406 @@ def build_sound_source_mapping(
         real_samples=int(observation.samples),
         sample_rate=int(sample_rate),
         end=sound_end,
+        evidence_route=MAPPING_ROUTE_PACKET_SPAN,
     )
 
 
-def read_sound_source_mapping(
-    tool_path: str,
-    source_path: str,
-    runner: Optional[Callable] = None,
+def build_sound_source_fallback_mapping(
+    header,
+    audio_packets,
+    observation: NormalizedSoundObservation,
+    frames: DecodedSoundFrames,
     *,
+    failure_kind: str,
+    original_problem: str = "",
+    picture_end=None,
     sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE,
 ) -> SoundSourceMapping:
-    """Read the admitted source's exact timing and normalized sample range."""
+    """Prove the needed source sample range from complete decoded evidence.
+
+    This is the Windows-only fallback used only after the ordinary packet-span
+    mapping refused specifically on decoded sample coverage or a
+    packet/declaration boundary. It requires the complete decoded selected
+    sound frame read (effective presentation timestamps and decoded sample
+    counts) to tile contiguously, reconciles it once against the presented
+    packet origin/span and the independent clean normalized sample count after
+    exact rate conversion, and accepts a disputed packet/declared tail only
+    when every sample through the proved picture end is covered and the
+    missing part cannot affect the in-picture range. Any unexplained hole,
+    missing interval, unknown origin, contradictory timing or incomplete read
+    holds without writing.
+    """
+    def held(reason: str, explanation_kind: str = "fallback_unavailable"):
+        prefix = original_problem or "the ordinary source mapping refused"
+        return _mapping_unavailable(
+            f"{prefix}; source-range fallback held: {reason}",
+            failure_kind or MAPPING_REFUSAL_MISSING_EVIDENCE,
+            evidence_route=MAPPING_ROUTE_SOURCE_RANGE,
+            explanation_kind=explanation_kind,
+            fallback_attempted=True,
+        )
+
+    try:
+        rate = int(sample_rate)
+    except (TypeError, ValueError):
+        return held("the normalized sound sample rate was invalid")
+    if rate <= 0:
+        return held("the normalized sound sample rate was invalid")
+    if failure_kind not in MAPPING_FALLBACK_REFUSALS:
+        return held(
+            "the ordinary refusal was not on decoded sample coverage or a "
+            "packet/declaration boundary",
+            "ineligible_refusal",
+        )
+    if getattr(header, "unsafe", False) or getattr(
+        header, "truncated", False
+    ) or getattr(header, "malformed", False):
+        return held("the source header report was incomplete or malformed")
+    if not getattr(header, "audio_seen", False):
+        return held("the admitted source had no usable sound stream")
+    container_start = getattr(header, "container_start", None)
+    container_duration = getattr(header, "container_duration", None)
+    if container_start is None or container_duration is None or container_duration <= 0:
+        return held("the source container's origin or duration was missing")
+    container_start = Fraction(container_start)
+    container_duration = Fraction(container_duration)
+    audio_tb = getattr(header, "audio_time_base", None)
+    if audio_tb is None or audio_tb <= 0:
+        return held("the source sound stream time base was missing or invalid")
+    audio_tb = Fraction(audio_tb)
+    if audio_packets is None or getattr(audio_packets, "unsafe", False):
+        return held("the source sound packet timing was unavailable or incomplete")
+    if not getattr(audio_packets, "seen", False) or getattr(
+        audio_packets, "count", 0
+    ) <= 0:
+        return held("the source sound packet timing held no presented packets")
+    if (
+        getattr(audio_packets, "non_tiling", False)
+        or Fraction(getattr(audio_packets, "gap_ticks", 0)) * audio_tb
+        > SOURCE_TIME_SLOP
+        or Fraction(getattr(audio_packets, "overlap_ticks", 0)) * audio_tb
+        > SOURCE_TIME_SLOP
+    ):
+        return held(
+            "the presented source sound packet run has a hole or overlap and "
+            "cannot be used as a contiguous sample range"
+        )
+    if (
+        getattr(audio_packets, "min_start_ticks", None) is None
+        or getattr(audio_packets, "max_end_ticks", None) is None
+    ):
+        return held("the source sound packet timing held no presented interval")
+
+    if frames is None or not getattr(frames, "available", False):
+        return held(
+            getattr(frames, "problem", "")
+            or "the complete decoded source sound read was unavailable"
+        )
+    if getattr(frames, "unsafe", False):
+        return held("the complete decoded source sound report was unsafe or incomplete")
+    if not getattr(frames, "seen", False) or getattr(frames, "frame_count", 0) <= 0:
+        return held("the complete decoded source sound read held no decoded frames")
+    if getattr(frames, "total_samples", 0) <= 0:
+        return held("the complete decoded source sound read held no decoded samples")
+    source_rate = getattr(frames, "sample_rate", 0) or 0
+    try:
+        source_rate = int(source_rate)
+    except (TypeError, ValueError):
+        source_rate = 0
+    if source_rate <= 0:
+        return held("the decoded source sound sample rate was missing or invalid")
+    header_rate = getattr(header, "audio_sample_rate", None)
+    if header_rate is not None and header_rate > 0 and int(header_rate) != source_rate:
+        return held(
+            "the decoded source sound sample rate contradicted the header's "
+            "declared sample rate"
+        )
+    if getattr(frames, "mixed_rate", False):
+        return held("the decoded source sound frames changed sample rate")
+    if getattr(frames, "out_of_order", False):
+        return held("the decoded source sound frame timestamps were out of order")
+    first_start = getattr(frames, "first_start", None)
+    end = getattr(frames, "end", None)
+    if first_start is None or end is None:
+        return held("the decoded source sound frame endpoints were missing")
+    first_start = Fraction(first_start)
+    end = Fraction(end)
+    total_samples = int(getattr(frames, "total_samples", 0))
+    total_duration = getattr(frames, "total_duration", None)
+    if total_duration is None:
+        total_duration = Fraction(total_samples, source_rate)
+    total_duration = Fraction(total_duration)
+    frame_tol = max(SOURCE_TIME_SLOP, audio_tb)
+    if abs(total_duration - Fraction(total_samples, source_rate)) > frame_tol:
+        return held("the decoded frame sample counts did not add up to their duration")
+    if getattr(frames, "max_gap", Fraction(0)) > frame_tol:
+        return held("the decoded source sound frames have an internal hole")
+    if getattr(frames, "max_overlap", Fraction(0)) > frame_tol:
+        return held("the decoded source sound frames overlap without explanation")
+    if getattr(frames, "gap", Fraction(0)) > frame_tol:
+        return held("the decoded source sound run is not contiguous")
+    if getattr(frames, "overlap", Fraction(0)) > frame_tol:
+        return held("the decoded source sound run is not contiguous")
+    if abs((end - first_start) - total_duration) > frame_tol:
+        return held(
+            "the decoded source sound frame span does not match the decoded "
+            "sample count"
+        )
+    expected_raw_end = first_start + Fraction(total_samples, source_rate)
+    if abs(expected_raw_end - end) > frame_tol:
+        return held("the decoded source sound frames do not tile on the sample grid")
+
+    # Reconcile edits/discard/priming and a nonzero or clipped origin once by
+    # dropping only leading samples that start before the movie origin.
+    if container_start > first_start:
+        drop_scaled = (container_start - first_start) * source_rate
+        drop = (
+            -(-drop_scaled.numerator // drop_scaled.denominator)
+            if drop_scaled > 0
+            else 0
+        )
+        leading_clipped = True
+    else:
+        drop = 0
+        leading_clipped = False
+    if drop >= total_samples:
+        return held("no positive sound sample run remains after the movie origin")
+    kept_native = total_samples - int(drop)
+    origin = first_start + Fraction(int(drop), source_rate)
+    frame_end = origin + Fraction(kept_native, source_rate)
+    if abs(end - frame_end) > frame_tol:
+        return held("the clipped decoded frame run does not end at its decoded samples")
+
+    packet_raw_start = Fraction(audio_packets.min_start_ticks) * audio_tb
+    packet_raw_end = Fraction(audio_packets.max_end_ticks) * audio_tb
+    if packet_raw_end <= packet_raw_start:
+        return held("the presented source sound packets held no positive span")
+    packet_start = max(packet_raw_start, container_start)
+    if packet_raw_end <= packet_start:
+        return held("the presented source sound packets held no positive span")
+    origin_tol = frame_tol + (
+        Fraction(1, source_rate) if leading_clipped else Fraction(0)
+    )
+    if abs(origin - packet_start) > origin_tol:
+        return held(
+            "the first kept decoded source sample does not align with the "
+            "presented source sound packet origin"
+        )
+    packet_span = packet_raw_end - packet_start
+    frame_span = frame_end - origin
+    difference = frame_span - packet_span
+    span_tol = frame_tol
+    explanations = []
+    explanation_kind = ""
+    disputed_tail = False
+    if difference < -span_tol:
+        if picture_end is None:
+            return held(
+                "the decoded source sound ends before the presented sound "
+                "packets, and without a proved picture end the disputed tail "
+                "cannot be limited"
+            )
+        picture_exact = Fraction(picture_end)
+        if frame_end < picture_exact:
+            return held(
+                "the complete decoded source sound ends before the proved "
+                "picture end while presented sound packets continue past it, "
+                "so in-picture sample coverage is missing"
+            )
+        boundary = sound_sample_boundary(picture_exact, origin, rate)
+        if boundary is None:
+            return held(
+                "the proved picture end is at or before the sound origin, so "
+                "the disputed packet tail cannot be separated"
+            )
+        disputed_tail = True
+        explanation_kind = "disputed_tail_beyond_picture"
+        explanations.append(
+            "the complete decoded frames cover every sample slot through the "
+            f"picture end ({float(frame_end):.6f} s >= {float(picture_exact):.6f} s); "
+            "the presented packet timing continues beyond the picture end "
+            "without decoded samples, and that disputed tail cannot affect "
+            "the in-picture range"
+        )
+    elif difference > span_tol:
+        last_trim = Fraction(0)
+        max_duration = getattr(audio_packets, "max_duration_ticks", None)
+        max_end_duration = getattr(
+            audio_packets, "max_end_duration_ticks", None
+        )
+        if (
+            max_duration is not None
+            and max_end_duration is not None
+            and max_duration > max_end_duration
+        ):
+            last_trim = Fraction(max_duration - max_end_duration) * audio_tb
+        padding_allowance = min(SOUND_FRAME_EXACT, last_trim)
+        if difference > padding_allowance + span_tol:
+            return held(
+                "the complete decoded source sound runs past the presented "
+                "sound packets beyond the accounted final sound frame, so its "
+                "effective timing is contradictory"
+            )
+        explanation_kind = "decoded_final_frame_padding"
+        explanations.append(
+            "the decoded final source sound frame extends past the last "
+            "presented packet by no more than the accounted final-frame trim "
+            "and cannot conceal an in-picture sample interval"
+        )
+    else:
+        if failure_kind == MAPPING_REFUSAL_PACKET_BOUNDARY:
+            header_start = getattr(header, "audio_start", None)
+            header_duration = getattr(header, "audio_duration", None)
+            if (
+                header_start is None
+                or header_duration is None
+                or Fraction(header_duration) <= 0
+            ):
+                return held(
+                    "the refused packet/declaration boundary held no usable "
+                    "declared stream origin and final duration to explain"
+                )
+            explanation_kind = "declared_boundary_contradicted"
+            explanations.append(
+                "complete decoded frames and presented packets agree on the "
+                f"sound run ({float(origin):.6f} s to {float(frame_end):.6f} s) "
+                "while the declared stream or container boundary is "
+                "contradicted by the complete selected-stream timing and "
+                "decoded samples"
+            )
+        else:
+            explanation_kind = "packet_time_base_rounding"
+            explanations.append(
+                "complete decoded frames and the presented packet span agree "
+                "within one stream time-base tick, explaining the old decoded "
+                "sample coverage shortfall by time-base rounding reconciled once"
+            )
+
+    if not observation.available or observation.samples is None:
+        return held(
+            observation.problem
+            or "the independent normalized source sound sample read was unavailable"
+        )
+    if observation.samples <= 0:
+        return held("the independent normalized source sound read held no real samples")
+    observed = Fraction(int(observation.samples))
+    observed_rate = getattr(observation, "sample_rate", rate)
+    if observed_rate is not None and int(observed_rate) != rate:
+        return held(
+            "the independent normalized source sound read reported a different "
+            "sample rate than the planned normalized rate"
+        )
+    raw_expected = Fraction(total_samples, source_rate) * rate
+    kept_expected = Fraction(kept_native, source_rate) * rate
+    conversion_tol = Fraction(NORMALIZED_RATE_TOLERANCE_SAMPLES)
+    leading_accounted = False
+    if drop == 0:
+        if abs(observed - kept_expected) > conversion_tol:
+            return held(
+                "the independent clean normalized sample read "
+                f"({observation.samples} samples at {rate}/s) does not cover "
+                "the complete decoded source frame run after rate conversion "
+                f"({float(kept_expected):.3f} expected), so decoded sample "
+                "coverage remains unexplained"
+            )
+        kept_normalized = int(observation.samples)
+    else:
+        matches_kept = abs(observed - kept_expected) <= conversion_tol
+        matches_raw = abs(observed - raw_expected) <= conversion_tol
+        if matches_kept:
+            kept_normalized = int(observation.samples)
+        elif matches_raw:
+            drop_norm_scaled = (container_start - first_start) * rate
+            drop_norm = (
+                -(-drop_norm_scaled.numerator // drop_norm_scaled.denominator)
+                if drop_norm_scaled > 0
+                else 0
+            )
+            kept_normalized = int(observation.samples) - int(drop_norm)
+            if kept_normalized <= 0:
+                return held(
+                    "the normalized source sound held no samples after the "
+                    "leading pre-origin samples were discarded once"
+                )
+            if abs(Fraction(kept_normalized) - kept_expected) > conversion_tol:
+                return held(
+                    "the independent clean normalized sample read does not "
+                    "match the decoded source frame run after discarding its "
+                    "leading pre-origin samples once"
+                )
+            leading_accounted = True
+        else:
+            return held(
+                "the independent clean normalized sample read "
+                f"({observation.samples} samples at {rate}/s) disagrees with "
+                "the complete decoded source frame run after exact rate "
+                "conversion"
+            )
+    explanations.append(
+        "the independent clean normalized sample read "
+        f"({int(observation.samples)} samples at {rate}/s) agrees with the "
+        f"complete decoded source frame run ({total_samples} samples at "
+        f"{source_rate}/s) after exact rate conversion"
+    )
+    if leading_clipped:
+        if leading_accounted:
+            explanations.append(
+                "the leading pre-origin sound samples were discarded once on "
+                "the common movie timeline"
+            )
+        else:
+            explanations.append(
+                "the decoded source run was clipped to the movie origin once "
+                "without shifting real sound"
+            )
+    normalization_end = origin + Fraction(kept_normalized, rate)
+    end_tolerance = max(frame_tol, Fraction(1, rate))
+    if abs(normalization_end - frame_end) > end_tolerance:
+        return held(
+            "the normalized source sound run does not end at the complete "
+            "decoded source frame end after exact rate conversion"
+        )
+    if disputed_tail:
+        boundary = sound_sample_boundary(
+            Fraction(picture_end), origin, rate
+        )
+        if boundary is None or kept_normalized < boundary:
+            return held(
+                "the independent normalized sample read does not cover every "
+                "needed sample slot through the proved picture end, so the "
+                "disputed packet tail cannot be disregarded"
+            )
+    return SoundSourceMapping(
+        available=True,
+        origin=origin,
+        real_samples=int(kept_normalized),
+        sample_rate=rate,
+        end=normalization_end,
+        refusal_kind=failure_kind,
+        evidence_route=MAPPING_ROUTE_SOURCE_RANGE,
+        explanation="; ".join(explanations),
+        explanation_kind=explanation_kind or "fallback_proved",
+        fallback_attempted=True,
+    )
+
+
+@dataclass(frozen=True)
+class SoundSourceReadEvidence:
+    """The raw bounded probes shared by ordinary and fallback source mapping."""
+
+    header: object
+    audio_packets: object
+    observation: NormalizedSoundObservation
+
+
+def _read_sound_source_evidence(
+    tool_path: str,
+    source_path: str,
+    runner: Optional[Callable],
+    *,
+    sample_rate: int,
+):
+    """Run the ordinary source probes once, keeping their raw evidence."""
     run = runner or cleanup_engine.run_bounded_cleanup_command
     try:
         header_outcome = run(
@@ -2558,11 +3040,10 @@ def read_sound_source_mapping(
         )
         header_status = cleanup_engine.outcome_return_code(header_outcome)
         if header_status != 0:
-            return SoundSourceMapping(
-                problem=(
-                    "the source sound mapping header read failed "
-                    f"(status {header_status})"
-                )
+            return None, _mapping_unavailable(
+                "the source sound mapping header read failed "
+                f"(status {header_status})",
+                MAPPING_REFUSAL_TOOL_READ,
             )
         header = cleanup_engine.source_header_from_outcome(header_outcome)
         if (
@@ -2570,8 +3051,9 @@ def read_sound_source_mapping(
             or getattr(header, "truncated", False)
             or getattr(header, "malformed", False)
         ):
-            return SoundSourceMapping(
-                problem="the source header report was incomplete or malformed"
+            return None, _mapping_unavailable(
+                "the source header report was incomplete or malformed",
+                MAPPING_REFUSAL_MALFORMED,
             )
         audio_outcome = run(
             cleanup_engine.build_source_audio_packets_command(
@@ -2580,11 +3062,10 @@ def read_sound_source_mapping(
         )
         audio_status = cleanup_engine.outcome_return_code(audio_outcome)
         if audio_status != 0:
-            return SoundSourceMapping(
-                problem=(
-                    "the source sound packet read failed "
-                    f"(status {audio_status})"
-                )
+            return None, _mapping_unavailable(
+                "the source sound packet read failed "
+                f"(status {audio_status})",
+                MAPPING_REFUSAL_TOOL_READ,
             )
         audio_packets = cleanup_engine.source_packets_from_outcome(audio_outcome)
         observation_outcome = run(
@@ -2629,16 +3110,142 @@ def read_sound_source_mapping(
     except (tool_watchdog.ToolWentSilent, cleanup_engine.MachineToolFault):
         raise
     except Exception as error:
-        return SoundSourceMapping(
-            problem=(
-                "the source sound mapping could not be read "
-                f"({str(error).splitlines()[0] if str(error) else type(error).__name__})"
+        return None, _mapping_unavailable(
+            "the source sound mapping could not be read "
+            f"({str(error).splitlines()[0] if str(error) else type(error).__name__})",
+            MAPPING_REFUSAL_TOOL_READ,
+        )
+    return (
+        SoundSourceReadEvidence(
+            header=header,
+            audio_packets=audio_packets,
+            observation=observation,
+        ),
+        None,
+    )
+
+
+def read_sound_source_mapping(
+    tool_path: str,
+    source_path: str,
+    runner: Optional[Callable] = None,
+    *,
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE,
+) -> SoundSourceMapping:
+    """Read the admitted source's exact timing and normalized sample range."""
+    evidence, failure = _read_sound_source_evidence(
+        tool_path, source_path, runner, sample_rate=sample_rate
+    )
+    if failure is not None:
+        return failure
+    return build_sound_source_mapping(
+        evidence.header,
+        evidence.audio_packets,
+        evidence.observation,
+        sample_rate=sample_rate,
+    )
+
+
+def read_sound_source_mapping_with_fallback(
+    tool_path: str,
+    source_path: str,
+    runner: Optional[Callable] = None,
+    *,
+    picture_end=None,
+    sample_rate: int = clip_normalizer.TARGET_AUDIO_SAMPLE_RATE,
+) -> SoundSourceMapping:
+    """Read ordinary source mapping, then one decoded-source fallback probe.
+
+    The ordinary header, presented-packet and clean normalized-count probes run
+    once. Only when the ordinary mapping refuses specifically on decoded sample
+    coverage or a packet/declaration boundary is one extra complete selected
+    stream decoded frame read made; every other refusal returns unchanged.
+    """
+    evidence, failure = _read_sound_source_evidence(
+        tool_path, source_path, runner, sample_rate=sample_rate
+    )
+    if failure is not None:
+        return failure
+    ordinary = build_sound_source_mapping(
+        evidence.header,
+        evidence.audio_packets,
+        evidence.observation,
+        sample_rate=sample_rate,
+    )
+    if ordinary.available or ordinary.refusal_kind not in MAPPING_FALLBACK_REFUSALS:
+        return ordinary
+    run = runner or cleanup_engine.run_bounded_cleanup_command
+    try:
+        outcome = run(
+            cleanup_engine.build_source_audio_frames_command(
+                tool_path, source_path
             )
         )
-    return build_sound_source_mapping(
-        header,
-        audio_packets,
-        observation,
+        status = cleanup_engine.outcome_return_code(outcome)
+        if status != 0:
+            return _mapping_unavailable(
+                f"{ordinary.problem}; source-range fallback held: the complete "
+                f"decoded source sound read failed (status {status})",
+                ordinary.refusal_kind,
+                evidence_route=MAPPING_ROUTE_SOURCE_RANGE,
+                fallback_attempted=True,
+            )
+        facts = cleanup_engine.source_audio_frames_from_outcome(outcome)
+    except (tool_watchdog.ToolWentSilent, cleanup_engine.MachineToolFault):
+        raise
+    except Exception as error:
+        return _mapping_unavailable(
+            f"{ordinary.problem}; source-range fallback held: the complete "
+            "decoded source sound report was unusable "
+            f"({str(error).splitlines()[0] if str(error) else type(error).__name__})",
+            ordinary.refusal_kind,
+            evidence_route=MAPPING_ROUTE_SOURCE_RANGE,
+            fallback_attempted=True,
+        )
+    if (
+        getattr(facts, "unsafe", False)
+        or getattr(facts, "truncated", False)
+        or getattr(facts, "malformed", False)
+    ):
+        return _mapping_unavailable(
+            f"{ordinary.problem}; source-range fallback held: the complete "
+            "decoded source sound report was incomplete or malformed",
+            ordinary.refusal_kind,
+            evidence_route=MAPPING_ROUTE_SOURCE_RANGE,
+            fallback_attempted=True,
+        )
+    frames = DecodedSoundFrames(
+        available=True,
+        problem="",
+        seen=bool(getattr(facts, "seen", False)),
+        frame_count=int(getattr(facts, "frame_count", 0) or 0),
+        total_samples=int(getattr(facts, "total_samples", 0) or 0),
+        sample_rate=int(getattr(facts, "sample_rate", 0) or 0),
+        first_start=getattr(facts, "first_start", None),
+        end=getattr(facts, "end", None),
+        total_duration=Fraction(
+            getattr(facts, "total_duration", Fraction(0)) or Fraction(0)
+        ),
+        gap=Fraction(getattr(facts, "gap", Fraction(0)) or Fraction(0)),
+        overlap=Fraction(getattr(facts, "overlap", Fraction(0)) or Fraction(0)),
+        max_gap=Fraction(
+            getattr(facts, "max_gap", Fraction(0)) or Fraction(0)
+        ),
+        max_overlap=Fraction(
+            getattr(facts, "max_overlap", Fraction(0)) or Fraction(0)
+        ),
+        mixed_rate=bool(getattr(facts, "mixed_rate", False)),
+        out_of_order=bool(getattr(facts, "out_of_order", False)),
+        unsafe=bool(getattr(facts, "unsafe", False)),
+    )
+    return build_sound_source_fallback_mapping(
+        evidence.header,
+        evidence.audio_packets,
+        evidence.observation,
+        frames,
+        failure_kind=ordinary.refusal_kind,
+        original_problem=ordinary.problem,
+        picture_end=picture_end,
         sample_rate=sample_rate,
     )
 
@@ -2824,6 +3431,10 @@ class SoundCorrectionPlan:
     baseline_kept_real: int = 0
     baseline_trimmed_real: int = 0
     baseline_added_silence: int = 0
+    mapping_route: str = ""
+    explanation: str = ""
+    explanation_kind: str = ""
+    refusal_kind: str = ""
 
     @property
     def planned_end(self) -> Optional[Fraction]:
@@ -2960,6 +3571,10 @@ def build_sound_correction_plan(
             problem=mapping.problem or "the admitted sound mapping was unavailable",
             reason=mapping.problem or "the admitted sound mapping was unavailable",
             sample_rate=rate,
+            mapping_route=mapping.evidence_route,
+            explanation=mapping.explanation,
+            explanation_kind=mapping.explanation_kind,
+            refusal_kind=mapping.refusal_kind,
         )
     origin = mapping.origin
     real = int(mapping.real_samples)
@@ -2980,6 +3595,10 @@ def build_sound_correction_plan(
             origin=origin,
             sample_rate=rate,
             real_samples=real,
+            mapping_route=mapping.evidence_route,
+            explanation=mapping.explanation,
+            explanation_kind=mapping.explanation_kind,
+            refusal_kind=mapping.refusal_kind,
         )
     origin_scaled = origin * rate
     origin_sample: Optional[int] = None
@@ -3137,6 +3756,10 @@ def build_sound_correction_plan(
         baseline_kept_real=baseline_kept,
         baseline_trimmed_real=baseline_trimmed,
         baseline_added_silence=baseline_added,
+        mapping_route=mapping.evidence_route,
+        explanation=mapping.explanation,
+        explanation_kind=mapping.explanation_kind,
+        refusal_kind=mapping.refusal_kind,
     )
 
 
@@ -3387,6 +4010,11 @@ class SoundCorrectionRecord:
     kept_real_samples: int = 0
     failed_check: str = ""
     detail: str = ""
+    source_path: str = ""
+    final_path: str = ""
+    mapping_route: str = ""
+    refusal_cause: str = ""
+    explanation: str = ""
 
     def sentence(self) -> str:
         def seconds(value) -> str:
@@ -3425,6 +4053,16 @@ class SoundCorrectionRecord:
             parts.append(f"reason={self.reason}")
         if self.detail:
             parts.append(f"detail={self.detail}")
+        if self.mapping_route:
+            parts.append(f"mapping={self.mapping_route}")
+        if self.refusal_cause:
+            parts.append(f"refusal_cause={self.refusal_cause}")
+        if self.source_path:
+            parts.append(f"source={self.source_path}")
+        if self.final_path:
+            parts.append(f"final={self.final_path}")
+        if self.explanation:
+            parts.append(f"explanation={self.explanation}")
         return "; ".join(parts)
 
 
@@ -3439,6 +4077,8 @@ def correction_record_from_plan(
     failed_check: str = "",
     after_exact: Optional[ExactEndpoints] = None,
     detail: str = "",
+    source_path: str = "",
+    final_path: str = "",
 ) -> SoundCorrectionRecord:
     """Return one structured record for a held, failed or proved attempt."""
     return SoundCorrectionRecord(
@@ -3468,6 +4108,11 @@ def correction_record_from_plan(
         kept_real_samples=plan.kept_real_samples,
         failed_check=failed_check,
         detail=detail,
+        source_path=source_path,
+        final_path=final_path,
+        mapping_route=plan.mapping_route,
+        refusal_cause=plan.refusal_kind,
+        explanation=plan.explanation,
     )
 
 

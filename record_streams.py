@@ -62,6 +62,12 @@ from core.schedule import (
 )
 from core import terminal_color
 from core.recording_claims import RecordingClaimBook
+from core.recording_policy import (
+    POLICY_OFF_CHECK,
+    PolicyCheck,
+    PolicyRuntime,
+    build_policy_source,
+)
 from core.stream_list import (
     ListedStream,
     canonical_telegram_user_id,
@@ -111,6 +117,7 @@ def build_engine_settings(
     stream_username: str = "",
     telegram_user_id: Optional[str] = None,
     recording_identity_enabled: bool = True,
+    launch_admission=None,
 ) -> RecorderSettings:
     """Return the engine settings for one Listed Person.
 
@@ -141,6 +148,7 @@ def build_engine_settings(
         stream_username=stream_username,
         telegram_user_id=telegram_user_id,
         recording_identity_enabled=recording_identity_enabled,
+        launch_admission=launch_admission,
     )
 
 
@@ -200,6 +208,14 @@ class _Person:
         self.failed_starts = 0
         self.next_attempt: Optional[datetime.datetime] = None
         self.given_up = False
+        # Policy and closure state, kept separately from liveness and the
+        # Retry Limit: a policy hold never touches attempt counts.
+        self.membership_confirmed = False
+        self.policy_excluded = False
+        self.policy_awaiting_membership = False
+        self.policy_stopped = False
+        self.closure_pending = False
+        self.closure_warned = False
 
 
 class ListRecorderFarm:
@@ -222,6 +238,9 @@ class ListRecorderFarm:
         free_space_bytes=None,
         recording_day_rule=None,
         claim_book=None,
+        policy_runtime=None,
+        policy_source=None,
+        policy_clock=None,
     ):
         self._settings: StreamsSettings = settings
         if recorder_factory is None:
@@ -264,6 +283,24 @@ class ListRecorderFarm:
         self._disk_level: Optional[str] = None
         # The last announced number of running recordings.
         self._running_count = 0
+        # Live policy runtime.  Off creates none and reads no policy or cache.
+        self._policy_runtime = None
+        self._owns_policy_runtime = False
+        policy_settings = getattr(settings, "policy", None)
+        if policy_runtime is not None:
+            self._policy_runtime = policy_runtime
+        elif policy_settings is not None and policy_settings.enabled:
+            clock = policy_clock or (lambda: time.monotonic())
+            source = policy_source
+            if source is None:
+                source = build_policy_source(policy_settings, clock=clock)
+            runtime = PolicyRuntime(policy_settings, source=source, clock=clock)
+            runtime.start()
+            self._policy_runtime = runtime
+            self._owns_policy_runtime = True
+        # Safe per-person hold messages already announced, so repeated cycles
+        # stay quiet until the reason changes or the hold clears.
+        self._policy_hold_messages = {}
 
     # ------------------------------------------------------------------
     # Public surface
@@ -292,6 +329,11 @@ class ListRecorderFarm:
         """
         for person in self._people.values():
             self._stop_person(person)
+        if self._policy_runtime is not None:
+            try:
+                self._policy_runtime.stop()
+            except Exception as error:
+                logger.debug(f"Could not stop the recording policy refresher: {error}")
 
     # ------------------------------------------------------------------
     # The cycle
@@ -306,14 +348,171 @@ class ListRecorderFarm:
 
         if entries is None:
             self._log_unreadable_reply()
+            self._apply_policy(moment, usable_reply=False)
             self._supervise_all(moment)
+            self._announce_running_count()
             return
 
         self._log_reply_recovered()
         self._reconcile(moment, entries)
+        self._apply_policy(moment, usable_reply=True)
         self._supervise_all(moment)
         self._retry_failed_starts(moment)
         self._announce_running_count()
+
+    # ------------------------------------------------------------------
+    # Live recording policy
+    # ------------------------------------------------------------------
+
+    def _policy_check(self, username, telegram_user_id) -> PolicyCheck:
+        if self._policy_runtime is None:
+            return POLICY_OFF_CHECK
+        return self._policy_runtime.check(username, telegram_user_id)
+
+    def _admit_person(self, person: _Person) -> Optional[str]:
+        """Return a safe hold reason for a real launch, or None to allow it."""
+        check = self._policy_check(person.username, person.telegram_user_id)
+        if check.excluded:
+            return check.reason or "excluded by the recording policy"
+        if not check.allowed:
+            return check.reason or "the recording policy is not usable"
+        if person.closure_pending:
+            return "waiting for the previous recording to exit"
+        if person.policy_awaiting_membership and not person.membership_confirmed:
+            return "waiting for a usable Stream List reply to confirm membership"
+        return None
+
+    def _launch_admission_for(self, person: _Person):
+        def check():
+            return self._admit_person(person)
+
+        return check
+
+    def _note_policy_hold(
+        self, username: str, display_name: str, reason: Optional[str]
+    ) -> None:
+        """Log a person's policy hold once, and once when it clears."""
+        previous = self._policy_hold_messages.get(username)
+        if reason:
+            if previous == reason:
+                return
+            self._policy_hold_messages[username] = reason
+            logger.warning(
+                f"Recording for {display_name} is held by the recording "
+                f"policy: {reason}."
+            )
+            return
+        if previous is not None:
+            self._policy_hold_messages.pop(username, None)
+            logger.info(
+                f"The recording policy hold for {display_name} has cleared."
+            )
+
+    def _is_running(self, person: _Person) -> bool:
+        try:
+            return bool(person.recorder.is_running())
+        except Exception:
+            return False
+
+    def _ensure_policy_closed(self, person: _Person) -> bool:
+        """Close a policy-excluded child and confirm exit before replacement."""
+        running = self._is_running(person)
+        if not running and not person.closure_pending:
+            return True
+        if not running and person.closure_pending:
+            person.closure_pending = False
+            person.closure_warned = False
+            return True
+        closed = self._stop_person(person)
+        if running:
+            # A stopped running child must not be mistaken by engine supervise
+            # for a dropped child that wants an automatic reconnect.
+            person.policy_stopped = True
+        if closed and not self._is_running(person):
+            person.closure_pending = False
+            person.closure_warned = False
+            return True
+        person.closure_pending = True
+        if not person.closure_warned:
+            person.closure_warned = True
+            logger.warning(
+                f"Could not confirm that the List Recording for "
+                f"{person.clean_name} has stopped after a policy exclusion; "
+                f"no replacement will start until its exit is confirmed."
+            )
+        return False
+
+    def _apply_policy(self, moment, usable_reply: bool) -> None:
+        """Apply accepted rules to every tracked person on every cycle."""
+        runtime = self._policy_runtime
+        if runtime is None:
+            return
+        try:
+            runtime.maintain()
+        except Exception:
+            pass
+        for person in list(self._people.values()):
+            try:
+                check = self._policy_check(person.username, person.telegram_user_id)
+            except Exception as error:
+                logger.error(
+                    f"Could not evaluate the recording policy for "
+                    f"{person.clean_name} ({type(error).__name__}); holding starts."
+                )
+                continue
+
+            if check.excluded:
+                was_excluded = person.policy_excluded
+                person.policy_excluded = True
+                person.policy_awaiting_membership = True
+                person.membership_confirmed = False
+                self._note_policy_hold(
+                    person.username, person.clean_name, check.reason or "excluded"
+                )
+                if (
+                    not was_excluded
+                    and self._is_running(person)
+                ):
+                    logger.info(
+                        f"The recording policy excludes {person.clean_name}; "
+                        f"closing their List Recording through its normal stop path."
+                    )
+                self._ensure_policy_closed(person)
+                continue
+
+            if not check.allowed:
+                # Unavailable, cold, invalid or expired policy holds new
+                # children but does not stop an allowed running child.  An
+                # exclusion was handled above and stays effective.
+                self._note_policy_hold(
+                    person.username, person.clean_name, check.reason or "policy unavailable"
+                )
+                if person.closure_pending:
+                    self._ensure_policy_closed(person)
+                continue
+
+            if person.policy_awaiting_membership:
+                if usable_reply and person.membership_confirmed:
+                    person.policy_awaiting_membership = False
+                else:
+                    self._note_policy_hold(
+                        person.username,
+                        person.clean_name,
+                        "waiting for a usable Stream List reply to confirm membership",
+                    )
+                    if person.closure_pending:
+                        self._ensure_policy_closed(person)
+                    continue
+
+            if person.closure_pending:
+                self._ensure_policy_closed(person)
+                if person.closure_pending:
+                    continue
+
+            person.policy_excluded = False
+            # policy_stopped stays set until a fresh child starts, so engine
+            # supervise cannot mistake the policy stop for an ordinary drop.
+            self._note_policy_hold(person.username, person.clean_name, None)
 
     # ------------------------------------------------------------------
     # Disk guard
@@ -518,6 +717,11 @@ class ListRecorderFarm:
             )
             self._drop_conflicted_person(key, reason)
 
+        # A usable reply replaces the previous confirmation; policy-stopped
+        # people need a fresh usable reply containing them before a new child.
+        for person in self._people.values():
+            person.membership_confirmed = False
+
         present = set(entry_names) | set(malformed_only) | set(conflict_names)
         seen = set()
         for entry in entries:
@@ -562,6 +766,12 @@ class ListRecorderFarm:
             telegram_user_id = canonical_telegram_user_id(raw_id)
             if telegram_user_id is None:
                 return
+        policy_check = self._policy_check(entry.username, telegram_user_id)
+        if policy_check.excluded or not policy_check.allowed:
+            reason = policy_check.reason or "the recording policy is not usable"
+            self._note_policy_hold(entry.username, entry.username, reason)
+            return
+        self._note_policy_hold(entry.username, entry.username, None)
         try:
             lookup = self._claim_book.lookup(recording_day, entry.username)
             if getattr(lookup, "status", None) == "incomplete":
@@ -603,27 +813,36 @@ class ListRecorderFarm:
             return
 
         self._held.pop(entry.username, None)
-        engine = self._recorder_factory(
-            build_engine_settings(
-                self._settings,
-                entry.stream,
-                person_name,
-                self._recording_day_rule,
-                entry.username,
-                telegram_user_id,
-                True,
-            )
-        )
-        self._taken_names.add(person_name)
         person = _Person(
             entry.username,
             person_name,
             entry.stream,
-            engine,
+            None,
             telegram_user_id,
         )
+        person.membership_confirmed = True
+        person.recorder = self._make_recorder(
+            person, entry.stream, telegram_user_id
+        )
+        self._taken_names.add(person_name)
         self._people[key] = person
         self._start_person(person, moment)
+
+    def _make_recorder(
+        self, person: _Person, stream_url: str, telegram_user_id: Optional[str]
+    ):
+        return self._recorder_factory(
+            build_engine_settings(
+                self._settings,
+                stream_url,
+                person.clean_name,
+                self._recording_day_rule,
+                person.username,
+                telegram_user_id,
+                True,
+                self._launch_admission_for(person),
+            )
+        )
 
     def _update_person(self, person: _Person, entry: ListedStream, moment) -> None:
         """Bring one known person in line with their current entry."""
@@ -636,6 +855,7 @@ class ListRecorderFarm:
                 # A malformed hand-built row is ineligible and does not change
                 # the last good state or its Absence Grace.
                 return
+        person.membership_confirmed = True
         if person.stream_url != entry.stream:
             self._replace_address(person, entry, telegram_user_id, moment)
             return
@@ -667,20 +887,35 @@ class ListRecorderFarm:
             f"Clip and starting a new recording."
         )
         self._stop_person(person)
-        person.recorder = self._recorder_factory(
-            build_engine_settings(
-                self._settings,
-                entry.stream,
-                person.clean_name,
-                self._recording_day_rule,
-                person.username,
-                telegram_user_id,
-                True,
+        if self._is_running(person):
+            person.closure_pending = True
+            logger.warning(
+                f"The old List Recording for {person.clean_name} is still "
+                f"running after an address change; replacement is held until "
+                f"its exit is confirmed."
             )
+            return
+        person.closure_pending = False
+        person.closure_warned = False
+        person.recorder = self._make_recorder(
+            person, entry.stream, telegram_user_id
         )
         person.stream_url = entry.stream
         person.telegram_user_id = telegram_user_id
         person.misses = 0
+        policy_check = self._policy_check(person.username, telegram_user_id)
+        if policy_check.excluded or not policy_check.allowed:
+            reason = policy_check.reason or "the recording policy is not usable"
+            self._note_policy_hold(person.username, person.clean_name, reason)
+            if policy_check.excluded:
+                person.policy_excluded = True
+                person.policy_awaiting_membership = True
+                person.membership_confirmed = False
+            return
+        self._note_policy_hold(person.username, person.clean_name, None)
+        person.policy_excluded = False
+        person.policy_awaiting_membership = False
+        person.policy_stopped = False
         person.failed_starts = 0
         person.next_attempt = None
         person.given_up = False
@@ -710,20 +945,35 @@ class ListRecorderFarm:
             # A presence-only change never resets an exhausted Retry Limit.
             person.telegram_user_id = telegram_user_id
             return
-        person.recorder = self._recorder_factory(
-            build_engine_settings(
-                self._settings,
-                entry.stream,
-                person.clean_name,
-                self._recording_day_rule,
-                person.username,
-                telegram_user_id,
-                True,
+        if self._is_running(person):
+            person.closure_pending = True
+            logger.warning(
+                f"The old List Recording for {person.clean_name} is still "
+                f"running after an identity change; replacement is held until "
+                f"its exit is confirmed."
             )
+            return
+        person.closure_pending = False
+        person.closure_warned = False
+        person.recorder = self._make_recorder(
+            person, entry.stream, telegram_user_id
         )
         person.stream_url = entry.stream
         person.telegram_user_id = telegram_user_id
         person.misses = 0
+        policy_check = self._policy_check(person.username, telegram_user_id)
+        if policy_check.excluded or not policy_check.allowed:
+            reason = policy_check.reason or "the recording policy is not usable"
+            self._note_policy_hold(person.username, person.clean_name, reason)
+            if policy_check.excluded:
+                person.policy_excluded = True
+                person.policy_awaiting_membership = True
+                person.membership_confirmed = False
+            return
+        self._note_policy_hold(person.username, person.clean_name, None)
+        person.policy_excluded = False
+        person.policy_awaiting_membership = False
+        person.policy_stopped = False
         if person.next_attempt is None or moment >= person.next_attempt:
             self._start_person(person, moment)
 
@@ -747,14 +997,20 @@ class ListRecorderFarm:
         self._people.pop(key, None)
         self._taken_names.discard(person.clean_name)
 
-    def _stop_person(self, person: _Person) -> None:
-        """Stop one recording, keeping a broken engine from escaping."""
+    def _stop_person(self, person: _Person) -> bool:
+        """Stop one recording, keeping a broken engine from escaping.
+
+        Returns True only when no child is still running afterwards, so a
+        policy exclusion can suppress replacement until exit is confirmed.
+        """
         try:
             person.recorder.stop()
         except Exception as error:
             logger.error(
                 f"Could not stop the List Recording for {person.clean_name}: {error}"
             )
+            return False
+        return not self._is_running(person)
 
     # ------------------------------------------------------------------
     # Supervision and first-start retries
@@ -765,6 +1021,16 @@ class ListRecorderFarm:
         for person in self._people.values():
             if person.given_up:
                 # Nothing left to ask; the engine's line was written once.
+                continue
+            if (
+                person.policy_excluded
+                or person.policy_awaiting_membership
+                or person.policy_stopped
+                or person.closure_pending
+            ):
+                # A policy-excluded or awaiting-confirmation entry is started
+                # only by the farm's own reconciliation, never by engine
+                # reconnects, and a pending closure suppresses replacement.
                 continue
             try:
                 person.recorder.supervise(moment)
@@ -791,6 +1057,18 @@ class ListRecorderFarm:
         for person in self._people.values():
             if person.given_up:
                 continue
+            if (
+                person.policy_excluded
+                or person.policy_awaiting_membership
+                or person.closure_pending
+            ):
+                continue
+            if self._policy_runtime is not None:
+                check = self._policy_check(
+                    person.username, person.telegram_user_id
+                )
+                if check.excluded or not check.allowed:
+                    continue
             try:
                 status = person.recorder.status()
             except Exception as error:
@@ -807,6 +1085,10 @@ class ListRecorderFarm:
 
     def _start_person(self, person: _Person, moment) -> bool:
         """Start one recording, count a failure, and report whether it ran."""
+        hold = self._admit_person(person)
+        if hold is not None:
+            self._note_policy_hold(person.username, person.clean_name, hold)
+            return False
         try:
             started = person.recorder.start(moment)
         except Exception as error:
@@ -818,8 +1100,21 @@ class ListRecorderFarm:
         if started:
             person.failed_starts = 0
             person.next_attempt = None
+            person.policy_excluded = False
+            person.policy_stopped = False
+            self._note_policy_hold(person.username, person.clean_name, None)
             logger.info(f"List Recording started for {person.clean_name}.")
             return True
+
+        if getattr(person.recorder, "last_launch_held", False):
+            # A last-instant policy hold after a slow Stream Check is not a
+            # failed attempt: neither consume nor reset retry attempts.
+            reason = (
+                getattr(person.recorder, "last_launch_hold_reason", None)
+                or "the recording policy is not usable"
+            )
+            self._note_policy_hold(person.username, person.clean_name, reason)
+            return False
 
         person.failed_starts += 1
         if person.failed_starts >= self._settings.retry_limit:
@@ -1083,6 +1378,9 @@ def _log_startup(settings: StreamsSettings) -> None:
         f"Poll interval: {settings.poll_seconds:g} seconds; Clip length: "
         f"{settings.clip_seconds} seconds; Retry Limit: {settings.retry_limit}."
     )
+    policy_settings = getattr(settings, "policy", None)
+    if policy_settings is not None and not policy_settings.enabled:
+        logger.info("Recording policy mode: off.")
 
 
 def _sleep_rest_of_poll(poll_seconds: float, started: float) -> None:

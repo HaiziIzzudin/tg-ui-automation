@@ -134,6 +134,13 @@ STATUS_DISK_STOP = "disk-stop"
 # explicit start by the caller clears it.
 STATUS_GAVE_UP = "gave-up"
 
+# Internal outcomes of one real child launch attempt.  A policy hold is
+# deliberately distinct from a failed launch: a hold neither consumes nor
+# resets the Retry Limit or failure count.
+_LAUNCH_LAUNCHED = "launched"
+_LAUNCH_FAILED = "failed"
+_LAUNCH_HELD = "held"
+
 # The automator's own folder, used as the child's working directory exactly as
 # the old script ran next to the Recordings folder.
 _START_DIRECTORY = PROJECT_ROOT
@@ -390,6 +397,10 @@ class RecorderSettings:
     # recording and legacy callers keep it off.
     telegram_user_id: Optional[str] = None
     recording_identity_enabled: bool = False
+    # A last-instant launch gate: called immediately before every real child
+    # launch (and again after a slow Stream Check); None allows the launch, a
+    # safe text reason holds it without spending or resetting retry attempts.
+    launch_admission: Optional[Callable[[], Optional[str]]] = None
 
 
 def _first_clip_filename(
@@ -790,6 +801,10 @@ class Recorder:
         self._identity_book_instance = None
         self._active_identity_attempt = None
         self._identity_attempt_confirmed = False
+        # Publicly readable outcome of the last launch attempt, so the caller
+        # can tell a policy hold from a real failure.
+        self._last_launch_held = False
+        self._last_launch_hold_reason: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Process lifecycle
@@ -813,29 +828,65 @@ class Recorder:
         one moment the folder ever changes. A failed spawn is logged loudly and
         leaves the recorder ``stopped``; it never raises.
         """
+        recording_day = recording_day_for(self._settings, moment)
+        folder = clip_folder_for(self._settings, recording_day)
+
+        if self.is_running() and recording_day == self._recording_day:
+            logger.debug(
+                "The Recording Day has not changed; the current Clip keeps "
+                "recording into the folder it started in."
+            )
+            return True
+
+        # Check the launch gate before closing a running child or clearing
+        # retry state, so a held launch neither stops the current child,
+        # consumes attempts, nor resets a Given Up state.
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return False
+
+        saved = (
+            self._disk_stop,
+            self._retry_at,
+            self._gave_up,
+            self._failed_attempts,
+            self._recording_day,
+            self._clip_folder,
+            self._active_claim,
+        )
         self._disk_stop = False
         self._retry_at = None
         self._gave_up = False
         self._failed_attempts = 0
 
-        recording_day = recording_day_for(self._settings, moment)
-        folder = clip_folder_for(self._settings, recording_day)
-
+        had_running_day_change = False
         if self.is_running():
-            if recording_day == self._recording_day:
-                logger.debug(
-                    "The Recording Day has not changed; the current Clip keeps "
-                    "recording into the folder it started in."
-                )
-                return True
+            had_running_day_change = True
             self._close_clip_for_new_day(recording_day, folder)
 
         prepared = self._prepare_person_folder(recording_day)
         if prepared is None:
+            self._last_launch_held = False
+            self._last_launch_hold_reason = None
             return False
         self._recording_day = recording_day
         self._clip_folder = prepared
-        return self._start_child(moment)
+        outcome = self._launch_child(moment)
+        if outcome == _LAUNCH_HELD:
+            # Restore the attempt state a policy hold must never reset.
+            (
+                self._disk_stop,
+                self._retry_at,
+                self._gave_up,
+                self._failed_attempts,
+            ) = saved[:4]
+            if not had_running_day_change:
+                self._recording_day = saved[4]
+                self._clip_folder = saved[5]
+                self._active_claim = saved[6]
+            return False
+        return outcome == _LAUNCH_LAUNCHED
 
     def begin_new_day_if_needed(self, moment: datetime.datetime) -> bool:
         """Move a running recorder into a new Recording Day's folder.
@@ -862,6 +913,12 @@ class Recorder:
         if recording_day == self._recording_day:
             return False
 
+        # If policy holds the fresh day's child, keep the current child running.
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return False
+
         folder = clip_folder_for(self._settings, recording_day)
         self._close_clip_for_new_day(recording_day, folder)
         prepared = self._prepare_person_folder(recording_day)
@@ -869,7 +926,7 @@ class Recorder:
             return False
         self._recording_day = recording_day
         self._clip_folder = prepared
-        return self._start_child(moment)
+        return self._launch_child(moment) == _LAUNCH_LAUNCHED
 
     def use_recording_day_rule(self, rule) -> None:
         """Adopt *rule* as this recorder's answer to "which day is it?".
@@ -1045,25 +1102,58 @@ class Recorder:
         )
         self.stop()
 
-    def _start_child(self, moment: datetime.datetime) -> bool:
-        """Spawn the child in the folder this run already holds, and report it.
+    def _note_launch_held(self, reason: str) -> None:
+        self._last_launch_held = True
+        self._last_launch_hold_reason = reason or "launch held by the recording policy"
+        logger.debug(f"Recording launch held: {self._last_launch_hold_reason}")
 
-        Reconnection uses this too, and must keep its failed-attempt count, so
-        the caller owns the counting and the state around it. The folder is
-        the one the explicit start latched: a reconnection never moves a run to
-        another day. The folder is created here, just before the child starts,
-        so a Day Folder appears only when recording really begins.
-        """
+    def _admission_hold_reason(self) -> Optional[str]:
+        """Return a safe hold reason from the caller's launch gate, or None."""
+        check = self._settings.launch_admission
+        if check is None:
+            return None
+        try:
+            reason = check()
+        except Exception as error:
+            # Never expose a raw exception text that might carry a secret or
+            # body; hold safely instead.
+            logger.error(
+                "Could not check the recording policy before launch (%s); "
+                "holding the launch.",
+                type(error).__name__,
+            )
+            return "the recording policy check failed"
+        if reason:
+            return str(reason)
+        return None
+
+    @property
+    def last_launch_held(self) -> bool:
+        return self._last_launch_held
+
+    @property
+    def last_launch_hold_reason(self) -> Optional[str]:
+        return self._last_launch_hold_reason
+
+    def _launch_child(self, moment: datetime.datetime) -> str:
+        """Spawn one child or return launched, failed, or held."""
+        self._last_launch_held = False
+        self._last_launch_hold_reason = None
         if not self._settings.stream_url:
             logger.error(
                 "Cannot start recording: the stream address is empty. "
                 "Set RECORD_STREAM_URL to the stream address."
             )
-            return False
+            return _LAUNCH_FAILED
 
         if self.is_running():
             logger.debug("Recorder is already running; not starting a second one.")
-            return True
+            return _LAUNCH_LAUNCHED
+
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return _LAUNCH_HELD
 
         folder = self._clip_folder or self._settings.output_dir
         if self._settings.person_name:
@@ -1071,18 +1161,18 @@ class Recorder:
                 logger.error(
                     "Could not start recording: the Person Folder claim is missing."
                 )
-                return False
+                return _LAUNCH_FAILED
             ok, reason = self._claim_book().verify(self._active_claim)
             if not ok:
                 logger.error(reason)
-                return False
+                return _LAUNCH_FAILED
             folder = self._active_claim.folder_path
         else:
             try:
                 os.makedirs(folder, exist_ok=True)
             except OSError as error:
                 logger.error(f"Could not create the folder '{folder}': {error}")
-                return False
+                return _LAUNCH_FAILED
 
         identity_day = self._recording_day or recording_day_for(
             self._settings, moment
@@ -1093,7 +1183,7 @@ class Recorder:
                 logger.error(
                     "Cannot start recording: the Telegram account ID is malformed."
                 )
-                return False
+                return _LAUNCH_FAILED
             telegram_user_id = self._frozen_telegram_user_id()
             username = self._person_username()
             if telegram_user_id is not None:
@@ -1102,7 +1192,7 @@ class Recorder:
                 )
                 if not claim_result.ok:
                     logger.error(claim_result.reason)
-                    return False
+                    return _LAUNCH_FAILED
             try:
                 self._identity_book().reconcile_day(identity_day)
             except Exception as error:
@@ -1113,7 +1203,7 @@ class Recorder:
         reservation = self._reserve_first_clip(folder, moment)
         if not reservation.ok:
             logger.error(reservation.reason)
-            return False
+            return _LAUNCH_FAILED
 
         # Note what is already in the folder: those files belong to an earlier
         # run and are never announced. One closing scan builds the set directly,
@@ -1128,6 +1218,12 @@ class Recorder:
         command = build_ffmpeg_command(
             self._settings, start_index, folder, self._recording_day
         )
+        # Recheck the launch gate immediately before launching, even after a
+        # slow Stream Check or a background policy change.
+        hold = self._admission_hold_reason()
+        if hold is not None:
+            self._note_launch_held(hold)
+            return _LAUNCH_HELD
         identity_attempt = None
         if self._identity_enabled():
             try:
@@ -1166,7 +1262,7 @@ class Recorder:
                 f"'{self._settings.ffmpeg_path}': {error}"
             )
             self._child = None
-            return False
+            return _LAUNCH_FAILED
 
         self._active_identity_attempt = identity_attempt
         self._identity_attempt_confirmed = False
@@ -1180,7 +1276,11 @@ class Recorder:
             f"Recording started: a new Clip every {self._settings.clip_seconds} "
             f"seconds in '{folder}'."
         )
-        return True
+        return _LAUNCH_LAUNCHED
+
+    def _start_child(self, moment: datetime.datetime) -> bool:
+        """Spawn the child in the folder this run already holds, and report it."""
+        return self._launch_child(moment) == _LAUNCH_LAUNCHED
 
     def stop(self) -> bool:
         """Stop the recorder gracefully and never raise.
@@ -1311,7 +1411,13 @@ class Recorder:
             return
 
         self._retry_at = None
-        if not self._start_child(moment):
+        outcome = self._launch_child(moment)
+        if outcome == _LAUNCH_HELD:
+            # Stay due and recheck next cycle: a policy hold neither spends
+            # nor resets failure attempts.
+            self._retry_at = moment
+            return
+        if outcome == _LAUNCH_FAILED:
             self._failed_attempts += 1
             if self._reached_retry_limit():
                 # One line only, here, where the limit is reached; later
