@@ -31,6 +31,7 @@ from typing import List, Optional, Set, Tuple
 
 from . import day_folders
 from .file_safety import is_reparse_point
+from .stream_list import is_canonical_telegram_user_id
 
 # The recorder-owned bookkeeping folder inside the Clips folder. It sits beside
 # the Day Folders, never inside a Person Folder or a Day Folder, so cleanup can
@@ -87,6 +88,19 @@ class ClaimResult:
     ok: bool
     claim: Optional[RecordingClaim] = None
     reason: str = ""
+
+
+IDENTITY_CLAIM_FORMAT_VERSION = 1
+
+
+@dataclass(frozen=True)
+class IdentityClaimResult:
+    """The answer to the per-day account-ID continuity check for one name."""
+
+    ok: bool
+    telegram_user_id: Optional[str] = None
+    reason: str = ""
+    conflict: bool = False
 
 
 def _sha256(text: str) -> str:
@@ -220,6 +234,16 @@ class RecordingClaimBook:
 
     def _clips_dir(self, recording_day: datetime.date) -> str:
         return os.path.join(self._day_dir(recording_day), "clips")
+
+    def _identities_dir(self, recording_day: datetime.date) -> str:
+        return os.path.join(self._day_dir(recording_day), "identities")
+
+    def _identity_claim_file(
+        self, recording_day: datetime.date, username: str
+    ) -> str:
+        return os.path.join(
+            self._identities_dir(recording_day), _sha256(username) + ".json"
+        )
 
     def _claim_file(self, recording_day: datetime.date, username: str) -> str:
         return os.path.join(
@@ -876,8 +900,177 @@ class RecordingClaimBook:
             return ClaimResult(True)
 
     # ------------------------------------------------------------------
+    # Per-day Telegram account-ID continuity check
+    # ------------------------------------------------------------------
+
+    def reserve_identity(
+        self,
+        recording_day: datetime.date,
+        username: str,
+        telegram_user_id: Optional[str],
+    ) -> IdentityClaimResult:
+        """Reserve or check a known account ID for one exact name and day.
+
+        Unknown (``None``) is never checked and never borrows a saved ID. A
+        known ID is durably tied to the exact username and Recording Day under
+        the same per-day lock as folder claims, so a restart or concurrent
+        start cannot assert a different known ID for that name/day. The claim
+        is a veto only; it never establishes folder or media ownership.
+        """
+        if not isinstance(username, str) or not username:
+            return IdentityClaimResult(False, reason="The exact username is empty.")
+        if telegram_user_id is None:
+            return IdentityClaimResult(True, None)
+        if not is_canonical_telegram_user_id(telegram_user_id):
+            return IdentityClaimResult(
+                False,
+                reason="The Telegram account ID is not a canonical account ID.",
+            )
+        path = self._identity_claim_file(recording_day, username)
+        try:
+            _ensure_directory(self._day_dir(recording_day))
+            _ensure_directory(self._identities_dir(recording_day))
+        except OSError as exc:
+            return IdentityClaimResult(
+                False,
+                reason=(
+                    f"Could not create the recording identity bookkeeping under "
+                    f"'{self._root}': {exc}"
+                ),
+            )
+
+        with self._day_lock(recording_day) as acquired:
+            if not acquired:
+                return IdentityClaimResult(
+                    False,
+                    reason=(
+                        f"The recording claim bookkeeping for {recording_day} is busy; "
+                        "try again shortly."
+                    ),
+                )
+            try:
+                return self._reserve_identity_locked(
+                    recording_day, username, telegram_user_id, path
+                )
+            except OSError as exc:
+                return IdentityClaimResult(
+                    False,
+                    reason=f"Could not reserve the Telegram account ID for {username!r}: {exc}",
+                )
+
+    def check_identity(
+        self,
+        recording_day: datetime.date,
+        username: str,
+        telegram_user_id: Optional[str],
+    ) -> IdentityClaimResult:
+        """Alias for :meth:`reserve_identity` used by launch paths."""
+        return self.reserve_identity(recording_day, username, telegram_user_id)
+
+    def _reserve_identity_locked(
+        self,
+        recording_day: datetime.date,
+        username: str,
+        telegram_user_id: str,
+        path: str,
+    ) -> IdentityClaimResult:
+        if os.path.lexists(path):
+            stored, problem = self._read_identity_claim(
+                path, recording_day, username
+            )
+            if stored is None:
+                return IdentityClaimResult(
+                    False,
+                    reason=(
+                        f"The Telegram account-ID claim for exact username "
+                        f"{username!r} on {recording_day} is incomplete: {problem}"
+                    ),
+                )
+            if stored == telegram_user_id:
+                return IdentityClaimResult(True, stored)
+            return IdentityClaimResult(
+                False,
+                stored,
+                reason=(
+                    f"Conflicting Telegram account ID for exact username "
+                    f"{username!r} on {recording_day}; starts are held."
+                ),
+                conflict=True,
+            )
+        record = {
+            "version": IDENTITY_CLAIM_FORMAT_VERSION,
+            "username": username,
+            "recording_day": recording_day.isoformat(),
+            "telegram_user_id": telegram_user_id,
+        }
+        try:
+            self._write_new_json(path, record)
+        except FileExistsError:
+            stored, problem = self._read_identity_claim(path, recording_day, username)
+            if stored is None:
+                return IdentityClaimResult(
+                    False,
+                    reason=(
+                        f"The Telegram account-ID claim for exact username "
+                        f"{username!r} on {recording_day} is incomplete: {problem}"
+                    ),
+                )
+            if stored == telegram_user_id:
+                return IdentityClaimResult(True, stored)
+            return IdentityClaimResult(
+                False,
+                stored,
+                reason=(
+                    f"Conflicting Telegram account ID for exact username "
+                    f"{username!r} on {recording_day}; starts are held."
+                ),
+                conflict=True,
+            )
+        return IdentityClaimResult(True, telegram_user_id)
+
+    def lookup_identity(
+        self, recording_day: datetime.date, username: str
+    ) -> Optional[str]:
+        """Return the reserved known ID for one exact name/day, or None."""
+        path = self._identity_claim_file(recording_day, username)
+        if not os.path.lexists(path):
+            return None
+        stored, _problem = self._read_identity_claim(path, recording_day, username)
+        return stored
+
+    def _read_identity_claim(
+        self,
+        path: str,
+        recording_day: datetime.date,
+        username: str,
+    ) -> Tuple[Optional[str], str]:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return None, f"the record could not be read ({exc})"
+        if not isinstance(payload, dict):
+            return None, "the record is not a JSON object"
+        if payload.get("version") != IDENTITY_CLAIM_FORMAT_VERSION:
+            return None, "the record version is missing or unknown"
+        if payload.get("username") != username:
+            return None, "the stored exact username does not match this person"
+        if payload.get("recording_day") != recording_day.isoformat():
+            return None, "the stored Recording Day does not match this folder's day"
+        value = payload.get("telegram_user_id")
+        if not is_canonical_telegram_user_id(value):
+            return None, "the stored Telegram account ID is malformed"
+        return value, ""
+
+    # ------------------------------------------------------------------
     # Locking
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def lock_day(self, recording_day: datetime.date):
+        """Public per-day lock shared by claims and identity bookkeeping."""
+        with self._day_lock(recording_day) as acquired:
+            yield acquired
 
     @contextmanager
     def _day_lock(self, recording_day: datetime.date):

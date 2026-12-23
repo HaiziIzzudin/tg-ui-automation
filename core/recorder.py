@@ -39,6 +39,7 @@ import datetime
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -50,8 +51,11 @@ from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Tuple
 
 from . import day_folders
+from . import recording_identity
+from .file_safety import is_reparse_point
 from .paths import PROJECT_ROOT
 from .recording_claims import RecordingClaimBook
+from .stream_list import canonical_telegram_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -381,6 +385,11 @@ class RecorderSettings:
     retry_limit: Optional[int] = None
     retry_reset_seconds: float = 120.0
     stream_username: str = ""
+    # Publisher identity frozen for this List Recording engine. Unknown is None
+    # or empty; a List Recorder engine turns the identity CSV book on. Screen
+    # recording and legacy callers keep it off.
+    telegram_user_id: Optional[str] = None
+    recording_identity_enabled: bool = False
 
 
 def _first_clip_filename(
@@ -776,6 +785,11 @@ class Recorder:
         self._claim_book_instance: Optional[RecordingClaimBook] = None
         self._active_claim = None
         self._clip_owner = uuid.uuid4().hex
+        # The current List Recording child attempt and its frozen publisher
+        # identity. Only List Recording turns this on.
+        self._identity_book_instance = None
+        self._active_identity_attempt = None
+        self._identity_attempt_confirmed = False
 
     # ------------------------------------------------------------------
     # Process lifecycle
@@ -875,6 +889,104 @@ class Recorder:
             )
         return self._claim_book_instance
 
+    def _identity_book(self):
+        if self._identity_book_instance is None:
+            self._identity_book_instance = recording_identity.RecordingIdentityBook(
+                self._settings.output_dir,
+                self._settings.folder_prefix,
+                claim_book=self._claim_book(),
+            )
+        return self._identity_book_instance
+
+    def _identity_enabled(self) -> bool:
+        return bool(self._settings.recording_identity_enabled)
+
+    def _frozen_telegram_user_id(self) -> Optional[str]:
+        raw = self._settings.telegram_user_id
+        if raw is None or raw == "":
+            return None
+        return canonical_telegram_user_id(raw)
+
+    def _confirm_identity_output(self) -> None:
+        """Confirm one attempt's first real nonempty Clip, if it exists."""
+        if not self._identity_enabled():
+            return
+        attempt = self._active_identity_attempt
+        if attempt is None or self._identity_attempt_confirmed:
+            return
+        folder = self._clip_folder or self._settings.output_dir
+        prefix = self._settings.clip_name_prefix
+        candidates = []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name in self._clips_at_start:
+                        continue
+                    if prefix and not name.startswith(prefix):
+                        continue
+                    if prefix and not name.lower().endswith(".mp4"):
+                        continue
+                    try:
+                        entry_stat = os.lstat(entry.path)
+                    except OSError:
+                        continue
+                    if is_reparse_point(entry_stat):
+                        continue
+                    if not stat.S_ISREG(entry_stat.st_mode):
+                        continue
+                    if entry_stat.st_size <= 0:
+                        continue
+                    candidates.append(name)
+        except OSError as error:
+            logger.debug(
+                f"Could not look for confirmed output in '{folder}': {error}"
+            )
+            return
+        if not candidates:
+            return
+        first_name = min(candidates)
+        day_folder = self._identity_book().day_folder_path(attempt.recording_day)
+        clip_path = os.path.join(folder, first_name)
+        try:
+            relative = os.path.relpath(clip_path, day_folder)
+        except ValueError:
+            return
+        if os.path.isabs(relative) or relative == ".." or relative.startswith(".." + os.sep):
+            return
+        relative = relative.replace(os.sep, "/").replace("\\", "/")
+        try:
+            result = self._identity_book().confirm_attempt(attempt, relative)
+        except Exception as error:
+            logger.warning(
+                f"Could not record the confirmed Clip for {attempt.username!r}: {error}"
+            )
+            return
+        if result.event_durable:
+            self._identity_attempt_confirmed = True
+            if not result.published and result.reason:
+                logger.warning(result.reason)
+        else:
+            logger.warning(
+                result.reason
+                or f"Could not confirm the Clip output for {attempt.username!r}."
+            )
+
+    def _finish_identity_attempt(self) -> None:
+        attempt = self._active_identity_attempt
+        if attempt is None:
+            return
+        if not self._identity_attempt_confirmed:
+            try:
+                self._identity_book().finish_unconfirmed(attempt)
+            except Exception as error:
+                logger.warning(
+                    f"Could not record the unconfirmed attempt for "
+                    f"{attempt.username!r}: {error}"
+                )
+        self._active_identity_attempt = None
+        self._identity_attempt_confirmed = False
+
     def _person_username(self) -> str:
         return self._settings.stream_username or self._settings.person_name
 
@@ -972,6 +1084,32 @@ class Recorder:
                 logger.error(f"Could not create the folder '{folder}': {error}")
                 return False
 
+        identity_day = self._recording_day or recording_day_for(
+            self._settings, moment
+        )
+        if self._identity_enabled():
+            raw_id = self._settings.telegram_user_id
+            if raw_id not in (None, "") and canonical_telegram_user_id(raw_id) is None:
+                logger.error(
+                    "Cannot start recording: the Telegram account ID is malformed."
+                )
+                return False
+            telegram_user_id = self._frozen_telegram_user_id()
+            username = self._person_username()
+            if telegram_user_id is not None:
+                claim_result = self._claim_book().reserve_identity(
+                    identity_day, username, telegram_user_id
+                )
+                if not claim_result.ok:
+                    logger.error(claim_result.reason)
+                    return False
+            try:
+                self._identity_book().reconcile_day(identity_day)
+            except Exception as error:
+                logger.warning(
+                    f"Could not reconcile the recording identity CSV: {error}"
+                )
+
         reservation = self._reserve_first_clip(folder, moment)
         if not reservation.ok:
             logger.error(reservation.reason)
@@ -990,6 +1128,25 @@ class Recorder:
         command = build_ffmpeg_command(
             self._settings, start_index, folder, self._recording_day
         )
+        identity_attempt = None
+        if self._identity_enabled():
+            try:
+                started_at = recording_identity.format_started_at(
+                    recording_identity.local_now()
+                )
+                day_folder = self._identity_book().day_folder_path(identity_day)
+                identity_attempt = self._identity_book().begin_attempt(
+                    identity_day,
+                    self._person_username(),
+                    self._frozen_telegram_user_id(),
+                    started_at,
+                    day_folder,
+                )
+            except Exception as error:
+                logger.warning(
+                    f"Could not begin the recording identity attempt: {error}"
+                )
+                identity_attempt = None
         try:
             child = subprocess.Popen(
                 command,
@@ -999,6 +1156,11 @@ class Recorder:
                 cwd=_START_DIRECTORY,
             )
         except Exception as error:
+            if identity_attempt is not None:
+                try:
+                    self._identity_book().mark_attempt_failed(identity_attempt)
+                except Exception:
+                    pass
             logger.error(
                 f"Could not start the recorder program "
                 f"'{self._settings.ffmpeg_path}': {error}"
@@ -1006,6 +1168,8 @@ class Recorder:
             self._child = None
             return False
 
+        self._active_identity_attempt = identity_attempt
+        self._identity_attempt_confirmed = False
         self._child = child
         # Straight after the spawn: this child must end when this program
         # ends, however it ends, including a hard kill.
@@ -1030,21 +1194,26 @@ class Recorder:
         file once more.
         """
         self._retry_at = None
+        self._confirm_identity_output()
+
+        child = self._child
+        self._child = None
+        closed = False
+        if child is not None:
+            try:
+                closed = self._shut_down(child)
+            except Exception as error:
+                logger.error(
+                    f"Unexpected problem while stopping the recorder: {error}"
+                )
+                closed = False
+            self._confirm_identity_output()
+        self._finish_identity_attempt()
         self._last_clip = None
         self._clips_at_start = set()
         # A normal stop never dumps the child's last words; forget the reader.
         self._reader = None
-
-        child = self._child
-        self._child = None
-        if child is None:
-            return False
-
-        try:
-            return self._shut_down(child)
-        except Exception as error:
-            logger.error(f"Unexpected problem while stopping the recorder: {error}")
-            return False
+        return closed
 
     def stop_for_disk(self) -> bool:
         """Stop for critically low disk space and block reconnection.
@@ -1086,6 +1255,16 @@ class Recorder:
         This is also the call the monitor cycle makes every cycle while
         recording, so the Current Clip is announced from here.
         """
+        self._confirm_identity_output()
+        if not self.is_running():
+            self._finish_identity_attempt()
+        if self._identity_enabled() and self._recording_day is not None:
+            try:
+                self._identity_book().retry_publish(self._recording_day)
+            except Exception as error:
+                logger.debug(
+                    f"Could not retry the recording identity CSV: {error}"
+                )
         self._announce_current_clip()
 
         if self._disk_stop:
