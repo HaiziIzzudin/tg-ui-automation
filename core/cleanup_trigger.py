@@ -33,8 +33,6 @@ from .schedule import Schedule
 # written, so there is never a day for the cleanup to take.
 _RECORDING_MODES = ("long-living", "follow-schedule")
 
-_SECONDS_PER_DAY = 24 * 60 * 60
-
 
 def last_end_of(
     schedule: Schedule, recording_day: datetime.date
@@ -43,26 +41,18 @@ def last_end_of(
 
     A Time Range belongs to the day on which it *began*, which is what makes a
     range crossing midnight end on the next calendar day. The latest end is
-    therefore found by anchoring each range that begins on *recording_day* to
-    that date and taking the furthest moment it reaches.
+    therefore found from the effective ranges that begin on *recording_day*,
+    with a tail clipped at midnight when the following date has a Date
+    Override, and a Date Override replacing that day's ordinary ranges
+    (possibly with none at all for a Holiday Closure).
 
-    ``None`` means no Time Range begins on that day at all, which happens for a
-    Schedule with gaps between its days.
+    ``None`` means no effective Time Range begins on that day at all, which
+    happens for a Schedule with gaps between its days or a closed date.
     """
-    midnight = datetime.datetime.combine(recording_day, datetime.time())
-    last_end: Optional[datetime.datetime] = None
-    for entry in schedule.entries:
-        if recording_day.weekday() not in entry.days:
-            continue
-        for time_range in entry.ranges:
-            length = time_range.end - time_range.start
-            if length <= 0:
-                # A range whose end is not after its start crosses midnight.
-                length += _SECONDS_PER_DAY
-            end = midnight + datetime.timedelta(seconds=time_range.start + length)
-            if last_end is None or end > last_end:
-                last_end = end
-    return last_end
+    ranges = schedule.ranges_starting_on(recording_day)
+    if not ranges:
+        return None
+    return max(end for _start, end in ranges)
 
 
 class CleanupTrigger:
@@ -76,7 +66,10 @@ class CleanupTrigger:
 
     def __init__(self) -> None:
         self._previous_moment: Optional[datetime.datetime] = None
-        self._last_inside: Optional[datetime.datetime] = None
+        # The actual Recording Day observed while the clock was allowed. Kept
+        # as a date, not a moment, so a live Schedule edit cannot relabel an
+        # earlier observation by re-querying it under newer rules.
+        self._observed_day: Optional[datetime.date] = None
         # The days this run has already handed over. One automatic run covers
         # exactly one day, and no day is ever offered twice in one run; a set
         # keeps that true even when a Schedule names days out of order.
@@ -96,15 +89,15 @@ class CleanupTrigger:
             # period is forgotten too: a mode switched back on later must not
             # act on an instant from before the pause.
             self._previous_moment = moment
-            self._last_inside = None
+            self._observed_day = None
             return None
 
         if recording_mode == "follow-schedule" and schedule is not None:
             day = self._day_left_by_schedule(moment, schedule)
         else:
-            # The clock path has no use for an instant seen inside a period, and
-            # a Schedule that comes back must not act on one from before the gap.
-            self._last_inside = None
+            # The clock path has no use for a day seen inside a period, and a
+            # Schedule that comes back must not act on one from before the gap.
+            self._observed_day = None
             day = self._day_left_by_clock(moment, cleanup_time)
 
         self._previous_moment = moment
@@ -130,23 +123,28 @@ class CleanupTrigger:
         check a day with a lunch break would be cleaned at lunch time.
         """
         if schedule.is_allowed(moment):
-            self._last_inside = moment
+            self._observed_day = schedule.recording_day(moment)
             return None
 
-        if self._last_inside is None:
+        if self._observed_day is None:
             # The automator started outside every period: there is no change
-            # here to act on, and no earlier instant to name a day from.
+            # here to act on, and no earlier day to name.
             return None
 
-        last_inside = self._last_inside
-        day = schedule.recording_day(last_inside)
+        day = self._observed_day
         last_end = last_end_of(schedule, day)
-        if last_end is not None and moment < last_end:
-            # Still a later Time Range to come on this day. The last instant
-            # seen inside is kept: if the machine sleeps through that later
-            # range, the first cycle after it still names the right day.
+        if last_end is None:
+            # A live edit removed every effective range for the observed day:
+            # it has no current final end, so clear the observation without
+            # inventing an offer.
+            self._observed_day = None
             return None
-        self._last_inside = None
+        if moment < last_end:
+            # Still a later Time Range to come on this day. The observed day is
+            # kept: if the machine sleeps through that later range, the first
+            # cycle after it still names the right day.
+            return None
+        self._observed_day = None
         return day
 
     # -- Long-living and no Schedule: the clock reaches the setting ------
