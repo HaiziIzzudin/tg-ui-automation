@@ -1350,6 +1350,55 @@ class Recorder:
         self._flush_identity_attempts()
         return True
 
+    def forced_stop_interruption(self) -> dict:
+        """Describe the work a forced stop interrupts, without inventing output."""
+        attempt = self._active_identity_attempt
+        day = self._recording_day or (
+            attempt.recording_day if attempt is not None else None
+        )
+        return {
+            "recorder": "screen/long-living recording"
+            if not self._settings.person_name
+            else "List Recording child",
+            "recording_day": day.isoformat() if day is not None else "",
+            "clip_folder": self._clip_folder or "",
+            "current_clip": self._last_clip or "",
+            "username": (
+                attempt.username
+                if attempt is not None
+                else self._person_username()
+            ),
+        }
+
+    def prepare_forced_stop(self) -> None:
+        """Persist interrupted-work status without claiming a clean Clip close.
+
+        A still-unconfirmed attempt is recorded as unconfirmed (no CSV row is
+        fabricated); any previously confirmed event stays durable and its CSV
+        publication is retried without harming the last complete CSV.
+        """
+        try:
+            self._finish_identity_attempt()
+        except Exception as error:
+            logger.warning(
+                f"Could not record the interrupted recording attempt: {error}"
+            )
+        try:
+            self._flush_identity_attempts()
+        except Exception as error:
+            logger.warning(
+                f"Could not retry the recording identity CSV: {error}"
+            )
+
+    def finish_forced_stop(self) -> None:
+        """Forget the handle only after a verified forced exit."""
+        self._child = None
+        self._child_identity = None
+        self._reader = None
+        self._last_clip = None
+        self._clips_at_start = set()
+        self._retry_at = None
+
     def stop_cooperatively(self, timeout_seconds: float) -> bool:
         """Ask the child to quit and verify it actually left; never force-kill.
 

@@ -39,6 +39,11 @@ logging.getLogger("obsws_python").setLevel(logging.CRITICAL + 1)
 OBS_EXE = "obs64.exe"
 OBS_LAUNCH_FLAGS = ("--minimize-to-tray", "--disable-missing-files-check")
 
+# The positive identity of the last OBS process this program itself launched.
+# A process that was already running before the Automator started is never
+# recorded here and therefore can never be force-closed by the reboot handoff.
+_LAST_OBS_LAUNCH = {"identity": None}
+
 # The two answers OBS gives about its stream output.
 STATE_LIVE = "live"
 STATE_IDLE = "idle"
@@ -243,7 +248,7 @@ def launch_obs(settings: BroadcastSettings) -> bool:
 
     folder = os.path.dirname(path) or "."
     try:
-        subprocess.Popen(
+        child = subprocess.Popen(
             [path, *OBS_LAUNCH_FLAGS],
             cwd=folder,
             stdin=subprocess.DEVNULL,
@@ -254,6 +259,12 @@ def launch_obs(settings: BroadcastSettings) -> bool:
     except Exception as error:
         logger.error(f"Could not open OBS from '{path}': {error}")
         return False
+    try:
+        from . import handoff as _handoff
+
+        _LAST_OBS_LAUNCH["identity"] = _handoff.identity_for_handle(child)
+    except Exception:
+        _LAST_OBS_LAUNCH["identity"] = None
     return True
 
 
@@ -378,6 +389,7 @@ class Broadcaster:
         self._exhausted = False
         self._trouble = None
         self._disabled_for_run = False
+        self._owned_obs_identities = []
         # Whether the stop work of this episode is already done. An episode is
         # one stretch of "no stream wanted"; a wanted check starts a new one.
         self._stop_done = False
@@ -439,6 +451,31 @@ class Broadcaster:
         """Return the last known state of the stream."""
         return bool(self._live)
 
+    def owned_obs_identities(self):
+        """Return positive identities of OBS processes this run itself started."""
+        return tuple(self._owned_obs_identities)
+
+    def forget_owned_obs_identity(self, identity) -> None:
+        """Drop one proved-gone owned OBS identity from the tracking list."""
+        if identity is None:
+            return
+        self._owned_obs_identities = [
+            item
+            for item in self._owned_obs_identities
+            if not (
+                item.pid == identity.pid
+                and item.create_time == identity.create_time
+            )
+        ]
+
+    def _launch_owned_obs(self, settings: BroadcastSettings) -> bool:
+        _LAST_OBS_LAUNCH["identity"] = None
+        started = launch_obs(settings)
+        identity = _LAST_OBS_LAUNCH["identity"]
+        if started and identity is not None and getattr(identity, "pid", None) is not None:
+            self._owned_obs_identities.append(identity)
+        return started
+
     # ------------------------------------------------------------------
     # Startup
     # ------------------------------------------------------------------
@@ -473,7 +510,7 @@ class Broadcaster:
             logger.debug("Broadcast: OBS is already running; leaving it alone.")
             return
 
-        if launch_obs(self._settings):
+        if self._launch_owned_obs(self._settings):
             logger.info("Broadcast: opened OBS and left it in the tray.")
         else:
             # launch_obs already said why; the next wanted check tries again.
@@ -588,7 +625,7 @@ class Broadcaster:
             return
 
         self._restarts += 1
-        if launch_obs(self._settings):
+        if self._launch_owned_obs(self._settings):
             logger.info(
                 "Broadcast: OBS was not running; opened it "
                 f"({self._restarts} of {limit})."
@@ -687,7 +724,7 @@ class Broadcaster:
 
         quit_obs(self._settings)
         self._restarts += 1
-        reopened = launch_obs(self._settings)
+        reopened = self._launch_owned_obs(self._settings)
         # A fresh clock: the new OBS gets its own two minutes before anything
         # else is killed. The trouble memory stays, because the same reason is
         # still the same reason and the log only speaks on change.

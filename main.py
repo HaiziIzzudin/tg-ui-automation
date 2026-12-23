@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import time
+import contextlib
 import datetime
 import subprocess
 import shutil
@@ -2310,6 +2311,29 @@ class ListRecorderSupervisor:
             return [], ""
         return handoff.descendant_identities(pid)
 
+    def is_adopted(self) -> bool:
+        """Return True when the helper was already running before adoption."""
+        return self._adopted is not None
+
+    def forced_stop_interruption(self, descendants=()) -> dict:
+        """Describe preserved List Recording work when the helper is forced."""
+        return {
+            "list_recorder": "owned List Recorder helper",
+            "child_writers": len(tuple(descendants)),
+            "open_clips": (
+                "open List Clips may be incomplete and are preserved for "
+                "normal recovery"
+            ),
+            "recording_identity": (
+                "confirmed CSV events stay durable and the last complete CSV "
+                "is retained; no CSV row is fabricated"
+            ),
+        }
+
+    def finish_forced_stop(self) -> None:
+        """Forget the handle only after a verified forced exit."""
+        self._forget()
+
     def stop_cooperatively(self, timeout_seconds=90.0, clock=None, sleep=None) -> tuple:
         """Ask the helper to stop and verify positive exit + safe closure.
 
@@ -2736,6 +2760,7 @@ class CleanupChild:
         self._child = None
         self._child_identity = None
         self._stop_requested = False
+        self._day_folder = None
 
     def is_running(self) -> bool:
         """Return True while the cleanup started here is still there."""
@@ -2745,6 +2770,19 @@ class CleanupChild:
 
     def owned_identity(self):
         return self._child_identity
+
+    def forced_stop_interruption(self) -> dict:
+        """Describe preserved cleanup work when a safe-boundary worker is forced."""
+        return {
+            "cleanup_day_folder": self._day_folder or "",
+            "pending_status": "preserved in the Day Note",
+            "originals": "preserved; no completion or recycle authority is created",
+        }
+
+    def finish_forced_stop(self) -> None:
+        """Forget the handle only after a verified forced exit."""
+        self._child = None
+        self._child_identity = None
 
     def _verify_cleanup_exit(self) -> tuple:
         child = self._child
@@ -2829,6 +2867,7 @@ class CleanupChild:
                 str(day_folder), self.program_path, self.interpreter
             )
             self._child_identity = handoff.identity_for_handle(self._child)
+            self._day_folder = str(day_folder)
         except Exception as error:
             self._child = None
             self._child_identity = None
@@ -3286,7 +3325,9 @@ def log_reboot_startup() -> None:
         f"{planned_reboot.format_after_days(settings)} day(s) of Windows "
         f"uptime; maintenance window(s) {planned_reboot.windows_text(settings)}; "
         "reboot during an Allowed Period: "
-        f"{'allowed' if settings.allow_during_allowed_period else 'not allowed'}."
+        f"{'allowed' if settings.allow_during_allowed_period else 'not allowed'}; "
+        "hung worker fallback: "
+        f"{'on (up to 30 more seconds)' if settings.force_hung_workers else 'off (clean stop required)'}."
     )
     _reboot_runtime()["last_log_key"] = ("startup-armed",)
 
@@ -3353,6 +3394,37 @@ def _terminal_payload(current, boot_id, phase, reason, moment):
         updated_at=text,
         reason=reason,
         previous_boot=current.get("previous_boot"),
+        forced_stops=current.get("forced_stops"),
+        recovery=current.get("recovery"),
+    )
+
+
+def _append_forced_stop_payload(current, boot_id, record, recovery, moment):
+    current = current or {}
+    if current.get("phase") != PHASE_PREPARING:
+        raise handoff.HandoffStateError(
+            "the preparing phase is not durable; refusing to force-close a worker"
+        )
+    if boot_id and current.get("boot_identity") != boot_id:
+        raise handoff.HandoffStateError(
+            "the durable preparing phase belongs to another boot"
+        )
+    forced = list(current.get("forced_stops") or ())
+    forced.append(dict(record))
+    recoveries = list(current.get("recovery") or ())
+    recoveries.append(dict(recovery))
+    return handoff.new_state(
+        PHASE_PREPARING,
+        boot_identity=boot_id or current.get("boot_identity"),
+        attempt_boot=current.get("attempt_boot") or boot_id,
+        prepared_at=current.get("prepared_at"),
+        submitted_at=current.get("submitted_at"),
+        submitted_at_epoch=current.get("submitted_at_epoch"),
+        updated_at=_format_moment(moment),
+        reason=current.get("reason") or "",
+        previous_boot=current.get("previous_boot"),
+        forced_stops=forced,
+        recovery=recoveries,
     )
 
 
@@ -3385,6 +3457,8 @@ def _submitting_payload(current, boot_id, moment):
         updated_at=text,
         reason="",
         previous_boot=current.get("previous_boot"),
+        forced_stops=current.get("forced_stops"),
+        recovery=current.get("recovery"),
     )
 
 
@@ -3404,6 +3478,8 @@ def _accepted_payload(current, boot_id, outcome, moment):
         updated_at=_format_moment(moment),
         reason=outcome.reason or "request accepted by Windows",
         previous_boot=current.get("previous_boot"),
+        forced_stops=current.get("forced_stops"),
+        recovery=current.get("recovery"),
     )
 
 
@@ -3419,6 +3495,8 @@ def _uncertain_payload(current, boot_id, reason, moment):
         updated_at=_format_moment(moment),
         reason=reason or "the restart request result was uncertain",
         previous_boot=current.get("previous_boot"),
+        forced_stops=current.get("forced_stops"),
+        recovery=current.get("recovery"),
     )
 
 
@@ -3504,6 +3582,8 @@ def _reboot_reconcile_state(store, settings, boot_id, moment):
             updated_at=text,
             reason="new Windows boot confirmed; previous hold cleared",
             previous_boot=state_boot,
+            forced_stops=state.get("forced_stops"),
+            recovery=state.get("recovery"),
         )
         try:
             store.update(lambda _current: new_state)
@@ -3511,6 +3591,18 @@ def _reboot_reconcile_state(store, settings, boot_id, moment):
                 "Planned Windows reboot: new Windows boot confirmed; the "
                 "previous hold is cleared and normal work resumes."
             )
+            forced_stops = state.get("forced_stops") or ()
+            if forced_stops:
+                workers = ", ".join(
+                    str(item.get("worker") or "worker")
+                    for item in forced_stops
+                    if isinstance(item, dict)
+                )
+                logger.warning(
+                    "Planned Windows reboot: the previous boot had forced stop(s) "
+                    f"({workers}); preserved partial Clips, CSV events and cleanup "
+                    "pending work remain for normal recovery."
+                )
             runtime = _reboot_runtime()
             runtime["last_log_key"] = ("new-boot", boot_id)
             return "proceed", new_state
@@ -3678,6 +3770,12 @@ def _reboot_capture_worker_identities():
             if ident.create_time is None:
                 return None, "the running Daily Cleanup cannot be positively identified"
             identities.append(ident)
+    for obs_identity in reboot_owned_obs_identities():
+        if (
+            getattr(obs_identity, "pid", None) is not None
+            and getattr(obs_identity, "create_time", None) is not None
+        ):
+            identities.append(obs_identity)
     return identities, ""
 
 
@@ -3983,19 +4081,484 @@ def reboot_cycle_check(moment, explicit=False):
     return _reboot_attempt_handoff(moment, explicit, settings, boot_id, store)
 
 
-def reboot_force_close_hung_workers(step_label, deadline):
-    """Seam for the opt-in forced-close fallback added by the next ticket.
+_reboot_force_runtime = {}
 
-    This clean-stop build never force-closes a worker. The setting is parsed
-    and carried on ``RebootSettings.force_hung_workers``; the next ticket
-    replaces this seam with the bounded, positively identified forced stop.
-    Returning False here means the clean-stop failure remains a definite
-    no-request outcome.
-    """
-    return (
-        False,
-        "forced termination of hung workers is not available in this clean-stop build",
+
+def reboot_owned_obs_identities():
+    """Return positive identities of OBS processes this Automator started."""
+    broadcaster = _broadcaster
+    if broadcaster is None:
+        return ()
+    getter = getattr(broadcaster, "owned_obs_identities", None)
+    if callable(getter):
+        try:
+            return tuple(
+                item
+                for item in getter()
+                if item is not None and getattr(item, "pid", None) is not None
+            )
+        except Exception:
+            return ()
+    raw = getattr(broadcaster, "_owned_obs_identities", ())
+    return tuple(
+        item
+        for item in raw or ()
+        if item is not None and getattr(item, "pid", None) is not None
     )
+
+
+def _reboot_step_kind(step_label):
+    text = str(step_label or "").lower()
+    if "list recorder" in text:
+        return "list_recorder"
+    if "cleanup" in text:
+        return "cleanup"
+    if "broadcast" in text or "obs" in text:
+        return "broadcast"
+    if "recorder" in text:
+        return "recorder"
+    return ""
+
+
+def _reboot_positive_identity(identity):
+    if not isinstance(identity, handoff.ProcessIdentity):
+        return None, "the worker has no positive process identity"
+    if identity.pid is None:
+        return None, "the worker has no process id"
+    if identity.create_time is None:
+        return None, "the worker cannot be positively identified beyond its process id"
+    return identity, ""
+
+
+def _reboot_recorder_identity(worker):
+    if worker is None:
+        return None, "no owned recorder is present"
+    try:
+        running = worker.is_running() is True
+    except Exception:
+        running = False
+    if not running:
+        return None, "the owned recorder is not running"
+    identity = None
+    if isinstance(worker, Recorder):
+        identity = getattr(worker, "_child_identity", None)
+        if identity is None:
+            child = getattr(worker, "_child", None)
+            if child is not None:
+                identity = handoff.identity_for_handle(child)
+    else:
+        getter = getattr(worker, "owned_identity", None)
+        if callable(getter):
+            try:
+                identity = getter()
+            except Exception:
+                identity = None
+        if identity is None:
+            identity = getattr(worker, "_child_identity", None)
+    return _reboot_positive_identity(identity)
+
+
+def _reboot_list_recorder_identity(worker):
+    if worker is None:
+        return None, "no owned List Recorder is present"
+    if isinstance(worker, ListRecorderSupervisor) and worker.is_adopted():
+        return (
+            None,
+            "the adopted List Recorder was not started by this Automator and "
+            "cannot be force-closed; it must stop cooperatively",
+        )
+    if getattr(worker, "_adopted", None) is not None:
+        return (
+            None,
+            "the adopted List Recorder cannot be force-closed; it must stop "
+            "cooperatively",
+        )
+    try:
+        running = worker.is_running() is True
+    except Exception:
+        running = False
+    if not running:
+        return None, "the owned List Recorder is not running"
+    identity = None
+    getter = getattr(worker, "owned_identity", None)
+    if callable(getter):
+        try:
+            identity = getter()
+        except Exception:
+            identity = None
+    if identity is None:
+        identity = getattr(worker, "_child_identity", None)
+    return _reboot_positive_identity(identity)
+
+
+def _reboot_cleanup_identity(worker):
+    if worker is None:
+        return None, "no owned Daily Cleanup is present"
+    try:
+        running = worker.is_running() is True
+    except Exception:
+        running = False
+    if not running:
+        return None, "the owned Daily Cleanup is not running"
+    identity = None
+    getter = getattr(worker, "owned_identity", None)
+    if callable(getter):
+        try:
+            identity = getter()
+        except Exception:
+            identity = None
+    if identity is None:
+        identity = getattr(worker, "_child_identity", None)
+    return _reboot_positive_identity(identity)
+
+
+def _reboot_capture_descendants(identity):
+    if identity is None or identity.pid is None:
+        return [], ""
+    return handoff.descendant_identities(identity.pid)
+
+
+def _reboot_force_record(
+    kind, step_label, worker, identity, descendants, moment
+):
+    children = [item.as_dict() for item in descendants]
+    identity_dict = identity.as_dict()
+    if kind == "recorder":
+        detail_getter = getattr(worker, "forced_stop_interruption", None)
+        try:
+            detail = detail_getter() if callable(detail_getter) else {}
+        except Exception:
+            detail = {}
+        recovery_text = (
+            "the interrupted Clip is preserved for normal recovery and may be "
+            "incomplete; no clean close or CSV event is fabricated, and the "
+            "last complete CSV and durable confirmed events are retained"
+        )
+    elif kind == "list_recorder":
+        detail_getter = getattr(worker, "forced_stop_interruption", None)
+        try:
+            detail = (
+                detail_getter(tuple(descendants))
+                if callable(detail_getter)
+                else {}
+            )
+        except Exception:
+            detail = {}
+        recovery_text = (
+            "open List Clips may be incomplete and are preserved for normal "
+            "recovery; confirmed CSV events stay durable and the last complete "
+            "CSV is retained; no safe-stop acknowledgment or CSV row is "
+            "fabricated"
+        )
+    elif kind == "cleanup":
+        detail_getter = getattr(worker, "forced_stop_interruption", None)
+        try:
+            detail = detail_getter() if callable(detail_getter) else {}
+        except Exception:
+            detail = {}
+        recovery_text = (
+            "Daily Cleanup was force-closed only at a proved recoverable "
+            "boundary; pending status and Originals are preserved and a hand "
+            "run can recover the day; no Recording Day completion, new cleanup "
+            "offer, or recycle authority is created"
+        )
+    else:
+        detail = {"obs": "owned OBS process"}
+        recovery_text = (
+            "the owned OBS process was force-closed; no manually started or "
+            "foreign OBS process is touched"
+        )
+    recovery = {
+        "worker": step_label,
+        "kind": kind,
+        "identity": identity_dict,
+        "children": children,
+        "detail": detail,
+        "work_needing_recovery": recovery_text,
+    }
+    record = {
+        "worker": step_label,
+        "kind": kind,
+        "identity": identity_dict,
+        "children": children,
+        "forced_at": _format_moment(moment),
+        "work_needing_recovery": recovery_text,
+        "detail": detail,
+    }
+    return record, recovery
+
+
+def _reboot_force_terminate(identities, deadline):
+    """Terminate exact owned identities and verify each one actually left."""
+    pending = []
+    for identity in identities:
+        status, reason = handoff.identity_status(identity)
+        if status == "gone":
+            continue
+        if status != "live":
+            return False, reason
+        pending.append(identity)
+    if not pending:
+        return True, ""
+    # Ask every exact process to stop first, then use the force call only for
+    # something that is still positively live inside the bounded budget.
+    for identity in reversed(pending):
+        ok, reason = handoff.terminate_identity(identity, force=False)
+        if not ok and reason != "gone":
+            return False, f"{identity.describe()} could not be terminated: {reason}"
+
+    grace_deadline = min(deadline, time.monotonic() + 1.0)
+    while True:
+        remaining = []
+        for identity in pending:
+            status, reason = handoff.identity_status(identity)
+            if status == "gone":
+                continue
+            if status != "live":
+                return False, reason
+            remaining.append(identity)
+        if not remaining:
+            return True, ""
+        if time.monotonic() >= grace_deadline:
+            pending = remaining
+            break
+        time.sleep(0.1)
+
+    for identity in reversed(pending):
+        ok, reason = handoff.terminate_identity(identity, force=True)
+        if not ok and reason != "gone":
+            return False, f"{identity.describe()} could not be force-closed: {reason}"
+
+    while True:
+        remaining = []
+        for identity in pending:
+            status, reason = handoff.identity_status(identity)
+            if status == "gone":
+                continue
+            if status != "live":
+                return False, reason
+            remaining.append(identity)
+        if not remaining:
+            return True, ""
+        if time.monotonic() >= deadline:
+            names = ", ".join(item.describe() for item in remaining[:3])
+            return (
+                False,
+                f"the 30-second forced-stop budget expired with surviving owned "
+                f"writer(s): {names}",
+            )
+        time.sleep(0.1)
+
+
+def _reboot_clear_forced_worker(kind, worker, identity):
+    if kind == "recorder":
+        finisher = getattr(worker, "finish_forced_stop", None)
+        if callable(finisher):
+            finisher()
+        else:
+            for attr in ("_child", "_child_identity"):
+                if hasattr(worker, attr):
+                    try:
+                        setattr(worker, attr, None)
+                    except Exception:
+                        pass
+        if not isinstance(worker, Recorder) and hasattr(worker, "running"):
+            try:
+                setattr(worker, "running", False)
+            except Exception:
+                pass
+    elif kind == "list_recorder":
+        finisher = getattr(worker, "finish_forced_stop", None)
+        if callable(finisher):
+            finisher()
+        if not isinstance(worker, ListRecorderSupervisor) and hasattr(
+            worker, "running"
+        ):
+            try:
+                setattr(worker, "running", False)
+            except Exception:
+                pass
+    elif kind == "cleanup":
+        finisher = getattr(worker, "finish_forced_stop", None)
+        if callable(finisher):
+            finisher()
+        else:
+            for attr in ("_child", "_child_identity"):
+                if hasattr(worker, attr):
+                    try:
+                        setattr(worker, attr, None)
+                    except Exception:
+                        pass
+        if not isinstance(worker, CleanupChild) and hasattr(worker, "running"):
+            try:
+                setattr(worker, "running", False)
+            except Exception:
+                pass
+    elif kind == "broadcast":
+        broadcaster = _broadcaster
+        forget = getattr(broadcaster, "forget_owned_obs_identity", None)
+        if callable(forget):
+            try:
+                forget(identity)
+            except Exception:
+                pass
+
+
+def reboot_force_close_hung_workers(step_label, deadline):
+    """Bounded, positively identified forced stop of one hung owned worker.
+
+    Returns ``(forced, reason)``. This never kills a foreign, manually started,
+    adopted, uncertain, or unproved worker, never fabricates a clean-close
+    acknowledgment, and writes the interrupted work durably before any
+    termination.
+    """
+    context = _reboot_force_runtime or {}
+    store = context.get("store")
+    boot_id = context.get("boot_id")
+    moment = context.get("moment")
+    settings = context.get("settings")
+    if store is None:
+        return False, "no reboot handoff context is active for a forced stop"
+    if settings is not None and not settings.force_hung_workers:
+        return (
+            False,
+            "WINDOWS_REBOOT_FORCE_HUNG_WORKERS is off, so a clean stop is required",
+        )
+    kind = _reboot_step_kind(step_label)
+    if kind == "recorder":
+        worker = _recorder
+        identity, problem = _reboot_recorder_identity(worker)
+    elif kind == "list_recorder":
+        worker = _list_recorder
+        identity, problem = _reboot_list_recorder_identity(worker)
+    elif kind == "cleanup":
+        worker = _cleanup_child
+        identity, problem = _reboot_cleanup_identity(worker)
+    elif kind == "broadcast":
+        worker = _broadcaster
+        identities = reboot_owned_obs_identities()
+        live_owned = []
+        for candidate in identities:
+            checked, check_problem = _reboot_positive_identity(candidate)
+            if checked is None:
+                return False, check_problem
+            status, _reason = handoff.identity_status(checked)
+            if status == "unknown":
+                return False, _reason
+            if status != "gone":
+                live_owned.append(checked)
+        if not live_owned:
+            return (
+                False,
+                "no positively owned OBS process remains that may be force-closed; "
+                "a manually started or foreign OBS is never terminated",
+            )
+        identity = live_owned[0]
+        problem = ""
+    else:
+        return False, f"unknown worker step '{step_label}'"
+    if identity is None:
+        return False, problem
+    if time.monotonic() >= deadline:
+        return False, "the 30-second forced-stop budget expired"
+    status, status_reason = handoff.identity_status(identity)
+    if status == "unknown":
+        return False, f"ownership proof is unavailable: {status_reason}"
+
+    def run_force():
+        with contextlib.ExitStack() as stack:
+            if kind == "cleanup":
+                eligibility = stack.enter_context(
+                    handoff.worker_force_eligibility(
+                        "daily_cleanup",
+                        identity,
+                        day_folder=getattr(worker, "_day_folder", None),
+                    )
+                )
+                eligible, eligibility_reason = eligibility
+                if not eligible:
+                    return False, eligibility_reason
+            if status == "gone":
+                descendants, tree_problem = _reboot_capture_descendants(identity)
+                if descendants is None:
+                    return False, tree_problem
+                gone, gone_reason = handoff.verify_identities_gone(descendants)
+                if not gone:
+                    return False, f"an owned child writer survived: {gone_reason}"
+                _reboot_clear_forced_worker(kind, worker, identity)
+                return True, ""
+            descendants, tree_problem = _reboot_capture_descendants(identity)
+            if descendants is None:
+                return False, tree_problem
+            record, recovery = _reboot_force_record(
+                kind, step_label, worker, identity, descendants, moment
+            )
+            try:
+                store.update(
+                    lambda current: _append_forced_stop_payload(
+                        current, boot_id, record, recovery, moment
+                    )
+                )
+            except Exception as error:
+                return (
+                    False,
+                    "the interrupted work could not be recorded durably before "
+                    f"termination ({error}); the worker was not force-closed",
+                )
+            # Recheck the exact process and its owned children after the
+            # durable record and just before the first termination call.
+            recheck, recheck_reason = handoff.identity_status(identity)
+            if recheck == "unknown":
+                return False, f"ownership proof became unavailable: {recheck_reason}"
+            if recheck == "gone":
+                gone, gone_reason = handoff.verify_identities_gone(descendants)
+                if not gone:
+                    return False, f"an owned child writer survived: {gone_reason}"
+                _reboot_clear_forced_worker(kind, worker, identity)
+                return True, ""
+            later_descendants, later_problem = _reboot_capture_descendants(identity)
+            if later_descendants is None:
+                return False, later_problem
+            known = {(item.pid, item.create_time) for item in descendants}
+            combined = list(descendants)
+            for child in later_descendants:
+                key = (child.pid, child.create_time)
+                if key not in known:
+                    known.add(key)
+                    combined.append(child)
+            descendants = combined
+            if kind == "recorder":
+                preparer = getattr(worker, "prepare_forced_stop", None)
+                if callable(preparer):
+                    try:
+                        preparer()
+                    except Exception as error:
+                        logger.warning(
+                            "Planned Windows reboot: could not persist the "
+                            f"recorder's interrupted attempt status ({error})."
+                        )
+            if time.monotonic() >= deadline:
+                return False, "the 30-second forced-stop budget expired"
+            targets = list(descendants) + [identity]
+            ok, terminate_reason = _reboot_force_terminate(targets, deadline)
+            if not ok:
+                return False, terminate_reason
+            _reboot_clear_forced_worker(kind, worker, identity)
+            logger.warning(
+                f"Planned Windows reboot: forced stop completed for {step_label} "
+                f"({identity.describe()}); work needing recovery: "
+                f"{recovery.get('work_needing_recovery', '')}."
+            )
+            return True, ""
+
+    forced, reason = run_force()
+    if forced:
+        return True, ""
+    logger.warning(
+        f"Planned Windows reboot: forced stop of {step_label} was not used: "
+        f"{reason}."
+    )
+    return False, reason
 
 
 def _reboot_attempt_handoff(moment, explicit, settings, boot_id, store):
@@ -4029,6 +4592,15 @@ def _reboot_attempt_handoff(moment, explicit, settings, boot_id, store):
     )
     runtime["last_log_key"] = ("preparing", boot_id, text)
     deadline = time.monotonic() + 90.0
+    _reboot_force_runtime.clear()
+    _reboot_force_runtime.update(
+        {
+            "store": store,
+            "boot_id": boot_id,
+            "moment": moment,
+            "settings": settings,
+        }
+    )
     try:
         ok, reason = _reboot_preflight_ownership()
         if not ok:
@@ -4042,24 +4614,35 @@ def _reboot_attempt_handoff(moment, explicit, settings, boot_id, store):
             ("Daily Cleanup stop", _reboot_stop_cleanup),
             ("broadcast stop", _reboot_stop_broadcast),
         )
+        failures = []
         for label, step in steps:
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline and not settings.force_hung_workers:
                 raise _HandoffFailure(
                     "canceled",
                     "the 90-second cooperative stop budget expired",
                 )
             ok, reason = step(deadline)
             if not ok:
-                if settings.force_hung_workers:
-                    forced, forced_reason = reboot_force_close_hung_workers(
-                        label, deadline
-                    )
-                    if forced:
-                        ok = True
-                    elif forced_reason and forced_reason not in reason:
-                        reason = f"{reason}; {forced_reason}"
-                if not ok:
-                    raise _HandoffFailure("failed", f"{label} failed: {reason}")
+                failures.append((label, reason))
+        if failures and settings.force_hung_workers:
+            # At most 30 more seconds after the cooperative stop failed.
+            force_deadline = time.monotonic() + 30.0
+            remaining_failures = []
+            for label, reason in failures:
+                forced, forced_reason = reboot_force_close_hung_workers(
+                    label, force_deadline
+                )
+                if forced:
+                    continue
+                if forced_reason and forced_reason not in reason:
+                    reason = f"{reason}; {forced_reason}"
+                remaining_failures.append((label, reason))
+            failures = remaining_failures
+        if failures:
+            message = "; ".join(
+                f"{label} failed: {reason}" for label, reason in failures
+            )
+            raise _HandoffFailure("failed", message)
         ok, reason = _reboot_verify_no_writers(captured)
         if not ok:
             raise _HandoffFailure("failed", reason)
@@ -4136,6 +4719,8 @@ def _reboot_attempt_handoff(moment, explicit, settings, boot_id, store):
             "was requested; ordinary work resumes on this boot."
         )
         return "proceed"
+    finally:
+        _reboot_force_runtime.clear()
 
     submit_moment = _reboot_current_moment(moment, explicit)
     try:

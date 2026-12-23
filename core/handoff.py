@@ -42,6 +42,7 @@ STATE_FILENAME = "handoff-state.json"
 LOCK_FILENAME = "handoff.lock"
 SINGLETON_FILENAME = "automator-instance.lock"
 ACKS_FOLDER = "acks"
+WORKERS_FOLDER = "workers"
 
 PHASE_IDLE = "idle"
 PHASE_PREPARING = "preparing"
@@ -219,6 +220,18 @@ def _validate_state(payload: object) -> Tuple[Optional[dict], str]:
         value = payload.get(key)
         if value is not None and not isinstance(value, str):
             return None, f"the handoff state field {key!r} is malformed"
+    for list_key in ("forced_stops", "recovery"):
+        value = payload.get(list_key)
+        if value is None:
+            continue
+        if not isinstance(value, list):
+            return None, f"the handoff state field {list_key!r} is malformed"
+        for item in value:
+            if not isinstance(item, dict):
+                return (
+                    None,
+                    f"the handoff state field {list_key!r} holds a malformed entry",
+                )
     epoch = payload.get("submitted_at_epoch")
     if epoch is not None and (
         isinstance(epoch, bool) or not isinstance(epoch, (int, float))
@@ -375,6 +388,8 @@ def new_state(
     updated_at: Optional[str] = None,
     reason: str = "",
     previous_boot: Optional[str] = None,
+    forced_stops: Optional[Iterable[dict]] = None,
+    recovery: Optional[Iterable[dict]] = None,
 ) -> dict:
     payload = {
         "version": STATE_VERSION,
@@ -387,6 +402,8 @@ def new_state(
         "updated_at": updated_at,
         "reason": reason,
         "previous_boot": previous_boot,
+        "forced_stops": [dict(item) for item in (forced_stops or ())],
+        "recovery": [dict(item) for item in (recovery or ())],
     }
     return payload
 
@@ -503,6 +520,275 @@ def read_safe_stop_ack(
         if abs(float(stored) - float(create_time)) > 0.05:
             return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Owned worker recovery checkpoints and mutation guard
+# ---------------------------------------------------------------------------
+
+
+def _worker_paths(program: str, directory: Optional[str] = None) -> Tuple[str, str]:
+    safe_program = "".join(
+        character if character.isalnum() or character in "-_" else "_"
+        for character in str(program)
+    ) or "worker"
+    folder = os.path.join(
+        os.path.abspath(directory or state_directory()), WORKERS_FOLDER
+    )
+    return (
+        os.path.join(folder, f"{safe_program}.json"),
+        os.path.join(folder, f"{safe_program}.lock"),
+    )
+
+
+def record_worker_checkpoint(
+    program: str,
+    *,
+    safe: bool,
+    identity: Optional[ProcessIdentity] = None,
+    phase: str = "",
+    detail: str = "",
+    day_folder: str = "",
+    directory: Optional[str] = None,
+) -> bool:
+    """Durably record whether an owned worker is at a safe recovery boundary."""
+    try:
+        if identity is None:
+            identity = current_process_identity()
+        if identity is None or identity.pid is None:
+            return False
+        marker_path, _lock_path = _worker_paths(program, directory)
+        payload = {
+            "version": STATE_VERSION,
+            "program": str(program),
+            "pid": identity.pid,
+            "create_time": identity.create_time,
+            "safe": bool(safe),
+            "phase": str(phase),
+            "detail": str(detail),
+            "day_folder": str(day_folder or ""),
+            "updated_at": time.time(),
+        }
+        atomic_write_json(marker_path, payload)
+        return True
+    except Exception as exc:
+        logger.debug(f"Could not record the worker checkpoint: {exc}")
+        return False
+
+
+def read_worker_checkpoint(
+    program: str, *, directory: Optional[str] = None
+) -> Tuple[Optional[dict], str]:
+    marker_path, _lock_path = _worker_paths(program, directory)
+    try:
+        with open(marker_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except FileNotFoundError:
+        return None, "the worker checkpoint does not exist"
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return None, f"the worker checkpoint could not be read ({exc})"
+    if not isinstance(payload, dict):
+        return None, "the worker checkpoint is not a JSON object"
+    if payload.get("version") != STATE_VERSION:
+        return None, "the worker checkpoint version is unknown"
+    if payload.get("program") != str(program):
+        return None, "the worker checkpoint belongs to another program"
+    if not isinstance(payload.get("safe"), bool):
+        return None, "the worker checkpoint does not say whether it is safe"
+    return payload, ""
+
+
+def _acquire_worker_lock(fd: int, *, timeout: float) -> bool:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+        os.lseek(fd, 0, os.SEEK_SET)
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(LOCK_POLL_SECONDS)
+    else:  # pragma: no cover - Windows-only program
+        import fcntl
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(LOCK_POLL_SECONDS)
+
+
+def _release_worker_lock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextmanager
+def worker_mutation_guard(
+    program: str,
+    detail: str = "",
+    *,
+    identity: Optional[ProcessIdentity] = None,
+    day_folder: str = "",
+    directory: Optional[str] = None,
+    lock_timeout: float = 10.0,
+):
+    """Mark a publication/disposal step unsafe while it is in flight.
+
+    The worker holds an exclusive lock for the whole step. A forced stop asks
+    for that same lock without waiting, so a worker in an unproved mutation is
+    never killed; a worker at an ordinary boundary is not holding it.
+    """
+    marker_path, lock_path = _worker_paths(program, directory)
+    folder = os.path.dirname(marker_path)
+    fd = None
+    acquired = False
+    try:
+        if identity is None:
+            identity = current_process_identity()
+        _ensure_directory(folder)
+        fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        acquired = _acquire_worker_lock(fd, timeout=lock_timeout)
+        record_worker_checkpoint(
+            program,
+            safe=False,
+            identity=identity,
+            phase="mutation",
+            detail=detail,
+            day_folder=day_folder,
+            directory=directory,
+        )
+        yield acquired
+    finally:
+        try:
+            record_worker_checkpoint(
+                program,
+                safe=True,
+                identity=identity,
+                phase="boundary",
+                detail="",
+                day_folder=day_folder,
+                directory=directory,
+            )
+        except Exception:
+            pass
+        if fd is not None:
+            if acquired:
+                _release_worker_lock(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@contextmanager
+def worker_force_eligibility(
+    program: str,
+    identity: Optional[ProcessIdentity],
+    *,
+    day_folder: Optional[str] = None,
+    directory: Optional[str] = None,
+):
+    """Hold the worker's mutation lock and prove it is at a safe boundary.
+
+    Yields ``(eligible, reason)``. When eligible, the caller keeps the lock
+    until it finishes checking and terminating the worker, so the worker cannot
+    enter a guarded publication or disposal step in between.
+    """
+    marker_path, lock_path = _worker_paths(program, directory)
+    if identity is None or identity.pid is None or identity.create_time is None:
+        yield False, f"{program} has no positive process identity"
+        return
+    fd = None
+    acquired = False
+    try:
+        if not os.path.isdir(os.path.dirname(marker_path)):
+            yield False, f"{program} has not recorded a safe recovery boundary"
+            return
+        try:
+            fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+        except OSError as exc:
+            yield False, f"{program}'s mutation guard could not be opened ({exc})"
+            return
+        acquired = _acquire_worker_lock(fd, timeout=0.0)
+        if not acquired:
+            yield (
+                False,
+                f"{program} is inside a publication or disposal step, so it "
+                "cannot be force-closed",
+            )
+            return
+        payload, problem = read_worker_checkpoint(program, directory=directory)
+        if payload is None:
+            yield False, problem or f"{program}'s safe boundary is not proved"
+            return
+        if payload.get("pid") != identity.pid:
+            yield False, f"{program}'s checkpoint belongs to another process"
+            return
+        stored_create = payload.get("create_time")
+        if not isinstance(stored_create, (int, float)) or isinstance(
+            stored_create, bool
+        ):
+            yield False, f"{program}'s checkpoint has no positive creation time"
+            return
+        if abs(float(stored_create) - float(identity.create_time)) > 0.05:
+            yield False, f"{program}'s checkpoint belongs to another process"
+            return
+        if payload.get("safe") is not True:
+            yield (
+                False,
+                f"{program} was not at a proved recoverable interruption boundary "
+                f"({payload.get('phase') or 'unsafe step'})",
+            )
+            return
+        stored_day = str(payload.get("day_folder") or "")
+        if day_folder and stored_day and os.path.normcase(
+            os.path.abspath(stored_day)
+        ) != os.path.normcase(os.path.abspath(str(day_folder))):
+            yield (
+                False,
+                f"{program}'s checkpoint names a different Day Folder, so its "
+                "interruption boundary is not proved",
+            )
+            return
+        yield True, ""
+    finally:
+        if fd is not None:
+            if acquired:
+                _release_worker_lock(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -746,6 +1032,79 @@ def verify_identities_gone(identities: Iterable[ProcessIdentity]) -> Tuple[bool,
         gone, reason = identity_is_gone(identity)
         if not gone:
             return False, reason
+    return True, ""
+
+
+def identity_status(identity: Optional[ProcessIdentity]) -> Tuple[str, str]:
+    """Classify an exact process identity as live, gone, or unknown.
+
+    ``live`` means the named process id still exists with the same positive
+    creation time. ``gone`` means it does not, including a different process
+    that reused the old id. ``unknown`` means the answer could not be checked,
+    which never authorises termination or counts as proof of exit.
+    """
+    if identity is None:
+        return "unknown", "no process identity was recorded"
+    if identity.pid is None:
+        return "gone", ""
+    if identity.create_time is None:
+        return "unknown", f"{identity.describe()} has no positive creation time"
+    if psutil is None:
+        return "unknown", "the process table is not available"
+    try:
+        proc = psutil.Process(int(identity.pid))
+        current_create_time = proc.create_time()
+    except Exception as exc:
+        name = type(exc).__name__
+        if name in ("NoSuchProcess", "ZombieProcess"):
+            return "gone", ""
+        return "unknown", f"{identity.describe()} could not be checked ({exc})"
+    try:
+        difference = abs(
+            float(current_create_time) - float(identity.create_time)
+        )
+    except (TypeError, ValueError):
+        return "unknown", f"{identity.describe()} has no usable creation time"
+    if difference > 0.05:
+        return "gone", ""
+    return "live", ""
+
+
+def terminate_identity(
+    identity: Optional[ProcessIdentity], *, force: bool = False
+) -> Tuple[bool, str]:
+    """Terminate exactly *identity*, never just a reused numeric process id.
+
+    Returns ``(True, "")`` after the call was made to the matching process, or
+    ``(True, "gone")`` when it was already gone. Returns ``(False, reason)``
+    when ownership cannot be confirmed or the call failed.
+    """
+    status, reason = identity_status(identity)
+    if status == "gone":
+        return True, "gone"
+    if status != "live":
+        return False, reason
+    assert identity is not None
+    assert psutil is not None
+    try:
+        proc = psutil.Process(int(identity.pid))
+        current_create_time = proc.create_time()
+    except Exception as exc:
+        name = type(exc).__name__
+        if name in ("NoSuchProcess", "ZombieProcess"):
+            return True, "gone"
+        return False, f"{identity.describe()} could not be opened ({exc})"
+    if abs(float(current_create_time) - float(identity.create_time)) > 0.05:
+        return True, "gone"
+    try:
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+    except Exception as exc:
+        if type(exc).__name__ in ("NoSuchProcess", "ZombieProcess"):
+            return True, "gone"
+        return False, f"{identity.describe()} could not be terminated ({exc})"
     return True, ""
 
 
