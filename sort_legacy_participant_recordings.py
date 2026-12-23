@@ -11,6 +11,7 @@ import os
 import sys
 import time
 
+from core import handoff
 from core import terminal_color
 from core.legacy_apply import (
     BLOCKED_LINE,
@@ -214,6 +215,14 @@ def main(
     if option_error is not None:
         _write_status(stderr, f"Invalid input: {option_error}\n")
         return EXIT_BAD_INPUT
+
+    if handoff.handoff_blocks_new_work("sort_legacy_participant_recordings"):
+        _write_status(
+            stderr,
+            "A planned Windows reboot handoff is in progress; refusing to start "
+            "the legacy participant sorter.\n",
+        )
+        return EXIT_PROBLEM
 
     try:
         if args.person_folder is not None:

@@ -5905,6 +5905,7 @@ class DayCleanup:
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
         leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
         gate=None,
+        stop_requested=None,
         media=None,
         input_guard=None,
         disposition: Optional[DayDisposition] = None,
@@ -5916,6 +5917,10 @@ class DayCleanup:
         scratch_sweeper=None,
     ) -> None:
         self._gate = gate
+        # Optional cooperative stop check for a planned reboot handoff. It is
+        # consulted only between whole persons/groups, never during a
+        # publication or disposition step already in flight.
+        self._stop_requested = stop_requested
         self._media = media
         self._input_guard = input_guard
         self._disposition = disposition
@@ -6700,6 +6705,30 @@ class DayCleanup:
     # The Processing Gate's seam (injected; the engine stays clock-free)
     # ------------------------------------------------------------------
 
+    def _handoff_stop_requested(self) -> bool:
+        """Return True when a planned reboot handoff asked this run to stop."""
+        callback = self._stop_requested
+        if callback is None:
+            return False
+        try:
+            return bool(callback())
+        except Exception:
+            return False
+
+    def _stopped_for_handoff(
+        self, layout: DayLayout, left: Sequence["PersonResult"]
+    ) -> DayResult:
+        return self._stopped(
+            layout,
+            reason=(
+                "the cleanup stopped safely at a resumable checkpoint for a "
+                "planned Windows reboot"
+            ),
+            messages=(),
+            unfinished=self._unfinished_lines(left),
+            always_report=bool(left),
+        )
+
     def _gate_beat(self) -> None:
         """Let the gate re-read its facts while a Current Day File is in hand."""
         gate = self._gate
@@ -7089,6 +7118,8 @@ class DayCleanup:
             return self._run_exact_group_day(layout, left)
 
         for person in layout.people:
+            if self._handoff_stop_requested():
+                return self._stopped_for_handoff(layout, left)
             if person in failed_key:
                 continue
             if person in self._recovery_handled:
@@ -7336,6 +7367,8 @@ class DayCleanup:
                 machine_fault=any(item.machine_fault for item in left),
             )
 
+        if self._handoff_stop_requested():
+            return self._stopped_for_handoff(layout, left)
         summary = self._summarise(layout, complete=True)
         self._write_summary_block(summary)
         note.append(
@@ -7635,6 +7668,8 @@ class DayCleanup:
         failed_key = {item.person for item in left}
 
         for plan in plans:
+            if self._handoff_stop_requested():
+                return self._stopped_for_handoff(layout, left)
             person = plan.group.person
             if person in failed_key or person in self._recovery_handled:
                 continue
@@ -8013,6 +8048,8 @@ class DayCleanup:
                 machine_fault=any(item.machine_fault for item in left),
             )
 
+        if self._handoff_stop_requested():
+            return self._stopped_for_handoff(layout, left)
         summary = self._summarise(layout, complete=True)
         self._write_summary_block(summary)
         note.append(

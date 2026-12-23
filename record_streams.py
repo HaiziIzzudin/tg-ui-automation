@@ -60,6 +60,7 @@ from core.schedule import (
     load_schedule,
     recording_day,
 )
+from core import handoff
 from core import terminal_color
 from core.recording_claims import RecordingClaimBook
 from core.recording_policy import (
@@ -241,6 +242,7 @@ class ListRecorderFarm:
         policy_runtime=None,
         policy_source=None,
         policy_clock=None,
+        work_blocked=None,
     ):
         self._settings: StreamsSettings = settings
         if recorder_factory is None:
@@ -301,6 +303,9 @@ class ListRecorderFarm:
         # Safe per-person hold messages already announced, so repeated cycles
         # stay quiet until the reason changes or the hold clears.
         self._policy_hold_messages = {}
+        # Optional guard for a planned Windows reboot handoff: while True, no
+        # new List Recording starts or reconnects.
+        self._work_blocked = work_blocked
 
     # ------------------------------------------------------------------
     # Public surface
@@ -341,6 +346,12 @@ class ListRecorderFarm:
 
     def _run_cycle(self, moment, entries) -> None:
         """Run the steps of one cycle in the order the ticket names them."""
+        if self._work_blocked is not None:
+            try:
+                if self._work_blocked():
+                    return
+            except Exception:
+                pass
         if self._guard_disk():
             # Latched and still below the warning level, or just entered the
             # stop level: nothing may start or reconnect.
@@ -371,6 +382,12 @@ class ListRecorderFarm:
 
     def _admit_person(self, person: _Person) -> Optional[str]:
         """Return a safe hold reason for a real launch, or None to allow it."""
+        if self._work_blocked is not None:
+            try:
+                if self._work_blocked():
+                    return "a planned Windows reboot handoff is in progress"
+            except Exception:
+                pass
         check = self._policy_check(person.username, person.telegram_user_id)
         if check.excluded:
             return check.reason or "excluded by the recording policy"
@@ -1315,6 +1332,13 @@ def main() -> int:
     install_stop_signal()
     _log_startup(settings)
 
+    if handoff.handoff_blocks_new_work("record_streams"):
+        logger.warning(
+            "A planned Windows reboot handoff is in progress; refusing to start "
+            "a new List Recorder."
+        )
+        return 1
+
     if not ffmpeg_available(build_engine_settings(settings, "")):
         logger.error(
             f"The recorder program '{settings.ffmpeg_path}' was not found, so "
@@ -1328,10 +1352,26 @@ def main() -> int:
         settings,
         recording_day_rule=lambda moment: recording_day(schedule, moment),
     )
+    # Keep the constructor backward compatible for test/alternate farms, while
+    # a real farm still refuses new starts during a planned reboot handoff.
+    try:
+        farm._work_blocked = lambda: handoff.handoff_blocks_new_work(
+            "record_streams"
+        )
+    except Exception:
+        pass
     timeout = list_request_timeout(settings.poll_seconds)
 
     try:
         while True:
+            if handoff.handoff_stop_requested("record_streams"):
+                logger.info(
+                    "A planned Windows reboot handoff was requested; closing "
+                    "every List Recording safely before stopping."
+                )
+                farm.stop_all()
+                handoff.write_safe_stop_ack("record_streams")
+                return 0
             started = time.monotonic()
             try:
                 schedule = load_day_schedule(schedule)
@@ -1347,6 +1387,8 @@ def main() -> int:
             "The user stopped the List Recorder; closing every List Recording."
         )
         farm.stop_all()
+        if handoff.handoff_requested():
+            handoff.write_safe_stop_ack("record_streams")
         return 0
 
 
