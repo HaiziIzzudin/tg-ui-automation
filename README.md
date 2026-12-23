@@ -772,6 +772,13 @@ Use this checklist when something does not work:
 5. **A policy-enabled List Recorder records nobody:** read its log for the setting name or age reason. Cold start, invalid policy settings, a missing/invalid local file, expiry at max age, or an unreachable GitHub source with no valid recent confirmation holds all new starts. Fix the policy or `.env`, then restart the List Recorder for startup-only settings; valid live file edits apply without restart. Existing running children are not stopped by expiry alone; a newly accepted exclusion still closes one.
 6. **Cleanup finished code 1 or 0?** Code `0` means the day is complete (including Settled Days without output); `1` means unfinished/not ready with a reason in the summary and `cleanup-day.txt`; `2` means bad input. A hold waits and leaves Originals; fix disk/tool/gate or run by hand again. A day with pending or protected Originals may still have a valid top-level day file; read the group and pending lines.
 7. **Reboot did not happen or stays held:** check the log for off/armed/held and the safe reason. Common causes are inside an Allowed Period without opt-in, an invalid current Schedule, uptime below the minimum, outside the 30-minute window, an independent writer busy, failed stop or screen restore, or an accepted/uncertain request held for 120 seconds. Do not delete handoff state to force starts while a restart may still be pending; check Windows and complete a controlled restart.
+8. **A test run of the task only opens a command window in the working folder:** the library folder ("Start in") is only where the task starts; it does not choose what to run. Recheck the Action fields:
+   - Program/script must be `C:\Windows\System32\cmd.exe`.
+   - Add arguments must not be empty. Replace the example path with the real full path to `launch-automator.cmd` on that computer: `/d /c ""C:\real\checkout\launch-automator.cmd""` (add `"D:\real custom env"` before the final quote for a custom environment).
+   - Start in is the real full checkout folder, not the launcher file.
+   - Test the same action by hand from another folder in Command Prompt: `"C:\Windows\System32\cmd.exe" /d /c ""C:\real\checkout\launch-automator.cmd""`.
+   - Then check `%LOCALAPPDATA%\tg-ui-automation\launcher-startup.log` in the account the task runs as. No file means the task never reached the launcher (usually an empty/wrong argument or wrong path). A file ending in `error:` names the launcher problem. A file with `starting main.py` and an exit code shows the Automator itself started and ended.
+   - If the log is missing but the task runs under another account, look in that account's local app data instead.
 
 ## 8. Settings and upgrade reference
 
