@@ -70,7 +70,7 @@ def build_historical_fixture(tmp_path):
         sound_people.append(person)
         folder = day_folder / person
         folder.mkdir()
-        clip_name = f"{person}_20261210_080000.mp4"
+        clip_name = f"{person}_20260105_080000.mp4"
         write_clip(folder, clip_name, tool, frames=300, seconds=10.0)
         detail = (
             "the fixed copy's sound does not end with its pictures after one "
@@ -87,7 +87,7 @@ def build_historical_fixture(tmp_path):
     sound_people.append(person)
     folder = day_folder / person
     folder.mkdir()
-    clip_name = f"{person}_20261210_080000.mp4"
+    clip_name = f"{person}_20260105_080000.mp4"
     write_clip(folder, clip_name, tool, frames=300, seconds=10.0)
     path = f"{person}/{clip_name}"
     first_detail = (
@@ -107,7 +107,7 @@ def build_historical_fixture(tmp_path):
     # One additional exact-name hold.
     hold = day_folder / "NameHold"
     hold.mkdir()
-    held_clip = "namehold_20261210_090000.mp4"
+    held_clip = "namehold_20260105_090000.mp4"
     write_clip(hold, held_clip, tool, frames=300, seconds=10.0)
     lines.append(
         record_line(
@@ -121,7 +121,7 @@ def build_historical_fixture(tmp_path):
     # First separate LOST Clip: the person's day settled with no day file.
     settled = day_folder / "Settled"
     settled.mkdir()
-    settled_clip = "Settled_20261210_100000.mp4"
+    settled_clip = "Settled_20260105_100000.mp4"
     write_clip(settled, settled_clip, tool, frames=300, seconds=10.0)
     lines.append(
         record_line(
@@ -134,9 +134,9 @@ def build_historical_fixture(tmp_path):
     # Second separate LOST Clip: the person was promoted from other Clips.
     healed = day_folder / "Healed"
     healed.mkdir()
-    healed_clip = "Healed_20261210_110000.mp4"
+    healed_clip = "Healed_20260105_110000.mp4"
     write_clip(healed, healed_clip, tool, frames=300, seconds=10.0)
-    healed_day = "Healed_20261210_110000.mp4"
+    healed_day = "Healed_20260105_110000.mp4"
     write_clip(day_folder, healed_day, tool, frames=300, seconds=10.0)
     lines.append(
         record_line(
@@ -150,8 +150,8 @@ def build_historical_fixture(tmp_path):
     # One earlier machine fault that later succeeded.
     recovered = day_folder / "Recovered"
     recovered.mkdir()
-    recovered_clip = "Recovered_20261210_120000.mp4"
-    recovered_day = "Recovered_20261210_120000.mp4"
+    recovered_clip = "Recovered_20260105_120000.mp4"
+    recovered_day = "Recovered_20260105_120000.mp4"
     write_clip(day_folder, recovered_day, tool, frames=300, seconds=10.0)
     lines.append(
         record_line(
@@ -170,9 +170,9 @@ def build_historical_fixture(tmp_path):
     # One finished output with its Original still retained on disk.
     kept = day_folder / "KeptOriginal"
     kept.mkdir()
-    kept_clip = "KeptOriginal_20261210_130000.mp4"
+    kept_clip = "KeptOriginal_20260105_130000.mp4"
     write_clip(kept, kept_clip, tool, frames=300, seconds=10.0)
-    kept_day = "KeptOriginal_20261210_130000.mp4"
+    kept_day = "KeptOriginal_20260105_130000.mp4"
     write_clip(day_folder, kept_day, tool, frames=300, seconds=10.0)
     retained_detail = (
         "the recycle bin refused the Original, so it was kept where it lies"
@@ -303,12 +303,12 @@ def test_historical_signature_fixture_keeps_events_separate_from_closing_report(
     # The unfinished build keeps its Original and has no day file; its latest
     # merge-stage reason is the one the closing leftover list uses.
     assert any(
-        item.startswith("Person50/Person50_20261210_080000.mp4 - ")
+        item.startswith("Person50/Person50_20260105_080000.mp4 - ")
         and fixture["later_detail"] in item
         for item in summary.left_behind
     )
     assert not list(day_folder.glob("Person50_*.mp4"))
-    assert (day_folder / "Person50" / "Person50_20261210_080000.mp4").is_file()
+    assert (day_folder / "Person50" / "Person50_20260105_080000.mp4").is_file()
     assert (
         day_folder / "NameHold" / fixture["held_clip"]
     ).is_file()

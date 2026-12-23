@@ -110,6 +110,7 @@ class RecoveryLedger:
         note_kind: str,
         actual_file_in_folder: Callable[[str, str], Optional[str]],
         report_problem: Callable[[str, str, str], None],
+        allow_original_relative: Optional[Callable[[str], bool]] = None,
     ) -> Dict[str, str]:
         """Return Originals a valid receipt ties to *final_path*.
 
@@ -191,11 +192,16 @@ class RecoveryLedger:
                     continue
                 relative = raw.replace("\\", "/")
                 parts = relative.split("/")
+                allowed = (
+                    allow_original_relative(relative)
+                    if allow_original_relative is not None
+                    else (len(parts) == 2 and parts[0] == person_name)
+                )
                 if (
                     relative.startswith("/")
                     or ".." in parts
                     or len(parts) != 2
-                    or parts[0] != person_name
+                    or not allowed
                     or not self._is_clip_name(parts[1])
                 ):
                     report_problem(
@@ -211,7 +217,12 @@ class RecoveryLedger:
                         person_name,
                     )
                     continue
-                actual = actual_file_in_folder(folder, parts[1])
+                if parts[0] == person_name:
+                    actual = actual_file_in_folder(folder, parts[1])
+                else:
+                    actual = actual_file_in_folder(
+                        os.path.join(self._day_folder, parts[0]), parts[1]
+                    )
                 if actual is None:
                     report_problem(
                         relative,

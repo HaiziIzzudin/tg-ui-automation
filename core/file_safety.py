@@ -122,6 +122,65 @@ def matching_names(names: Iterable[str], name: str) -> Tuple[str, ...]:
     return tuple(item for item in names if names_alias(item, name))
 
 
+def directory_is_case_sensitive(path: str) -> bool:
+    """Return True when *path* is a Windows folder that keeps letter case apart.
+
+    Ordinary Windows folders treat ``Alice`` and ``alice`` as one destination
+    slot. A folder explicitly marked case-sensitive keeps them apart. Other
+    platforms always compare names exactly, so they report True. When the
+    question cannot be answered, the safer ordinary-Windows answer (False) is
+    returned so two planned names that might share a slot are still held.
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create_file.restype = wintypes.HANDLE
+        invalid_handle = wintypes.HANDLE(-1).value
+        handle = create_file(
+            os.path.abspath(path),
+            0x00000080,  # FILE_READ_ATTRIBUTES
+            0x00000007,  # FILE_SHARE_READ | WRITE | DELETE
+            None,
+            3,  # OPEN_EXISTING
+            0x02000000,  # FILE_FLAG_BACKUP_SEMANTICS (open a directory)
+            None,
+        )
+        if handle in (None, invalid_handle):
+            return False
+        try:
+            get_info = kernel32.GetFileInformationByHandleEx
+            get_info.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+            ]
+            get_info.restype = wintypes.BOOL
+            flags = wintypes.ULONG(0)
+            ok = get_info(handle, 23, ctypes.byref(flags), ctypes.sizeof(flags))
+            if not ok:
+                return False
+            return bool(flags.value & 1)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
 def folded_name_candidates(
     names: Iterable[str], expected: str
 ) -> List[str]:
