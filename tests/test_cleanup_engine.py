@@ -185,6 +185,12 @@ class FakeRecordingTool:
         # 48,000 samples a second.
         self.normalized_samples = {}
         self.normalized_failures = set()
+        # The complete decoded source sound frame read (``ashowinfo``), keyed by
+        # source path as a list of ``(pts_samples, nb_samples)`` or
+        # ``(pts_samples, nb_samples, sample_rate)``. A missing entry derives a
+        # contiguous frame run from the source sound duration.
+        self.audio_frames = {}
+        self.audio_frames_failures = set()
         # Decoded sound profile for the overlap corroboration probe, keyed by
         # path (inherited through writes like picture_ids). Missing = "tone".
         self.sound_profiles = {}
@@ -280,6 +286,11 @@ class FakeRecordingTool:
         # command line: a healthy reference, a broken Clip, and -dst.
         if index_rebuild.QUIET_FLAG in command and "-dst" in command:
             return self._rebuild(command)
+
+        # The complete decoded source sound frame probe prints one ashowinfo
+        # record per decoded source audio frame.
+        if any("ashowinfo" in str(part) for part in command):
+            return self._source_audio_frames_answer(command)
 
         # The decoded overlap corroboration probe asks astats for metrics over
         # a trimmed window; the normalized count probe asks only for a count.
@@ -467,6 +478,60 @@ class FakeRecordingTool:
             f"Number of samples: {samples}\n",
         )
 
+    def _source_audio_frames_answer(self, command):
+        """Answer the complete decoded source sound frame read."""
+        source = command[command.index("-i") + 1]
+        if str(source) in self.audio_frames_failures:
+            return test_seam.LegacyCommandOutcome(
+                1, "decoded source sound read failed\n"
+            )
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return test_seam.LegacyCommandOutcome(
+                1, f"{source}: No such file or directory\n"
+            )
+        knob = self._lookup(self.source_timings, source) or {}
+        rate = int(knob.get("sample_rate", 48000))
+        override = self._lookup(self.audio_frames, source)
+        if override is not None:
+            frames = list(override)
+        elif "audio_frames" in knob:
+            frames = list(knob["audio_frames"])
+        else:
+            if "audio" in knob:
+                audio = knob["audio"]
+                duration = Fraction(0) if audio is None else Fraction(str(audio[1]))
+            else:
+                sound_end = self._lookup(self.sound_ends, source)
+                sound_seconds = (
+                    sound_end if sound_end is not None else facts[1]
+                )
+                duration = Fraction(str(sound_seconds))
+            total = int(duration * rate)
+            start_seconds = knob.get("audio_start_time", knob.get("start_time", 0))
+            cursor = int(Fraction(str(start_seconds)) * rate)
+            frames = []
+            remaining = total
+            while remaining > 0:
+                chunk = min(1024, remaining)
+                frames.append((cursor, chunk))
+                cursor += chunk
+                remaining -= chunk
+        lines = []
+        for index, entry in enumerate(frames):
+            if len(entry) == 3:
+                pts, samples, frame_rate = entry
+            else:
+                pts, samples = entry
+                frame_rate = rate
+            lines.append(
+                f"[Parsed_ashowinfo_0 @ 0000000000000000] n:{index} "
+                f"pts:{int(pts)} pts_time:0 fmt:fltp channels:2 "
+                f"chlayout:stereo rate:{int(frame_rate)} "
+                f"nb_samples:{int(samples)} checksum:0\n"
+            )
+        return test_seam.LegacyCommandOutcome(0, "".join(lines))
+
     def _normalized_sound_answer(self, command):
         source = command[command.index("-i") + 1]
         if str(source) in self.normalized_failures:
@@ -570,10 +635,11 @@ class FakeRecordingTool:
         if audio_start is not None:
             audio_base = Fraction(1, 1_000_000)
             lines.append(
-                "stream|index=1|codec_type=audio|sample_rate=48000|"
+                "stream|index=1|codec_type=audio|sample_rate=%d|"
                 "time_base=1/1000000|"
                 "start_pts=%d|start_time=%s|duration_ts=%d|duration=%s"
                 % (
+                    int(knob.get("sample_rate", 48000)),
                     int(audio_start / audio_base),
                     stamp(audio_start),
                     int(audio_duration / audio_base),
