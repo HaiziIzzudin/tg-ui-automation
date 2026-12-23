@@ -63,6 +63,7 @@ from core.schedule import (
 from core.recording_claims import RecordingClaimBook
 from core.stream_list import (
     ListedStream,
+    canonical_telegram_user_id,
     fetch_stream_list_text,
     parse_stream_list_reply,
 )
@@ -104,6 +105,8 @@ def build_engine_settings(
     person_name: str = "",
     recording_day_rule=None,
     stream_username: str = "",
+    telegram_user_id: Optional[str] = None,
+    recording_identity_enabled: bool = True,
 ) -> RecorderSettings:
     """Return the engine settings for one Listed Person.
 
@@ -132,6 +135,8 @@ def build_engine_settings(
         retry_limit=settings.retry_limit,
         retry_reset_seconds=settings.retry_reset_seconds,
         stream_username=stream_username,
+        telegram_user_id=telegram_user_id,
+        recording_identity_enabled=recording_identity_enabled,
     )
 
 
@@ -175,11 +180,17 @@ class _Person:
     """
 
     def __init__(
-        self, username: str, person_name: str, stream_url: str, recorder
+        self,
+        username: str,
+        person_name: str,
+        stream_url: str,
+        recorder,
+        telegram_user_id: Optional[str] = None,
     ) -> None:
         self.username = username
         self.clean_name = person_name
         self.stream_url = stream_url
+        self.telegram_user_id = telegram_user_id
         self.recorder = recorder
         self.misses = 0
         self.failed_starts = 0
@@ -237,6 +248,10 @@ class ListRecorderFarm:
         # People currently held by disk ownership or a claim conflict, keyed
         # by exact username, with the last reason reported.
         self._held = {}
+        # Exact usernames held by conflicting Telegram account IDs for the same
+        # name in one reply. Survives unreadable replies until a later usable
+        # unambiguous row for that exact name arrives.
+        self._conflict_held = {}
         # Replies in a row that could not be read, for the log noise control.
         self._list_failures = 0
         # Disk guard memory: the latch that blocks starts, and the last level
@@ -416,12 +431,96 @@ class ListRecorderFarm:
         self._held[username] = reason
         logger.warning(reason)
 
-    def _reconcile(self, moment, entries) -> None:
-        """Start, update, and forget people so they match one reply."""
-        present = set()
+    def _reply_holds(self, entries):
+        """Return conflict and malformed exact usernames for one reply."""
+        conflicts = set(getattr(entries, "conflicting_usernames", ()) or ())
+        malformed = set(getattr(entries, "malformed_usernames", ()) or ())
+        first_ids = {}
+        asserted = {}
         for entry in entries:
             key = entry.username
-            if key in present:
+            raw = getattr(entry, "telegram_user_id", None)
+            if raw not in (None, ""):
+                if canonical_telegram_user_id(raw) is None:
+                    malformed.add(key)
+                else:
+                    if key in first_ids:
+                        ids = asserted.setdefault(key, set())
+                        first_id = first_ids[key]
+                        if first_id is not None:
+                            ids.add(first_id)
+                        ids.add(raw)
+                        if len(ids) > 1:
+                            conflicts.add(key)
+                    else:
+                        first_ids[key] = raw
+                        asserted[key] = {raw}
+            elif key not in first_ids:
+                first_ids[key] = None
+        return conflicts, malformed
+
+    def _hold_conflict(self, username: str, reason: str) -> None:
+        if self._conflict_held.get(username) == reason:
+            return
+        self._conflict_held[username] = reason
+        logger.warning(reason)
+
+    def _identity_claim_problem(
+        self, recording_day, username: str, telegram_user_id: Optional[str]
+    ) -> Optional[str]:
+        if telegram_user_id is None:
+            return None
+        reserve = getattr(self._claim_book, "reserve_identity", None)
+        if reserve is None:
+            return None
+        try:
+            result = reserve(recording_day, username, telegram_user_id)
+        except Exception as error:
+            return (
+                f"Could not check the Telegram account ID for {username!r}: {error}"
+            )
+        if getattr(result, "ok", False):
+            return None
+        return getattr(result, "reason", "") or (
+            f"The Telegram account ID for {username!r} conflicts with an earlier "
+            f"recording on {recording_day}; starts are held."
+        )
+
+    def _drop_conflicted_person(self, key: str, reason: str) -> None:
+        person = self._people.get(key)
+        if person is not None:
+            self._stop_person(person)
+            self._people.pop(key, None)
+            self._taken_names.discard(person.clean_name)
+        self._hold_conflict(key, reason)
+
+    def _reconcile(self, moment, entries) -> None:
+        """Start, update, and forget people so they match one reply."""
+        conflict_names, malformed_names = self._reply_holds(entries)
+        entry_names = {entry.username for entry in entries}
+        malformed_only = malformed_names - entry_names
+        # A hand-built list entry with a malformed ID is also ineligible and
+        # protects that exact name from absence, just like a parsed one.
+        for entry in entries:
+            raw = getattr(entry, "telegram_user_id", None)
+            if raw not in (None, "") and canonical_telegram_user_id(raw) is None:
+                malformed_only.add(entry.username)
+
+        for key in sorted(conflict_names):
+            reason = (
+                f"The Stream List has conflicting Telegram account IDs for "
+                f"{key!r}; that exact name is held and any active recording is "
+                "closed."
+            )
+            self._drop_conflicted_person(key, reason)
+
+        present = set(entry_names) | set(malformed_only) | set(conflict_names)
+        seen = set()
+        for entry in entries:
+            key = entry.username
+            if key in conflict_names or key in malformed_only:
+                continue
+            if key in seen:
                 # The parser drops exact duplicates already; a hand-built list
                 # might still carry one, and the first entry is the person.
                 # Case variants are different people and both stay.
@@ -429,8 +528,13 @@ class ListRecorderFarm:
                     f"Duplicate Stream List entry for {entry.username!r} ignored."
                 )
                 continue
-            present.add(key)
-
+            seen.add(key)
+            if key in self._conflict_held:
+                self._conflict_held.pop(key, None)
+                logger.info(
+                    f"The Stream List entry for {key!r} is unambiguous again; "
+                    "clearing its identity conflict hold."
+                )
             person = self._people.get(key)
             if person is None:
                 self._add_person(key, entry, moment)
@@ -447,6 +551,13 @@ class ListRecorderFarm:
     def _add_person(self, key: str, entry: ListedStream, moment) -> None:
         """Claim one person's folder/name, create their recorder and start it."""
         recording_day = self._recording_day_for(moment)
+        raw_id = getattr(entry, "telegram_user_id", None)
+        if raw_id in (None, ""):
+            telegram_user_id = None
+        else:
+            telegram_user_id = canonical_telegram_user_id(raw_id)
+            if telegram_user_id is None:
+                return
         try:
             lookup = self._claim_book.lookup(recording_day, entry.username)
             if getattr(lookup, "status", None) == "incomplete":
@@ -480,6 +591,13 @@ class ListRecorderFarm:
             )
             return
 
+        identity_problem = self._identity_claim_problem(
+            recording_day, entry.username, telegram_user_id
+        )
+        if identity_problem is not None:
+            self._hold_person(entry.username, identity_problem)
+            return
+
         self._held.pop(entry.username, None)
         engine = self._recorder_factory(
             build_engine_settings(
@@ -488,25 +606,58 @@ class ListRecorderFarm:
                 person_name,
                 self._recording_day_rule,
                 entry.username,
+                telegram_user_id,
+                True,
             )
         )
         self._taken_names.add(person_name)
-        person = _Person(entry.username, person_name, entry.stream, engine)
+        person = _Person(
+            entry.username,
+            person_name,
+            entry.stream,
+            engine,
+            telegram_user_id,
+        )
         self._people[key] = person
         self._start_person(person, moment)
 
     def _update_person(self, person: _Person, entry: ListedStream, moment) -> None:
         """Bring one known person in line with their current entry."""
+        raw_id = getattr(entry, "telegram_user_id", None)
+        if raw_id in (None, ""):
+            telegram_user_id = None
+        else:
+            telegram_user_id = canonical_telegram_user_id(raw_id)
+            if telegram_user_id is None:
+                # A malformed hand-built row is ineligible and does not change
+                # the last good state or its Absence Grace.
+                return
         if person.stream_url != entry.stream:
-            self._replace_address(person, entry.stream, moment)
+            self._replace_address(person, entry, telegram_user_id, moment)
+            return
+        if person.telegram_user_id != telegram_user_id:
+            self._change_identity(person, entry, telegram_user_id, moment)
             return
 
         # They are on the list, so the Absence Grace starts over. A Given Up
         # person gets no action and no line: the engine already said it once.
         person.misses = 0
 
-    def _replace_address(self, person: _Person, stream_url: str, moment) -> None:
+    def _replace_address(
+        self,
+        person: _Person,
+        entry: ListedStream,
+        telegram_user_id: Optional[str],
+        moment,
+    ) -> None:
         """Close the old child and start a fresh recorder on the new address."""
+        recording_day = self._recording_day_for(moment)
+        identity_problem = self._identity_claim_problem(
+            recording_day, person.username, telegram_user_id
+        )
+        if identity_problem is not None:
+            self._drop_conflicted_person(person.username, identity_problem)
+            return
         logger.info(
             f"The stream address for {person.clean_name} changed; closing the old "
             f"Clip and starting a new recording."
@@ -515,18 +666,62 @@ class ListRecorderFarm:
         person.recorder = self._recorder_factory(
             build_engine_settings(
                 self._settings,
-                stream_url,
+                entry.stream,
                 person.clean_name,
                 self._recording_day_rule,
                 person.username,
+                telegram_user_id,
+                True,
             )
         )
-        person.stream_url = stream_url
+        person.stream_url = entry.stream
+        person.telegram_user_id = telegram_user_id
         person.misses = 0
         person.failed_starts = 0
         person.next_attempt = None
         person.given_up = False
         self._start_person(person, moment)
+
+    def _change_identity(
+        self,
+        person: _Person,
+        entry: ListedStream,
+        telegram_user_id: Optional[str],
+        moment,
+    ) -> None:
+        """Close the old child and start a new observation for a changed ID."""
+        recording_day = self._recording_day_for(moment)
+        identity_problem = self._identity_claim_problem(
+            recording_day, person.username, telegram_user_id
+        )
+        if identity_problem is not None:
+            self._drop_conflicted_person(person.username, identity_problem)
+            return
+        logger.info(
+            f"The Telegram account ID for {person.clean_name} changed; closing "
+            "the old Clip and starting a new observation."
+        )
+        self._stop_person(person)
+        if person.given_up:
+            # A presence-only change never resets an exhausted Retry Limit.
+            person.telegram_user_id = telegram_user_id
+            return
+        person.recorder = self._recorder_factory(
+            build_engine_settings(
+                self._settings,
+                entry.stream,
+                person.clean_name,
+                self._recording_day_rule,
+                person.username,
+                telegram_user_id,
+                True,
+            )
+        )
+        person.stream_url = entry.stream
+        person.telegram_user_id = telegram_user_id
+        person.misses = 0
+        if person.next_attempt is None or moment >= person.next_attempt:
+            self._start_person(person, moment)
 
     def _miss_person(self, key: str) -> None:
         """Count one missing reply and stop the person at the Absence Grace."""

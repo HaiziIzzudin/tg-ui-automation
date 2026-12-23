@@ -170,6 +170,7 @@ from . import clip_normalizer
 from . import config
 from . import day_folders
 from . import index_rebuild
+from .recording_identity import IDENTITY_CSV_NAME
 from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
@@ -16017,11 +16018,12 @@ class DayCleanup:
 
     @staticmethod
     def _is_bookkeeping(path: str) -> bool:
-        """Return True for the note, recovery records, and own scratch files."""
+        """Return True for the note, records, own scratch and identity CSV."""
         name = os.path.basename(path)
         return (
             name == DAY_NOTE_NAME
             or name == RECOVERY_LEDGER_NAME
+            or name == IDENTITY_CSV_NAME
             or name.startswith(TEMP_PREFIX)
         )
 
