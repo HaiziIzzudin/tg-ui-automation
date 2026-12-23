@@ -364,19 +364,47 @@ class TestActiveExclusion:
         assert len(factory.made) == 1
         assert len(claims.claims) == 1
 
-    def test_newer_usable_fields_are_used(self):
+    def test_newer_usable_fields_hold_the_new_identity_before_replacing(self):
         clock = FakeClock(0.0)
         runtime = make_runtime(clock=clock, doc=document(deny_ids=["999"]))
         farm, factory, _claims = build_farm(runtime=runtime)
         farm.cycle(at(0), [listed("Jevv", telegram_user_id="123")])
         engine = factory.made[0]
         assert engine.is_running()
-        # A valid reply changes the ID to the denied one: old child stops and
-        # no replacement starts.
+        # A valid reply changes the ID to a denied one. Starts are held, so
+        # the old child keeps its frozen identity and no replacement starts.
         farm.cycle(at(5), [listed("Jevv", telegram_user_id="999")])
+        person = farm._people["Jevv"]
+        assert engine.stops == 0
+        assert engine.is_running()
+        assert person.telegram_user_id == "123"
+        assert len(factory.made) == 1
+        # Once the policy allows the new identity, the newer fields are used:
+        # the old child closes and the new observation starts.
+        runtime.accept_document(document(), at=clock.now)
+        farm.cycle(at(10), [listed("Jevv", telegram_user_id="999")])
         assert engine.stops == 1
         assert not engine.is_running()
-        assert all(not new.starts for new in factory.made[1:])
+        assert len(factory.made) == 2
+        assert factory.made[1].settings.telegram_user_id == "999"
+        assert factory.made[1].is_running()
+
+    def test_identity_change_to_policy_held_identity_keeps_old_child(self):
+        clock = FakeClock(0.0)
+        runtime = make_runtime(clock=clock, doc=document())
+        farm, factory, _claims = build_farm(runtime=runtime)
+        farm.cycle(at(0), [listed("Jevv", telegram_user_id=None)])
+        engine = factory.made[0]
+        assert engine.is_running()
+        # Policy becomes unavailable: starts are held, so a known-ID arrival
+        # must not perform a metadata-only restart or close the old child.
+        runtime.accept_document(document(), at=clock.now)
+        clock.now = 20.0
+        farm.cycle(at(5), [listed("Jevv", telegram_user_id="123")])
+        assert engine.stops == 0
+        assert engine.is_running()
+        assert farm._people["Jevv"].telegram_user_id is None
+        assert len(factory.made) == 1
 
     def test_unconfirmed_exit_suppresses_replacement_and_retries_closure(self, caplog):
         caplog.set_level(logging.INFO)

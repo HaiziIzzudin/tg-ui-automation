@@ -258,15 +258,15 @@ A Listed Person whose recording stopped after the Retry Limit and is no longer r
 _Avoid_: Failed, dead, errored
 
 **Publisher ID**:
-The optional Telegram account ID from the Stream List, a canonical decimal string (`1`–`1099511627775`) or unknown. It is evidence for policy matching and the Recording Identity CSV only: it never appears in media names, transfers a claim, adopts an unclaimed folder, backfills old media, or overrides exact-name ownership. A malformed ID makes that item ineligible; conflicting known IDs for one exact name hold that name.
-_Avoid_: User number, account key
+The optional Publisher ID from the Stream List (the publisher's Telegram account number), a canonical decimal string (`1`–`1099511627775`) or unknown. It is evidence for policy matching and the Recording Identity CSV only: it never appears in media names, transfers a claim, adopts an unclaimed folder, backfills old media, or overrides exact-name ownership. A malformed ID makes that item ineligible; conflicting known IDs for one exact name hold that name.
+_Avoid_: Account ID, user number, account key
 
 **Recording Identity CSV**:
 The fixed UTF-8 file `recording-identity.csv` at the top of a Day Folder, written only by List Recording when an authorized child first confirms its own nonempty Clip. Rows carry the latched Recording Day, local start timestamp with offset, validated ID or blank, exact username and first-Clip relative path; confirmed events are durable and published atomically. Cleanup ignores it; it is observation evidence, not media or a roster, and its fields should be imported as text in spreadsheets.
 _Avoid_: Roster, user list, metadata file
 
 **Recording Policy**:
-The optional live allow/deny rules document for List Recording, selected as off, one explicit local absolute file outside the repository, or one private GitHub file with a validated cache. Deny matches on exact username globs or canonical account IDs; otherwise empty allow lists admit everyone and nonempty allow lists need a match. Username selectors are whole, case-sensitive, trimmed globs (`*`, `?`, backslash escapes only); policy cannot bypass path/identity holds, disk guards, Schedule rules, absence or Retry Limit. Edits apply on refresh; stale or invalid data holds new starts, never stops a running child for failure alone, and expiry never clears an exclusion.
+The optional live allow/deny rules document for List Recording, selected as off, one explicit local absolute file outside the repository, or one private GitHub file with a validated cache. Deny matches on exact username globs or canonical Publisher IDs; otherwise empty allow lists admit everyone and nonempty allow lists need a match. Username selectors are whole, case-sensitive, trimmed globs (`*`, `?`, backslash escapes only); policy cannot bypass path/identity holds, disk guards, Schedule rules, absence or Retry Limit. Edits apply on refresh; stale or invalid data holds new starts, never stops a running child for failure alone, and expiry never clears an exclusion.
 _Avoid_: Whitelist, block list, filter file
 
 **List Recorder**:

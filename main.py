@@ -20,6 +20,7 @@ import subprocess
 import shutil
 import logging
 import signal
+import threading
 import pyautogui
 import pygetwindow as gw
 import psutil
@@ -3888,10 +3889,30 @@ def _reboot_stop_broadcast(deadline):
     broadcaster = _broadcaster
     if broadcaster is None:
         return True, ""
-    try:
-        broadcaster.stop()
-    except Exception as error:
-        return False, f"the broadcast stop failed ({error})"
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False, "the cooperative stop budget expired before the broadcast stop"
+    outcome = {}
+
+    def run_stop():
+        try:
+            broadcaster.stop()
+            outcome["ok"] = True
+        except Exception as error:
+            outcome["error"] = error
+
+    worker = threading.Thread(
+        target=run_stop, name="reboot-broadcast-stop", daemon=True
+    )
+    worker.start()
+    worker.join(max(0.0, remaining))
+    if worker.is_alive():
+        return (
+            False,
+            "the broadcast stop did not finish within the cooperative stop budget",
+        )
+    if "error" in outcome:
+        return False, f"the broadcast stop failed ({outcome['error']})"
     try:
         is_live = getattr(broadcaster, "is_live", None)
         if callable(is_live) and is_live() is True:

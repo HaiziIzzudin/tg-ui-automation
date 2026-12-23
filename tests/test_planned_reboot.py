@@ -1510,3 +1510,43 @@ class TestCooperativeWorkers:
         assert "Alice/Alice_1.mp4" in text
         assert "Alice/Alice_2.mp4" in text
         assert text.count("recording_date") == 1
+
+
+class TestBroadcastStopDeadline:
+    def test_stuck_broadcast_stop_returns_before_deadline_expiry(self, monkeypatch):
+        import threading
+        import time
+
+        release = threading.Event()
+        calls = []
+
+        class StuckBroadcaster:
+            def stop(self):
+                calls.append(True)
+                release.wait(5.0)
+
+        monkeypatch.setattr(main, "_broadcaster", StuckBroadcaster())
+        started = time.monotonic()
+        ok, reason = main._reboot_stop_broadcast(started + 0.05)
+        elapsed = time.monotonic() - started
+        release.set()
+
+        assert ok is False
+        assert calls == [True]
+        assert "budget" in reason
+        assert elapsed < 0.5
+
+    def test_expired_deadline_does_not_call_broadcast_stop(self, monkeypatch):
+        import time
+
+        calls = []
+
+        class Broadcaster:
+            def stop(self):
+                calls.append(True)
+
+        monkeypatch.setattr(main, "_broadcaster", Broadcaster())
+        ok, reason = main._reboot_stop_broadcast(time.monotonic() - 1.0)
+        assert ok is False
+        assert calls == []
+        assert "budget expired" in reason

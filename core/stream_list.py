@@ -25,12 +25,12 @@ _USERNAME_KEY = "username"
 _STREAM_KEY = "stream"
 _TELEGRAM_USER_ID_KEY = "telegram_user_id"
 
-# Telegram account IDs are positive whole numbers up to 40 bits minus one.
+# Publisher IDs are positive whole numbers up to 40 bits minus one.
 MAX_TELEGRAM_USER_ID = 1099511627775
 
 
 def is_canonical_telegram_user_id(value) -> bool:
-    """Return True only for a canonical account ID JSON string.
+    """Return True only for a canonical Publisher ID JSON string.
 
     A known ID is a JSON string of ASCII decimal digits from ``1`` through
     :data:`MAX_TELEGRAM_USER_ID`: no leading zeroes, whitespace, signs,
@@ -65,7 +65,7 @@ class ListedStream:
     ``username`` is the display name exactly as sent, only trimmed; it stays
     the person's identity for the whole run. ``stream`` is the absolute address
     the recorder is pointed at. ``telegram_user_id`` is the validated canonical
-    account ID text when present, or ``None`` when the field was missing, null
+    Publisher ID text when present, or ``None`` when the field was missing, null
     or not supplied by an old publisher. Both name and stream are never empty.
     """
 
@@ -122,7 +122,7 @@ class StreamListParse:
     malformed or non-array reply carries no entries and one problem. Problems
     name every skipped item, and a valid array with every item skipped is still
     a valid array. ``conflicting_usernames`` names exact usernames whose usable
-    rows asserted two different known account IDs; ``malformed_usernames``
+    rows asserted two different known Publisher IDs; ``malformed_usernames``
     names exact usernames readable on an item made ineligible by a malformed ID.
     """
 
@@ -240,7 +240,7 @@ def _parse_item(
 
     The third value is the exact readable username whenever it can be read, so
     a malformed ID row can keep that name's last good state. The fourth says
-    whether this item was rejected specifically for a malformed account ID.
+    whether this item was rejected specifically for a malformed Publisher ID.
     """
     if not isinstance(item, dict):
         return None, _item_problem(position, "it is not an object"), None, False

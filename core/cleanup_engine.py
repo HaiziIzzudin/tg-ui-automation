@@ -153,6 +153,7 @@ import glob
 import hashlib
 import json
 import logging
+import functools
 import os
 import re
 import shutil
@@ -4065,6 +4066,746 @@ def _mp4_printable_brand(data: bytes) -> bool:
     return bool(data) and all(0x20 <= byte <= 0x7E for byte in data)
 
 
+def _mp4_text_bytes_ok(data: bytes) -> bool:
+    """Metadata strings may be printable/UTF-8 bytes or a null terminator."""
+    return all(byte == 0 or byte == 9 or byte >= 0x20 for byte in data)
+
+
+def _mp4_check_bytes(body: bytes, offset: int, expected: bytes) -> bool:
+    available = body[offset : offset + len(expected)]
+    return available == expected[: len(available)]
+
+
+def _mp4_check_zero(body: bytes, offset: int, length: int) -> bool:
+    return all(byte == 0 for byte in body[offset : offset + length])
+
+
+def _mp4_check_flags_zero(body: bytes, offset: int = 1) -> bool:
+    return _mp4_check_zero(body, offset, 3)
+
+
+def _mp4_fullbox_versions(
+    body: bytes, *, complete: bool, versions, flags_zero: bool = True
+):
+    """Validate the full-box version/flags prefix; return version or None."""
+    if not body:
+        return 0 if not complete else None
+    version = body[0]
+    if version not in versions:
+        return None
+    if flags_zero and not _mp4_check_flags_zero(body):
+        return None
+    return version
+
+
+def _mp4_fixed_body(
+    body: bytes,
+    *,
+    complete: bool,
+    versions,
+    lengths,
+    flags_zero: bool = True,
+    extra=None,
+):
+    version = _mp4_fullbox_versions(
+        body, complete=complete, versions=versions, flags_zero=flags_zero
+    )
+    if version is None:
+        return False
+    expected = lengths[version]
+    if complete:
+        if len(body) != expected:
+            return False
+    elif len(body) > expected:
+        return False
+    if extra is not None and not extra(body, version):
+        return False
+    return True
+
+
+_MP4_IDENTITY_MATRIX = (
+    b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00"
+)
+
+
+def _mp4_matrix_ok(body: bytes, offset: int) -> bool:
+    return _mp4_check_bytes(body, offset, _MP4_IDENTITY_MATRIX)
+
+
+def _mp4_mvhd_ok(body: bytes, *, complete: bool) -> bool:
+    def extra(data: bytes, version: int) -> bool:
+        if version == 0:
+            rate, volume, reserved, matrix = 20, 24, 26, 36
+        else:
+            rate, volume, reserved, matrix = 32, 36, 38, 48
+        return (
+            _mp4_check_bytes(data, rate, b"\x00\x01\x00\x00")
+            and _mp4_check_bytes(data, volume, b"\x01\x00")
+            and _mp4_check_zero(data, reserved, 2 + 8)
+            and _mp4_matrix_ok(data, matrix)
+            and _mp4_check_zero(data, matrix + 36, 24)
+        )
+
+    return _mp4_fixed_body(
+        body,
+        complete=complete,
+        versions=(0, 1),
+        lengths={0: 100, 1: 112},
+        extra=extra,
+    )
+
+
+def _mp4_tkhd_ok(body: bytes, *, complete: bool) -> bool:
+    def extra(data: bytes, version: int) -> bool:
+        if not _mp4_check_zero(data, 1, 2):
+            return False
+        if version == 0:
+            reserved1, reserved2, vol_reserved, matrix = 16, 24, 38, 40
+        else:
+            reserved1, reserved2, vol_reserved, matrix = 24, 36, 50, 52
+        return (
+            _mp4_check_zero(data, reserved1, 4)
+            and _mp4_check_zero(data, reserved2, 8)
+            and _mp4_check_zero(data, vol_reserved, 2)
+            and _mp4_matrix_ok(data, matrix)
+        )
+
+    return _mp4_fixed_body(
+        body,
+        complete=complete,
+        versions=(0, 1),
+        lengths={0: 84, 1: 96},
+        flags_zero=False,
+        extra=extra,
+    )
+
+
+def _mp4_mdhd_ok(body: bytes, *, complete: bool) -> bool:
+    def extra(data: bytes, version: int) -> bool:
+        return _mp4_check_zero(data, 22 if version == 0 else 34, 2)
+
+    return _mp4_fixed_body(
+        body,
+        complete=complete,
+        versions=(0, 1),
+        lengths={0: 24, 1: 36},
+        extra=extra,
+    )
+
+
+def _mp4_hdlr_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if complete and len(body) < 24:
+        return False
+    if not _mp4_check_zero(body, 4, 4):
+        return False
+    if len(body) >= 12 and not all(0x20 <= b <= 0x7E for b in body[8:12]):
+        return False
+    if not _mp4_check_zero(body, 12, 12):
+        return False
+    if len(body) > 24 and not _mp4_text_bytes_ok(body[24:]):
+        return False
+    return True
+
+
+def _mp4_vmhd_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 12:
+        return False
+    if not complete and len(body) > 12:
+        return False
+    return _mp4_check_bytes(body, 0, b"\x00\x00\x00\x01") and _mp4_check_zero(
+        body, 4, 8
+    )
+
+
+def _mp4_smhd_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 8:
+        return False
+    if not complete and len(body) > 8:
+        return False
+    return _mp4_check_zero(body, 0, 8)
+
+
+def _mp4_zero_fullbox_ok(body: bytes, *, complete: bool, size: int) -> bool:
+    if complete and len(body) != size:
+        return False
+    if not complete and len(body) > size:
+        return False
+    return _mp4_check_zero(body, 0, size)
+
+
+def _mp4_url_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0:
+        return False
+    if len(body) < 4:
+        return _mp4_check_zero(body, 1, 3)
+    if not _mp4_check_zero(body, 1, 3):
+        return False
+    flags = body[3]
+    if flags not in (0, 1):
+        return False
+    rest = body[4:]
+    if flags & 1:
+        return len(rest) == 0
+    if not _mp4_text_bytes_ok(rest):
+        return False
+    if complete:
+        return bool(rest) and rest.endswith(b"\x00")
+    return len(rest) <= STUB_MAX_BYTES
+
+
+def _mp4_urn_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or (len(body) >= 4 and not _mp4_check_zero(body, 1, 3)):
+        return False
+    if len(body) < 4:
+        return _mp4_check_zero(body, 1, 3)
+    rest = body[4:]
+    if not _mp4_text_bytes_ok(rest):
+        return False
+    if complete:
+        return rest.endswith(b"\x00") and rest.count(b"\x00") >= 2
+    return True
+
+
+def _mp4_meta_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 4:
+        return True
+    return _mp4_boxes_metadata_only(body[4:], top=False)
+
+
+def _mp4_dref_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 8:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    rest = body[8:]
+    if count == 0:
+        return len(rest) == 0
+    if not rest:
+        return False
+    return _mp4_boxes_metadata_only(rest, top=False)
+
+
+def _mp4_stsd_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 8:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    if count != 0:
+        return False
+    if complete:
+        return len(body) == 8
+    return len(body) <= 8
+
+
+def _mp4_table_ok(
+    body: bytes,
+    *,
+    complete: bool,
+    versions=(0,),
+    entry_size: int,
+    header_size: int = 8,
+) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in versions:
+        return False
+    if not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < header_size:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    expected = header_size + count * entry_size
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_stsz_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    sample_size = int.from_bytes(body[4:8], "big")
+    sample_count = int.from_bytes(body[8:12], "big")
+    expected = 12 if sample_size else 12 + sample_count * 4
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_stz2_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0 or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_check_zero(body, 4, 3):
+        return False
+    field_size = body[7]
+    if field_size not in (4, 8, 16):
+        return False
+    sample_count = int.from_bytes(body[8:12], "big")
+    expected = 12 + (sample_count * field_size + 7) // 8
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_elst_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (0, 1) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 8:
+        return not complete
+    count = int.from_bytes(body[4:8], "big")
+    entry_size = 12 if body[0] == 0 else 20
+    expected = 8 + count * entry_size
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_mehd_ok(body: bytes, *, complete: bool) -> bool:
+    return _mp4_fixed_body(
+        body, complete=complete, versions=(0, 1), lengths={0: 8, 1: 12}
+    )
+
+
+def _mp4_trex_ok(body: bytes, *, complete: bool) -> bool:
+    if not _mp4_fixed_body(
+        body, complete=complete, versions=(0,), lengths={0: 24}
+    ):
+        return False
+    values = [
+        int.from_bytes(body[offset : offset + 4], "big")
+        for offset in (4, 8, 12, 16, 20)
+        if offset + 4 <= len(body)
+    ]
+    if not values:
+        return True
+    if values[0] == 0 or values[0] > 1_000_000:
+        return False
+    if len(values) > 1 and values[1] > 1_000_000:
+        return False
+    if any(value > 1_000_000_000 for value in values[2:]):
+        return False
+    return True
+
+
+def _mp4_pasp_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 8:
+        return False
+    if len(body) > 8:
+        return False
+    if len(body) == 8:
+        width = int.from_bytes(body[:4], "big")
+        height = int.from_bytes(body[4:8], "big")
+        if width == 0 or height == 0 or width > 1_000_000 or height > 1_000_000:
+            return False
+    return True
+
+
+def _mp4_btrt_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 12:
+        return False
+    if len(body) > 12:
+        return False
+    if len(body) == 12:
+        values = [
+            int.from_bytes(body[index : index + 4], "big")
+            for index in (0, 4, 8)
+        ]
+        if any(value > 1_000_000_000 for value in values):
+            return False
+    return True
+
+
+def _mp4_colr_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if len(body) < 4:
+        return _mp4_printable_brand(body)
+    colour_type = body[:4]
+    if colour_type == b"nclx":
+        expected = 11
+    elif colour_type == b"nclc":
+        expected = 10
+    else:
+        return False
+    if not _mp4_printable_brand(colour_type):
+        return False
+    if complete and len(body) != expected:
+        return False
+    if not complete and len(body) > expected:
+        return False
+    if colour_type == b"nclx" and len(body) > 10 and body[10] not in (0, 1):
+        return False
+    return True
+
+
+def _mp4_frma_ok(body: bytes, *, complete: bool) -> bool:
+    if complete and len(body) != 4:
+        return False
+    return len(body) <= 4 and _mp4_printable_brand(body)
+
+
+def _mp4_schm_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 0:
+        return False
+    if len(body) >= 4:
+        flags = int.from_bytes(body[1:4], "big")
+        if flags not in (0, 1):
+            return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_printable_brand(body[4:8]):
+        return False
+    if len(body) == 12:
+        return complete and int.from_bytes(body[1:4], "big") == 0
+    if int.from_bytes(body[1:4], "big") != 1:
+        return False
+    rest = body[12:]
+    if not _mp4_text_bytes_ok(rest):
+        return False
+    if complete:
+        return rest.endswith(b"\x00")
+    return True
+
+
+def _mp4_kind_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if not _mp4_text_bytes_ok(body):
+        return False
+    if complete:
+        return body.endswith(b"\x00") and body.count(b"\x00") >= 2
+    return True
+
+
+def _mp4_data_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if len(body) < 8:
+        return not complete and _mp4_text_bytes_ok(body)
+    type_indicator = int.from_bytes(body[:4], "big")
+    if type_indicator != 1:
+        return False
+    if not _mp4_check_zero(body, 4, 4):
+        return False
+    return _mp4_text_bytes_ok(body[8:])
+
+
+def _mp4_tenc_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (0, 1) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 24:
+        return not complete
+    if not _mp4_check_zero(body, 4, 1):
+        return False
+    if body[6] not in (0, 1):
+        return False
+    iv_size = body[7]
+    if body[0] == 0:
+        expected = 24
+    else:
+        expected = 24 + (1 + iv_size if iv_size else 0)
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_avcc_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if complete and len(body) < 7:
+        return False
+    if body[0] != 1:
+        return False
+    if len(body) >= 5 and (body[4] & 0xFC) != 0xFC:
+        return False
+    if len(body) >= 6 and (body[5] & 0xE0) != 0xE0:
+        return False
+    if len(body) < 6:
+        return not complete
+    num_sps = body[5] & 0x1F
+    position = 6
+    for _ in range(num_sps):
+        if position + 2 > len(body):
+            return not complete
+        length = int.from_bytes(body[position : position + 2], "big")
+        position += 2 + length
+        if position > len(body):
+            return not complete
+    if position >= len(body):
+        return not complete
+    num_pps = body[position]
+    position += 1
+    for _ in range(num_pps):
+        if position + 2 > len(body):
+            return not complete
+        length = int.from_bytes(body[position : position + 2], "big")
+        position += 2 + length
+        if position > len(body):
+            return not complete
+    if complete:
+        return position == len(body)
+    return position <= len(body)
+
+
+def _mp4_hvcc_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] != 1:
+        return False
+    if complete and len(body) < 23:
+        return False
+    if len(body) < 23:
+        return not complete
+    num_arrays = body[22]
+    position = 23
+    for _ in range(num_arrays):
+        if position >= len(body):
+            return not complete
+        position += 1
+        if position + 2 > len(body):
+            return not complete
+        count = int.from_bytes(body[position : position + 2], "big")
+        position += 2
+        for _ in range(count):
+            if position + 2 > len(body):
+                return not complete
+            length = int.from_bytes(body[position : position + 2], "big")
+            position += 2 + length
+            if position > len(body):
+                return not complete
+    if complete:
+        return position == len(body)
+    return position <= len(body)
+
+
+def _mp4_sgpd_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (1, 2) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_printable_brand(body[4:8]):
+        return False
+    default_length = int.from_bytes(body[8:12], "big")
+    if len(body) < 16:
+        return not complete
+    count = int.from_bytes(body[12:16], "big")
+    if default_length == 0:
+        return count == 0 and (not complete or len(body) == 16)
+    expected = 16 + count * default_length
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+def _mp4_sbgp_ok(body: bytes, *, complete: bool) -> bool:
+    if not body:
+        return not complete
+    if body[0] not in (0, 1) or not _mp4_check_flags_zero(body):
+        return False
+    if len(body) < 12:
+        return not complete
+    if not _mp4_printable_brand(body[4:8]):
+        return False
+    position = 8
+    if body[0] == 1:
+        if len(body) < 12:
+            return not complete
+        position = 12
+    if len(body) < position + 4:
+        return not complete
+    count = int.from_bytes(body[position : position + 4], "big")
+    expected = position + 4 + count * 8
+    if expected > STUB_MAX_BYTES:
+        return False
+    if complete:
+        return len(body) == expected
+    return len(body) < expected
+
+
+_MP4_CONTAINER_BOXES = frozenset(
+    {
+        b"trak",
+        b"mdia",
+        b"minf",
+        b"stbl",
+        b"edts",
+        b"dinf",
+        b"mvex",
+        b"udta",
+        b"tref",
+        b"trgr",
+        b"sinf",
+        b"schi",
+        b"ilst",
+    }
+)
+
+
+def _mp4_complete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
+    return _mp4_box_body_ok(box_type, body, top=top, complete=True)
+
+
+def _mp4_incomplete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
+    return _mp4_box_body_ok(box_type, body, top=top, complete=False)
+
+
+def _mp4_box_body_ok(
+    box_type: bytes, body: bytes, *, top: bool, complete: bool
+) -> bool:
+    if box_type == b"ftyp":
+        if complete:
+            if len(body) < 8 or (len(body) - 8) % 4 != 0:
+                return False
+        else:
+            if len(body) < 4:
+                return all(byte == 0 for byte in body)
+        if not _mp4_printable_brand(body[:4]):
+            return False
+        if complete:
+            for index in range(8, len(body), 4):
+                if not _mp4_printable_brand(body[index : index + 4]):
+                    return False
+            return True
+        return all(byte == 0 or 0x20 <= byte <= 0x7E for byte in body[4:])
+    if box_type == b"moov":
+        if not body:
+            return True
+        return _mp4_boxes_metadata_only(body, top=False)
+    if box_type in (b"free", b"skip", b"wide"):
+        return all(byte == 0 for byte in body)
+    if box_type == b"mvhd":
+        return _mp4_mvhd_ok(body, complete=complete)
+    if box_type == b"tkhd":
+        return _mp4_tkhd_ok(body, complete=complete)
+    if box_type == b"mdhd":
+        return _mp4_mdhd_ok(body, complete=complete)
+    if box_type == b"hdlr":
+        return _mp4_hdlr_ok(body, complete=complete)
+    if box_type == b"vmhd":
+        return _mp4_vmhd_ok(body, complete=complete)
+    if box_type == b"smhd":
+        return _mp4_smhd_ok(body, complete=complete)
+    if box_type == b"hmhd":
+        return _mp4_zero_fullbox_ok(body, complete=complete, size=20)
+    if box_type == b"nmhd":
+        return _mp4_zero_fullbox_ok(body, complete=complete, size=4)
+    if box_type == b"url ":
+        return _mp4_url_ok(body, complete=complete)
+    if box_type == b"urn ":
+        return _mp4_urn_ok(body, complete=complete)
+    if box_type == b"meta":
+        return _mp4_meta_ok(body, complete=complete)
+    if box_type == b"dref":
+        return _mp4_dref_ok(body, complete=complete)
+    if box_type == b"stsd":
+        return _mp4_stsd_ok(body, complete=complete)
+    if box_type in (b"stts", b"ctts"):
+        versions = (0, 1) if box_type == b"ctts" else (0,)
+        return _mp4_table_ok(
+            body, complete=complete, versions=versions, entry_size=8
+        )
+    if box_type == b"stsc":
+        return _mp4_table_ok(body, complete=complete, entry_size=12)
+    if box_type == b"stco":
+        return _mp4_table_ok(body, complete=complete, entry_size=4)
+    if box_type == b"co64":
+        return _mp4_table_ok(body, complete=complete, entry_size=8)
+    if box_type == b"stss":
+        return _mp4_table_ok(body, complete=complete, entry_size=4)
+    if box_type == b"stsz":
+        return _mp4_stsz_ok(body, complete=complete)
+    if box_type == b"stz2":
+        return _mp4_stz2_ok(body, complete=complete)
+    if box_type == b"sdtp":
+        return _mp4_check_zero(body, 0, len(body))
+    if box_type == b"sgpd":
+        return _mp4_sgpd_ok(body, complete=complete)
+    if box_type == b"sbgp":
+        return _mp4_sbgp_ok(body, complete=complete)
+    if box_type == b"elst":
+        return _mp4_elst_ok(body, complete=complete)
+    if box_type == b"mehd":
+        return _mp4_mehd_ok(body, complete=complete)
+    if box_type == b"trex":
+        return _mp4_trex_ok(body, complete=complete)
+    if box_type == b"pasp":
+        return _mp4_pasp_ok(body, complete=complete)
+    if box_type in (b"clip", b"crgn"):
+        return all(byte == 0 for byte in body)
+    if box_type == b"colr":
+        return _mp4_colr_ok(body, complete=complete)
+    if box_type == b"avcC":
+        return _mp4_avcc_ok(body, complete=complete)
+    if box_type == b"hvcC":
+        return _mp4_hvcc_ok(body, complete=complete)
+    if box_type == b"esds":
+        return _mp4_zero_fullbox_ok(body, complete=complete, size=4)
+    if box_type == b"btrt":
+        return _mp4_btrt_ok(body, complete=complete)
+    if box_type == b"frma":
+        return _mp4_frma_ok(body, complete=complete)
+    if box_type == b"schm":
+        return _mp4_schm_ok(body, complete=complete)
+    if box_type == b"tenc":
+        return _mp4_tenc_ok(body, complete=complete)
+    if box_type == b"kind":
+        return _mp4_kind_ok(body, complete=complete)
+    if box_type == b"data":
+        return _mp4_data_ok(body, complete=complete)
+    if box_type == b"iods":
+        return all(byte == 0 for byte in body)
+    if box_type in _MP4_CONTAINER_BOXES:
+        return _mp4_boxes_metadata_only(body, top=False)
+    return False
+
+
 def _mp4_partial_header_ok(data: bytes, *, top: bool) -> bool:
     """True when a sub-eight-byte tail could be an incomplete box header."""
     if not data:
@@ -4072,12 +4813,8 @@ def _mp4_partial_header_ok(data: bytes, *, top: bool) -> bool:
     if all(byte == 0 for byte in data):
         return True
     if len(data) <= 4:
-        # A partial size field: only zeros are safe at this point. A nonzero
-        # size alone names no box type, so it is empty metadata only if zero.
-        return all(byte == 0 for byte in data)
-    type_part = data[4:]
-    if not type_part:
         return False
+    type_part = data[4:]
     if any(byte < 0x20 or byte > 0x7E for byte in type_part):
         return False
     allowed = _MP4_TOP_METADATA_BOXES if top else _MP4_METADATA_BOXES
@@ -4101,10 +4838,7 @@ def _mp4_boxes_metadata_only(
         box_type = data[position + 4 : position + 8]
         if len(box_type) != 4:
             return False
-        if top:
-            allowed = _MP4_TOP_METADATA_BOXES
-        else:
-            allowed = _MP4_METADATA_BOXES
+        allowed = _MP4_TOP_METADATA_BOXES if top else _MP4_METADATA_BOXES
         if box_type in _MP4_FORBIDDEN_PAYLOAD_BOXES:
             return False
         if box_type not in allowed:
@@ -4134,51 +4868,6 @@ def _mp4_boxes_metadata_only(
         position += box_size
         first = False
     return position == size
-
-
-def _mp4_complete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
-    if box_type == b"ftyp":
-        if len(body) < 8 or (len(body) - 8) % 4 != 0:
-            return False
-        major = body[:4]
-        if not _mp4_printable_brand(major):
-            return False
-        for index in range(8, len(body), 4):
-            if not _mp4_printable_brand(body[index : index + 4]):
-                return False
-        return True
-    if box_type == b"moov":
-        if not body:
-            return True
-        return _mp4_boxes_metadata_only(body, top=False)
-    if box_type in (b"free", b"skip", b"wide"):
-        return all(byte == 0 for byte in body)
-    # A known metadata leaf box carries only its own fields. Its box type is
-    # proof it is metadata, never sample/fragment payload.
-    return True
-
-
-def _mp4_incomplete_box_ok(box_type: bytes, body: bytes, *, top: bool) -> bool:
-    if box_type == b"ftyp":
-        if len(body) < 4:
-            return all(byte == 0 for byte in body)
-        if not _mp4_printable_brand(body[:4]):
-            return False
-        return all(byte == 0 or 0x20 <= byte <= 0x7E for byte in body[4:])
-    if box_type == b"moov":
-        if not body:
-            return True
-        # Available bytes must themselves be complete valid metadata children,
-        # plus at most an incomplete child header/box. This refuses arbitrary
-        # bytes hidden inside a prematurely ended moov box.
-        if not _mp4_boxes_metadata_only(body, top=False):
-            return False
-        return True
-    if box_type in (b"free", b"skip", b"wide"):
-        return all(byte == 0 for byte in body)
-    # Any other metadata box that runs to EOF is an incomplete metadata box;
-    # its body cannot be fragment/sample payload because its type is metadata.
-    return True
 
 
 def mp4_metadata_only_stub_bytes(data: bytes) -> bool:
@@ -5866,6 +6555,20 @@ class DayDisposition:
 
     def reconcile(self, context: RecoveryContext) -> RecoveryOutcome:
         return RecoveryOutcome()
+
+
+def _guarded_mutation(detail: str):
+    """Wrap one mutation method in the cleanup's shared unsafe-mutation guard."""
+
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            with self._guard_mutation(detail):
+                return method(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorate
 
 
 class DayCleanup:
@@ -8479,11 +9182,8 @@ class DayCleanup:
                     )
         return None
 
+    @_guarded_mutation("reconciling cleanup recovery records")
     def _reconcile_recovery(self, layout: DayLayout) -> RecoveryOutcome:
-        with self._guard_mutation("reconciling cleanup recovery records"):
-            return self._reconcile_recovery_inner(layout)
-
-    def _reconcile_recovery_inner(self, layout: DayLayout) -> RecoveryOutcome:
         if self._disposition is None:
             return RecoveryOutcome()
         hook = getattr(self._disposition, "reconcile", None)
@@ -9236,11 +9936,8 @@ class DayCleanup:
     # D6: Originals left after the record, proved and finished off
     # ------------------------------------------------------------------
 
-    def _finish_leftover_originals(self, *args, **kwargs):
-        with self._guard_mutation("disposing leftover Originals"):
-            return self._finish_leftover_originals_inner(*args, **kwargs)
-
-    def _finish_leftover_originals_inner(
+    @_guarded_mutation("disposing leftover Originals")
+    def _finish_leftover_originals(
         self, person_name: str, day_file: str, pending: Sequence[str]
     ) -> PersonResult:
         """Prove the Clips a crash left behind against the recorded day file.
@@ -9600,11 +10297,8 @@ class DayCleanup:
             found.append(path)
         return found
 
-    def _recover_legacy_day_file(self, *args, **kwargs):
-        with self._guard_mutation("recovering a legacy day file"):
-            return self._recover_legacy_day_file_inner(*args, **kwargs)
-
-    def _recover_legacy_day_file_inner(
+    @_guarded_mutation("recovering a legacy day file")
+    def _recover_legacy_day_file(
         self, person_name: str, legacy: Tuple[NoteRecord, str]
     ) -> PersonResult:
         """Move an older in-folder finished day file to the top and dispose.
@@ -9918,11 +10612,8 @@ class DayCleanup:
             return _one_line(str(error))
         return None
 
+    @_guarded_mutation("recycling legacy day file Originals")
     def _recycle_legacy_day_files(self, person_name: str) -> None:
-        with self._guard_mutation("recycling legacy day file Originals"):
-            return self._recycle_legacy_day_files_inner(person_name)
-
-    def _recycle_legacy_day_files_inner(self, person_name: str) -> None:
         """Recycle older finished day files left in her folder beside the day.
 
         Called only once the finished day file is safely recorded at the top.
@@ -9967,11 +10658,8 @@ class DayCleanup:
                     )
                 )
 
+    @_guarded_mutation("recycling stale handled Originals")
     def _recycle_stale_handled_originals(self, person_name: str) -> None:
-        with self._guard_mutation("recycling stale handled Originals"):
-            return self._recycle_stale_handled_originals_inner(person_name)
-
-    def _recycle_stale_handled_originals_inner(self, person_name: str) -> None:
         """Clear stale handled Originals only with independent disposal proof.
 
         The day file is already recorded at the top, and an old note record says
@@ -10043,11 +10731,8 @@ class DayCleanup:
             if self._defer_folder_closeout:
                 self._note_affected_folder(os.path.dirname(path))
 
-    def _finish_stale_handled_originals(self, *args, **kwargs):
-        with self._guard_mutation("finishing handled Originals"):
-            return self._finish_stale_handled_originals_inner(*args, **kwargs)
-
-    def _finish_stale_handled_originals_inner(
+    @_guarded_mutation("finishing handled Originals")
+    def _finish_stale_handled_originals(
         self, person_name: str, day_file: str
     ) -> PersonResult:
         """Clear a finished person's stale leftovers and dispose of the folder."""
@@ -10089,11 +10774,8 @@ class DayCleanup:
     # D5: a day file at the top the note does not name, proved and adopted
     # ------------------------------------------------------------------
 
-    def _adopt_stray_day_file(self, *args, **kwargs):
-        with self._guard_mutation("adopting an unrecorded day file"):
-            return self._adopt_stray_day_file_inner(*args, **kwargs)
-
-    def _adopt_stray_day_file_inner(
+    @_guarded_mutation("adopting an unrecorded day file")
+    def _adopt_stray_day_file(
         self, person_name: str, stray: str, pending: Sequence[str]
     ) -> PersonResult:
         """Prove the file at the top, and adopt it only when every step agrees.
@@ -10559,11 +11241,8 @@ class DayCleanup:
         self._register_owned_scratch(temporary)
         return temporary
 
-    def _promote_day_file(self, *args, **kwargs):
-        with self._guard_mutation("publishing a day file or disposing Originals"):
-            return self._promote_day_file_inner(*args, **kwargs)
-
-    def _promote_day_file_inner(
+    @_guarded_mutation("publishing a day file or disposing Originals")
+    def _promote_day_file(
         self,
         person_name: str,
         healed: HealedPerson,
@@ -11190,11 +11869,8 @@ class DayCleanup:
             pass
         return None
 
+    @_guarded_mutation("disposing a Person Folder")
     def _dispose_person_folder(self, promoted: PromotedDay) -> PersonResult:
-        with self._guard_mutation("disposing a Person Folder"):
-            return self._dispose_person_folder_inner(promoted)
-
-    def _dispose_person_folder_inner(self, promoted: PromotedDay) -> PersonResult:
         """P6: send the folder to the bin, and only when it holds nothing.
 
         The file is already at the top and recorded, so this step can lose
@@ -11254,11 +11930,8 @@ class DayCleanup:
         )
         return PersonResult(person=promoted.person)
 
+    @_guarded_mutation("closing out affected folders")
     def _close_out_affected_folders(self) -> None:
-        with self._guard_mutation("closing out affected folders"):
-            return self._close_out_affected_folders_inner()
-
-    def _close_out_affected_folders_inner(self) -> None:
         """Revisit every affected physical folder once and recycle only safe empties."""
         if not self._defer_folder_closeout or self._closed_out:
             return
@@ -11853,11 +12526,8 @@ class DayCleanup:
         ]
         return self._recyclable_stub_subset(candidates, person_name)
 
-    def _recycle_settled_stubs(self, *args, **kwargs):
-        with self._guard_mutation("recycling settled stub Originals"):
-            return self._recycle_settled_stubs_inner(*args, **kwargs)
-
-    def _recycle_settled_stubs_inner(
+    @_guarded_mutation("recycling settled stub Originals")
+    def _recycle_settled_stubs(
         self, person_name: str, pending: Sequence[str]
     ) -> None:
         """Recycle proved stubs after a settled no-output day is recorded."""
@@ -12065,8 +12735,12 @@ class DayCleanup:
         return [
             entry.shape
             for entry in survey
-            if not (entry.empty or entry.stub or entry.pictureless)
-            and entry.picture_rescue_seconds is None
+            if not (
+                getattr(entry, "empty", False)
+                or getattr(entry, "stub", False)
+                or getattr(entry, "pictureless", False)
+            )
+            and getattr(entry, "picture_rescue_seconds", None) is None
         ]
 
     def _box_and_stretch(
@@ -17978,11 +18652,8 @@ class DayCleanup:
                 remaining.append((relative, _one_line(str(error))))
         return recycled, remaining
 
+    @_guarded_mutation("recycling Originals")
     def _recycle_and_record(self, originals: Sequence[str]) -> None:
-        with self._guard_mutation("recycling Originals"):
-            return self._recycle_and_record_inner(originals)
-
-    def _recycle_and_record_inner(self, originals: Sequence[str]) -> None:
         """Recycle every Original, and write the note's own lines for what happened.
 
         One owner for the three steps that finish a day's disposal, because the

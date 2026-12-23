@@ -165,28 +165,9 @@ def _ensure_directory(path: str) -> None:
 
 def atomic_write_json(path: str, payload: dict, *, durable: bool = True) -> None:
     """Write *payload* as JSON through a same-directory atomic replacement."""
-    directory = os.path.dirname(os.path.abspath(path))
-    _ensure_directory(directory)
-    data = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    temp = os.path.join(directory, f".tmp-{uuid.uuid4().hex}.json")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    fd = os.open(temp, flags, 0o600)
-    try:
-        os.write(fd, data)
-        if durable:
-            os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.replace(temp, path)
-    finally:
-        if os.path.lexists(temp):
-            try:
-                os.unlink(temp)
-            except OSError:
-                pass
+    from . import atomic_json
+
+    atomic_json.atomic_write_json(path, payload, durable=durable)
 
 
 def _validate_state(payload: object) -> Tuple[Optional[dict], str]:

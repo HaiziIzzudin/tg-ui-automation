@@ -39,11 +39,6 @@ logging.getLogger("obsws_python").setLevel(logging.CRITICAL + 1)
 OBS_EXE = "obs64.exe"
 OBS_LAUNCH_FLAGS = ("--minimize-to-tray", "--disable-missing-files-check")
 
-# The positive identity of the last OBS process this program itself launched.
-# A process that was already running before the Automator started is never
-# recorded here and therefore can never be force-closed by the reboot handoff.
-_LAST_OBS_LAUNCH = {"identity": None}
-
 # The two answers OBS gives about its stream output.
 STATE_LIVE = "live"
 STATE_IDLE = "idle"
@@ -229,14 +224,12 @@ def obs_running() -> bool:
         return False
 
 
-def launch_obs(settings: BroadcastSettings) -> bool:
-    """Start OBS folded into the tray; return whether it was started.
+def _launch_obs_with_identity(settings: BroadcastSettings):
+    """Start OBS and return ``(started, launched_process_identity)``.
 
-    OBS must run with its own program folder as the working folder, or it
-    fails to start properly. The child is detached and its output is discarded,
-    so the call returns as soon as the process exists and the automator is
-    never blocked by an OBS window. A missing program file or a failed launch
-    is one error and False; this never raises.
+    The identity is only for a process this call itself started; a process
+    that was already running before the Automator started is never returned,
+    so it can never be force-closed by the reboot handoff. This never raises.
     """
     path = (settings.obs_path or "").strip()
     if not path or not os.path.isfile(path):
@@ -244,7 +237,7 @@ def launch_obs(settings: BroadcastSettings) -> bool:
             f"Cannot open OBS: the program file '{path}' was not found. "
             "Set BROADCAST_OBS_PATH to the OBS program file."
         )
-        return False
+        return False, None
 
     folder = os.path.dirname(path) or "."
     try:
@@ -258,14 +251,30 @@ def launch_obs(settings: BroadcastSettings) -> bool:
         )
     except Exception as error:
         logger.error(f"Could not open OBS from '{path}': {error}")
-        return False
+        return False, None
     try:
         from . import handoff as _handoff
 
-        _LAST_OBS_LAUNCH["identity"] = _handoff.identity_for_handle(child)
+        identity = _handoff.identity_for_handle(child)
     except Exception:
-        _LAST_OBS_LAUNCH["identity"] = None
-    return True
+        identity = None
+    return True, identity
+
+
+def launch_obs(settings: BroadcastSettings) -> bool:
+    """Start OBS folded into the tray; return whether it was started.
+
+    OBS must run with its own program folder as the working folder, or it
+    fails to start properly. The child is detached and its output is discarded,
+    so the call returns as soon as the process exists and the automator is
+    never blocked by an OBS window. A missing program file or a failed launch
+    is one error and False; this never raises.
+    """
+    started, _identity = _launch_obs_with_identity(settings)
+    return started
+
+
+_ORIGINAL_LAUNCH_OBS = launch_obs
 
 
 def quit_obs(settings: BroadcastSettings) -> None:
@@ -469,9 +478,11 @@ class Broadcaster:
         ]
 
     def _launch_owned_obs(self, settings: BroadcastSettings) -> bool:
-        _LAST_OBS_LAUNCH["identity"] = None
-        started = launch_obs(settings)
-        identity = _LAST_OBS_LAUNCH["identity"]
+        if launch_obs is _ORIGINAL_LAUNCH_OBS:
+            started, identity = _launch_obs_with_identity(settings)
+        else:
+            started = launch_obs(settings)
+            identity = None
         if started and identity is not None and getattr(identity, "pid", None) is not None:
             self._owned_obs_identities.append(identity)
         return started

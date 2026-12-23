@@ -67,6 +67,7 @@ class FarmEngine:
         self.running = False
         self.starts = []
         self.stops = 0
+        self.stop_ok = True
 
     def start(self, moment):
         self.starts.append(moment)
@@ -78,8 +79,9 @@ class FarmEngine:
 
     def stop(self):
         self.stops += 1
-        self.running = False
-        return True
+        if self.stop_ok:
+            self.running = False
+        return self.stop_ok
 
     def stop_for_disk(self):
         self.stops += 1
@@ -498,6 +500,89 @@ class TestFarmIdentity:
         assert len(factory2.made) == 1
         assert factory2.made[0].settings.telegram_user_id == "222"
 
+    def test_conflict_keeps_child_and_retries_stop_until_exit_confirmed(
+        self, tmp_path
+    ):
+        from core.stream_list import ListedEntries
+
+        farm, factory = make_farm(tmp_path)
+        farm.cycle(at(0), [ListedStream("Qiqi", "http://example.test/a.m3u8", "111")])
+        first = factory.made[0]
+        first.stop_ok = False
+        conflict = ListedEntries(
+            [ListedStream("Qiqi", "http://example.test/b.m3u8", "222")],
+            conflicting_usernames=("Qiqi",),
+        )
+
+        farm.cycle(at(5), conflict)
+        assert first.stops == 1
+        assert first.running is True
+        assert "Qiqi" in farm._people
+        assert "Qiqi" in farm._conflict_held
+        assert len(factory.made) == 1
+
+        # Unreadable and conflicting replies both retry the bounded closure
+        # and never start a replacement while the old child is still alive.
+        farm.cycle(at(10), None)
+        assert first.stops == 2
+        assert len(factory.made) == 1
+        farm.cycle(at(15), conflict)
+        assert first.stops == 3
+        assert len(factory.made) == 1
+        assert "Qiqi" in farm._people
+
+        # Once exit is confirmed, the name leaves the live map but the conflict
+        # hold still refuses replacement until an unambiguous usable row.
+        first.stop_ok = True
+        farm.cycle(at(20), conflict)
+        assert first.running is False
+        assert "Qiqi" not in farm._people
+        assert "Qiqi" in farm._conflict_held
+        assert len(factory.made) == 1
+
+        farm.cycle(
+            at(25),
+            [ListedStream("Qiqi", "http://example.test/a.m3u8", "111")],
+        )
+        assert len(factory.made) == 2
+        assert factory.made[1].running is True
+
+    def test_conflict_hold_suppresses_replacement_after_clear_until_exit(
+        self, tmp_path
+    ):
+        from core.stream_list import ListedEntries
+
+        farm, factory = make_farm(tmp_path)
+        farm.cycle(at(0), [ListedStream("Qiqi", "http://example.test/a.m3u8", "111")])
+        first = factory.made[0]
+        first.stop_ok = False
+        conflict = ListedEntries(
+            [ListedStream("Qiqi", "http://example.test/a.m3u8", "111")],
+            conflicting_usernames=("Qiqi",),
+        )
+        farm.cycle(at(5), conflict)
+        assert first.running is True
+
+        # A later usable unambiguous row clears the hold, but the old child
+        # still has to exit before a fresh one may start.
+        farm.cycle(
+            at(10),
+            [ListedStream("Qiqi", "http://example.test/a.m3u8", "111")],
+        )
+        assert first.stops == 2
+        assert first.running is True
+        assert len(factory.made) == 1
+        assert "Qiqi" in farm._people
+
+        first.stop_ok = True
+        farm.cycle(
+            at(15),
+            [ListedStream("Qiqi", "http://example.test/a.m3u8", "111")],
+        )
+        assert first.running is False
+        assert len(factory.made) == 2
+        assert factory.made[1].running is True
+
     def test_prior_valid_claim_without_id_still_works(self, tmp_path):
         settings = make_farm_settings(tmp_path)
         book = RecordingClaimBook(str(tmp_path), "")
@@ -774,7 +859,12 @@ class TestRecorderIdentityCsv:
     def test_no_output_failed_launch_and_pre_existing_file_make_no_row(
         self, tmp_path, monkeypatch
     ):
-        make_clock(monkeypatch, at(0).astimezone())
+        make_clock(
+            monkeypatch,
+            at(0).astimezone(),
+            at(10).astimezone(),
+            at(50).astimezone(),
+        )
         day_folder = Path(day_folders.day_folder_path(str(tmp_path), "", DAY))
         # No output at all.
         spawner = Spawner([None])
@@ -1084,6 +1174,32 @@ class TestRecorderIdentityCsv:
             "Alif_Naim_20240101_000020.mp4",
         ]
 
+    def test_unrelated_new_file_is_not_output_evidence_but_reserved_clip_is(
+        self, tmp_path, monkeypatch
+    ):
+        make_clock(monkeypatch, at(0).astimezone())
+        folder = Path(
+            day_folders.clip_folder_path(str(tmp_path), "", DAY, "Alif_Naim")
+        )
+        spawner = Spawner([None])
+        monkeypatch.setattr(recorder.subprocess, "Popen", spawner)
+        rec = recorder.Recorder(make_recorder_settings(tmp_path))
+        assert rec.start(at(0)) is True
+        # A fresh unrelated file with the right prefix and a different name is
+        # not this child's reserved first Clip.
+        write_clip(folder, "Alif_Naim_20240101_000001.mp4", 25)
+        rec.supervise(at(1))
+        day_folder = Path(day_folders.day_folder_path(str(tmp_path), "", DAY))
+        assert not (day_folder / IDENTITY_CSV_NAME).exists()
+
+        # The exact reserved path becomes output evidence once nonempty.
+        write_clip(folder, "Alif_Naim_20240101_000000.mp4", 25)
+        rec.supervise(at(2))
+        rows = read_csv(day_folder)
+        assert len(rows) == 2
+        assert rows[1][4] == "Alif_Naim/Alif_Naim_20240101_000000.mp4"
+        rec.stop()
+
     def test_screen_recorder_does_not_write_the_identity_csv(
         self, tmp_path, monkeypatch
     ):
@@ -1316,6 +1432,49 @@ class TestIdentityBookAndCsv:
         rows = read_csv(day_folder)
         assert [row[4] for row in rows[1:]] == ["Alif_Naim/first.mp4"]
         assert restarted.reconcile_day(DAY) is True
+        assert len(read_csv(day_folder)) == 2
+
+    def test_busy_day_lock_keeps_confirmed_event_durable_for_replay(
+        self, tmp_path, monkeypatch
+    ):
+        import contextlib
+
+        _claim, book, day_folder = make_identity_book(tmp_path)
+        attempt = book.begin_attempt(
+            DAY,
+            "Alif Naim",
+            "123",
+            "2024-01-01T00:00:01.000000+00:00",
+            str(book.day_folder_path(DAY)),
+        )
+        real_locked_day = book._locked_day
+
+        @contextlib.contextmanager
+        def busy_lock(_day):
+            yield False
+
+        monkeypatch.setattr(book, "_locked_day", busy_lock)
+        result = book.confirm_attempt(attempt, "Alif_Naim/short.mp4")
+
+        assert result.event_durable is True
+        assert result.published is False
+        assert "busy" in result.reason.casefold()
+        event_path = (
+            Path(tmp_path)
+            / ".list_recorder_claims"
+            / book.claim_book.day_key(DAY)
+            / "identity"
+            / "events"
+            / (attempt.attempt_id + ".json")
+        )
+        assert event_path.is_file()
+        assert not (day_folder / IDENTITY_CSV_NAME).exists()
+
+        monkeypatch.setattr(book, "_locked_day", real_locked_day)
+        assert book.reconcile_day(DAY) is True
+        rows = read_csv(day_folder)
+        assert [row[4] for row in rows[1:]] == ["Alif_Naim/short.mp4"]
+        assert book.reconcile_day(DAY) is True
         assert len(read_csv(day_folder)) == 2
 
     def test_same_event_confirmed_twice_is_deduplicated_by_event_id(
