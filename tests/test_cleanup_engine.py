@@ -2615,7 +2615,7 @@ class TestScreenClipsAndSummary:
             "Alif_20260105_231500.mp4"
         ]
 
-    def test_an_empty_person_folder_is_not_deleted(
+    def test_an_empty_person_folder_is_recycled(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alif"
@@ -2625,7 +2625,9 @@ class TestScreenClipsAndSummary:
         result = engine.run()
 
         assert result.exit_code == EXIT_COMPLETE
-        assert person.is_dir()
+        assert not person.exists()
+        assert (Path(bin_folder) / "Alif").is_dir()
+        assert "Folders recycled: 1" in "\n".join(summary_block(day_folder))
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -644,4 +645,121 @@ class TestDispositionAndFolderCloseout:
             item.startswith("Alice - already verified result")
             for item in second.summary.group_outcomes
         )
+        assert "complete=yes" in summary_payloads(day_folder)[-1]
+
+    @staticmethod
+    def clear_bin(bin_folder):
+        for path in Path(bin_folder).iterdir():
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+    def test_complete_day_recycles_leftover_empty_folders_on_repeat_run(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        alice = day_folder / "Alice"
+        alice.mkdir()
+        write_clip(alice, "Alice_260105_230000.mp4", tool)
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.exit_code == EXIT_COMPLETE, first.reason
+        self.clear_bin(bin_folder)
+
+        # Simulate an interrupted earlier run: the day file is complete and
+        # recorded, but the emptied folder and a clip-less empty folder remain.
+        alice.mkdir()
+        ghost = day_folder / "Ghost"
+        ghost.mkdir()
+
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        assert not alice.exists()
+        assert not ghost.exists()
+        assert "Alice" in bin_names(bin_folder)
+        assert "Ghost" in bin_names(bin_folder)
+        block = "\n".join(summary_block(day_folder))
+        assert "Folders recycled: 2" in block
+        assert "Alice - folder recycled" in block
+        assert "Ghost - folder recycled" in block
+        assert "complete=yes" in summary_payloads(day_folder)[-1]
+        assert note_lines(day_folder)[-1].startswith("COMPLETE")
+        assert any("leftover empty folders" in line for line in second.messages)
+
+    def test_resumed_day_recycles_already_verified_persons_leftover_folder(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        alice = day_folder / "Alice"
+        alice.mkdir()
+        write_clip(alice, "Alice_260105_230000.mp4", tool)
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.exit_code == EXIT_COMPLETE, first.reason
+        self.clear_bin(bin_folder)
+
+        alice.mkdir()
+        bob = day_folder / "Bob"
+        bob.mkdir()
+        bob_clip = write_clip(bob, "Bob_260105_231000.mp4", tool)
+
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        assert not alice.exists()
+        assert not bob.exists()
+        assert not bob_clip.exists()
+        assert bin_names(bin_folder) == sorted(
+            ["Alice", "Bob", bob_clip.name]
+        )
+        assert any(
+            item.startswith("Alice - already verified result")
+            for item in second.summary.group_outcomes
+        )
+        assert "Folders recycled: 2" in "\n".join(summary_block(day_folder))
+
+    def test_clip_less_empty_folder_is_recycled_with_a_normal_run(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        alice = day_folder / "Alice"
+        alice.mkdir()
+        clip = write_clip(alice, "Alice_260105_230000.mp4", tool)
+        ghost = day_folder / "Ghost"
+        ghost.mkdir()
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not alice.exists()
+        assert not ghost.exists()
+        assert "Ghost" in bin_names(bin_folder)
+        assert clip.name in bin_names(bin_folder)
+        block = "\n".join(summary_block(day_folder))
+        assert "Folders recycled: 2" in block
+        assert "Ghost - folder recycled" in block
+
+    def test_complete_day_rerun_sweeps_stale_temp_then_recycles_folder(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        alice = day_folder / "Alice"
+        alice.mkdir()
+        write_clip(alice, "Alice_260105_230000.mp4", tool)
+        first = make_engine(day_folder, tool, bin_folder, clock).run()
+        assert first.exit_code == EXIT_COMPLETE, first.reason
+        self.clear_bin(bin_folder)
+
+        alice.mkdir()
+        leftover = (
+            alice
+            / ".daycleanup-tmp-copy-01-.daycleanup-tmp-deadbeef-Alice_20260105_230000.mp4"
+        )
+        leftover.write_bytes(b"stale working copy")
+        old = time.time() - 7200.0
+        os.utime(leftover, (old, old))
+
+        second = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert second.exit_code == EXIT_COMPLETE, second.reason
+        assert not leftover.exists()
+        assert not alice.exists()
+        assert "Alice" in bin_names(bin_folder)
+        assert "Folders recycled: 1" in "\n".join(summary_block(day_folder))
         assert "complete=yes" in summary_payloads(day_folder)[-1]

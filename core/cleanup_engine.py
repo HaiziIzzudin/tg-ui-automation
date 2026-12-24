@@ -7832,10 +7832,34 @@ class DayCleanup:
         # again with its complete line last.
         pending_work = self._has_pending_work(layout)
         if note.complete and not pending_work and not self._recovery_failed:
+            swept_leftovers = False
             if self._defer_folder_closeout:
                 self._prepopulate_existing_outcomes(layout)
+                swept_leftovers = self._sweep_leftovers()
+                self._schedule_finished_day_closeouts(layout)
+                self._close_out_affected_folders()
             summary = self._summarise(layout, complete=True)
-            if recovery.changed:
+            folders_recycled = any(
+                item.endswith("folder recycled") for item in self._folder_outcomes
+            )
+            closed_out = swept_leftovers or folders_recycled
+            if closed_out:
+                note.reopen()
+                self._note_start_count = note.record_count
+                self._write_summary_block(summary)
+                note.append(
+                    NoteRecord(
+                        NOTE_COMPLETE,
+                        detail=self._wall_clock().isoformat(timespec="seconds"),
+                    )
+                )
+                already_message = (
+                    "This day was already complete; leftover empty folders and "
+                    "stale temporary files were closed out."
+                )
+                if recovery.changed:
+                    already_message += " Recovery records were reconciled."
+            elif recovery.changed:
                 self._write_summary_block(summary)
                 already_message = (
                     "This day was already complete; recovery records were "
@@ -8604,6 +8628,9 @@ class DayCleanup:
                         )
                     continue
                 if promoted_result is not None:
+                    self._schedule_promoted_folder_closeout(
+                        person, promoted_result
+                    )
                     self._record_group_outcome(
                         person,
                         "already",
@@ -8810,6 +8837,10 @@ class DayCleanup:
             left.append(PersonResult.failed(name, detail))
             self._record_group_outcome(name, "unfinished", detail)
 
+        if self._defer_folder_closeout:
+            for record in self._folder_records.values():
+                if self._folder_is_empty(record.path):
+                    self._note_affected_folder(record.path)
         self._close_out_affected_folders()
 
         # Any surviving Original that is not a settled protected verdict is
@@ -11839,6 +11870,65 @@ class DayCleanup:
         }:
             self._affected_folders.append(path)
 
+    def _schedule_promoted_folder_closeout(
+        self, person: str, day_file: str
+    ) -> None:
+        """Revisit a finished person's leftover folder when the day is resumed.
+
+        On Windows the folders are closed out together at the end of a run. If
+        that run was interrupted after the day file was recorded, a later run
+        sees the person as already verified. Without this, her emptied folder
+        is never revisited, so it stays beside the day file forever.
+        """
+        if not self._defer_folder_closeout:
+            return
+        folder = day_folders.person_folder_path(self._day_folder, person)
+        if exact_path_key(folder) not in self._folder_records:
+            return
+        self._note_affected_folder(folder)
+        self._pending_closeouts.setdefault(
+            person,
+            PromotedDay(
+                person=person,
+                person_folder=folder,
+                day_file=day_file,
+                folders=(folder,),
+            ),
+        )
+
+    def _schedule_finished_day_closeouts(self, layout: DayLayout) -> None:
+        """Schedule leftover folders of an already-complete day for closeout.
+
+        Every safe folder that is still empty is revisited, including a folder
+        that never held a Clip at all. A folder with a finished day file at the
+        top is revisited too, so a non-empty leftover is reported instead of
+        disappearing from the report.
+        """
+        if not self._defer_folder_closeout:
+            return
+        promoted_by_person: Dict[str, str] = {}
+        for path in layout.promoted_day_files:
+            parsed = parse_clip_name(os.path.basename(path))
+            if parsed is not None and parsed.person:
+                promoted_by_person[parsed.person] = path
+        for record in layout.folder_records:
+            if exact_path_key(record.path) not in self._folder_records:
+                continue
+            day_file = promoted_by_person.get(record.name)
+            if day_file is None and not self._folder_is_empty(record.path):
+                continue
+            self._note_affected_folder(record.path)
+            if day_file is not None:
+                self._pending_closeouts.setdefault(
+                    record.name,
+                    PromotedDay(
+                        person=record.name,
+                        person_folder=record.path,
+                        day_file=day_file,
+                        folders=(record.path,),
+                    ),
+                )
+
     def _folder_recording_hold(self, folder: str) -> Optional[str]:
         """Return why *folder* is reserved or claimed for recording, else None."""
         parent = os.path.dirname(self._day_folder)
@@ -12140,6 +12230,15 @@ class DayCleanup:
             for name in names:
                 found.append(os.path.join(root, name))
         return found
+
+    @staticmethod
+    def _folder_is_empty(folder: str) -> bool:
+        """Return True only when *folder* holds no entry at all."""
+        try:
+            with os.scandir(folder) as entries:
+                return next(entries, None) is None
+        except OSError:
+            return False
 
     # ------------------------------------------------------------------
     # The healing ladder: the step counter, the survey, cut, drop, sound rescue
@@ -19224,15 +19323,16 @@ class DayCleanup:
     # Leftovers
     # ------------------------------------------------------------------
 
-    def _sweep_leftovers(self) -> None:
+    def _sweep_leftovers(self) -> bool:
         """Remove this program's own temporary files left by a dead run.
 
         Only files older than an hour are removed: a younger one may belong to a
         second cleanup run that is working right now, and deleting a file
         another process is writing would be the one mistake this program exists
-        to avoid.
+        to avoid. Returns True when at least one file was removed.
         """
         now = self._wall_clock().timestamp()
+        removed = False
         for path in self._all_files():
             name = os.path.basename(path)
             if not name.startswith(TEMP_PREFIX):
@@ -19244,7 +19344,9 @@ class DayCleanup:
             if age < STALE_TEMP_SECONDS:
                 continue
             self._remove_quietly(path)
+            removed = True
             logger.info(f"Removed the leftover temporary file '{self._relative(path)}'.")
+        return removed
 
     def _all_files(self) -> List[str]:
         """Return every file inside the Day Folder, at any depth."""
