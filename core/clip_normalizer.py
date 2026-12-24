@@ -186,7 +186,10 @@ def picture_chain(box: PictureShape) -> str:
             f"scale={box.width}:{box.height}:force_original_aspect_ratio=decrease,"
             f"pad={box.width}:{box.height}:(ow-iw)/2:(oh-ih)/2"
         )
-    return f"{scale},{SQUARE_PIXEL_FILTER},fps={TARGET_FRAME_RATE}"
+    return (
+        f"{scale},{SQUARE_PIXEL_FILTER},fps={TARGET_FRAME_RATE},"
+        "setpts=PTS-STARTPTS"
+    )
 
 
 def box_for(shape: PictureShape) -> PictureShape:

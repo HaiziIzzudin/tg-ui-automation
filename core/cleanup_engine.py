@@ -6988,7 +6988,7 @@ class DayCleanup:
             output,
             moment,
             self._tool_path,
-            copyts=not self._android_policy() and grouped_join,
+            copyts=not self._android_policy(),
         )
 
     def _build_piece_cut_command(self, path, pattern):

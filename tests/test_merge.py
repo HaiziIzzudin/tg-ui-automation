@@ -1367,12 +1367,13 @@ class TestLongDays:
     def test_only_multi_group_joins_opt_into_copyts(
         self, day_folder, person, tool, bin_box, clock
     ):
-        # An ordinary single-step join keeps the unchanged command.
+        # Every Windows join keeps the copies' own presentation timestamps
+        # from zero so an edit-list offset cannot add a seam frame.
         write_clip(person, "Alif_260105_230000.mp4", tool, frames=300, seconds=10.0)
         write_clip(person, "Alif_260105_233000.mp4", tool, frames=150, seconds=5.0)
         make_engine(day_folder, tool, bin_box, clock).run()
         assert tool.joins()
-        assert all("-copyts" not in command for command in tool.joins())
+        assert all("-copyts" in command for command in tool.joins())
 
         # A multi-group day opts every one of its group joins and its final
         # group join into -copyts so nested group timelines tile. Its Clips

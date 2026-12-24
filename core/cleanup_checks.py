@@ -1936,16 +1936,9 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
                 "the re-timed copy has no conversion count reference: "
                 + "; ".join(unproved)
             )
-        elif abs(gap) > tolerance and not (
-            min(
-                measurement.original.pictures,
-                measurement.original.native_pictures,
-            )
-            <= measurement.copy.pictures
-            <= max(
-                measurement.original.pictures,
-                measurement.original.native_pictures,
-            )
+        elif abs(gap) > tolerance and measurement.copy.pictures not in (
+            measurement.original.pictures,
+            measurement.original.native_pictures,
         ):
             failures.append("F2")
             reasons.append(
@@ -1969,16 +1962,9 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
         original_pictures = measurement.original.pictures
         copy_time = copy_pictures / FRAME_RATE
         original_time = original_pictures / FRAME_RATE
-        explained_by_native = (
-            min(
-                measurement.original.pictures,
-                measurement.original.native_pictures,
-            )
-            <= copy_pictures
-            <= max(
-                measurement.original.pictures,
-                measurement.original.native_pictures,
-            )
+        explained_by_native = copy_pictures in (
+            measurement.original.pictures,
+            measurement.original.native_pictures,
         )
         picture_time_too_far = (
             abs(copy_pictures - original_pictures)
