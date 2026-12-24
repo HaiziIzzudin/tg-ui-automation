@@ -2651,7 +2651,7 @@ class SourcePacketsEvidence(_FailureMarkers):
     payload_hash_seen: bool = False
 
 
-SOURCE_AUDIO_FRAME_GAP_LIMIT = 64
+SOURCE_AUDIO_FRAME_GAP_LIMIT = 1024
 SOURCE_PACKET_TILING_ENDPOINT_LIMIT = 256
 
 

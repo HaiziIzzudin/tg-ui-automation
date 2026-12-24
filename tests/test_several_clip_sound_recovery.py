@@ -156,6 +156,18 @@ def test_an_unexplained_picture_growth_is_not_given_a_rewrite():
     assert "176" in decision.reason
 
 
+def test_copy_picture_count_inside_original_native_and_converted_range_passes():
+    measurement = _retimed_copy(
+        copy_pictures=7963,
+        original_pictures=7959,
+        original_native=7963,
+        sound_seconds=7963 / 30,
+    )
+    verdict = cleanup_checks.check_fixed_copy(measurement)
+    assert verdict.failed != "F2"
+    assert verdict.failed != "F3"
+
+
 def test_missing_clock_or_measurement_is_unavailable_not_a_refusal_to_rewrite():
     measurement = _retimed_copy(
         sound_seconds=(176 / 30) - 2 / 30,

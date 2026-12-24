@@ -1277,12 +1277,18 @@ def build_exact_endpoints(
                 )
             coverage = _exact_seconds(original_coverage_seconds)
             converted_span = Fraction(original_converted_count, FRAME_RATE)
+            native_span = Fraction(original_native_count, FRAME_RATE)
+            coverage_tolerance = (
+                _exact_seconds(PICTURE_TIME_TOLERANCE_SECONDS)
+                + Fraction(1, 1_000_000)
+            )
             if (
                 coverage is None
                 or coverage <= 0
-                or abs(converted_span - coverage)
-                > _exact_seconds(PICTURE_TIME_TOLERANCE_SECONDS)
-                + Fraction(1, 1_000_000)
+                or (
+                    abs(converted_span - coverage) > coverage_tolerance
+                    and abs(native_span - coverage) > coverage_tolerance
+                )
             ):
                 return _exact_unavailable(
                     route,
@@ -1930,7 +1936,17 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
                 "the re-timed copy has no conversion count reference: "
                 + "; ".join(unproved)
             )
-        elif abs(gap) > tolerance:
+        elif abs(gap) > tolerance and not (
+            min(
+                measurement.original.pictures,
+                measurement.original.native_pictures,
+            )
+            <= measurement.copy.pictures
+            <= max(
+                measurement.original.pictures,
+                measurement.original.native_pictures,
+            )
+        ):
             failures.append("F2")
             reasons.append(
                 f"the copy holds {measurement.copy.pictures} pictures where the "
@@ -1953,9 +1969,21 @@ def check_fixed_copy(measurement: CopyMeasurement) -> CheckResult:
         original_pictures = measurement.original.pictures
         copy_time = copy_pictures / FRAME_RATE
         original_time = original_pictures / FRAME_RATE
+        explained_by_native = (
+            min(
+                measurement.original.pictures,
+                measurement.original.native_pictures,
+            )
+            <= copy_pictures
+            <= max(
+                measurement.original.pictures,
+                measurement.original.native_pictures,
+            )
+        )
         picture_time_too_far = (
             abs(copy_pictures - original_pictures)
             > PICTURE_TIME_TOLERANCE_PICTURES
+            and not explained_by_native
         )
     else:
         copy_time = measurement.copy.recording_seconds
