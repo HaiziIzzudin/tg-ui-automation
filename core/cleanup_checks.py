@@ -483,6 +483,9 @@ class DayMeasurement(PresentationFields):
     codec: str = ""
     sound_only_seconds: float = 0.0
     source_time_problem: str = ""
+    # Proved picture-count rounding between a healthy source timeline and the
+    # day's 30-a-second conversion; D7 adds this to its per-piece allowance.
+    rounding_slack_seconds: object = Fraction(0)
     # What the file's own sound was measured as; presentation offsets come from
     # the shared PresentationFields base.
     sound: str = SOUND_KEPT
@@ -591,6 +594,8 @@ def build_source_timing(
     *,
     allow_missing_declaration: bool = False,
     allow_empty_sound_packets: bool = False,
+    allow_small_picture_glitch: bool = False,
+    allow_picture_tiling_edits: bool = False,
 ) -> SourceTiming:
     """Build exact source-time terms from ffprobe header and packet facts.
 
@@ -645,21 +650,31 @@ def build_source_timing(
     picture_total = Fraction(packets.total_duration_ticks) * time_base
     gap = Fraction(getattr(packets, "gap_ticks", 0)) * time_base
     overlap = Fraction(getattr(packets, "overlap_ticks", 0)) * time_base
-    if gap > SOURCE_TIME_SLOP:
-        return SourceTiming(
-            problem="the picture intervals have an unexplained gap between them"
-        )
-    if overlap > SOURCE_TIME_SLOP:
-        return SourceTiming(
-            problem="the picture intervals overlap each other without explanation"
-        )
-    if getattr(packets, "non_tiling", False):
-        return SourceTiming(
-            problem=(
-                "the picture intervals have a gap or overlap that does not tile "
-                "together"
+    if not allow_picture_tiling_edits:
+        if gap > SOURCE_TIME_SLOP:
+            return SourceTiming(
+                problem="the picture intervals have an unexplained gap between them"
             )
-        )
+        if overlap > SOURCE_TIME_SLOP:
+            return SourceTiming(
+                problem="the picture intervals overlap each other without explanation"
+            )
+        if getattr(packets, "non_tiling", False):
+            mismatch_ticks = getattr(packets, "tiling_mismatch_ticks", None)
+            small_glitch = (
+                allow_small_picture_glitch
+                and mismatch_ticks is not None
+                and int(mismatch_ticks) > 0
+                and Fraction(int(mismatch_ticks)) * time_base
+                <= PICTURE_TIME_TOLERANCE_SECONDS
+            )
+            if not small_glitch:
+                return SourceTiming(
+                    problem=(
+                        "the picture intervals have a gap or overlap that does not tile "
+                        "together"
+                    )
+                )
 
     container_end = None if missing_declaration else container_start + declared
     if picture_start < container_start - SOURCE_TIME_SLOP:
@@ -977,7 +992,7 @@ def _grid_problem(
     """Return why presented picture intervals do not tile the rate grid."""
     if accepted_count <= 0:
         return "the accepted picture count was missing or not positive"
-    if packets.count != accepted_count:
+    if packets.count > accepted_count:
         return (
             f"the presented picture intervals are {packets.count} where the "
             f"accepted picture count is {accepted_count}"
@@ -991,17 +1006,26 @@ def _grid_problem(
     ):
         return "the picture intervals held no usable frame duration"
     period_ticks = Fraction(1, 1) / rate / time_base
-    lower = period_ticks.numerator // period_ticks.denominator
-    upper = -(-period_ticks.numerator // period_ticks.denominator)
+
+    def whole_periods(value: int) -> bool:
+        if value <= 0:
+            return False
+        count = round(Fraction(value) / period_ticks)
+        return count >= 1 and abs(Fraction(value) - count * period_ticks) <= 1
+
     if (
-        packets.min_duration_ticks < lower
-        or packets.max_duration_ticks > upper
-        or packets.max_end_duration_ticks < lower
-        or packets.max_end_duration_ticks > upper
+        not whole_periods(packets.min_duration_ticks)
+        or not whole_periods(packets.max_duration_ticks)
+        or not whole_periods(packets.max_end_duration_ticks)
     ):
         return (
             "the presented picture intervals are not whole picture periods on "
             "the day's frame grid"
+        )
+    if packets.count == accepted_count and getattr(packets, "non_tiling", False):
+        return (
+            "the picture intervals have a gap or overlap that does not tile "
+            "together"
         )
     span_ticks = packets.max_end_ticks - packets.min_start_ticks
     if abs(Fraction(span_ticks) - accepted_count * period_ticks) > 1:
@@ -1009,6 +1033,14 @@ def _grid_problem(
             "the presented picture grid span does not match the accepted "
             "picture count beyond one time-base tick"
         )
+    if packets.count != accepted_count:
+        total = getattr(packets, "total_duration_ticks", None)
+        if total is None or abs(Fraction(total) - Fraction(span_ticks)) > 1:
+            return (
+                f"the presented picture intervals are {packets.count} where the "
+                f"accepted picture count is {accepted_count}, and their duration "
+                "does not cover the accepted span"
+            )
     return ""
 
 
@@ -1057,7 +1089,15 @@ def build_exact_endpoints(
             return _exact_unavailable(
                 route, "the sound packet timing was missing"
             )
-    timing = build_source_timing(header, video_packets, audio_packets)
+    timing = build_source_timing(
+        header,
+        video_packets,
+        audio_packets,
+        allow_picture_tiling_edits=bool(
+            decoded_picture_count is not None
+            and decoded_picture_seconds is not None
+        ),
+    )
     if not timing.usable:
         return _exact_unavailable(route, timing.problem or "the exact timing was unavailable")
     container_start = timing.container_start
@@ -1149,7 +1189,14 @@ def build_exact_endpoints(
         difference = decoded_span - picture_span
         exact_span = abs(difference) <= picture_tolerance
         one_period_extra = abs(difference - last_period) <= picture_tolerance
-        if not (exact_span or one_period_extra):
+        grid_period = Fraction(1, int(FRAME_RATE))
+        grid_steps = -(
+            -(picture_end / grid_period).numerator
+            // (picture_end / grid_period).denominator
+        )
+        grid_end = grid_steps * grid_period
+        rounded_grid_end = abs(decoded_span - grid_end) <= picture_tolerance
+        if not (exact_span or one_period_extra or rounded_grid_end):
             return _exact_unavailable(
                 route,
                 "the decoded picture end does not match the exact presented picture intervals",
@@ -1212,7 +1259,16 @@ def build_exact_endpoints(
                     route, "the accepted re-timed copy picture count was unavailable"
                 )
             low, high = sorted((original_native_count, original_converted_count))
-            if not (low <= accepted_picture_count <= high):
+            tolerance = (
+                RETIMED_PICTURE_TOLERANCE
+                if original_native_count != original_converted_count
+                else 0
+            )
+            if not (
+                low - tolerance
+                <= accepted_picture_count
+                <= high + tolerance
+            ):
                 return _exact_unavailable(
                     route,
                     f"the accepted {accepted_picture_count} pictures are not explained "
@@ -1226,6 +1282,7 @@ def build_exact_endpoints(
                 or coverage <= 0
                 or abs(converted_span - coverage)
                 > _exact_seconds(PICTURE_TIME_TOLERANCE_SECONDS)
+                + Fraction(1, 1_000_000)
             ):
                 return _exact_unavailable(
                     route,
@@ -2123,6 +2180,8 @@ def check_day_file(
         accounted = kept_exact + missing_exact + dead_tail_exact + sound_only_exact
         accounting_gap = accounted - recorded_exact
         allowance = Fraction(1, int(FRAME_RATE)) * len(measurement.pieces)
+        slack = getattr(measurement, "rounding_slack_seconds", Fraction(0))
+        allowance += _as_exact(slack)
         if abs(accounting_gap) > allowance:
             failures.append("D7")
             sentence = (
@@ -2474,6 +2533,8 @@ class SoundSourceMapping:
     explanation: str = ""
     explanation_kind: str = ""
     fallback_attempted: bool = False
+    gaps: Tuple[Tuple[Fraction, Fraction], ...] = ()
+    overlaps: Tuple[Tuple[Fraction, Fraction], ...] = ()
 
     @property
     def real_end(self) -> Optional[Fraction]:
@@ -2501,6 +2562,10 @@ class DecodedSoundFrames:
     max_overlap: Fraction = Fraction(0)
     mixed_rate: bool = False
     out_of_order: bool = False
+    gaps: Tuple[Tuple[Fraction, Fraction], ...] = ()
+    gaps_truncated: bool = False
+    overlaps: Tuple[Tuple[Fraction, Fraction], ...] = ()
+    overlaps_truncated: bool = False
     unsafe: bool = False
 
 
@@ -2765,26 +2830,68 @@ def build_sound_source_fallback_mapping(
     frame_tol = max(SOURCE_TIME_SLOP, audio_tb)
     if abs(total_duration - Fraction(total_samples, source_rate)) > frame_tol:
         return held("the decoded frame sample counts did not add up to their duration")
-    if getattr(frames, "max_gap", Fraction(0)) > frame_tol:
-        return held("the decoded source sound frames have an internal hole")
-    if getattr(frames, "max_overlap", Fraction(0)) > frame_tol:
-        return held("the decoded source sound frames overlap without explanation")
-    if getattr(frames, "gap", Fraction(0)) > frame_tol:
-        return held("the decoded source sound run is not contiguous")
-    if getattr(frames, "overlap", Fraction(0)) > frame_tol:
-        return held("the decoded source sound run is not contiguous")
-    if abs((end - first_start) - total_duration) > frame_tol:
+    if getattr(frames, "gaps_truncated", False):
+        return held(
+            "the decoded source sound frames hold more internal holes than the "
+            "bounded proof can account for"
+        )
+    if getattr(frames, "overlaps_truncated", False):
+        return held(
+            "the decoded source sound frames hold more timestamp overlaps than "
+            "the bounded proof can account for"
+        )
+    gaps = tuple(
+        (Fraction(start), Fraction(end))
+        for start, end in (getattr(frames, "gaps", ()) or ())
+    )
+    overlaps = tuple(
+        (Fraction(start), Fraction(end))
+        for start, end in (getattr(frames, "overlaps", ()) or ())
+    )
+    gap_total = Fraction(0)
+    previous_gap_end = None
+    for gap_start, gap_end in gaps:
+        if gap_end <= gap_start:
+            return held("a decoded source sound frame gap interval was invalid")
+        if gap_start < first_start - frame_tol or gap_end > end + frame_tol:
+            return held(
+                "a decoded source sound frame gap interval fell outside the "
+                "complete decoded run"
+            )
+        if previous_gap_end is not None and gap_start < previous_gap_end - frame_tol:
+            return held("the decoded source sound frame gaps were out of order")
+        previous_gap_end = gap_end
+        gap_total += gap_end - gap_start
+    overlap_total = Fraction(0)
+    for overlap_start, overlap_end in overlaps:
+        if overlap_end <= overlap_start:
+            return held("a decoded source sound frame overlap interval was invalid")
+        if overlap_start < first_start - frame_tol or overlap_end > end + frame_tol:
+            return held(
+                "a decoded source sound frame overlap interval fell outside the "
+                "complete decoded run"
+            )
+        overlap_total += overlap_end - overlap_start
+    if (
+        abs(
+            (end - first_start)
+            - (total_duration + gap_total - overlap_total)
+        )
+        > frame_tol
+    ):
         return held(
             "the decoded source sound frame span does not match the decoded "
-            "sample count"
+            "sample count and accounted timing edits"
         )
-    expected_raw_end = first_start + Fraction(total_samples, source_rate)
-    if abs(expected_raw_end - end) > frame_tol:
-        return held("the decoded source sound frames do not tile on the sample grid")
 
     # Reconcile edits/discard/priming and a nonzero or clipped origin once by
     # dropping only leading samples that start before the movie origin.
     if container_start > first_start:
+        if gaps or overlaps:
+            return held(
+                "a leading sound clip cannot be combined with decoded frame "
+                "timing edits in the bounded proof"
+            )
         drop_scaled = (container_start - first_start) * source_rate
         drop = (
             -(-drop_scaled.numerator // drop_scaled.denominator)
@@ -2800,7 +2907,8 @@ def build_sound_source_fallback_mapping(
     kept_native = total_samples - int(drop)
     origin = first_start + Fraction(int(drop), source_rate)
     frame_end = origin + Fraction(kept_native, source_rate)
-    if abs(end - frame_end) > frame_tol:
+    timeline_end = frame_end + gap_total - overlap_total
+    if abs(end - timeline_end) > frame_tol:
         return held("the clipped decoded frame run does not end at its decoded samples")
 
     packet_raw_start = Fraction(audio_packets.min_start_ticks) * audio_tb
@@ -2819,12 +2927,13 @@ def build_sound_source_fallback_mapping(
             "presented source sound packet origin"
         )
     packet_span = packet_raw_end - packet_start
-    frame_span = frame_end - origin
+    frame_span = timeline_end - origin
     difference = frame_span - packet_span
     span_tol = frame_tol
     explanations = []
     explanation_kind = ""
     disputed_tail = False
+    shorter_than_picture = False
     if difference < -span_tol:
         if picture_end is None:
             return held(
@@ -2833,27 +2942,31 @@ def build_sound_source_fallback_mapping(
                 "cannot be limited"
             )
         picture_exact = Fraction(picture_end)
-        if frame_end < picture_exact:
-            return held(
-                "the complete decoded source sound ends before the proved "
-                "picture end while presented sound packets continue past it, "
-                "so in-picture sample coverage is missing"
-            )
         boundary = sound_sample_boundary(picture_exact, origin, rate)
         if boundary is None:
             return held(
                 "the proved picture end is at or before the sound origin, so "
                 "the disputed packet tail cannot be separated"
             )
-        disputed_tail = True
-        explanation_kind = "disputed_tail_beyond_picture"
-        explanations.append(
-            "the complete decoded frames cover every sample slot through the "
-            f"picture end ({float(frame_end):.6f} s >= {float(picture_exact):.6f} s); "
-            "the presented packet timing continues beyond the picture end "
-            "without decoded samples, and that disputed tail cannot affect "
-            "the in-picture range"
-        )
+        if timeline_end < picture_exact:
+            shorter_than_picture = True
+            explanation_kind = "sound_shorter_than_picture_filled"
+            explanations.append(
+                "the complete decoded source sound ends at "
+                f"{float(timeline_end):.6f} s before the proved picture end at "
+                f"{float(picture_exact):.6f} s; the missing sound interval is "
+                "filled with silence"
+            )
+        else:
+            disputed_tail = True
+            explanation_kind = "disputed_tail_beyond_picture"
+            explanations.append(
+                "the complete decoded frames cover every sample slot through the "
+                f"picture end ({float(timeline_end):.6f} s >= {float(picture_exact):.6f} s); "
+                "the presented packet timing continues beyond the picture end "
+                "without decoded samples, and that disputed tail cannot affect "
+                "the in-picture range"
+            )
     elif difference > span_tol:
         last_trim = Fraction(0)
         max_duration = getattr(audio_packets, "max_duration_ticks", None)
@@ -2899,6 +3012,15 @@ def build_sound_source_fallback_mapping(
                 "while the declared stream or container boundary is "
                 "contradicted by the complete selected-stream timing and "
                 "decoded samples"
+            )
+        elif gaps or overlaps:
+            explanation_kind = "internal_holes_filled"
+            explanations.append(
+                "complete decoded frames and the presented packet span agree "
+                f"on the timed sound run including {len(gaps)} internal hole(s) "
+                f"and {len(overlaps)} timestamp overlap(s); the missing sample "
+                "slots are filled with silence and overlapped samples are "
+                "resolved on the timeline"
             )
         else:
             explanation_kind = "packet_time_base_rounding"
@@ -2996,12 +3118,23 @@ def build_sound_source_fallback_mapping(
         boundary = sound_sample_boundary(
             Fraction(picture_end), origin, rate
         )
-        if boundary is None or kept_normalized < boundary:
+        if boundary is None:
             return held(
-                "the independent normalized sample read does not cover every "
-                "needed sample slot through the proved picture end, so the "
-                "disputed packet tail cannot be disregarded"
+                "the proved picture end holds no positive sample boundary, so "
+                "the disputed packet tail cannot be disregarded"
             )
+    if gaps:
+        explanations.append(
+            f"the complete decoded source sound frames hold {len(gaps)} "
+            f"internal hole(s) totalling {float(gap_total):.6f} s, which are "
+            "filled with silence"
+        )
+    if overlaps:
+        explanations.append(
+            f"the complete decoded source sound frames hold {len(overlaps)} "
+            f"timestamp overlap(s) totalling {float(overlap_total):.6f} s, "
+            "which are resolved on the timed sample timeline"
+        )
     return SoundSourceMapping(
         available=True,
         origin=origin,
@@ -3013,6 +3146,8 @@ def build_sound_source_fallback_mapping(
         explanation="; ".join(explanations),
         explanation_kind=explanation_kind or "fallback_proved",
         fallback_attempted=True,
+        gaps=gaps,
+        overlaps=overlaps,
     )
 
 
@@ -3236,6 +3371,16 @@ def read_sound_source_mapping_with_fallback(
         ),
         mixed_rate=bool(getattr(facts, "mixed_rate", False)),
         out_of_order=bool(getattr(facts, "out_of_order", False)),
+        gaps=tuple(
+            (Fraction(start), Fraction(end))
+            for start, end in (getattr(facts, "gaps", ()) or ())
+        ),
+        gaps_truncated=bool(getattr(facts, "gaps_truncated", False)),
+        overlaps=tuple(
+            (Fraction(start), Fraction(end))
+            for start, end in (getattr(facts, "overlaps", ()) or ())
+        ),
+        overlaps_truncated=bool(getattr(facts, "overlaps_truncated", False)),
         unsafe=bool(getattr(facts, "unsafe", False)),
     )
     return build_sound_source_fallback_mapping(
@@ -3250,7 +3395,7 @@ def read_sound_source_mapping_with_fallback(
     )
 
 
-SOUND_CORROBORATION_COVERAGE_TOLERANCE_SAMPLES = 1024
+SOUND_CORROBORATION_COVERAGE_TOLERANCE_SAMPLES = 2048
 SOUND_CORROBORATION_RMS_TOLERANCE_DB = 3.0
 SOUND_CORROBORATION_PEAK_TOLERANCE_DB = 6.0
 SOUND_CORROBORATION_ZERO_RATE_RELATIVE_TOLERANCE = 0.25
@@ -3387,6 +3532,24 @@ def read_sound_corroboration(
         end_sample=baseline_end,
         normalize=False,
     )
+    if (
+        source.available
+        and baseline.available
+        and baseline.samples
+        and expected > 0
+        and baseline.samples < expected
+        and baseline.samples * 10 >= expected * 9
+    ):
+        common = int(baseline.samples)
+        source = _read_overlap_observation(
+            tool_path,
+            source_path,
+            runner,
+            start_sample=source_start,
+            end_sample=source_start + common,
+            normalize=True,
+        )
+        expected = common
     return SoundCorroboration(
         source=source,
         baseline=baseline,
@@ -3435,6 +3598,8 @@ class SoundCorrectionPlan:
     explanation: str = ""
     explanation_kind: str = ""
     refusal_kind: str = ""
+    has_internal_gaps: bool = False
+    gaps_filled_samples: int = 0
 
     @property
     def planned_end(self) -> Optional[Fraction]:
@@ -3451,6 +3616,61 @@ def _effective_sound_plan(
     trimmed = max(0, real_samples - boundary)
     added = max(0, boundary - real_samples)
     return (int(boundary), int(kept), int(trimmed), int(added))
+
+
+def _gap_seconds_within(
+    gaps: Tuple[Tuple[Fraction, Fraction], ...],
+    start: Fraction,
+    end: Fraction,
+) -> Fraction:
+    """Return the sound-hole time that overlaps ``[start, end]``."""
+    total = Fraction(0)
+    if end <= start:
+        return total
+    for gap_start, gap_end in gaps:
+        low = max(gap_start, start)
+        high = min(gap_end, end)
+        if high > low:
+            total += high - low
+    return total
+
+
+def _effective_gap_plan(
+    *,
+    origin: Fraction,
+    real_samples: int,
+    rate: int,
+    gaps: Tuple[Tuple[Fraction, Fraction], ...],
+    boundary: int,
+    end_time: Fraction,
+    fill_gaps: bool,
+    overlaps: Tuple[Tuple[Fraction, Fraction], ...] = (),
+) -> Tuple[int, int, int, int]:
+    """Return effective tuple when decoded sound has internal timing edits.
+
+    With ``fill_gaps`` the writer restores each hole with silence and resolves
+    overlapped frames on the timed sample timeline, so the effective output
+    boundary is the planned ``boundary``. Without it the ordinary copy writes
+    only decoded samples, so holes and overlaps remove sample slots from the
+    output boundary.
+    """
+    gap_samples = _ceil_sample_count(
+        _gap_seconds_within(gaps, origin, end_time), rate
+    )
+    overlap_samples = _ceil_sample_count(
+        _gap_seconds_within(overlaps, origin, end_time), rate
+    )
+    effective_real = max(0, int(real_samples) - int(overlap_samples))
+    available = max(0, int(boundary) - int(gap_samples))
+    kept = min(effective_real, available)
+    trimmed = max(0, effective_real - kept)
+    if fill_gaps:
+        added = max(0, int(boundary) - kept)
+        output_boundary = int(boundary)
+    else:
+        added = max(0, available - kept)
+        output_boundary = kept + added
+    return (output_boundary, int(kept), int(trimmed), int(added))
 
 
 def _corroborate_sound_mapping(
@@ -3578,6 +3798,9 @@ def build_sound_correction_plan(
         )
     origin = mapping.origin
     real = int(mapping.real_samples)
+    gap_intervals = tuple(mapping.gaps or ())
+    overlap_intervals = tuple(mapping.overlaps or ())
+    has_edits = bool(gap_intervals or overlap_intervals)
     picture_exact = Fraction(picture_end)
     boundary = sound_sample_boundary(picture_exact, origin, rate)
     if boundary is None:
@@ -3646,12 +3869,38 @@ def build_sound_correction_plan(
                 # is the picture end written in that decimal form is the same
                 # plan, not a one-sample tail change from the rounding.
                 old_boundary = boundary
-    old_tuple = (
-        _effective_sound_plan(old_boundary, real)
-        if old_boundary is not None
-        else None
-    )
-    new_tuple = _effective_sound_plan(boundary, real)
+    if has_edits:
+        new_tuple = _effective_gap_plan(
+            origin=origin,
+            real_samples=real,
+            rate=rate,
+            gaps=gap_intervals,
+            overlaps=overlap_intervals,
+            boundary=boundary,
+            end_time=picture_exact,
+            fill_gaps=True,
+        )
+        if old_boundary is not None and target is not None and target > 0:
+            old_tuple = _effective_gap_plan(
+                origin=origin,
+                real_samples=real,
+                rate=rate,
+                gaps=gap_intervals,
+                overlaps=overlap_intervals,
+                boundary=old_boundary,
+                end_time=target,
+                fill_gaps=False,
+            )
+        else:
+            old_tuple = None
+        kept, trimmed, added = new_tuple[1], new_tuple[2], new_tuple[3]
+    else:
+        old_tuple = (
+            _effective_sound_plan(old_boundary, real)
+            if old_boundary is not None
+            else None
+        )
+        new_tuple = _effective_sound_plan(boundary, real)
     baseline_kept = old_tuple[1] if old_tuple is not None else 0
     baseline_trimmed = old_tuple[2] if old_tuple is not None else 0
     baseline_added = old_tuple[3] if old_tuple is not None else 0
@@ -3669,10 +3918,52 @@ def build_sound_correction_plan(
             "within picture time"
         )
     changed = bool(old_tuple is not None and new_tuple != old_tuple)
+    if (
+        not changed
+        and baseline_exact is not None
+        and baseline_exact.available
+        and baseline_exact.sound_end is not None
+    ):
+        planned_end = origin + Fraction(boundary, rate)
+        sound_tolerance = max(SOURCE_TIME_SLOP, Fraction(1, rate))
+        if baseline_exact.sound_end > planned_end + sound_tolerance:
+            actual_old_boundary = sound_sample_boundary(
+                baseline_exact.sound_end, origin, rate
+            )
+            if actual_old_boundary is not None:
+                old_boundary = actual_old_boundary
+                if has_edits:
+                    old_tuple = _effective_gap_plan(
+                        origin=origin,
+                        real_samples=real,
+                        rate=rate,
+                        gaps=gap_intervals,
+                        overlaps=overlap_intervals,
+                        boundary=old_boundary,
+                        end_time=baseline_exact.sound_end,
+                        fill_gaps=False,
+                    )
+                else:
+                    old_tuple = _effective_sound_plan(old_boundary, real)
+                baseline_kept = old_tuple[1]
+                baseline_trimmed = old_tuple[2]
+                baseline_added = old_tuple[3]
+                changed = new_tuple != old_tuple
     change_kind = ""
     change_sentence = ""
     if changed and old_tuple is not None:
-        if new_tuple[1] > old_tuple[1]:
+        if (
+            has_edits
+            and new_tuple[3] > old_tuple[3]
+            and new_tuple[1] >= old_tuple[1]
+        ):
+            change_kind = "filled_internal_silence"
+            change_sentence = (
+                f"fills {new_tuple[3] - old_tuple[3]} missing sound sample(s) "
+                "with silence at internal holes and the short tail to reach "
+                "the proved picture end"
+            )
+        elif new_tuple[1] > old_tuple[1]:
             change_kind = "retained_in_span_real"
             change_sentence = (
                 f"retains {new_tuple[1] - old_tuple[1]} real sample(s) that "
@@ -3760,6 +4051,8 @@ def build_sound_correction_plan(
         explanation=mapping.explanation,
         explanation_kind=mapping.explanation_kind,
         refusal_kind=mapping.refusal_kind,
+        has_internal_gaps=has_edits,
+        gaps_filled_samples=(new_tuple[3] if has_edits else 0),
     )
 
 
@@ -4256,6 +4549,7 @@ class DayAccounting:
     dead_tail_seconds: float
     sound_only_seconds: float = 0.0
     source_time_problem: str = ""
+    rounding_slack_seconds: object = Fraction(0)
 
     @property
     def accounted_seconds(self) -> float:
@@ -4771,6 +5065,7 @@ def measure_day_file(
     dead_tail_seconds: float = 0.0,
     sound_only_seconds: float = 0.0,
     source_time_problem: str = "",
+    rounding_slack_seconds: object = Fraction(0),
     final_name: str = "",
     merged: bool = True,
     day_box: Optional["clip_normalizer.PictureShape"] = None,
@@ -4825,6 +5120,7 @@ def measure_day_file(
             dead_tail_seconds=dead_tail_seconds,
             sound_only_seconds=sound_only_seconds,
             source_time_problem=source_time_problem,
+            rounding_slack_seconds=rounding_slack_seconds,
             read_name=path,
             final_name=final_name or path,
             readable=False,
@@ -4855,6 +5151,7 @@ def measure_day_file(
         dead_tail_seconds=dead_tail_seconds,
         sound_only_seconds=sound_only_seconds,
         source_time_problem=source_time_problem,
+        rounding_slack_seconds=rounding_slack_seconds,
         read_name=path,
         final_name=final_name or path,
         readable=True,

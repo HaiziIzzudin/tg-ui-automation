@@ -2642,11 +2642,17 @@ class SourcePacketsEvidence(_FailureMarkers):
     expected_hash_a: int = 0
     expected_hash_b: int = 0
     non_tiling: bool = False
+    tiling_mismatch_ticks: Optional[int] = None
+    tiling_unbounded: bool = False
     truncated: bool = False
     malformed: bool = False
     unsafe: bool = False
     sequence_digest: str = ""
     payload_hash_seen: bool = False
+
+
+SOURCE_AUDIO_FRAME_GAP_LIMIT = 64
+SOURCE_PACKET_TILING_ENDPOINT_LIMIT = 256
 
 
 @dataclass(frozen=True)
@@ -2674,6 +2680,10 @@ class SourceAudioFramesEvidence(_FailureMarkers):
     max_overlap: Fraction = Fraction(0)
     mixed_rate: bool = False
     out_of_order: bool = False
+    gaps: Tuple[Tuple[Fraction, Fraction], ...] = ()
+    gaps_truncated: bool = False
+    overlaps: Tuple[Tuple[Fraction, Fraction], ...] = ()
+    overlaps_truncated: bool = False
     truncated: bool = False
     malformed: bool = False
     unsafe: bool = False
@@ -3259,6 +3269,8 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         self._endpoint_diff_b = 0
         self._truncated = False
         self._malformed = False
+        self._tiling_endpoints: set = set()
+        self._tiling_unbounded = False
         self._sequence = hashlib.blake2b(digest_size=16)
         self._payload_hashes_complete = True
 
@@ -3288,6 +3300,16 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         self._sequence.update(
             f"{pts}|{duration}|{flags}|{data_hash}\n".encode("utf-8")
         )
+        for endpoint in (pts, end):
+            if endpoint in self._tiling_endpoints:
+                self._tiling_endpoints.discard(endpoint)
+            elif (
+                len(self._tiling_endpoints)
+                < SOURCE_PACKET_TILING_ENDPOINT_LIMIT
+            ):
+                self._tiling_endpoints.add(endpoint)
+            else:
+                self._tiling_unbounded = True
         self._seen = True
         self._count += 1
         if self._min_start is None or pts < self._min_start:
@@ -3339,6 +3361,14 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
             overlap = 0
             expected_a = expected_b = 0
             non_tiling = False
+        tiling_mismatch = None
+        if self._seen and not self._tiling_unbounded:
+            points = sorted(self._tiling_endpoints)
+            odd_length = 0
+            for index in range(0, len(points) - 1, 2):
+                odd_length += points[index + 1] - points[index]
+            span = (self._max_end - self._min_start) if self._max_end is not None and self._min_start is not None else 0
+            tiling_mismatch = max(0, span - odd_length)
         return SourcePacketsEvidence(
             seen=self._seen,
             count=self._count,
@@ -3355,6 +3385,8 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
             expected_hash_a=expected_a,
             expected_hash_b=expected_b,
             non_tiling=non_tiling,
+            tiling_mismatch_ticks=tiling_mismatch,
+            tiling_unbounded=self._tiling_unbounded,
             truncated=self._truncated,
             malformed=self._malformed,
             unsafe=self._truncated or self._malformed,
@@ -3392,6 +3424,10 @@ class SourceAudioFramesReducer(_ToolEvidenceReducer):
         self._prev_end: Optional[Fraction] = None
         self._max_gap = Fraction(0)
         self._max_overlap = Fraction(0)
+        self._gaps: list = []
+        self._gaps_truncated = False
+        self._overlaps: list = []
+        self._overlaps_truncated = False
         self._out_of_order = False
         self._truncated = False
         self._malformed = False
@@ -3440,6 +3476,16 @@ class SourceAudioFramesReducer(_ToolEvidenceReducer):
             delta = start - self._prev_end
             if delta > self._max_gap:
                 self._max_gap = delta
+            if delta > 0:
+                if len(self._gaps) < SOURCE_AUDIO_FRAME_GAP_LIMIT:
+                    self._gaps.append((self._prev_end, start))
+                else:
+                    self._gaps_truncated = True
+            if delta < 0:
+                if len(self._overlaps) < SOURCE_AUDIO_FRAME_GAP_LIMIT:
+                    self._overlaps.append((start, self._prev_end))
+                else:
+                    self._overlaps_truncated = True
             if -delta > self._max_overlap:
                 self._max_overlap = -delta
         if self._prev_start is not None and start < self._prev_start:
@@ -3472,6 +3518,10 @@ class SourceAudioFramesReducer(_ToolEvidenceReducer):
             max_overlap=self._max_overlap,
             mixed_rate=self._mixed_rate,
             out_of_order=self._out_of_order,
+            gaps=tuple(self._gaps),
+            gaps_truncated=self._gaps_truncated,
+            overlaps=tuple(self._overlaps),
+            overlaps_truncated=self._overlaps_truncated,
             truncated=self._truncated,
             malformed=self._malformed,
             unsafe=(
@@ -3637,7 +3687,12 @@ def build_sound_overlap_command(
     normalize: bool,
 ) -> List[str]:
     """Return the bounded astats probe over one decoded sound sample window."""
-    prefix = f"{clip_normalizer.AUDIO_NORMALIZER}," if normalize else ""
+    prefix = (
+        f"{clip_normalizer.AUDIO_NORMALIZER},"
+        f"{clip_normalizer.SOUND_GAP_FILL},"
+        if normalize
+        else ""
+    )
     chain = (
         f"[0:a:0]{prefix}"
         f"atrim=start_sample={int(start_sample)}:end_sample={int(end_sample)},"
@@ -13767,6 +13822,7 @@ class DayCleanup:
                             audio_packets,
                             allow_missing_declaration=self._android_policy(),
                             allow_empty_sound_packets=self._android_policy(),
+                            allow_small_picture_glitch=True,
                         )
         except Exception as error:  # tool gone, failed, timeout or bad evidence
             logger.warning(
@@ -16405,6 +16461,7 @@ class DayCleanup:
             origin_samples=int(plan.origin_samples or 0),
             sample_rate=int(plan.sample_rate),
             tool_path=self._tool_path,
+            fill_gaps=bool(getattr(plan, "has_internal_gaps", False)),
         )
         try:
             outcome = self._watch(
@@ -16863,6 +16920,11 @@ class DayCleanup:
             source_time_problem=(
                 accounting.source_time_problem if accounting else ""
             ),
+            rounding_slack_seconds=(
+                accounting.rounding_slack_seconds
+                if accounting
+                else Fraction(0)
+            ),
             read_name=measured.read_name,
             final_name=measured.day_name,
             readable=measured.readable,
@@ -17058,6 +17120,7 @@ class DayCleanup:
         missing = Fraction(0)
         sound_only = Fraction(0)
         kept_override: Optional[Fraction] = None
+        rounding_slack = Fraction(0)
         source_problems: List[str] = []
         unknown_declaration = False
 
@@ -17077,6 +17140,23 @@ class DayCleanup:
                 dead_tail += timing.dead_tail
                 if copied_single:
                     kept_override = timing.picture_span
+                else:
+                    converted_span = Fraction(
+                        sum(
+                            unit.facts.picture_count
+                            for unit in clip.units
+                        ),
+                        int(cleanup_checks.FRAME_RATE),
+                    )
+                    delta = abs(timing.picture_span - converted_span)
+                    cap = (
+                        Fraction(
+                            cleanup_checks.RETIMED_PICTURE_TOLERANCE,
+                            int(cleanup_checks.FRAME_RATE),
+                        )
+                        * len(clip.units)
+                    )
+                    rounding_slack += min(delta, cap)
                 continue
             declared = self._attempt(
                 f"asking '{clip.relative}' how long it recorded",
@@ -17108,6 +17188,7 @@ class DayCleanup:
                 dead_tail_seconds=float(dead_tail),
                 sound_only_seconds=float(sound_only),
                 source_time_problem="; ".join(source_problems),
+                rounding_slack_seconds=rounding_slack,
             )
         if unknown_declaration:
             return None
@@ -17130,6 +17211,7 @@ class DayCleanup:
             missing_seconds=missing,
             dead_tail_seconds=dead_tail,
             sound_only_seconds=sound_only,
+            rounding_slack_seconds=rounding_slack,
         )
 
 
@@ -18380,6 +18462,11 @@ class DayCleanup:
                 ),
                 source_time_problem=(
                     accounting.source_time_problem if accounting else ""
+                ),
+                rounding_slack_seconds=(
+                    accounting.rounding_slack_seconds
+                    if accounting
+                    else Fraction(0)
                 ),
                 final_name=output_path,
                 shape_reader=self._read_shape,

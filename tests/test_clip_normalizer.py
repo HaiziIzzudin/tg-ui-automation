@@ -795,7 +795,9 @@ def test_the_merge_can_take_one_labelled_chain_per_input():
     chain = filter_chain_for_input(2, sound)
     assert chain == (
         f"[2:v]{PICTURE_NORMALIZER}[v2];"
-        f"[2:a]{AUDIO_NORMALIZER},apad=whole_dur=5.000000,"
+        f"[2:a]{AUDIO_NORMALIZER},"
+        "aresample=async=1,"
+        f"apad=whole_dur=5.000000,"
         f"atrim=end=5.000000,asetpts=STARTPTS+N/SR/TB[a2]"
     )
 
@@ -866,7 +868,11 @@ def test_a_usable_sound_is_padded_to_the_pictures_own_length_and_cut_there():
     # play against, and left uncut it stretches the whole day's timeline.
     sound = clip_normalizer.SoundFacts(picture_seconds=5.0, has_usable_sound=True)
     chain = filter_chain_for_input(0, sound)
-    assert f"{AUDIO_NORMALIZER},apad=whole_dur=5.000000,atrim=end=5.000000" in chain
+    assert (
+        f"{AUDIO_NORMALIZER},"
+        "aresample=async=1,"
+        "apad=whole_dur=5.000000,atrim=end=5.000000" in chain
+    )
     assert chain.endswith("[a0]")
 
 
@@ -967,7 +973,8 @@ def test_the_single_clip_close_pads_and_cuts_a_usable_sound_at_the_picture():
     assert command.count("0:a:0") == 1
     assert argument_after(command, "-af") == (
         AUDIO_NORMALIZER
-        + ",apad=whole_dur=5.000000,atrim=end=5.000000,"
+        + ",aresample=async=1"
+        ",apad=whole_dur=5.000000,atrim=end=5.000000,"
         "asetpts=STARTPTS+N/SR/TB"
     )
     assert command.count("-i") == 1

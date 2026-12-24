@@ -292,6 +292,7 @@ AUDIO_NORMALIZER = (
     f"aformat=channel_layouts=stereo,"
     f"dynaudnorm=f=10:g=3:m=35"
 )
+SOUND_GAP_FILL = "aresample=async=1"
 
 # The container flags every output carries. ``use_metadata_tags`` is the mode
 # that keeps arbitrary tag names; the plain mode drops everything it does not
@@ -918,11 +919,13 @@ def sound_chain(sound: SoundFacts) -> str:
     """
     target = sound.picture_seconds
     # The pad and cut are timed, but the source's decoded frame timestamps can
-    # be compressed relative to their real sample count. Rebuild the chain's
-    # timestamps from its actual samples so the muxed sound ends at the true
-    # sample boundary instead of a shorter progress-clock boundary.
+    # be compressed relative to their real sample count or hold holes. Fill
+    # any hole between decoded timestamps with silence first, then rebuild the
+    # chain's timestamps from its actual samples so the muxed sound ends at
+    # the true sample boundary instead of a shorter progress-clock boundary.
     return (
-        f"{AUDIO_NORMALIZER},apad=whole_dur={target:.6f},"
+        f"{AUDIO_NORMALIZER},{SOUND_GAP_FILL},"
+        f"apad=whole_dur={target:.6f},"
         f"atrim=end={target:.6f},asetpts=STARTPTS+N/SR/TB"
     )
 
@@ -1232,6 +1235,7 @@ def build_sound_correction_command(
     origin_samples: int = 0,
     sample_rate: int = TARGET_AUDIO_SAMPLE_RATE,
     tool_path: str = DEFAULT_VIDEO_TOOL,
+    fill_gaps: bool = False,
 ) -> List[str]:
     """Return the sample-addressed tail correction command.
 
@@ -1243,12 +1247,17 @@ def build_sound_correction_command(
     at or beyond the planned end and ``apad=whole_len`` appends only the missing
     tail silence. ``asetpts`` then places the first normalized sample at the
     planned origin instead of relying on a muxer's default shift.
+
+    When *fill_gaps* is on, the resampler first restores any hole between
+    decoded sound timestamps with exact sample-count silence, so a recording
+    that lost some sound packets still ends with its pictures.
     """
     moment = format_creation_time(creation_time)
     count = int(sample_boundary)
     origin = int(origin_samples)
+    gap_fill = f",{SOUND_GAP_FILL}"
     chain = (
-        f"[1:a:0]{AUDIO_NORMALIZER},"
+        f"[1:a:0]{AUDIO_NORMALIZER}{gap_fill},"
         f"atrim=start_sample=0:end_sample={count},"
         f"apad=whole_len={count},"
         f"asetpts=N/SR/TB+{origin}/({int(sample_rate)}*TB)[aud]"

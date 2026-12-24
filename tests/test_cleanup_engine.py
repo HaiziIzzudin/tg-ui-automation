@@ -2053,7 +2053,8 @@ class TestSingleClipDay:
         # own length and cut there.
         assert command[command.index("-af") + 1] == (
             clip_normalizer.AUDIO_NORMALIZER
-            + ",apad=whole_dur=10.000000,atrim=end=10.000000,"
+            + ",aresample=async=1"
+            ",apad=whole_dur=10.000000,atrim=end=10.000000,"
             "asetpts=STARTPTS+N/SR/TB"
         )
 

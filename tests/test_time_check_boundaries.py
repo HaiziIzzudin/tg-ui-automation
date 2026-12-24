@@ -130,6 +130,7 @@ def _day(
     dead_tail=0.0,
     sound_only=0.0,
     source_time_problem="",
+    rounding_slack=Fraction(0),
 ):
     total_pictures = sum(pieces)
     picture_seconds = float(Fraction(total_pictures, 30))
@@ -145,6 +146,7 @@ def _day(
         dead_tail_seconds=dead_tail,
         sound_only_seconds=sound_only,
         source_time_problem=source_time_problem,
+        rounding_slack_seconds=rounding_slack,
         read_name=DAY_NAME,
         final_name=DAY_NAME,
     )
@@ -501,6 +503,22 @@ class TestDayAccountingBoundaries:
         assert within.passed
         assert not beyond.passed
         assert beyond.failures == ("D7",)
+
+    def test_proved_conversion_rounding_slack_covers_the_extra_gap(self):
+        without_slack = cleanup_checks.check_day_file(
+            _day(recorded=10.1, kept=10.0)
+        )
+        with_slack = cleanup_checks.check_day_file(
+            _day(
+                recorded=10.1,
+                kept=10.0,
+                rounding_slack=Fraction(1, 10),
+            )
+        )
+
+        assert not without_slack.passed
+        assert without_slack.failed == "D7"
+        assert with_slack.passed, with_slack.reason
 
     @pytest.mark.parametrize(
         "case,recorded,expected_label",

@@ -299,6 +299,22 @@ def test_plan_equivalent_plan_and_unresolved_baseline_hold():
     assert zero_target.reason_kind == "unresolved_baseline_plan"
 
 
+def test_plan_actual_late_baseline_is_not_equivalent_and_trims_to_pictures():
+    mapping = _mapping(real_samples=105_600)  # 2.2 s
+    plan = _plan(
+        mapping,
+        Fraction(2),
+        2.0,
+        _exact(picture_end=Fraction(2), sound_end=Fraction(21, 10)),
+    )
+    assert plan.available and plan.safe_to_write, plan.problem
+    assert plan.sample_boundary == 96_000
+    assert plan.baseline_boundary == 100_800
+    assert plan.baseline_trimmed_real == 4_800
+    assert plan.trimmed_real_samples == 9_600
+    assert plan.change_kind == "removed_tail"
+
+
 def test_source_mapping_holds_interior_hole_overlap_bad_priming_and_count_mismatch():
     from test_exact_sound_end_proof import _header, _packets_from_ticks
 

@@ -507,6 +507,123 @@ def test_exact_retimed_grid_allows_quantization_and_retains_count_guard():
     assert not cleanup_checks.build_exact_endpoints(header, video, audio, context=cleanup_checks.ExactProofContext(route=cleanup_checks.EXACT_ROUTE_RETIMED, decoded_picture_count=count, accepted_picture_count=count, original_native_count=400, original_converted_count=450, original_coverage_seconds=15.0)).available
 
 
+def test_exact_retimed_count_allows_conversion_rounding_only_after_rate_change():
+    count = 303
+    time_base = Fraction(1, 30_000)
+    seconds = Fraction(count, 30)
+    header = _header(
+        start=0,
+        duration=seconds,
+        video_start=0,
+        video_duration=seconds,
+        video_tb=time_base,
+        audio=(0, seconds),
+    )
+    video = _packets_from_ticks(_grid_ticks(count, time_base), time_base)
+    audio = _seconds_packets([(0, seconds)], Fraction(1, 48_000))
+    converted_context = cleanup_checks.ExactProofContext(
+        route=cleanup_checks.EXACT_ROUTE_RETIMED,
+        decoded_picture_count=count,
+        decoded_picture_seconds=float(seconds),
+        decoded_sound_seconds=float(seconds),
+        accepted_picture_count=count,
+        original_native_count=250,
+        original_converted_count=300,
+        original_coverage_seconds=10.0,
+    )
+    converted = cleanup_checks.build_exact_endpoints(
+        header, video, audio, context=converted_context
+    )
+    assert converted.available, converted.problem
+
+    # A source already at 30 fps earns no conversion-rounding allowance.
+    same_rate_context = cleanup_checks.ExactProofContext(
+        route=cleanup_checks.EXACT_ROUTE_RETIMED,
+        decoded_picture_count=count,
+        decoded_picture_seconds=float(seconds),
+        decoded_sound_seconds=float(seconds),
+        accepted_picture_count=count,
+        original_native_count=300,
+        original_converted_count=300,
+        original_coverage_seconds=10.0,
+    )
+    same_rate = cleanup_checks.build_exact_endpoints(
+        header, video, audio, context=same_rate_context
+    )
+    assert not same_rate.available
+    assert "not explained" in same_rate.problem
+
+
+def test_exact_retimed_accepts_vfr_packet_count_inside_accepted_grid():
+    count = 303
+    time_base = Fraction(1, 15_360)
+    seconds = Fraction(count, 30)
+    header = _header(
+        start=0,
+        duration=seconds,
+        video_start=0,
+        video_duration=seconds,
+        video_tb=time_base,
+        audio=(0, seconds),
+    )
+    ticks = _grid_ticks(count, time_base)
+    pts, duration = ticks[9]
+    next_pts, next_duration = ticks[10]
+    ticks[9] = (pts, duration + next_duration)
+    del ticks[10]
+    video = _packets_from_ticks(ticks, time_base)
+    audio = _seconds_packets([(0, seconds)], Fraction(1, 48_000))
+    context = cleanup_checks.ExactProofContext(
+        route=cleanup_checks.EXACT_ROUTE_RETIMED,
+        decoded_picture_count=count - 1,
+        decoded_picture_seconds=float(seconds),
+        decoded_sound_seconds=float(seconds),
+        accepted_picture_count=count,
+        original_native_count=250,
+        original_converted_count=300,
+        original_coverage_seconds=10.0,
+    )
+    exact = cleanup_checks.build_exact_endpoints(
+        header, video, audio, context=context
+    )
+    assert exact.available, exact.problem
+    assert exact.picture_end == seconds
+
+
+def test_exact_joined_accepts_progress_end_rounded_to_the_day_grid():
+    count = 300
+    time_base = Fraction(1, 30_000)
+    seconds = Fraction(10)
+    start = Fraction(1, 20)
+    header = _header(
+        start=0,
+        duration=start + seconds,
+        video_start=start,
+        video_duration=seconds,
+        video_tb=time_base,
+        audio=(0, start + seconds),
+    )
+    video = _packets_from_ticks(
+        _grid_ticks(count, time_base, start=start), time_base
+    )
+    audio = _seconds_packets(
+        [(0, start + seconds)], Fraction(1, 48_000)
+    )
+    rounded_progress_end = Fraction(302, 30)
+    context = cleanup_checks.ExactProofContext(
+        route=cleanup_checks.EXACT_ROUTE_JOINED,
+        decoded_picture_count=count,
+        decoded_picture_seconds=float(rounded_progress_end),
+        decoded_sound_seconds=float(start + seconds),
+        accepted_picture_count=count,
+    )
+    exact = cleanup_checks.build_exact_endpoints(
+        header, video, audio, context=context
+    )
+    assert exact.available, exact.problem
+    assert exact.picture_end == start + seconds
+
+
 def test_exact_signed_bands_and_half_microsecond_ties_to_even():
     # Native F4 and single D4 allow no early sound end.
     ok, reason, note = cleanup_checks.judge_exact_sound_end(

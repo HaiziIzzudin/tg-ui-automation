@@ -216,6 +216,30 @@ def test_canceling_picture_gap_and_overlap_is_rejected_as_non_tiling():
     assert "overlap" in timing.problem
 
 
+def test_small_picture_tiling_glitch_is_only_allowed_for_day_accounting():
+    header = _header(0, 1, audio=(0, 1))
+    # Two matching small gap/overlap pairs cancel in total duration; the
+    # parity mismatch is 0.08 s, inside the picture-time tolerance.
+    packets = _packets(
+        [(0, Fraction(1, 2)), (Fraction(46, 100), Fraction(4, 100)),
+         (Fraction(54, 100), Fraction(46, 100))],
+        tb=(1, 1000),
+    )
+    exact = cleanup_checks.build_source_timing(
+        header, packets, _audio_packets([(0, 1)])
+    )
+    assert not exact.usable
+    assert "gap" in exact.problem and "overlap" in exact.problem
+    accounting = cleanup_checks.build_source_timing(
+        header,
+        packets,
+        _audio_packets([(0, 1)]),
+        allow_small_picture_glitch=True,
+    )
+    assert accounting.usable, accounting.problem
+    assert accounting.picture_span == 1
+
+
 def test_day_check_reports_source_time_unverified_as_d7_and_keeps_old_d7_wording():
     base = dict(
         pictures=300,

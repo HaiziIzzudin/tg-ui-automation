@@ -84,6 +84,10 @@ def _frames_from_entries(entries):
         max_overlap=evidence.max_overlap,
         mixed_rate=evidence.mixed_rate,
         out_of_order=evidence.out_of_order,
+        gaps=evidence.gaps,
+        gaps_truncated=evidence.gaps_truncated,
+        overlaps=evidence.overlaps,
+        overlaps_truncated=evidence.overlaps_truncated,
         unsafe=evidence.unsafe,
     )
 
@@ -370,10 +374,20 @@ def test_fallback_holds_on_holes_shortfall_contradictions_and_missing_end():
         assert not mapping.available
         return mapping
 
-    # Unexplained in-picture shortfall: presented packets continue past the
-    # complete decoded run while the picture end is still ahead.
-    result = held(_observation(456_000), _contiguous_frames(456_000))
-    assert "in-picture sample coverage is missing" in result.problem
+    # A sound shorter than its pictures is accepted: the missing tail is filled
+    # with silence by the sample correction writer.
+    result = cleanup_checks.build_sound_source_fallback_mapping(
+        header,
+        packets,
+        _observation(456_000),
+        _contiguous_frames(456_000),
+        failure_kind=cleanup_checks.MAPPING_REFUSAL_DECODED_COVERAGE,
+        picture_end=Fraction(10),
+    )
+    assert result.available
+    assert result.real_samples == 456_000
+    assert result.explanation_kind == "sound_shorter_than_picture_filled"
+    assert "filled with silence" in result.explanation
     assert result.refusal_kind == cleanup_checks.MAPPING_REFUSAL_DECODED_COVERAGE
     assert result.fallback_attempted
 
@@ -389,9 +403,43 @@ def test_fallback_holds_on_holes_shortfall_contradictions_and_missing_end():
     assert not mapping.available
     assert "cannot be limited" in mapping.problem
 
-    # A genuine internal decoded frame hole is never filled or slid over.
-    hole = _frames_from_entries(_hole_entries(480_000, gap_at=2, gap=2048))
-    assert "internal hole" in held(_observation(480_000), hole).problem
+    # A genuine internal decoded frame hole is proved exactly and accepted; the
+    # missing sample slots are filled with silence.
+    hole = _frames_from_entries(_hole_entries(477_952, gap_at=2, gap=2048))
+    mapping = cleanup_checks.build_sound_source_fallback_mapping(
+        header,
+        packets,
+        _observation(477_952),
+        hole,
+        failure_kind=cleanup_checks.MAPPING_REFUSAL_DECODED_COVERAGE,
+        picture_end=Fraction(10),
+    )
+    assert mapping.available
+    assert mapping.real_samples == 477_952
+    assert len(mapping.gaps) == 1
+    assert mapping.gaps[0][1] - mapping.gaps[0][0] == Fraction(2048, 48_000)
+    assert "internal hole" in mapping.explanation
+    assert "filled with silence" in mapping.explanation
+
+    # A timestamp overlap inside otherwise complete frames is accepted and
+    # resolved on the timed sample timeline while holes are still filled.
+    overlap_entries = _contiguous_entries(480_000)
+    for index in range(2, len(overlap_entries)):
+        pts, chunk, rate = overlap_entries[index]
+        overlap_entries[index] = (pts - 831, chunk, rate)
+    overlap_frames = _frames_from_entries(overlap_entries)
+    mapping = cleanup_checks.build_sound_source_fallback_mapping(
+        header,
+        packets,
+        _observation(480_000),
+        overlap_frames,
+        failure_kind=cleanup_checks.MAPPING_REFUSAL_DECODED_COVERAGE,
+        picture_end=Fraction(10),
+    )
+    assert mapping.available
+    assert mapping.real_samples == 480_000
+    assert len(mapping.overlaps) == 1
+    assert "overlap" in mapping.explanation
 
     # Independent normalized sample read must agree after conversion.
     result = held(_observation(470_000), _contiguous_frames(480_000))
@@ -610,27 +658,43 @@ def test_fake_writer_fallback_false_declared_span_pads_only_proved_short_tail(
     assert "declared" in caplog.text
 
 
+def test_fake_writer_fallback_fills_internal_hole_with_silence(
+    tmp_path, caplog
+):
+    day_folder, person, bin_folder = _one_person(tmp_path / "holefill")
+    tool = FakeRecordingTool()
+    source = _clip_with_sound(tool, person, sound_seconds=10.0)
+    entries = _hole_entries(477_952, gap_at=2, gap=2048)
+    _install_fallback_short_source(
+        tool,
+        source,
+        reported_packet_samples=480_000,
+        packet_seconds=Fraction(10),
+        frame_entries=entries,
+        normalized_samples=477_952,
+    )
+    runner = _baseline_runner(tool, target="9.900000")
+    caplog.set_level("INFO", logger="core.cleanup_engine")
+    result = _engine_with_legacy_baseline(
+        day_folder, tool, bin_folder, FakeClock(), target="9.900000", runner=runner
+    ).run()
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    assert runner.state["correction_writes"] == 1
+    assert "filled_internal_silence" in caplog.text or "fills 2048" in caplog.text
+    assert "internal hole" in caplog.text
+    assert "filled with silence" in caplog.text
+    assert any(
+        "aresample=async=1" in str(part)
+        for command in tool.commands
+        for part in command
+    )
+
+
 def test_fake_writer_fallback_holds_negatives_without_write(tmp_path, caplog):
     def make_case(name):
         return _one_person(tmp_path / name)
 
-    # 1. Internal decoded frame hole holds without a write.
-    day_folder, person, bin_folder = make_case("hole")
-    tool = FakeRecordingTool()
-    source = _clip_with_sound(tool, person, sound_seconds=10.0)
-    entries = _hole_entries(480_000, gap_at=2, gap=2048)
-    _install_fallback_short_source(tool, source, frame_entries=entries)
-    runner = _baseline_runner(tool, target="9.900000")
-    caplog.clear()
-    result = _engine_with_legacy_baseline(
-        day_folder, tool, bin_folder, FakeClock(), target="9.900000", runner=runner
-    ).run()
-    assert result.exit_code == EXIT_STOPPED
-    assert runner.state["correction_writes"] == 0
-    assert "internal hole" in caplog.text
-    _assert_no_day_output(day_folder, source, bin_folder)
-
-    # 2. Complete decoded read tool failure holds without a write.
+    # 1. Complete decoded read tool failure holds without a write.
     day_folder, person, bin_folder = make_case("tool")
     tool = FakeRecordingTool()
     source = _clip_with_sound(tool, person, sound_seconds=10.0)
@@ -826,12 +890,10 @@ def test_fallback_work_is_bounded_and_unrelated_group_still_finishes(
         frames=300,
         seconds=10.0,
     )
-    # Ordinary coverage refuses, and the complete decoded read has an internal
-    # hole, so this person must stay held.
-    entries = _hole_entries(480_000, gap_at=4, gap=2048)
-    _install_fallback_short_source(
-        tool, held_source, frame_entries=entries
-    )
+    # Ordinary coverage refuses, and the complete decoded read fails, so this
+    # person must stay held.
+    _install_fallback_short_source(tool, held_source)
+    tool.audio_frames_failures.add(str(held_source))
     good_source = write_clip(
         good_person,
         "Good_260105_231500.mp4",
@@ -886,7 +948,7 @@ def test_fallback_work_is_bounded_and_unrelated_group_still_finishes(
     assert len(frames_reads) == 1
     assert str(held_source) in frames_reads[0]
     assert not any(str(good_source) in command for command in frames_reads)
-    assert "internal hole" in caplog.text
+    assert "decoded source sound read failed" in caplog.text
 
 
 def _constituent_fallback_tools():
@@ -966,8 +1028,8 @@ def test_fake_refused_fallback_constituent_blocks_join_and_keeps_earlier_copy_di
     bin_box = tmp_path / "recycle-bin"
     bin_box.mkdir()
     # The second constituent's ordinary mapping refuses on coverage, and its
-    # complete decoded read has an internal hole, so it is held. The first
-    # constituent's verified copy is diagnostic only and no join is built.
+    # complete decoded read fails, so it is held. The first constituent's
+    # verified copy is diagnostic only and no join is built.
     picture_seconds = Fraction(100, 30)
     tool.source_timings[str(second)] = {
         "start_time": 0,
@@ -980,9 +1042,7 @@ def test_fake_refused_fallback_constituent_blocks_join_and_keeps_earlier_copy_di
     }
     tool.sound_ends[str(second)] = float(picture_seconds) + 0.001
     tool.normalized_samples[str(second)] = 160_000
-    tool.audio_frames[str(second)] = _hole_entries(
-        160_000, gap_at=3, gap=2048
-    )
+    tool.audio_frames_failures.add(str(second))
     runner = _constituent_runner(tool, legacy_source=second)
     caplog.set_level("INFO", logger="core.cleanup_engine")
 
@@ -994,7 +1054,7 @@ def test_fake_refused_fallback_constituent_blocks_join_and_keeps_earlier_copy_di
     assert len(runner.state["correction_writes"]) == 0
     assert runner.state["joins"] == []
     assert len(runner.state["copy_writes"]) == 2
-    assert "internal hole" in caplog.text
+    assert "decoded source sound read failed" in caplog.text
     _assert_no_disposal(day_folder, first, second, bin_box)
 
 
