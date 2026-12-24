@@ -675,25 +675,6 @@ def clip_moment(clip: ClipName) -> datetime.datetime:
     return datetime.datetime.combine(clip.date, clip.time)
 
 
-RECORDING_DAY_CARRY_HOUR = 12
-
-
-def clip_belongs_to_recording_day(clip: ClipName, day: datetime.date) -> bool:
-    """True when *clip* belongs to the Recording Day *day*.
-
-    A recording session that runs past midnight keeps writing into the same Day
-    Folder while its Clip names carry the next calendar date. Clips from the
-    morning after the Recording Day are therefore part of that day, while a
-    later next-day Clip remains a genuinely wrong-day Clip.
-    """
-    if clip.date == day:
-        return True
-    return (
-        clip.date == day + datetime.timedelta(days=1)
-        and clip.time < datetime.time(RECORDING_DAY_CARRY_HOUR, 0)
-    )
-
-
 def persons_named_in(paths: Sequence[str]) -> Tuple[str, ...]:
     """Return the exact person each file name speaks for, once each and in order.
 
@@ -5593,7 +5574,6 @@ class DayLayout:
     unrecorded_day_files: Tuple[str, ...] = ()
     mismatched: Tuple[str, ...] = ()
     groups: Tuple[ClipGroup, ...] = ()
-    wrong_day: Tuple[str, ...] = ()
     unsafe_folders: Tuple[str, ...] = ()
     folder_records: Tuple[FolderRecord, ...] = ()
 
@@ -8817,27 +8797,6 @@ class DayCleanup:
                     machine_fault=True,
                 )
 
-        # Wrong-day named Clips are left and reported, never moved across days.
-        for path in layout.wrong_day:
-            if not os.path.exists(path):
-                continue
-            relative = self._relative(path).replace("\\", "/")
-            parsed = parse_clip_name(os.path.basename(path))
-            said = parsed.person if parsed is not None and parsed.person else ""
-            carried = parsed.date if parsed is not None else None
-            detail = (
-                f"its Clip name carries Recording Day "
-                f"{carried.isoformat() if carried else 'unknown'}, not this Day "
-                f"Folder's {layout.day.isoformat()}, so it was left where it is "
-                f"and never moved across days"
-            )
-            note.append_once(
-                NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
-            )
-            self._pending_original_paths.add(relative)
-            if said:
-                left.append(PersonResult.failed(said, detail))
-                self._record_group_outcome(said, "unfinished", detail)
         for path in layout.unsafe_folders:
             relative = self._relative(path).replace("\\", "/")
             detail = (
@@ -18976,7 +18935,6 @@ class DayCleanup:
         clips: Dict[str, Tuple[ClipFile, ...]] = {}
         strays: List[str] = []
         mismatched: List[str] = []
-        wrong_day: List[str] = []
         group_clips: Dict[str, List[ClipFile]] = {}
         group_identities: Dict[str, List[Tuple[str, Tuple[int, int]]]] = {}
         all_identities: Dict[Tuple[int, int], List[str]] = {}
@@ -19012,9 +18970,6 @@ class DayCleanup:
                         mismatched.append(entry.path)
                     else:
                         found.append(clip)
-                    if not clip_belongs_to_recording_day(name, day):
-                        wrong_day.append(entry.path)
-                        continue
                     # A nameless Clip inside a folder keeps its old place in
                     # that folder's folder-named work; a named Clip belongs to
                     # the exact Clean Name written in its own file name.
@@ -19102,7 +19057,6 @@ class DayCleanup:
             unrecorded_day_files=tuple(unrecorded_day_files),
             mismatched=tuple(mismatched),
             groups=tuple(groups),
-            wrong_day=tuple(wrong_day),
             unsafe_folders=tuple(unsafe_folders),
             folder_records=tuple(folder_records),
         )
@@ -19118,7 +19072,7 @@ class DayCleanup:
         that belongs in the bin.
         """
         if self._file_ops is None:
-            if layout.wrong_day or layout.unsafe_folders:
+            if layout.unsafe_folders:
                 return True
             if any(
                 os.path.exists(clip.path) and not self._is_handled(clip.path)

@@ -140,13 +140,13 @@ class TestGroupInventoryAndOrder:
         assert "Group:          Bob - new result" in block
         assert "Folders recycled: 2" in block
 
-    def test_wrong_day_clip_is_left_and_reported_never_moved_across_days(
+    def test_next_day_named_clip_in_folder_is_processed_with_the_group(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alice"
         person.mkdir()
         good = write_clip(person, "Alice_260105_230000.mp4", tool)
-        wrong_day = write_clip(
+        next_day = write_clip(
             person,
             "Alice_260106_230000.mp4",
             tool,
@@ -155,18 +155,14 @@ class TestGroupInventoryAndOrder:
 
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
-        assert result.exit_code == EXIT_STOPPED
+        assert result.exit_code == EXIT_COMPLETE, result.reason
         assert (day_folder / "Alice_20260105_230000.mp4").is_file()
         assert not good.exists()
-        assert wrong_day.read_bytes() == b"other day bytes"
-        assert not (day_folder / "Alice_20260106_230000.mp4").exists()
-        assert person.is_dir()
-        assert "Recording Day 2026-01-06" in "\n".join(
+        assert not next_day.exists()
+        assert not person.exists()
+        assert not result.summary.pending_originals
+        assert "Recording Day 2026-01-06" not in "\n".join(
             note_lines(day_folder)
-        )
-        assert any(
-            "Alice/Alice_260106_230000.mp4" in item
-            for item in result.summary.pending_originals
         )
 
     def test_after_midnight_clip_from_same_session_joins_the_day(
