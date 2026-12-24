@@ -675,6 +675,25 @@ def clip_moment(clip: ClipName) -> datetime.datetime:
     return datetime.datetime.combine(clip.date, clip.time)
 
 
+RECORDING_DAY_CARRY_HOUR = 12
+
+
+def clip_belongs_to_recording_day(clip: ClipName, day: datetime.date) -> bool:
+    """True when *clip* belongs to the Recording Day *day*.
+
+    A recording session that runs past midnight keeps writing into the same Day
+    Folder while its Clip names carry the next calendar date. Clips from the
+    morning after the Recording Day are therefore part of that day, while a
+    later next-day Clip remains a genuinely wrong-day Clip.
+    """
+    if clip.date == day:
+        return True
+    return (
+        clip.date == day + datetime.timedelta(days=1)
+        and clip.time < datetime.time(RECORDING_DAY_CARRY_HOUR, 0)
+    )
+
+
 def persons_named_in(paths: Sequence[str]) -> Tuple[str, ...]:
     """Return the exact person each file name speaks for, once each and in order.
 
@@ -18993,7 +19012,7 @@ class DayCleanup:
                         mismatched.append(entry.path)
                     else:
                         found.append(clip)
-                    if name.date != day:
+                    if not clip_belongs_to_recording_day(name, day):
                         wrong_day.append(entry.path)
                         continue
                     # A nameless Clip inside a folder keeps its old place in

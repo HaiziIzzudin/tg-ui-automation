@@ -169,6 +169,28 @@ class TestGroupInventoryAndOrder:
             for item in result.summary.pending_originals
         )
 
+    def test_after_midnight_clip_from_same_session_joins_the_day(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alice"
+        person.mkdir()
+        evening = write_clip(person, "Alice_260105_230000.mp4", tool)
+        after_midnight = write_clip(
+            person, "Alice_260106_001500.mp4", tool
+        )
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not evening.exists()
+        assert not after_midnight.exists()
+        assert (day_folder / "Alice_20260105_230000.mp4").is_file()
+        block = "\n".join(summary_block(day_folder))
+        assert "Day complete:   yes" in block
+        assert "Recording Day 2026-01-06" not in "\n".join(
+            note_lines(day_folder)
+        )
+
     def test_duplicate_same_start_and_basename_holds_the_group(
         self, day_folder, tool, bin_folder, clock
     ):
