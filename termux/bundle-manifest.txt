@@ -9,10 +9,12 @@ core/cleanup_checks.py
 core/cleanup_engine.py
 core/config.py
 core/day_folders.py
+core/file_safety.py
 core/index_rebuild.py
 core/logging_setup.py
 core/paths.py
 core/platform_entry.py
+core/policy_settings.py
 core/streams_config.py
 core/test_seam.py
 core/tool_outcome.py

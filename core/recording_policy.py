@@ -31,34 +31,27 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 
+from .policy_settings import (
+    DEFAULT_POLICY_GITHUB_API_VERSION,
+    DEFAULT_POLICY_MAX_AGE_SECONDS,
+    DEFAULT_POLICY_MAX_BYTES,
+    DEFAULT_POLICY_REFRESH_SECONDS,
+    DEFAULT_POLICY_SOURCE,
+    DEFAULT_POLICY_TIMEOUT_SECONDS,
+    POLICY_SOURCE_GITHUB,
+    POLICY_SOURCE_INVALID,
+    POLICY_SOURCE_LOCAL,
+    POLICY_SOURCE_OFF,
+    VALID_POLICY_SOURCES,
+    PolicySettings,
+    default_policy_cache_path,
+)
 from .stream_list import is_canonical_telegram_user_id
-
-# ---------------------------------------------------------------------------
-# Settings defaults (defined here so the runtime and settings loader agree)
-# ---------------------------------------------------------------------------
-
-DEFAULT_POLICY_SOURCE = "off"
-DEFAULT_POLICY_REFRESH_SECONDS = 30.0
-DEFAULT_POLICY_TIMEOUT_SECONDS = 5.0
-DEFAULT_POLICY_MAX_AGE_SECONDS = 900.0
-DEFAULT_POLICY_MAX_BYTES = 65536
-DEFAULT_POLICY_GITHUB_API_VERSION = "2026-03-10"
 
 GITHUB_API_ORIGIN = "https://api.github.com"
 GITHUB_ACCEPT = "application/vnd.github.raw+json"
 GITHUB_USER_AGENT = "tg-ui-automation-list-recorder"
 _POLICY_CACHE_VERSION = 1
-
-POLICY_SOURCE_OFF = "off"
-POLICY_SOURCE_LOCAL = "local"
-POLICY_SOURCE_GITHUB = "github"
-POLICY_SOURCE_INVALID = "invalid"
-
-VALID_POLICY_SOURCES = (
-    POLICY_SOURCE_OFF,
-    POLICY_SOURCE_LOCAL,
-    POLICY_SOURCE_GITHUB,
-)
 
 _POLICY_REASONS = {
     "deny": "excluded by a deny rule",
@@ -68,38 +61,6 @@ _POLICY_REASONS = {
     "invalid": "the recording policy settings are invalid",
     "off": "",
 }
-
-
-@dataclass(frozen=True)
-class PolicySettings:
-    """Policy settings read once at List Recorder startup.
-
-    ``source`` is one of ``off``, ``local``, ``github`` or ``invalid`` when
-    the setting itself was blank/unknown.  ``valid`` is False for invalid
-    applicable settings; ``error`` then names the settings to fix without
-    carrying raw values, selectors, paths or credentials.  Unused
-    source-specific fields stay at empty/default values.
-    """
-
-    source: str = POLICY_SOURCE_OFF
-    valid: bool = True
-    error: str = ""
-    local_path: str = ""
-    github_owner: str = ""
-    github_repo: str = ""
-    github_path: str = ""
-    github_ref: str = ""
-    github_token: str = field(default="", repr=False)
-    github_api_version: str = DEFAULT_POLICY_GITHUB_API_VERSION
-    cache_path: str = ""
-    refresh_seconds: float = DEFAULT_POLICY_REFRESH_SECONDS
-    timeout_seconds: float = DEFAULT_POLICY_TIMEOUT_SECONDS
-    max_age_seconds: float = DEFAULT_POLICY_MAX_AGE_SECONDS
-    max_bytes: int = DEFAULT_POLICY_MAX_BYTES
-
-    @property
-    def enabled(self) -> bool:
-        return self.source != POLICY_SOURCE_OFF
 
 
 # ---------------------------------------------------------------------------
@@ -396,17 +357,6 @@ class PolicyRefreshResult:
     not_modified: bool = False
     reason: str = ""
     retry_after: float = 0.0
-
-
-def default_policy_cache_path(env=None) -> str:
-    """Return the private default GitHub cache path for this account."""
-    source = env if env is not None else os.environ
-    local_app_data = (
-        source.get("LOCALAPPDATA")
-        or os.environ.get("LOCALAPPDATA")
-        or os.path.join(os.path.expanduser("~"), "AppData", "Local")
-    )
-    return os.path.join(str(local_app_data), "tg-ui-automation", "stream-policy-cache.json")
 
 
 class LocalPolicySource:
