@@ -20,7 +20,7 @@ from typing import List, Mapping, Optional
 
 from . import config
 from .paths import PROJECT_ROOT
-from .recording_policy import (
+from .policy_settings import (
     DEFAULT_POLICY_GITHUB_API_VERSION,
     DEFAULT_POLICY_MAX_AGE_SECONDS,
     DEFAULT_POLICY_MAX_BYTES,

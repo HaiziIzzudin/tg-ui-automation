@@ -14,44 +14,14 @@ import stat as stat_module
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import day_folders
+from .day_folders import RECOVERY_LEDGER_NAME
 from .file_safety import (
+    file_content_identity,
     identity_matches,
     is_reparse_point,
-    sha256_file,
-    stat_fields,
 )
 
-RECOVERY_LEDGER_NAME = "cleanup-recovery.json"
 RECOVERY_LEDGER_VERSION = 1
-
-
-def file_content_identity(path: str) -> Optional[Dict[str, object]]:
-    """Return stable physical fields and a full content hash for *path*."""
-    try:
-        before = os.lstat(path)
-    except OSError:
-        return None
-    if (
-        stat_module.S_ISLNK(before.st_mode)
-        or not stat_module.S_ISREG(before.st_mode)
-        or is_reparse_point(before)
-    ):
-        return None
-    fields = stat_fields(before)
-    try:
-        digest = sha256_file(path)
-        after = os.lstat(path)
-    except OSError:
-        return None
-    if (
-        stat_module.S_ISLNK(after.st_mode)
-        or not stat_module.S_ISREG(after.st_mode)
-        or stat_fields(after) != fields
-    ):
-        return None
-    result: Dict[str, object] = dict(fields)
-    result["sha256"] = digest
-    return result
 
 
 def ledger_identity_matches(recorded, current) -> bool:

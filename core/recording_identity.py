@@ -27,13 +27,12 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import day_folders
+from .day_folders import IDENTITY_CSV_NAME
 from .file_safety import is_reparse_point
 from .recording_claims import RecordingClaimBook
 from .stream_list import is_canonical_telegram_user_id
 
 logger = logging.getLogger(__name__)
-
-IDENTITY_CSV_NAME = "recording-identity.csv"
 IDENTITY_HEADER = (
     "recording_date",
     "started_at",

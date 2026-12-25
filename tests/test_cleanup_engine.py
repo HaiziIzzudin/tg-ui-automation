@@ -302,6 +302,8 @@ class FakeRecordingTool:
         # The source timing probes are ffprobe commands with compact output.
         if "-show_entries" in command:
             entries = command[command.index("-show_entries") + 1]
+            if "frame=" in entries:
+                return self._source_picture_frames_answer(command)
             if "packet=" in entries:
                 return self._source_packets_answer(command)
             return self._source_header_answer(command)
@@ -748,6 +750,29 @@ class FakeRecordingTool:
                 ).hexdigest()
                 line += f"|data_hash=MD5:{digest}"
             lines.append(line + "\n")
+        return test_seam.LegacyCommandOutcome(0, "".join(lines))
+
+    def _source_picture_frames_answer(self, command):
+        """Answer the decoded presented picture timestamp probe."""
+        source = command[-1]
+        facts = self._lookup(self.media, source)
+        if facts is None:
+            return test_seam.LegacyCommandOutcome(
+                1, f"{source}: No such file or directory\n"
+            )
+        knob = self._lookup(self.source_timings, source) or {}
+        if knob.get("frames_failure"):
+            return test_seam.LegacyCommandOutcome(
+                1, "decoded picture timing read failed\n"
+            )
+        frames = knob.get("presented_frames")
+        if frames is None:
+            return test_seam.LegacyCommandOutcome(0, "")
+        lines = []
+        for pts in frames:
+            lines.append(
+                f"frame|pts={int(pts)}|best_effort_timestamp={int(pts)}\n"
+            )
         return test_seam.LegacyCommandOutcome(0, "".join(lines))
 
     @staticmethod
