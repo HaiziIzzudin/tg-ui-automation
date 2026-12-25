@@ -172,24 +172,21 @@ from . import clip_normalizer
 from . import config
 from . import day_folders
 from . import index_rebuild
-from .recording_identity import IDENTITY_CSV_NAME
 from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
-from .day_folders import recording_day_from_folder_name
+from .day_folders import (
+    IDENTITY_CSV_NAME,
+    RECOVERY_LEDGER_NAME,
+    recording_day_from_folder_name,
+)
 from .file_safety import (
     directory_is_case_sensitive,
     exact_path_key,
+    file_content_identity,
     identity_matches,
     is_reparse_point,
     names_alias,
-)
-from .recording_claims import RecordingClaimBook
-from .recovery_ledger import (
-    RECOVERY_LEDGER_NAME,
-    RECOVERY_LEDGER_VERSION,
-    RecoveryLedger,
-    file_content_identity,
 )
 
 logger = logging.getLogger(__name__)
@@ -9092,6 +9089,8 @@ class DayCleanup:
         """
         if self._android_policy():
             return {}
+        from .recovery_ledger import RecoveryLedger
+
         ledger = RecoveryLedger(
             self._day_folder, is_clip_name=is_clip_file_name
         )
@@ -11939,6 +11938,8 @@ class DayCleanup:
         day = self._layout_day or recording_day_from_folder_name(name)
         if day is None:
             return None
+        from .recording_claims import RecordingClaimBook
+
         book = RecordingClaimBook(parent, prefix)
         folder_key = os.path.normcase(os.path.abspath(folder))
         try:
