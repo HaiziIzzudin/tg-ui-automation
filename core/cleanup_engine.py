@@ -5141,16 +5141,6 @@ MAX_CLIP_STEPS = 7
 # exactly the ones the first build had, so a piece a check threw out stays out.
 MAX_DAY_BUILDS = 2
 
-# Strict source-time refusals the Windows presentation-interval reader may
-# examine; every other refusal keeps its existing route and wording.
-_SUPPORTED_PICTURE_INTERVAL_REFUSALS = frozenset(
-    {
-        "the picture intervals have an unexplained gap between them",
-        "the picture intervals overlap each other without explanation",
-        "the picture intervals have a gap or overlap that does not tile together",
-    }
-)
-
 # At most two writes of one unit's copy: the first, and one more when its check
 # refused what came out. A transient fault is often gone by the second run; a
 # copy that fails both is never dropped into a finished day, because that day
@@ -5189,7 +5179,6 @@ class ScratchAttemptOutcome:
     artifact_path: str = ""
     correction_record: object = None
     replacement_expectation: object = None
-    exact_reread_passed: bool = False
 
 
 @dataclass
@@ -5254,8 +5243,7 @@ class ExactReview:
 # Closed named routes for one complete scratch repair attempt. A caller admits
 # the route and supplies its baseline operations; the route rules own the
 # rewrite rows, unchanged-retry policy and whether the Windows exact reread and
-# sample correction belong to this route. Raw row lists and retry switches never
-# leave this table.
+# sample correction belong to this route. Raw row lists never leave this table.
 _SCRATCH_ROUTE_SINGLE_FILE_WINDOWS = "single-file-windows"
 _SCRATCH_ROUTE_SINGLE_FILE_ANDROID = "single-file-android"
 _SCRATCH_ROUTE_CONSTITUENT_WINDOWS = "constituent-windows"
@@ -5270,61 +5258,65 @@ class _ScratchRouteRules:
     route: str
     rewrite_rows: Tuple[str, ...]
     allow_unchanged_retry: bool
-    retry_write_failures: bool
     exact_reread: bool
     sample_correction: bool
 
 
+_SCRATCH_ROUTE_TABLE: Optional[Dict[str, _ScratchRouteRules]] = None
+
+
+def _scratch_route_table() -> Dict[str, _ScratchRouteRules]:
+    """Build the closed route table once, importing check rows lazily."""
+    global _SCRATCH_ROUTE_TABLE
+    if _SCRATCH_ROUTE_TABLE is None:
+        from . import cleanup_checks
+
+        _SCRATCH_ROUTE_TABLE = {
+            _SCRATCH_ROUTE_SINGLE_FILE_WINDOWS: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_SINGLE_FILE_WINDOWS,
+                rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
+                allow_unchanged_retry=True,
+                exact_reread=True,
+                sample_correction=True,
+            ),
+            _SCRATCH_ROUTE_SINGLE_FILE_ANDROID: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
+                rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
+                allow_unchanged_retry=True,
+                exact_reread=False,
+                sample_correction=False,
+            ),
+            _SCRATCH_ROUTE_CONSTITUENT_WINDOWS: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_CONSTITUENT_WINDOWS,
+                rewrite_rows=(cleanup_checks.ROW_F4,),
+                allow_unchanged_retry=True,
+                exact_reread=True,
+                sample_correction=True,
+            ),
+            _SCRATCH_ROUTE_CONSTITUENT_ANDROID: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_CONSTITUENT_ANDROID,
+                rewrite_rows=(cleanup_checks.ROW_F4,),
+                allow_unchanged_retry=True,
+                exact_reread=False,
+                sample_correction=False,
+            ),
+            _SCRATCH_ROUTE_BUILT_PICTURE_ANDROID: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_BUILT_PICTURE_ANDROID,
+                rewrite_rows=(cleanup_checks.ROW_U4,),
+                allow_unchanged_retry=False,
+                exact_reread=False,
+                sample_correction=False,
+            ),
+        }
+    return _SCRATCH_ROUTE_TABLE
+
+
 def _scratch_route_rules(route: str) -> _ScratchRouteRules:
     """Return the closed route rules for *route*, refusing unknown routes."""
-    from . import cleanup_checks
-
-    if route == _SCRATCH_ROUTE_SINGLE_FILE_WINDOWS:
-        return _ScratchRouteRules(
-            route=route,
-            rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
-            allow_unchanged_retry=True,
-            retry_write_failures=False,
-            exact_reread=True,
-            sample_correction=True,
-        )
-    if route == _SCRATCH_ROUTE_SINGLE_FILE_ANDROID:
-        return _ScratchRouteRules(
-            route=route,
-            rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
-            allow_unchanged_retry=True,
-            retry_write_failures=False,
-            exact_reread=False,
-            sample_correction=False,
-        )
-    if route == _SCRATCH_ROUTE_CONSTITUENT_WINDOWS:
-        return _ScratchRouteRules(
-            route=route,
-            rewrite_rows=(cleanup_checks.ROW_F4,),
-            allow_unchanged_retry=True,
-            retry_write_failures=False,
-            exact_reread=True,
-            sample_correction=True,
-        )
-    if route == _SCRATCH_ROUTE_CONSTITUENT_ANDROID:
-        return _ScratchRouteRules(
-            route=route,
-            rewrite_rows=(cleanup_checks.ROW_F4,),
-            allow_unchanged_retry=True,
-            retry_write_failures=False,
-            exact_reread=False,
-            sample_correction=False,
-        )
-    if route == _SCRATCH_ROUTE_BUILT_PICTURE_ANDROID:
-        return _ScratchRouteRules(
-            route=route,
-            rewrite_rows=(cleanup_checks.ROW_U4,),
-            allow_unchanged_retry=False,
-            retry_write_failures=False,
-            exact_reread=False,
-            sample_correction=False,
-        )
-    raise ValueError(f"unknown scratch repair route: {route!r}")
+    rules = _scratch_route_table().get(route)
+    if rules is None:
+        raise ValueError(f"unknown scratch repair route: {route!r}")
+    return rules
 
 
 class _ScratchRepairAttempt:
@@ -5427,7 +5419,6 @@ class _ScratchRepairAttempt:
                             artifact_path=artifact,
                             used_unchanged_retry=retried,
                             exact_review=review,
-                            exact_reread_passed=True,
                         )
                     if self._correct is not None:
                         corrected = self._correct(review, checked)
@@ -5503,7 +5494,7 @@ class _ScratchRepairAttempt:
 
             may_retry = (
                 rules.allow_unchanged_retry
-                and (write_problem is None or rules.retry_write_failures)
+                and write_problem is None
                 and not retried
             )
             if may_retry:
@@ -5518,9 +5509,7 @@ class _ScratchRepairAttempt:
                 command = self._build_command(None)
                 continue
             stop = (
-                "write_failed"
-                if write_problem is not None and not rules.retry_write_failures
-                else "second_failure"
+                "write_failed" if write_problem is not None else "second_failure"
             )
             return ScratchAttemptOutcome(
                 stop,
@@ -7466,7 +7455,7 @@ class DayCleanup:
             shape=shape,
             encoder=encoder,
             box=box,
-            continuous_picture_clock=True,
+            continuous_picture_clock=self._continuous_picture_clock(),
         )
 
     def _build_copy_command(self, source, output, moment, box, *, encoder, sound):
@@ -7482,7 +7471,7 @@ class DayCleanup:
             encoder=encoder,
             tool_path=self._tool_path,
             sound=sound,
-            continuous_picture_clock=True,
+            continuous_picture_clock=self._continuous_picture_clock(),
         )
 
     def _build_group_join_command(self, list_path, output, moment, paths):
@@ -9480,6 +9469,14 @@ class DayCleanup:
 
     def _android_policy(self) -> bool:
         return self._file_ops is not None
+
+    def _continuous_picture_clock(self) -> bool:
+        """Whether this run's re-timed writes and checks use one continuous clock.
+
+        Windows keeps the picture graph alive through in-Clip size changes;
+        Android keeps its older timing policy so its writes and checks agree.
+        """
+        return not self._android_policy()
 
     def _android_os(self):
         adapter = getattr(self._file_ops, "adapter", None)
@@ -13995,7 +13992,7 @@ class DayCleanup:
                 watched,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
-                continuous_picture_clock=not self._android_policy(),
+                continuous_picture_clock=self._continuous_picture_clock(),
             ),
             None,
         )
@@ -14263,7 +14260,7 @@ class DayCleanup:
                 self._watch,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
-                continuous_picture_clock=not self._android_policy(),
+                continuous_picture_clock=self._continuous_picture_clock(),
             ),
             None,
         )
@@ -14425,8 +14422,7 @@ class DayCleanup:
                         )
                         if (
                             not self._android_policy()
-                            and timing.problem
-                            in _SUPPORTED_PICTURE_INTERVAL_REFUSALS
+                            and timing.may_use_presentation_proof
                         ):
                             corrected = self._corrected_presentation_timing(
                                 path, header, packets, audio_packets
@@ -16442,7 +16438,7 @@ class DayCleanup:
                 day_box=box,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
-                continuous_picture_clock=not self._android_policy(),
+                continuous_picture_clock=self._continuous_picture_clock(),
             )
         except MachineToolFault:
             raise
@@ -17672,7 +17668,7 @@ class DayCleanup:
             build_converted_count_command(
                 self._tool_path,
                 path,
-                continuous_picture_clock=not self._android_policy(),
+                continuous_picture_clock=self._continuous_picture_clock(),
             )
         )
         converted = decoded_facts_from_outcome(outcome)
@@ -18559,7 +18555,7 @@ class DayCleanup:
             day_box=day_box,
             shape_reader=self._read_shape,
             sound_reader=self._sound_reader,
-            continuous_picture_clock=not self._android_policy(),
+            continuous_picture_clock=self._continuous_picture_clock(),
         )
         if require_exact and measured is not None:
             exact = cleanup_checks.read_exact_for_copy(

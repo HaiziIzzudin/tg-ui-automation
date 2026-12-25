@@ -209,6 +209,49 @@ def retimed_picture_chain(box: PictureShape) -> str:
     return picture_chain(box, fixed_pixel_format=True)
 
 
+def _retimed_write_command(
+    inputs: Sequence[str],
+    output_path: str,
+    moment: str,
+    box: PictureShape,
+    encoder: "Encoder",
+    sound: Optional["SoundFacts"],
+    sound_index: int,
+    *,
+    movflags: str,
+    map_metadata: bool = False,
+) -> List[str]:
+    """Build one Windows re-timed write from its owned input arguments."""
+    sound_filter = (
+        sound_chain(sound)
+        if sound is not None and sound.has_usable_sound
+        else AUDIO_NORMALIZER
+    )
+    command = [
+        *inputs,
+        "-filter_complex",
+        f"[0:v]{retimed_picture_chain(box)}[v]",
+        "-map", "[v]",
+        "-map", f"{sound_index}:a:0",
+        "-af", sound_filter,
+        *encoder.video_arguments(),
+        "-pix_fmt", TARGET_PIXEL_FORMAT,
+        "-fps_mode", "passthrough",
+        "-c:a", TARGET_AUDIO_CODEC,
+        "-b:a", TARGET_AUDIO_BITRATE,
+    ]
+    if map_metadata:
+        command.extend(["-map_metadata", "0"])
+    command.extend(
+        [
+            "-movflags", movflags,
+            "-metadata", f"creation_time={moment}",
+            output_path,
+        ]
+    )
+    return command
+
+
 def box_for(shape: PictureShape) -> PictureShape:
     """Return the box a picture of *shape* stands in when nothing else is known.
 
@@ -1200,28 +1243,17 @@ def build_single_clip_command(
             if sound is not None and not sound.has_usable_sound:
                 picture_input = [*picture_input, *silent_sound_input(sound)]
                 sound_index = 1
-            sound_filter = (
-                sound_chain(sound)
-                if sound is not None and sound.has_usable_sound
-                else AUDIO_NORMALIZER
-            )
-            return [
-                *picture_input,
-                "-filter_complex",
-                f"[0:v]{retimed_picture_chain(target)}[v]",
-                "-map", "[v]",
-                "-map", f"{sound_index}:a:0",
-                "-af", sound_filter,
-                *chosen.video_arguments(),
-                "-pix_fmt", TARGET_PIXEL_FORMAT,
-                "-fps_mode", "passthrough",
-                "-c:a", TARGET_AUDIO_CODEC,
-                "-b:a", TARGET_AUDIO_BITRATE,
-                "-map_metadata", "0",
-                "-movflags", FINISHED_METADATA_FLAGS,
-                "-metadata", f"creation_time={moment}",
+            return _retimed_write_command(
+                picture_input,
                 output_path,
-            ]
+                moment,
+                target,
+                chosen,
+                sound,
+                sound_index,
+                movflags=FINISHED_METADATA_FLAGS,
+                map_metadata=True,
+            )
         if sound is not None and not sound.has_usable_sound:
             common = [*common, *silent_sound_input(sound)]
             sound_index = 1
@@ -1388,33 +1420,23 @@ def build_copy_command(
         if sound is not None and not sound.has_usable_sound:
             inputs.extend(silent_sound_input(sound))
             sound_index = 1
-        if sound is None:
-            sound_filter = AUDIO_NORMALIZER
-        elif sound.has_usable_sound:
-            sound_filter = sound_chain(sound)
-        else:
-            sound_filter = AUDIO_NORMALIZER
-        return [
-            tool_path,
-            "-hide_banner",
-            "-nostdin",
-            "-v", "error",
-            "-y",
-            *inputs,
-            "-filter_complex",
-            f"[0:v]{retimed_picture_chain(box)}[v]",
-            "-map", "[v]",
-            "-map", f"{sound_index}:a:0",
-            "-af", sound_filter,
-            *chosen.video_arguments(),
-            "-pix_fmt", TARGET_PIXEL_FORMAT,
-            "-fps_mode", "passthrough",
-            "-c:a", TARGET_AUDIO_CODEC,
-            "-b:a", TARGET_AUDIO_BITRATE,
-            "-movflags", METADATA_FLAGS,
-            "-metadata", f"creation_time={moment}",
+        return _retimed_write_command(
+            [
+                tool_path,
+                "-hide_banner",
+                "-nostdin",
+                "-v", "error",
+                "-y",
+                *inputs,
+            ],
             output_path,
-        ]
+            moment,
+            box,
+            chosen,
+            sound,
+            sound_index,
+            movflags=METADATA_FLAGS,
+        )
 
     inputs: List[str] = ["-i", source_path]
     if sound is not None and not sound.has_usable_sound:

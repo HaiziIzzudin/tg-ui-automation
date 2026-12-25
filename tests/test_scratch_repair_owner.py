@@ -1,4 +1,4 @@
-"""Ticket 04: one private owner for a complete scratch repair attempt.
+﻿"""Ticket 04: one private owner for a complete scratch repair attempt.
 
 The direct cases cross the private owner with injected facts to pin closed
 route rules, exact reread without a write, the bounded unchanged retry, one
@@ -33,6 +33,7 @@ from core.cleanup_engine import (
 )
 from core.cleanup_engine import (
     _SCRATCH_ROUTE_BUILT_PICTURE_ANDROID,
+    _SCRATCH_ROUTE_CONSTITUENT_ANDROID,
     _SCRATCH_ROUTE_CONSTITUENT_WINDOWS,
     _SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
     _SCRATCH_ROUTE_SINGLE_FILE_WINDOWS,
@@ -125,8 +126,15 @@ def test_closed_route_rules_own_rewrite_rows_and_retry_policy():
     single = _scratch_route_rules(_SCRATCH_ROUTE_SINGLE_FILE_WINDOWS)
     assert single.rewrite_rows == (cleanup_checks.ROW_F4, cleanup_checks.ROW_D4)
     assert single.allow_unchanged_retry is True
-    assert single.retry_write_failures is False
     assert single.exact_reread is True and single.sample_correction is True
+
+    constituent_android = _scratch_route_rules(
+        _SCRATCH_ROUTE_CONSTITUENT_ANDROID
+    )
+    assert constituent_android.rewrite_rows == (cleanup_checks.ROW_F4,)
+    assert constituent_android.allow_unchanged_retry is True
+    assert constituent_android.exact_reread is False
+    assert constituent_android.sample_correction is False
 
     android = _scratch_route_rules(_SCRATCH_ROUTE_SINGLE_FILE_ANDROID)
     assert android.rewrite_rows == (cleanup_checks.ROW_F4, cleanup_checks.ROW_D4)
@@ -148,7 +156,7 @@ def test_closed_route_rules_own_rewrite_rows_and_retry_policy():
 def test_owner_refuses_unknown_routes_and_route_mismatched_operations(tmp_path):
     artifact = str(tmp_path / "scratch.mp4")
     base = dict(
-        person_name="Alif",
+        person_name="PersonA",
         artifact=artifact,
         build_command=lambda target: ["ffmpeg", "out"],
         write=lambda command: None,
@@ -203,7 +211,7 @@ def test_exact_reread_pass_keeps_the_same_bytes_without_a_rewrite_or_retry(
         return _exact_review(artifact_measurement=exact_measurement, passed=True)
 
     outcome = _ScratchRepairAttempt(
-        person_name="Alif",
+        person_name="PersonA",
         route=_SCRATCH_ROUTE_SINGLE_FILE_WINDOWS,
         artifact=str(artifact),
         build_command=build,
@@ -215,7 +223,6 @@ def test_exact_reread_pass_keeps_the_same_bytes_without_a_rewrite_or_retry(
     ).run()
 
     assert outcome.stop == "exact_passed"
-    assert outcome.exact_reread_passed is True
     assert outcome.exact_review.passed is True
     assert outcome.artifact_path == str(artifact)
     assert outcome.measured is exact_measurement
@@ -233,7 +240,7 @@ def test_owner_exact_failure_stops_without_retry_or_correction_write(tmp_path):
     review = _exact_review(problem=_f4_problem(), passed=False)
 
     outcome = _ScratchRepairAttempt(
-        person_name="Alif",
+        person_name="PersonA",
         route=_SCRATCH_ROUTE_SINGLE_FILE_WINDOWS,
         artifact=artifact,
         build_command=lambda target: ["ffmpeg", "out"],
@@ -246,7 +253,6 @@ def test_owner_exact_failure_stops_without_retry_or_correction_write(tmp_path):
     ).run()
 
     assert outcome.stop == "exact_failed"
-    assert outcome.exact_reread_passed is False
     assert outcome.exact_review is review
     assert outcome.checked is not None
     assert len(writes) == 1
@@ -271,7 +277,7 @@ def test_unchanged_retry_happens_once_then_passes_or_stops_on_second_failure(
             return answer
 
         return _ScratchRepairAttempt(
-            person_name="Alif",
+            person_name="PersonA",
             route=_SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
             artifact=artifact,
             build_command=lambda target: builds.append(target) or ["ffmpeg", "out"],
@@ -317,7 +323,7 @@ def test_unavailable_measurement_and_machine_fault_stop_without_a_retry(tmp_path
         detail="measurement unavailable",
     )
     outcome = _ScratchRepairAttempt(
-        person_name="Alif",
+        person_name="PersonA",
         route=_SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
         artifact=artifact,
         build_command=lambda target: ["ffmpeg", "out"],
@@ -334,7 +340,7 @@ def test_unavailable_measurement_and_machine_fault_stop_without_a_retry(tmp_path
     writes.clear()
     fault = Failure(plain="the recording tool could not be started", detail="status 1")
     failed = _ScratchRepairAttempt(
-        person_name="Alif",
+        person_name="PersonA",
         route=_SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
         artifact=artifact,
         build_command=lambda target: ["ffmpeg", "out"],
@@ -371,7 +377,7 @@ def test_android_route_rewrites_once_then_accepts_or_refuses_the_replacement(
         return None, payload
 
     open_outcome = _ScratchRepairAttempt(
-        person_name="Alif",
+        person_name="PersonA",
         route=_SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
         artifact=str(artifact),
         build_command=lambda target: builds.append(target) or ["ffmpeg", str(target)],
@@ -400,7 +406,7 @@ def test_android_route_rewrites_once_then_accepts_or_refuses_the_replacement(
         return _f4_problem(), None
 
     refused = _ScratchRepairAttempt(
-        person_name="Alif",
+        person_name="PersonA",
         route=_SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
         artifact=str(artifact),
         build_command=lambda target: builds.append(target) or ["ffmpeg", str(target)],
@@ -428,12 +434,12 @@ def test_android_built_picture_rewrites_once_and_finishes_without_scratch(
 ):
     day_folder = tmp_path / DAY_FOLDER_NAME
     day_folder.mkdir()
-    person = day_folder / "Alif"
+    person = day_folder / "PersonA"
     person.mkdir()
     bin_folder = tmp_path / "recycle-bin"
     bin_folder.mkdir()
     tool = FakeRecordingTool()
-    write_voice_clip(person, "Alif_260105_231500.mp4", tool, seconds=5.01)
+    write_voice_clip(person, "PersonA_260105_231500.mp4", tool, seconds=5.01)
     real = tool.__call__
     builds = []
 
@@ -457,7 +463,7 @@ def test_android_built_picture_rewrites_once_and_finishes_without_scratch(
 
     assert result.exit_code == EXIT_COMPLETE, result.reason
     assert len(builds) == 2
-    assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+    assert (day_folder / "PersonA_20260105_231500.mp4").is_file()
     assert not any(TEMP_PREFIX in path for path in snapshot(day_folder))
     assert any("sound was rewritten once" in message for message in result.messages)
     kinds = [line.split()[0] for line in note_lines(day_folder)]
@@ -475,9 +481,9 @@ def test_failed_android_built_picture_keeps_originals_while_another_person_finis
     bin_folder = tmp_path / "recycle-bin"
     bin_folder.mkdir()
     tool = FakeRecordingTool()
-    alif = day_folder / "Alif"
-    alif.mkdir()
-    voice = write_voice_clip(alif, "Alif_260105_231500.mp4", tool, seconds=5.01)
+    PersonA = day_folder / "PersonA"
+    PersonA.mkdir()
+    voice = write_voice_clip(PersonA, "PersonA_260105_231500.mp4", tool, seconds=5.01)
     bilal = day_folder / "Bilal"
     bilal.mkdir()
     write_clip(
@@ -508,20 +514,20 @@ def test_failed_android_built_picture_keeps_originals_while_another_person_finis
     # Original and its folder untouched for a later run.
     assert len(builds) == 2
     assert voice.is_file() and voice.read_bytes() == b"clip bytes"
-    assert alif.is_dir()
-    assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+    assert PersonA.is_dir()
+    assert not (day_folder / "PersonA_20260105_231500.mp4").exists()
     # The independent person still finishes and only that person is recycled.
     assert (day_folder / "Bilal_20260105_231500.mp4").is_file()
     assert sorted(path.name for path in bin_folder.rglob("*.mp4")) == [
         "Bilal_260105_231500.mp4"
     ]
     assert len(result.summary.unfinished) == 1
-    assert result.summary.unfinished[0].startswith("Alif:")
+    assert result.summary.unfinished[0].startswith("PersonA:")
     forbidden = [
         line
         for line in note_lines(day_folder)
         if line.startswith(("FIXED", "MERGED", "RECYCLED"))
-        and "Alif/" in line
+        and "PersonA/" in line
     ]
     assert forbidden == []
     assert not any(TEMP_PREFIX in path for path in snapshot(day_folder))
@@ -535,10 +541,10 @@ def test_failed_windows_single_file_attempt_keeps_originals_and_other_person_fin
     bin_folder = tmp_path / "recycle-bin"
     bin_folder.mkdir()
     tool = FakeRecordingTool()
-    alif = day_folder / "Alif"
-    alif.mkdir()
-    alif_clip = write_clip(
-        alif, "Alif_260105_231500.mp4", tool, frames=300, seconds=10.0
+    PersonA = day_folder / "PersonA"
+    PersonA.mkdir()
+    PersonA_clip = write_clip(
+        PersonA, "PersonA_260105_231500.mp4", tool, frames=300, seconds=10.0
     )
     bilal = day_folder / "Bilal"
     bilal.mkdir()
@@ -551,7 +557,7 @@ def test_failed_windows_single_file_attempt_keeps_originals_and_other_person_fin
         text = [str(part) for part in command]
         if "-y" in text and text[-1].endswith(".mp4"):
             output_dir = os.path.basename(os.path.dirname(text[-1]))
-            if output_dir == "Alif":
+            if output_dir == "PersonA":
                 return test_seam.LegacyCommandOutcome(1, "the encoder failed")
         return real(command)
 
@@ -560,15 +566,15 @@ def test_failed_windows_single_file_attempt_keeps_originals_and_other_person_fin
     ).run()
 
     assert result.exit_code == EXIT_STOPPED
-    assert alif_clip.is_file() and alif_clip.read_bytes() == b"clip bytes"
-    assert not (day_folder / "Alif_20260105_231500.mp4").exists()
+    assert PersonA_clip.is_file() and PersonA_clip.read_bytes() == b"clip bytes"
+    assert not (day_folder / "PersonA_20260105_231500.mp4").exists()
     assert (day_folder / "Bilal_20260105_231500.mp4").is_file()
     assert sorted(path.name for path in bin_folder.rglob("*.mp4")) == [
         "Bilal_260105_231500.mp4"
     ]
     assert len(result.summary.unfinished) == 1
-    assert result.summary.unfinished[0].startswith("Alif:")
+    assert result.summary.unfinished[0].startswith("PersonA:")
     assert not any(TEMP_PREFIX in path for path in snapshot(day_folder))
     note = (day_folder / DAY_NOTE_NAME).read_text(encoding="utf-8")
-    assert "Alif_20260105_231500.mp4" not in note
+    assert "PersonA_20260105_231500.mp4" not in note
     assert "Bilal_20260105_231500.mp4" in note

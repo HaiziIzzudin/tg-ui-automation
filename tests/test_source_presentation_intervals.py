@@ -356,6 +356,8 @@ def test_authored_reordered_mp4_refuses_old_intervals_and_proves_presented_onset
     audio_packets = cleanup_engine.source_packets_from_outcome(audio_outcome)
     refused = cleanup_checks.build_source_timing(header, packets, audio_packets)
     assert not refused.usable
+    assert refused.refusal is cleanup_checks.SourceTimingRefusal.PICTURE_INTERVAL_NOT_TILING
+    assert refused.may_use_presentation_proof is True
     assert "gap" in refused.problem or "overlap" in refused.problem
 
     timeline = source_mp4_timing.read_picture_presentation_timeline(
@@ -387,6 +389,8 @@ def test_authored_reordered_mp4_refuses_old_intervals_and_proves_presented_onset
         allow_small_picture_glitch=True,
     )
     assert accepted.usable, accepted.problem
+    assert accepted.refusal is None
+    assert accepted.may_use_presentation_proof is False
     assert accepted.picture_count == packets.count == 12
     assert accepted.picture_start == Fraction(AUTHORED_MOVIE_STARTS[0], AUTHORED_MEDIA_TIMESCALE)
     assert accepted.picture_end == Fraction(AUTHORED_EDIT_END, AUTHORED_MEDIA_TIMESCALE)

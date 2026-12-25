@@ -108,42 +108,47 @@ def _top_level_boxes(handle, file_size: int):
         position += size
 
 
-def _parse_mvhd(payload: bytes) -> Tuple[int, int]:
+def _parse_timescale_duration(
+    payload: bytes,
+    *,
+    truncated: str,
+    bad_version: str,
+    bad_timescale: str,
+) -> Tuple[int, int]:
     if len(payload) < 20:
-        _refuse("the MP4 movie header was truncated")
+        _refuse(truncated)
     version = payload[0]
     if version == 0:
         timescale = struct.unpack(">I", payload[12:16])[0]
         duration = struct.unpack(">I", payload[16:20])[0]
     elif version == 1:
         if len(payload) < 32:
-            _refuse("the MP4 movie header was truncated")
+            _refuse(truncated)
         timescale = struct.unpack(">I", payload[20:24])[0]
         duration = struct.unpack(">Q", payload[24:32])[0]
     else:
-        _refuse("the MP4 movie header version was unsupported")
+        _refuse(bad_version)
     if timescale <= 0:
-        _refuse("the MP4 movie timescale was invalid")
+        _refuse(bad_timescale)
     return timescale, duration
+
+
+def _parse_mvhd(payload: bytes) -> Tuple[int, int]:
+    return _parse_timescale_duration(
+        payload,
+        truncated="the MP4 movie header was truncated",
+        bad_version="the MP4 movie header version was unsupported",
+        bad_timescale="the MP4 movie timescale was invalid",
+    )
 
 
 def _parse_mdhd(payload: bytes) -> Tuple[int, int]:
-    if len(payload) < 20:
-        _refuse("the picture track header was truncated")
-    version = payload[0]
-    if version == 0:
-        timescale = struct.unpack(">I", payload[12:16])[0]
-        duration = struct.unpack(">I", payload[16:20])[0]
-    elif version == 1:
-        if len(payload) < 32:
-            _refuse("the picture track header was truncated")
-        timescale = struct.unpack(">I", payload[20:24])[0]
-        duration = struct.unpack(">Q", payload[24:32])[0]
-    else:
-        _refuse("the picture track header version was unsupported")
-    if timescale <= 0:
-        _refuse("the picture track timescale was invalid")
-    return timescale, duration
+    return _parse_timescale_duration(
+        payload,
+        truncated="the picture track header was truncated",
+        bad_version="the picture track header version was unsupported",
+        bad_timescale="the picture track timescale was invalid",
+    )
 
 
 def _parse_elst(payload: bytes):
@@ -200,21 +205,32 @@ def _parse_elst(payload: bytes):
     return leading_duration, media_time, media_duration
 
 
-def _parse_stts(payload: bytes) -> Tuple[List[Tuple[int, int]], int]:
+def _parse_timing_table(
+    payload: bytes, what: str, versions: Sequence[int]
+) -> Tuple[int, int]:
+    """Validate one full-box timing table and return its version and entry count."""
     if len(payload) < 8:
-        _refuse("the picture decode-step table was truncated")
-    if payload[0] != 0:
-        _refuse("the picture decode-step table version was unsupported")
+        _refuse(f"{what} was truncated")
+    version = payload[0]
+    if version not in versions:
+        _refuse(f"{what} version was unsupported")
     count = struct.unpack(">I", payload[4:8])[0]
     if count <= 0:
-        _refuse("the picture decode-step table was empty")
+        _refuse(f"{what} was empty")
     if count > MAX_TIMING_ENTRIES:
-        _refuse("the picture decode-step table exceeded the read limit")
+        _refuse(f"{what} exceeded the read limit")
     required = 8 + count * 8
     if len(payload) < required:
-        _refuse("the picture decode-step table was truncated")
+        _refuse(f"{what} was truncated")
     if len(payload) != required:
-        _refuse("the picture decode-step table had unexpected trailing bytes")
+        _refuse(f"{what} had unexpected trailing bytes")
+    return version, count
+
+
+def _parse_stts(payload: bytes) -> Tuple[List[Tuple[int, int]], int]:
+    _version, count = _parse_timing_table(
+        payload, "the picture decode-step table", (0,)
+    )
     runs: List[Tuple[int, int]] = []
     total = 0
     position = 8
@@ -231,21 +247,9 @@ def _parse_stts(payload: bytes) -> Tuple[List[Tuple[int, int]], int]:
 
 
 def _parse_ctts(payload: bytes, expected_samples: int) -> Tuple[List[Tuple[int, int]], int]:
-    if len(payload) < 8:
-        _refuse("the picture composition table was truncated")
-    version = payload[0]
-    if version not in (0, 1):
-        _refuse("the picture composition table version was unsupported")
-    count = struct.unpack(">I", payload[4:8])[0]
-    if count <= 0:
-        _refuse("the picture composition table was empty")
-    if count > MAX_TIMING_ENTRIES:
-        _refuse("the picture composition table exceeded the read limit")
-    required = 8 + count * 8
-    if len(payload) < required:
-        _refuse("the picture composition table was truncated")
-    if len(payload) != required:
-        _refuse("the picture composition table had unexpected trailing bytes")
+    version, count = _parse_timing_table(
+        payload, "the picture composition table", (0, 1)
+    )
     runs: List[Tuple[int, int]] = []
     total = 0
     position = 8
