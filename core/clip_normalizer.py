@@ -166,7 +166,7 @@ def fitting_mode(box: PictureShape) -> str:
     return FIT_AND_PAD if box.width == box.height else STRETCH
 
 
-def picture_chain(box: PictureShape) -> str:
+def picture_chain(box: PictureShape, *, fixed_pixel_format: bool = False) -> str:
     """Return the filters that put any picture inside *box*.
 
     One chain, two modes, and the box alone decides which:
@@ -178,6 +178,11 @@ def picture_chain(box: PictureShape) -> str:
 
     The square-pixel and 30-a-second steps run unchanged in both modes, because
     the copying join depends on them.
+
+    *fixed_pixel_format* names the output pixel format before the rate filter.
+    The Windows re-timed clock needs a stable format ahead of ``fps`` so a
+    source whose size changes mid-Clip does not reinitialize the filter graph;
+    older callers keep their exact chain.
     """
     if fitting_mode(box) == STRETCH:
         scale = f"scale={box.width}:{box.height}"
@@ -186,10 +191,22 @@ def picture_chain(box: PictureShape) -> str:
             f"scale={box.width}:{box.height}:force_original_aspect_ratio=decrease,"
             f"pad={box.width}:{box.height}:(ow-iw)/2:(oh-ih)/2"
         )
+    pixel_format = f"format={TARGET_PIXEL_FORMAT}," if fixed_pixel_format else ""
     return (
-        f"{scale},{SQUARE_PIXEL_FILTER},fps={TARGET_FRAME_RATE},"
+        f"{scale},{pixel_format}{SQUARE_PIXEL_FILTER},fps={TARGET_FRAME_RATE},"
         "setpts=PTS-STARTPTS"
     )
+
+
+def retimed_picture_chain(box: PictureShape) -> str:
+    """Return the Windows re-timed picture chain for *box*.
+
+    Its geometry and pixel format are normalised before the single 30 fps clock,
+    and that clock is zeroed once at the end. The matching command keeps the
+    picture graph alive with ``-reinit_filter:v:0 0`` before the input and lets
+    the explicit ``fps`` filter's timestamps reach the writer unchanged.
+    """
+    return picture_chain(box, fixed_pixel_format=True)
 
 
 def box_for(shape: PictureShape) -> PictureShape:
@@ -1096,6 +1113,7 @@ def build_single_clip_command(
     encoder: Optional[Encoder] = None,
     runner=None,
     box: Optional[PictureShape] = None,
+    continuous_picture_clock: bool = False,
 ) -> List[str]:
     """Return the command that closes one Clip under the one-box rule.
 
@@ -1172,6 +1190,38 @@ def build_single_clip_command(
         # day uses, which is what makes a one-Clip day look like any other day.
         chosen = encoder or choose_encoder(tool_path, runner)
         sound_index = 0
+        if continuous_picture_clock:
+            # Keep the picture graph alive through in-Clip size changes, isolate
+            # the sound so an audio format change cannot restart it, and pass
+            # the explicit fps filter's timestamps through unchanged.
+            picture_input = list(common)
+            position = picture_input.index("-i")
+            picture_input[position:position] = ["-reinit_filter:v:0", "0"]
+            if sound is not None and not sound.has_usable_sound:
+                picture_input = [*picture_input, *silent_sound_input(sound)]
+                sound_index = 1
+            sound_filter = (
+                sound_chain(sound)
+                if sound is not None and sound.has_usable_sound
+                else AUDIO_NORMALIZER
+            )
+            return [
+                *picture_input,
+                "-filter_complex",
+                f"[0:v]{retimed_picture_chain(target)}[v]",
+                "-map", "[v]",
+                "-map", f"{sound_index}:a:0",
+                "-af", sound_filter,
+                *chosen.video_arguments(),
+                "-pix_fmt", TARGET_PIXEL_FORMAT,
+                "-fps_mode", "passthrough",
+                "-c:a", TARGET_AUDIO_CODEC,
+                "-b:a", TARGET_AUDIO_BITRATE,
+                "-map_metadata", "0",
+                "-movflags", FINISHED_METADATA_FLAGS,
+                "-metadata", f"creation_time={moment}",
+                output_path,
+            ]
         if sound is not None and not sound.has_usable_sound:
             common = [*common, *silent_sound_input(sound)]
             sound_index = 1
@@ -1295,6 +1345,7 @@ def build_copy_command(
     tool_path: str = DEFAULT_VIDEO_TOOL,
     runner=None,
     sound: Optional[SoundFacts] = None,
+    continuous_picture_clock: bool = False,
 ) -> List[str]:
     """Return the command that writes one Clip's own copy in the day's format.
 
@@ -1326,6 +1377,44 @@ def build_copy_command(
     """
     chosen = encoder or choose_encoder(tool_path, runner)
     moment = format_creation_time(creation_time)
+
+    if continuous_picture_clock:
+        # The picture graph stays alive through a mid-Clip size change; sound
+        # is filtered in its own graph so an audio format change cannot restart
+        # the picture clock. The explicit fps filter's times reach the writer
+        # unchanged through passthrough frame sync.
+        inputs: List[str] = ["-reinit_filter:v:0", "0", "-i", source_path]
+        sound_index = 0
+        if sound is not None and not sound.has_usable_sound:
+            inputs.extend(silent_sound_input(sound))
+            sound_index = 1
+        if sound is None:
+            sound_filter = AUDIO_NORMALIZER
+        elif sound.has_usable_sound:
+            sound_filter = sound_chain(sound)
+        else:
+            sound_filter = AUDIO_NORMALIZER
+        return [
+            tool_path,
+            "-hide_banner",
+            "-nostdin",
+            "-v", "error",
+            "-y",
+            *inputs,
+            "-filter_complex",
+            f"[0:v]{retimed_picture_chain(box)}[v]",
+            "-map", "[v]",
+            "-map", f"{sound_index}:a:0",
+            "-af", sound_filter,
+            *chosen.video_arguments(),
+            "-pix_fmt", TARGET_PIXEL_FORMAT,
+            "-fps_mode", "passthrough",
+            "-c:a", TARGET_AUDIO_CODEC,
+            "-b:a", TARGET_AUDIO_BITRATE,
+            "-movflags", METADATA_FLAGS,
+            "-metadata", f"creation_time={moment}",
+            output_path,
+        ]
 
     inputs: List[str] = ["-i", source_path]
     if sound is not None and not sound.has_usable_sound:

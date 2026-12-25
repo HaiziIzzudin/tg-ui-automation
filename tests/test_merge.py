@@ -663,9 +663,14 @@ class TestMergedDay:
         assert len(copies) == 2
         for copy in copies:
             graph = copy[copy.index("-filter_complex") + 1]
-            assert graph.count(clip_normalizer.PICTURE_NORMALIZER) == 1
-            assert graph.count(clip_normalizer.AUDIO_NORMALIZER) == 1
-            assert "[v0]concat=n=1:v=1:a=0[v]" in graph
+            assert graph.count(clip_normalizer.retimed_picture_chain(
+                clip_normalizer.LANDSCAPE
+            )) == 1
+            assert "format=yuv420p" in graph
+            assert "[0:a]" not in graph
+            assert copy[copy.index("-af") + 1].startswith(
+                clip_normalizer.AUDIO_NORMALIZER
+            )
 
     def test_the_output_is_written_under_a_temporary_name_first(
         self, day_folder, person, tool, bin_box, clock
@@ -1482,17 +1487,19 @@ class TestTheJoinPlacesThePicturesBackToBack:
         copies = tool.copies()
         assert len(copies) == 2
         graphs = [copy[copy.index("-filter_complex") + 1] for copy in copies]
+        sounds = [copy[copy.index("-af") + 1] for copy in copies]
         assert (
             ",apad=whole_dur=10.000000,atrim=end=10.000000,"
-            "asetpts=STARTPTS+N/SR/TB[a0]" in graphs[0]
+            "asetpts=STARTPTS+N/SR/TB" in sounds[0]
         )
         assert (
             ",apad=whole_dur=5.000000,atrim=end=5.000000,"
-            "asetpts=STARTPTS+N/SR/TB[a0]" in graphs[1]
+            "asetpts=STARTPTS+N/SR/TB" in sounds[1]
         )
         # One pad and one cut per Clip, and never one of each for the join.
-        assert sum(graph.count("apad=whole_dur=") for graph in graphs) == 2
-        assert sum(graph.count("atrim=end=") for graph in graphs) == 2
+        assert sum(sound.count("apad=whole_dur=") for sound in sounds) == 2
+        assert sum(sound.count("atrim=end=") for sound in sounds) == 2
+        assert all("[0:a]" not in graph for graph in graphs)
 
     def test_the_day_note_reports_the_picture_length_not_the_file_length(
         self, day_folder, person, tool, bin_box, clock

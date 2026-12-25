@@ -3172,20 +3172,23 @@ class TestSilenceFill:
             if argument == "-i"
         ]
         # The silent Clip's own sound is never read; a fresh silent source sized
-        # to its 150 frames (5 seconds) stands in for it.
+        # to its 150 frames (5 seconds) stands in for it. Sound filtering is
+        # isolated from the picture graph so an audio change cannot restart it.
         assert "[0:a]" not in graph
         assert inputs[-1] == "anullsrc=r=48000:cl=stereo:d=5.000000"
-        assert "[1:a]" + clip_normalizer.AUDIO_NORMALIZER + "[a0]" in graph
+        assert "[1:a]" not in graph
+        assert silent_copy[silent_copy.index("-map") + 3] == "1:a:0"
+        assert silent_copy[silent_copy.index("-af") + 1] == clip_normalizer.AUDIO_NORMALIZER
         # The healthy Clip keeps its own sound, padded up to its own picture and
         # cut there.
         healthy_copy = next(
             command for command in copies if "anullsrc" not in " ".join(command)
         )
         healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
-        assert (
+        assert "[0:a]" not in healthy_graph
+        assert healthy_copy[healthy_copy.index("-af") + 1].endswith(
             ",apad=whole_dur=10.000000,atrim=end=10.000000,"
-            "asetpts=STARTPTS+N/SR/TB[a0]"
-            in healthy_graph
+            "asetpts=STARTPTS+N/SR/TB"
         )
 
     def test_the_merge_fills_a_25_fps_clip_to_its_real_picture_length(
@@ -3236,10 +3239,10 @@ class TestSilenceFill:
             command for command in copies if "anullsrc" not in " ".join(command)
         )
         healthy_graph = healthy_copy[healthy_copy.index("-filter_complex") + 1]
-        assert (
+        assert "[0:a]" not in healthy_graph
+        assert healthy_copy[healthy_copy.index("-af") + 1].endswith(
             ",apad=whole_dur=10.000000,atrim=end=10.000000,"
-            "asetpts=STARTPTS+N/SR/TB[a0]"
-            in healthy_graph
+            "asetpts=STARTPTS+N/SR/TB"
         )
 
     def test_the_note_names_the_silent_clip_and_says_what_was_done(
