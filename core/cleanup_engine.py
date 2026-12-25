@@ -1766,7 +1766,12 @@ def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
-def build_converted_count_command(tool_path: str, path: str) -> List[str]:
+def build_converted_count_command(
+    tool_path: str,
+    path: str,
+    *,
+    continuous_picture_clock: bool = False,
+) -> List[str]:
     """Return the command that counts *path*'s pictures through the day's conversion.
 
     ``fps=30`` is the last filter every re-encoded picture goes through, so this
@@ -1781,7 +1786,33 @@ def build_converted_count_command(tool_path: str, path: str) -> List[str]:
     picture, which is what a copy or a day file of this project's own making
     always is; a Clip's own shape is still read from one written frame, because a
     phone's rotation note is not visible in the stored numbers.
+
+    With *continuous_picture_clock* the count reads the admitted source through
+    the same Windows re-timed timing rules as the writer: the picture graph
+    stays alive across an in-Clip size change, geometry and pixel format are
+    normalised onto one fixed analysis raster before the explicit rate filter,
+    and the clock is zeroed once after conversion. Older callers, Android and
+    already-written artifact inspections keep their exact command.
     """
+    if continuous_picture_clock:
+        chain = clip_normalizer.retimed_picture_chain(
+            clip_normalizer.LANDSCAPE
+        )
+        return [
+            tool_path,
+            "-hide_banner",
+            "-nostdin",
+            "-v", "info",
+            "-nostats",
+            "-progress", "pipe:1",
+            "-reinit_filter:v:0", "0",
+            "-i", path,
+            "-map", "0:v:0",
+            "-vf", chain,
+            "-fps_mode", "passthrough",
+            "-f", "null",
+            "-",
+        ]
     return [
         tool_path,
         "-hide_banner",
@@ -6950,6 +6981,7 @@ class DayCleanup:
             shape=shape,
             encoder=encoder,
             box=box,
+            continuous_picture_clock=True,
         )
 
     def _build_copy_command(self, source, output, moment, box, *, encoder, sound):
@@ -6965,6 +6997,7 @@ class DayCleanup:
             encoder=encoder,
             tool_path=self._tool_path,
             sound=sound,
+            continuous_picture_clock=True,
         )
 
     def _build_group_join_command(self, list_path, output, moment, paths):
@@ -13475,6 +13508,7 @@ class DayCleanup:
                 watched,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
+                continuous_picture_clock=not self._android_policy(),
             ),
             None,
         )
@@ -13742,6 +13776,7 @@ class DayCleanup:
                 self._watch,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
+                continuous_picture_clock=not self._android_policy(),
             ),
             None,
         )
@@ -15850,6 +15885,7 @@ class DayCleanup:
                 day_box=box,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
+                continuous_picture_clock=not self._android_policy(),
             )
         except MachineToolFault:
             raise
@@ -17316,7 +17352,13 @@ class DayCleanup:
         or unsafe bounded feed is not a clean unanswered conversion and raises
         :class:`EvidenceUnavailable` instead.
         """
-        outcome = self._run(build_converted_count_command(self._tool_path, path))
+        outcome = self._run(
+            build_converted_count_command(
+                self._tool_path,
+                path,
+                continuous_picture_clock=not self._android_policy(),
+            )
+        )
         converted = decoded_facts_from_outcome(outcome)
         return_code = outcome_return_code(outcome)
         if return_code != 0:
@@ -18196,6 +18238,7 @@ class DayCleanup:
             day_box=day_box,
             shape_reader=self._read_shape,
             sound_reader=self._sound_reader,
+            continuous_picture_clock=not self._android_policy(),
         )
         if require_exact and measured is not None:
             exact = cleanup_checks.read_exact_for_copy(

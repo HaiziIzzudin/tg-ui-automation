@@ -4783,6 +4783,7 @@ def measure_file(
     shape_reader: Optional[Callable] = None,
     sound_reader: Optional[Callable] = None,
     read_presentation_clock: bool = True,
+    continuous_picture_clock: bool = False,
 ) -> Optional[UnitMeasurement]:
     """Decode *path* and return what its pictures and its sound really hold.
 
@@ -4817,7 +4818,13 @@ def measure_file(
             return None
 
         converted = run(
-            _armed(cleanup_engine.build_converted_count_command(tool_path, path))
+            _armed(
+                cleanup_engine.build_converted_count_command(
+                    tool_path,
+                    path,
+                    continuous_picture_clock=continuous_picture_clock,
+                )
+            )
         )
         converted_status = cleanup_engine.outcome_return_code(converted)
         converted_facts = None
@@ -4995,6 +5002,7 @@ def measure_fixed_copy(
     day_box: Optional["clip_normalizer.PictureShape"] = None,
     shape_reader: Optional[Callable] = None,
     sound_reader: Optional[Callable] = None,
+    continuous_picture_clock: bool = False,
 ) -> Optional[CopyMeasurement]:
     """Decode a Fixed Copy and its Original, and hand both to the copy check.
 
@@ -5019,6 +5027,7 @@ def measure_fixed_copy(
             retimed=retimed,
             shape_reader=shape_reader,
             sound_reader=sound_reader,
+            continuous_picture_clock=continuous_picture_clock,
         )
     except cleanup_engine.MachineToolFault:
         raise
@@ -5032,6 +5041,7 @@ def measure_fixed_copy(
                 run,
                 shape_reader=shape_reader,
                 sound_reader=sound_reader,
+                continuous_picture_clock=continuous_picture_clock,
             )
         except cleanup_engine.MachineToolFault:
             raise
