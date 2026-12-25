@@ -356,11 +356,12 @@ class TestTheDayBox:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert shapes(tool) == ["720:1280", "720:1280"]
 
-    def test_a_picture_rescue_abstains_and_the_day_stays_wide(
+    def test_a_pictureless_clip_is_protected_and_never_built_as_a_black_picture(
         self, day_folder, tool, bin_folder, clock
     ):
-        # Nothing at all is counted, so the day takes the wide box: the black
-        # picture of the Picture Rescue is built in that box and never votes.
+        # Windows picture-first protects a pictureless payload: it is omitted
+        # from any day file, its Original stays where it lies, and no black
+        # picture is built in its place.
         person = day_folder / "Alif"
         person.mkdir()
         source = write_clip(
@@ -373,14 +374,15 @@ class TestTheDayBox:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        black = [
-            argument for command in tool.commands for argument in command
-            if argument.startswith("color=c=black:s=1280x720")
-        ]
-        assert black, [
+        assert source.is_file()
+        assert not list(day_folder.glob("Alif_*.mp4"))
+        assert not [
             argument for command in tool.commands for argument in command
             if argument.startswith("color=c=black")
         ]
+        assert any(
+            line.startswith("PICTURELESS") for line in note_lines(day_folder)
+        )
 
     def test_a_cut_clip_counts_once_by_its_originals_shape(
         self, day_folder, tool, bin_folder, clock

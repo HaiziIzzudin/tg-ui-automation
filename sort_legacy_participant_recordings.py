@@ -5,10 +5,21 @@ exit codes only. The concrete plan is built once, and the one summary renderer
 prints it. This first slice is read-only even when work is pending.
 """
 
+import sys
+
+if sys.platform != "win32":
+    _REFUSAL = (
+        "This command only runs on Windows. On Termux, only manual Daily "
+        "Cleanup is supported."
+    )
+    if __name__ == "__main__":
+        print(_REFUSAL, file=sys.stderr)
+        raise SystemExit(1)
+    raise ImportError(_REFUSAL)
+
 import argparse
 import datetime
 import os
-import sys
 import time
 
 from core import handoff
