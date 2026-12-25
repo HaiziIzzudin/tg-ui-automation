@@ -67,6 +67,7 @@ what failed, so a step can log it and carry on.
 """
 
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from fractions import Fraction
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -530,6 +531,43 @@ class PieceVerdict:
 SOURCE_TIME_SLOP = Fraction(1, 1_000_000)
 
 
+class SourceTimingRefusal(Enum):
+    """Typed reasons a source-time proof could not be built."""
+
+    HEADER_INCOMPLETE = auto()
+    CONTAINER_DECLARATION_MISSING = auto()
+    CONTAINER_ORIGIN_MISSING = auto()
+    DECLARED_SPAN_MISSING = auto()
+    PICTURE_STREAM_MISSING = auto()
+    PICTURE_TIME_BASE_INVALID = auto()
+    PICTURE_TIMING_MALFORMED = auto()
+    PICTURE_TIMING_EMPTY = auto()
+    PICTURE_INTERVAL_GAP = auto()
+    PICTURE_INTERVAL_OVERLAP = auto()
+    PICTURE_INTERVAL_NOT_TILING = auto()
+    PICTURE_BEFORE_DECLARED_SPAN = auto()
+    PICTURE_OUTSIDE_DECLARED_SPAN = auto()
+    SOUND_TIME_BASE_INVALID = auto()
+    SOUND_TIMING_MALFORMED = auto()
+    SOUND_TIMING_EMPTY = auto()
+    SOUND_INTERVAL_GAP = auto()
+    SOUND_INTERVAL_OVERLAP = auto()
+    SOUND_INTERVAL_NOT_TILING = auto()
+    SOUND_OUTSIDE_DECLARED_SPAN = auto()
+    SOUND_RUNS_PAST_DECLARED_SPAN = auto()
+    SOUND_BEFORE_CONTAINER_ORIGIN = auto()
+    NO_POSITIVE_SPAN = auto()
+
+
+PRESENTATION_PROOF_PICTURE_REFUSALS = frozenset(
+    {
+        SourceTimingRefusal.PICTURE_INTERVAL_GAP,
+        SourceTimingRefusal.PICTURE_INTERVAL_OVERLAP,
+        SourceTimingRefusal.PICTURE_INTERVAL_NOT_TILING,
+    }
+)
+
+
 @dataclass(frozen=True)
 class SourceTiming:
     """Exact source-time facts for one healthy original Clip.
@@ -549,6 +587,7 @@ class SourceTiming:
 
     usable: bool = False
     problem: str = ""
+    refusal: Optional[SourceTimingRefusal] = None
     declared: Optional[Fraction] = None
     container_start: Optional[Fraction] = None
     container_end: Optional[Fraction] = None
@@ -562,6 +601,11 @@ class SourceTiming:
     sound_end: Optional[Fraction] = None
     sound_only: Fraction = Fraction(0)
     dead_tail: Fraction = Fraction(0)
+
+    @property
+    def may_use_presentation_proof(self) -> bool:
+        """True only for a picture-interval refusal the MP4 reader may examine."""
+        return self.refusal in PRESENTATION_PROOF_PICTURE_REFUSALS
 
     @property
     def picture_span(self) -> Fraction:
@@ -615,27 +659,27 @@ def build_source_timing(
     The Windows default stays strict and refuses the missing declaration.
     """
     if getattr(header, "unsafe", False) or getattr(header, "truncated", False) or getattr(header, "malformed", False):
-        return SourceTiming(problem="the source header report was incomplete or malformed")
+        return SourceTiming(refusal=SourceTimingRefusal.HEADER_INCOMPLETE, problem="the source header report was incomplete or malformed")
     if not getattr(header, "format_seen", False):
-        return SourceTiming(problem="the container declaration was missing")
+        return SourceTiming(refusal=SourceTimingRefusal.CONTAINER_DECLARATION_MISSING, problem="the container declaration was missing")
     container_start = getattr(header, "container_start", None)
     if container_start is None:
-        return SourceTiming(problem="the container origin was missing")
+        return SourceTiming(refusal=SourceTimingRefusal.CONTAINER_ORIGIN_MISSING, problem="the container origin was missing")
     declared = getattr(header, "container_duration", None)
     missing_declaration = declared is None or declared <= 0
     if missing_declaration and not allow_missing_declaration:
-        return SourceTiming(problem="the declared recording span was missing or not positive")
+        return SourceTiming(refusal=SourceTimingRefusal.DECLARED_SPAN_MISSING, problem="the declared recording span was missing or not positive")
     if not getattr(header, "video_seen", False):
-        return SourceTiming(problem="the picture stream timing was missing")
+        return SourceTiming(refusal=SourceTimingRefusal.PICTURE_STREAM_MISSING, problem="the picture stream timing was missing")
     time_base = getattr(header, "video_time_base", None)
     if time_base is None or time_base <= 0:
-        return SourceTiming(problem="the picture stream time base was missing or invalid")
+        return SourceTiming(refusal=SourceTimingRefusal.PICTURE_TIME_BASE_INVALID, problem="the picture stream time base was missing or invalid")
     if (
         getattr(packets, "unsafe", False)
         or getattr(packets, "truncated", False)
         or getattr(packets, "malformed", False)
     ):
-        return SourceTiming(problem="the picture presentation timing was incomplete or malformed")
+        return SourceTiming(refusal=SourceTimingRefusal.PICTURE_TIMING_MALFORMED, problem="the picture presentation timing was incomplete or malformed")
     if (
         not getattr(packets, "seen", False)
         or getattr(packets, "count", 0) <= 0
@@ -643,7 +687,7 @@ def build_source_timing(
         or getattr(packets, "max_end_ticks", None) is None
         or getattr(packets, "total_duration_ticks", None) is None
     ):
-        return SourceTiming(problem="the picture presentation timing held no pictures")
+        return SourceTiming(refusal=SourceTimingRefusal.PICTURE_TIMING_EMPTY, problem="the picture presentation timing held no pictures")
 
     picture_start = Fraction(packets.min_start_ticks) * time_base
     picture_end = Fraction(packets.max_end_ticks) * time_base
@@ -652,13 +696,9 @@ def build_source_timing(
     overlap = Fraction(getattr(packets, "overlap_ticks", 0)) * time_base
     if not allow_picture_tiling_edits:
         if gap > SOURCE_TIME_SLOP:
-            return SourceTiming(
-                problem="the picture intervals have an unexplained gap between them"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.PICTURE_INTERVAL_GAP, problem="the picture intervals have an unexplained gap between them")
         if overlap > SOURCE_TIME_SLOP:
-            return SourceTiming(
-                problem="the picture intervals overlap each other without explanation"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.PICTURE_INTERVAL_OVERLAP, problem="the picture intervals overlap each other without explanation")
         if getattr(packets, "non_tiling", False):
             mismatch_ticks = getattr(packets, "tiling_mismatch_ticks", None)
             small_glitch = (
@@ -670,25 +710,22 @@ def build_source_timing(
             )
             if not small_glitch:
                 return SourceTiming(
+                    refusal=SourceTimingRefusal.PICTURE_INTERVAL_NOT_TILING,
                     problem=(
                         "the picture intervals have a gap or overlap that does not tile "
                         "together"
-                    )
+                    ),
                 )
 
     container_end = None if missing_declaration else container_start + declared
     if picture_start < container_start - SOURCE_TIME_SLOP:
-        return SourceTiming(
-            problem="the picture timing starts before the container's declared span"
-        )
+        return SourceTiming(refusal=SourceTimingRefusal.PICTURE_BEFORE_DECLARED_SPAN, problem="the picture timing starts before the container's declared span")
     if (
         container_end is not None
         and picture_start > container_start + SOURCE_TIME_SLOP
         and picture_end > container_end + SOURCE_TIME_SLOP
     ):
-        return SourceTiming(
-            problem="the picture timing does not line up with the container's declared span"
-        )
+        return SourceTiming(refusal=SourceTimingRefusal.PICTURE_OUTSIDE_DECLARED_SPAN, problem="the picture timing does not line up with the container's declared span")
 
     sound_start: Optional[Fraction] = None
     sound_end: Optional[Fraction] = None
@@ -698,31 +735,23 @@ def build_source_timing(
     if getattr(header, "audio_seen", False):
         audio_time_base = getattr(header, "audio_time_base", None)
         if audio_time_base is None or audio_time_base <= 0:
-            return SourceTiming(
-                problem="the sound stream time base was missing or invalid"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.SOUND_TIME_BASE_INVALID, problem="the sound stream time base was missing or invalid")
         if (
             audio_packets is None
             or getattr(audio_packets, "unsafe", False)
             or getattr(audio_packets, "truncated", False)
             or getattr(audio_packets, "malformed", False)
         ):
-            return SourceTiming(
-                problem="the sound packet timing was missing or incomplete"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.SOUND_TIMING_MALFORMED, problem="the sound packet timing was missing or incomplete")
         sound_count = getattr(audio_packets, "count", 0) or 0
         if not getattr(audio_packets, "seen", False) or sound_count <= 0:
             if not allow_empty_sound_packets:
-                return SourceTiming(
-                    problem="the sound packet timing held no packets"
-                )
+                return SourceTiming(refusal=SourceTimingRefusal.SOUND_TIMING_EMPTY, problem="the sound packet timing held no packets")
         elif (
             getattr(audio_packets, "min_start_ticks", None) is None
             or getattr(audio_packets, "max_end_ticks", None) is None
         ):
-            return SourceTiming(
-                problem="the sound packet timing held no packets"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.SOUND_TIMING_EMPTY, problem="the sound packet timing held no packets")
         else:
             audio_timed = True
     if audio_timed:
@@ -731,19 +760,16 @@ def build_source_timing(
             Fraction(getattr(audio_packets, "overlap_ticks", 0)) * audio_time_base
         )
         if sound_gap > SOURCE_TIME_SLOP:
-            return SourceTiming(
-                problem="the sound packet timing has an unexplained gap between its packets"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.SOUND_INTERVAL_GAP, problem="the sound packet timing has an unexplained gap between its packets")
         if sound_overlap > SOURCE_TIME_SLOP:
-            return SourceTiming(
-                problem="the sound packet intervals overlap each other without explanation"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.SOUND_INTERVAL_OVERLAP, problem="the sound packet intervals overlap each other without explanation")
         if getattr(audio_packets, "non_tiling", False):
             return SourceTiming(
+                refusal=SourceTimingRefusal.SOUND_INTERVAL_NOT_TILING,
                 problem=(
                     "the sound packet timing has a gap or overlap that does not "
                     "tile together"
-                )
+                ),
             )
         sound_start = Fraction(audio_packets.min_start_ticks) * audio_time_base
         sound_end = Fraction(audio_packets.max_end_ticks) * audio_time_base
@@ -752,19 +778,18 @@ def build_source_timing(
                 sound_end < container_start - SOURCE_TIME_SLOP
                 or sound_start > container_end + SOURCE_TIME_SLOP
             ):
-                return SourceTiming(
-                    problem="the sound timing does not line up with the container's declared span"
-                )
+                return SourceTiming(refusal=SourceTimingRefusal.SOUND_OUTSIDE_DECLARED_SPAN, problem="the sound timing does not line up with the container's declared span")
             if (
                 picture_end <= container_end + SOURCE_TIME_SLOP
                 and sound_end
                 > container_end + SOUND_FRAME_SECONDS + SOURCE_TIME_SLOP
             ):
                 return SourceTiming(
+                    refusal=SourceTimingRefusal.SOUND_RUNS_PAST_DECLARED_SPAN,
                     problem=(
                         "the sound timing runs past the container's declared span "
                         "while the picture ends inside it"
-                    )
+                    ),
                 )
             if sound_end > picture_end and sound_start < container_end:
                 low = max(picture_end, sound_start, container_start)
@@ -772,18 +797,14 @@ def build_source_timing(
                 if high > low:
                     sound_only = high - low
         elif sound_end < container_start - SOURCE_TIME_SLOP:
-            return SourceTiming(
-                problem="the sound timing starts before the container origin"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.SOUND_BEFORE_CONTAINER_ORIGIN, problem="the sound timing starts before the container origin")
         after_media = max(picture_end, sound_end)
     else:
         after_media = picture_end
 
     if container_end is None:
         if after_media <= container_start:
-            return SourceTiming(
-                problem="the packet evidence held no positive recording span"
-            )
+            return SourceTiming(refusal=SourceTimingRefusal.NO_POSITIVE_SPAN, problem="the packet evidence held no positive recording span")
         container_end = after_media
         declared = container_end - container_start
     if picture_end < container_end:

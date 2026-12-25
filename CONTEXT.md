@@ -340,6 +340,18 @@ _Avoid_: Person Folder group, same-name folder
 The temporary, properly closed file the Daily Cleanup writes under a temporary name and verifies before it takes the day file's real name. It is the cleanup's own scratch, hard-deleted or renamed away once it passes, and never the only copy of anything. Compared with its Original's count measured the same way the copy was made: a copied picture is checked on its exact native count, while a re-timed picture is admitted only against a proved converted count (the count through the day's 30-a-second conversion) and a sound target proved on that same converted picture end; when either converted count is unavailable the proof is unavailable, never guessed from the native fallback.
 _Avoid_: Working file, temp clip
 
+**Scratch Repair Attempt**:
+The one private owner of a complete attempt to write and prove one admitted scratch artifact: its baseline write and check, at most one unchanged retry, and either the Windows exact reread or one permitted targeted rewrite or Sound Correction according to the route's closed rules. It returns a proved artifact with its proof, or a typed refusal, unavailable measurement or tool fault with the check's stage. It never owns an Original, a join, a final name, the day note or disposition.
+_Avoid_: retry loop, repair job, scratch manager
+
+**Picture Clock**:
+The single continuous 30-a-second clock a re-timed picture follows from its first presented picture to its last. On Windows one re-timed write and the independent converted count normalise geometry and pixel format before the rate filter, keep the picture graph alive across in-Clip size changes, filter sound separately, and zero the clock once after conversion; a held source picture may span several grid slots. Android keeps its older timing policy. A clock reset or an unexplained gap is not repaired by synthesizing time.
+_Avoid_: frame counter, FPS reset, timestamp shift
+
+**Source Presentation Intervals**:
+The picture intervals proved from a healthy Original's displayed order and timing. The ordinary path reads packet intervals; for the supported reordered MP4 case the separate proof verifies one unambiguous picture track, complete decode steps and composition offsets, and one continuous rate-1 media edit with at most a declared leading empty edit, matched one-to-one against decoded presented pictures. Each interior interval ends at the next verified composition start and the last at the independently proved edit endpoint. Ambiguous, incomplete, contradictory or over-limit evidence holds.
+_Avoid_: decode intervals, packet durations
+
 **Unit**:
 One whole Clip, or one piece of a Clip that had to be cut into pieces. The healing ladder admits or drops units; a day is assembled from the units it admits.
 _Avoid_: segment, chunk, part
