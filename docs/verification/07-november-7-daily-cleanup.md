@@ -33,3 +33,14 @@ Run on Windows with the media environment overrides above:
 - Authored reordered-MP4 tests cover the strict prior refusal, corrected presentation intervals and endpoint, leading empty edits, duplicate/truncated/over-limit/contradictory evidence, and refused groups keeping Originals.
 - Android route tests cover standalone bundle imports, help, readiness, normal cleanup, and the old timing policy agreeing between writes and converted counts.
 - Targeted review-fix suites passed: 482 passed across generated picture timing, source presentation intervals, scratch repair owner, cleanup checks/engine, merge, encoding settings and single-Clip sound correction; 20 passed in source presentation intervals after adding typed refusal assertions; standalone Termux bundle and daily cleanup suites passed; 364 passed across the relevant full route suites (daily entry, trigger, Termux entry, Day File Promotion, checks, exact recovery, exact-name groups, protection/disposition, single- and several-Clip sound recovery, bounded cleanup, locked day file). The unrelated legacy-sorter non-Windows guard was reverted as scope creep, so 11 pre-existing Android-launch refusal tests for that sorter fail; this is reported rather than shipped as an unrelated change.
+
+## Follow-up: remaining refusal fixes
+
+After the combined release, later fresh-copy runs still left a few groups unfinished. The causes found and fixed were:
+
+- An MP4 that holds only sound and no picture is now treated as broken: it is left out of the day and its Original goes to the recycle bin under the same identity recheck and record order as stubs. Old notes that recorded `PICTURELESS` are rechecked and cleaned on a rerun.
+- A sound decode now stops on corrupt input packets (`-xerror`), so a Clip whose trailing sound packet is cut off is healed like any other damaged Clip instead of being written with fewer pictures than its independent count.
+- Re-timed picture grid extension is no longer counted twice against a Clip's sound-only tail in the day's own arithmetic (D7).
+- A long watched write is no longer stopped before its first heartbeat: Windows pipes can delay ffmpeg's first progress line beyond two minutes, and a moving frame counter also counts as a heartbeat once progress reports begin.
+
+Fresh-copy checks after these fixes: 1nyour4rea, qdien02, Aiman, Jayyy, 3k and a real old-note pictureless leftover each exited 0 with the expected recycled Originals and a completed day; the longest stalled Penang clip (641.9 s picture, 22 m 36 s declared span) completed through the normal command with the Intel encoder. Generated and targeted suites passed again (518 relevant plus 283 entry/check/watchdog tests).

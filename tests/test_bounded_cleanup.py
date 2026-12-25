@@ -86,10 +86,13 @@ def test_decode_facts_reducer_matches_parser_with_split_chunks_and_multibyte():
 
 def test_sound_reading_facts_keep_absent_zero_and_broken_statuses():
     command = cleanup_engine.build_sound_facts_command("ffmpeg", "a.mp4")
+    assert "-xerror" in command
     for chunks, status, expected in [
         ([b"out_time_us=N/A\nout_time_ms=N/A\nprogress=end\n"], 0, "absent"),
         ([b"out_time_us=0\nout_time_ms=N/A\nprogress=end\n"], 0, "absent"),
         ([b"out_time_us=5080000\n"], 69, "broken"),
+        ([b"out_time_us=5080000\n"], -1094995529, "broken"),
+        ([b"out_time_us=5080000\n"], 3199971767, "broken"),
         ([b"out_time_us=N/A\n"], -22, "absent"),
         ([b"out_time_us=1000000\n"], 0, "kept"),
     ]:
@@ -740,6 +743,10 @@ def fake_spawn_for(tool, *, watched: bool):
         command = list(command)
         if watched and command[1:4] == ["-nostats", "-progress", "pipe:1"]:
             command = [command[0], *command[4:]]
+        if watched and command[1:3] == ["-progress", "pipe:1"]:
+            # The watched runner adds a heartbeat to long writes; the fake
+            # tool keeps seeing the write command its builder produced.
+            command = [command[0], *command[3:]]
         outcome = tool(command)
         return OutcomeProcess(outcome.return_code, outcome.output)
 

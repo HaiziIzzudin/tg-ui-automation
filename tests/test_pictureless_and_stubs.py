@@ -351,7 +351,7 @@ class TestPicturelessAndStubsInGroups:
         assert len(note_kinds(day_folder, NOTE_RECYCLED)) == 2
         assert "missing=0" in summary_payloads(day_folder)[-1]
 
-    def test_sound_only_clip_is_omitted_and_retained_beside_a_real_picture(
+    def test_sound_only_clip_is_omitted_and_recycled_beside_a_real_picture(
         self, day_folder, tool, bin_folder, clock
     ):
         person = day_folder / "Alice"
@@ -370,20 +370,19 @@ class TestPicturelessAndStubsInGroups:
         day_file = day_folder / "Alice_20260105_230000.mp4"
         assert day_file.is_file()
         assert not real.exists()
-        assert voice.is_file() and voice.read_bytes() == b"clip bytes"
-        assert bin_names(bin_folder) == [real.name]
+        assert not voice.exists()
+        assert sorted(bin_names(bin_folder)) == sorted(
+            ["Alice", real.name, voice.name]
+        )
         assert note_kinds(day_folder, NOTE_BLACK) == []
         assert len(note_kinds(day_folder, NOTE_PICTURELESS)) == 1
         assert "missing=0" in summary_payloads(day_folder)[-1]
-        assert any(
-            "Alice/Alice_260105_231000.mp4" in item
-            for item in result.summary.protected_originals
-        )
+        assert not result.summary.protected_originals
         assert not any(
             "color=c=black" in " ".join(command) for command in tool.commands
         )
         assert not tool.merge_commands()
-        assert person.is_dir()
+        assert not person.exists()
 
     def test_all_sound_only_inputs_record_settled_day_without_output(
         self, day_folder, tool, bin_folder, clock
@@ -401,12 +400,15 @@ class TestPicturelessAndStubsInGroups:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not list(day_folder.glob("Alice_20260105_*.mp4"))
-        assert first.is_file() and second.is_file()
-        assert bin_names(bin_folder) == []
+        assert not first.exists() and not second.exists()
+        assert sorted(bin_names(bin_folder)) == sorted(
+            ["Alice", first.name, second.name]
+        )
         assert note_kinds(day_folder, NOTE_BLACK) == []
         assert note_kinds(day_folder, NOTE_LOST) == []
         assert note_kinds(day_folder, NOTE_EMPTY) == []
         assert len(note_kinds(day_folder, NOTE_PICTURELESS)) == 2
+        assert len(note_kinds(day_folder, NOTE_RECYCLED)) == 2
         assert result.summary.settled == 1
         assert result.summary.missing_seconds == 0.0
         assert "missing=0" in summary_payloads(day_folder)[-1]
@@ -414,7 +416,7 @@ class TestPicturelessAndStubsInGroups:
             item.startswith("Alice - Settled Day without output")
             for item in result.summary.group_outcomes
         )
-        assert len(result.summary.protected_originals) == 2
+        assert not result.summary.protected_originals
         # A repeat run reports the settled day without writing anything.
         before = len(tool.commands)
         again = make_engine(day_folder, tool, bin_folder, clock).run()
@@ -422,9 +424,7 @@ class TestPicturelessAndStubsInGroups:
         assert tool.commands[before:] == []
         assert again.summary.settled == 1
 
-    def test_sound_only_and_stub_settle_and_recycle_only_the_stub(
-        self, day_folder, tool, bin_folder, clock
-    ):
+    def test_sound_only_and_stub_settle_and_recycle_both(self, day_folder, tool, bin_folder, clock):
         person = day_folder / "Alice"
         person.mkdir()
         voice = write_voice_clip(
@@ -436,12 +436,104 @@ class TestPicturelessAndStubsInGroups:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not stub.exists()
-        assert voice.is_file()
-        assert person.is_dir()
-        assert bin_names(bin_folder) == [stub.name]
+        assert not voice.exists()
+        assert not person.exists()
+        assert sorted(bin_names(bin_folder)) == sorted(
+            ["Alice", stub.name, voice.name]
+        )
+        assert not result.summary.protected_originals
+
+    def test_old_pictureless_note_is_rechecked_and_recycled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alice"
+        person.mkdir()
+        voice = write_voice_clip(
+            person, "Alice_260105_230000.mp4", tool, seconds=20.0
+        )
+        (day_folder / DAY_NOTE_NAME).write_text(
+            "PICTURELESS Alice/Alice_260105_230000.mp4  no recoverable picture "
+            "was recorded in this Clip, but it holds real sound or other "
+            "payload, so it was left out and its Original was kept\n",
+            encoding="utf-8",
+        )
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert not voice.exists()
+        assert not person.exists()
+        assert sorted(bin_names(bin_folder)) == sorted(
+            ["Alice", voice.name]
+        )
+        assert len(note_kinds(day_folder, NOTE_PICTURELESS)) == 1
+        assert len(note_kinds(day_folder, NOTE_RECYCLED)) == 1
+        assert not result.summary.protected_originals
+
+    def test_old_pictureless_leftover_after_recorded_day_is_recycled(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        result_file = day_folder / "Alice_20260105_230000.mp4"
+        result_file.write_bytes(b"day bytes")
+        tool.media[str(result_file)] = (300, 10.0)
+        tool.converted[str(result_file)] = 300
+        (day_folder / DAY_NOTE_NAME).write_text(
+            "FIXED     Alice_20260105_230000.mp4  single-clip, 10.0 seconds\n"
+            "PICTURELESS Alice/Alice_260105_231000.mp4  no recoverable picture "
+            "was recorded in this Clip, but it holds real sound or other "
+            "payload, so it was left out and its Original was kept\n",
+            encoding="utf-8",
+        )
+        person = day_folder / "Alice"
+        person.mkdir()
+        voice = write_voice_clip(
+            person, "Alice_260105_231000.mp4", tool, seconds=20.0
+        )
+
+        result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert result_file.read_bytes() == b"day bytes"
+        assert not voice.exists()
+        assert not person.exists()
+        assert sorted(bin_names(bin_folder)) == sorted(
+            ["Alice", voice.name]
+        )
+        assert len(note_kinds(day_folder, NOTE_PICTURELESS)) == 1
+        assert len(note_kinds(day_folder, NOTE_RECYCLED)) == 1
+
+    def test_replaced_audio_only_clip_is_held_pending_before_recycle(
+        self, day_folder, tool, bin_folder, clock
+    ):
+        person = day_folder / "Alice"
+        person.mkdir()
+        real = write_clip(
+            person, "Alice_260105_230000.mp4", tool, frames=300, seconds=10.0
+        )
+        voice = write_voice_clip(
+            person, "Alice_260105_231000.mp4", tool, seconds=20.0
+        )
+        replaced = []
+
+        def recycle(path):
+            if not replaced and os.path.abspath(path) == os.path.abspath(str(real)):
+                replaced.append(True)
+                voice.write_bytes(b"a new real clip now")
+            shutil.move(
+                str(path), os.path.join(str(bin_folder), os.path.basename(path))
+            )
+
+        result = make_engine(
+            day_folder, tool, bin_folder, clock, recycle=recycle
+        ).run()
+
+        assert replaced
+        assert result.exit_code == EXIT_COMPLETE, result.reason
+        assert voice.read_bytes() == b"a new real clip now"
+        assert bin_names(bin_folder) == [real.name]
         assert any(
-            "Alice/Alice_260105_230000.mp4" in item
-            for item in result.summary.protected_originals
+            "Alice/Alice_260105_231000.mp4" in item
+            for item in result.summary.pending_originals
         )
 
     def test_empty_only_and_stub_settles_retains_empty_and_recycles_stub(
@@ -736,7 +828,9 @@ class TestBothWindowsEntryPaths:
         )
 
         assert code == EXIT_COMPLETE
-        assert voice.is_file()
+        assert not voice.exists()
+        assert not person.exists()
+        assert bin_names(bin_folder) == sorted([person.name, voice.name])
         assert not list(day_folder.glob("Alice_20260105_*.mp4"))
         assert note_kinds(day_folder, NOTE_BLACK) == []
         assert any(

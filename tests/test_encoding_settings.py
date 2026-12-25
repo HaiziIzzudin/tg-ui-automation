@@ -356,11 +356,11 @@ class TestTheDayBox:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert shapes(tool) == ["720:1280", "720:1280"]
 
-    def test_a_pictureless_clip_is_protected_and_never_built_as_a_black_picture(
+    def test_a_pictureless_clip_is_broken_and_recycled_without_a_black_picture(
         self, day_folder, tool, bin_folder, clock
     ):
-        # Windows picture-first protects a pictureless payload: it is omitted
-        # from any day file, its Original stays where it lies, and no black
+        # Windows picture-first: an audio-only MP4 is broken. It is omitted
+        # from any day file, its Original goes to the recycle bin, and no black
         # picture is built in its place.
         person = day_folder / "Alif"
         person.mkdir()
@@ -374,7 +374,8 @@ class TestTheDayBox:
         result = make_engine(day_folder, tool, bin_folder, clock).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert source.is_file()
+        assert not source.exists()
+        assert (bin_folder / source.name).is_file()
         assert not list(day_folder.glob("Alif_*.mp4"))
         assert not [
             argument for command in tool.commands for argument in command
@@ -382,6 +383,9 @@ class TestTheDayBox:
         ]
         assert any(
             line.startswith("PICTURELESS") for line in note_lines(day_folder)
+        )
+        assert any(
+            line.startswith("RECYCLED") for line in note_lines(day_folder)
         )
 
     def test_a_cut_clip_counts_once_by_its_originals_shape(
@@ -1056,7 +1060,7 @@ class TestThePictureLine:
     def test_a_sound_only_day_reads_no_picture(
         self, day_folder, tool, bin_folder, clock
     ):
-        # Windows picture-first: a sound-only input is omitted and retained,
+        # Windows picture-first: an audio-only input is broken and recycled,
         # and the day is recorded as Settled without building a day file.
         person = day_folder / "Alif"
         person.mkdir()
@@ -1071,7 +1075,8 @@ class TestThePictureLine:
         ).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert source.is_file()
+        assert not source.exists()
+        assert (bin_folder / source.name).is_file()
         assert not list(day_folder.glob("Alif_20260105_*.mp4"))
         assert picture_lines(day_folder) == []
         block = summary_block(day_folder)

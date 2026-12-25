@@ -441,7 +441,7 @@ class TestRealMaterialIsNeverEmpty:
         assert empty_lines(day_folder) == []
         assert engine.ladder_steps(voice) == ("R0",)
         assert black_lines(day_folder) == []
-        assert voice.is_file()
+        assert not voice.exists()
         assert any(
             line.startswith(cleanup_engine.NOTE_PICTURELESS)
             for line in note_lines(day_folder)

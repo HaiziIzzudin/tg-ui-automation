@@ -313,13 +313,13 @@ EMPTY_CLIP_NOTE = (
 )
 
 # Windows picture-first notes. The pictureless note is written when complete
-# selected-media evidence proves no recoverable picture while real sound or
-# other payload is present: the Clip is omitted and its Original kept. The stub
-# note is a report only, never a done mark: every later run proves a remaining
-# stub again.
+# selected-media evidence proves an MP4 holds only sound and no recoverable
+# picture: the Clip is broken, left out of the day, and its Original is sent to
+# the recycle bin like empty and stub Clips. The stub note is a report only,
+# never a done mark: every later run proves a remaining stub again.
 PICTURELESS_CLIP_NOTE = (
-    "no recoverable picture was recorded in this Clip, but it holds real sound "
-    "or other payload, so it was left out and its Original was kept"
+    "this Clip holds only sound and no picture, so it is broken and was left "
+    "out; its Original goes to the recycle bin with the day's other Clips"
 )
 STUB_CLIP_NOTE = (
     "this Clip is a proved payload-free broken stub, so it was left out and "
@@ -609,7 +609,6 @@ _DONE_KINDS = (
     NOTE_SALVAGED,
     NOTE_LOST,
     NOTE_EMPTY,
-    NOTE_PICTURELESS,
 )
 
 # The records that say an Original was meant to leave the folder once the day
@@ -979,6 +978,12 @@ DISK_FULL_SIGNS = ("no space left on device",)
 # number. It means the tool refused a value in the command, not that the machine
 # is broken.
 INVALID_ARGUMENT_STATUS = 4294967274
+
+# The exit status ffmpeg reports when a selected input packet is corrupt (for
+# example a Clip whose last sound packet was cut off). With -xerror the decode
+# stops at the bad packet instead of quietly returning 0 with a partial answer.
+# Both the signed value and its 32-bit unsigned form are seen on Windows.
+CORRUPT_INPUT_STATUSES = (-1094995529, 3199971767)
 
 
 @dataclass(frozen=True)
@@ -1843,6 +1848,7 @@ def build_sound_facts_command(tool_path: str, path: str) -> List[str]:
         "-hide_banner",
         "-nostdin",
         "-v", "error",
+        "-xerror",
         "-nostats",
         "-progress", "pipe:1",
         "-i", path,
@@ -6494,6 +6500,7 @@ class HealedDayReport:
     lost: int = 0
     rescued: int = 0
     dropped: int = 0
+    broken: int = 0
 
     def sentence(self) -> str:
         """Return the one sentence a human reads about this person's day."""
@@ -6527,6 +6534,14 @@ class HealedDayReport:
                 f"recorded in {'it' if self.dropped == 1 else 'them'}, so "
                 f"{'it was' if self.dropped == 1 else 'they were'} left out of the day"
             )
+        if self.broken:
+            clauses.append(
+                f"{self.broken} {clip_word(self.broken)} "
+                f"{'was' if self.broken == 1 else 'were'} broken "
+                f"({'it held' if self.broken == 1 else 'they held'} only sound and "
+                f"no picture), so {'it was' if self.broken == 1 else 'they were'} "
+                f"left out of the day and recycled"
+            )
         return f"{self.person} - " + "; ".join(clauses)
 
 
@@ -6547,6 +6562,7 @@ class SettledDayReport:
     dropped: int = 0
     protected: int = 0
     stubs: int = 0
+    broken: int = 0
 
     def sentence(self) -> str:
         """Return the one sentence a human reads about this person's day."""
@@ -6566,6 +6582,14 @@ class SettledDayReport:
                 f"picture and held real sound or other payload, so "
                 f"{'its Original was' if self.protected == 1 else 'their Originals were'} kept"
             )
+        if self.broken:
+            clauses.append(
+                f"{self.broken} {clip_word(self.broken)} "
+                f"{'was' if self.broken == 1 else 'were'} broken "
+                f"({'it held' if self.broken == 1 else 'they held'} only sound and "
+                f"no picture), so {'it was' if self.broken == 1 else 'they were'} "
+                f"recycled"
+            )
         if self.stubs:
             clauses.append(
                 f"{self.stubs} {clip_word(self.stubs)} "
@@ -6573,8 +6597,14 @@ class SettledDayReport:
             )
         if not clauses:
             clauses.append("nothing in it could be read")
+        ending = (
+            "no day file can be built; the broken audio-only Original was recycled"
+            if self.broken
+            and not (self.lost or self.dropped or self.protected or self.stubs)
+            else SETTLED_DAY_NOTE
+        )
         return (
-            f"{self.person} - " + "; ".join(clauses) + ". Settled: " + SETTLED_DAY_NOTE
+            f"{self.person} - " + "; ".join(clauses) + ". Settled: " + ending
         )
 
 
@@ -6599,6 +6629,7 @@ class PersonDay:
     dropped: int = 0
     protected: int = 0
     stubs: int = 0
+    broken: int = 0
     verdicts: int = 0
 
 
@@ -7394,6 +7425,7 @@ class DayCleanup:
         self._pending_original_paths: set = set()
         self._protected_original_paths: set = set()
         self._stub_proofs: Dict[str, StubProof] = {}
+        self._pictureless_proofs: Dict[str, StubProof] = {}
         # The numbers each file's own decode already reported in this run, keyed
         # by its absolute path, and the lengths its headers declared. A settled
         # file does not change, so a question already answered (the Original
@@ -7830,6 +7862,11 @@ class DayCleanup:
         """
         if expect_progress is None:
             expect_progress = "-progress" in command
+        # On Windows ffmpeg's progress report can sit in a buffered pipe for a
+        # long time before its first line arrives, especially on a large write
+        # whose filter graph is still warming up. Judge silence from the first
+        # real heartbeat onward: after that the usual window applies, but a
+        # slow honest start is never mistaken for a hung tool.
         try:
             return tool_watchdog.run_watched_command(
                 command,
@@ -7837,7 +7874,7 @@ class DayCleanup:
                 clock=self._clock,
                 tick=self._gate_beat,
                 reducer=reducer_for_command(command),
-                expect_progress=bool(expect_progress),
+                expect_progress=False,
             )
         except OSError as error:
             raise MachineToolFault(
@@ -7938,6 +7975,7 @@ class DayCleanup:
                 0,
                 cleanup_checks.DAMAGE_STATUS,
                 INVALID_ARGUMENT_STATUS,
+                *CORRUPT_INPUT_STATUSES,
                 -22,
             )
         elif kind == "header":
@@ -8189,6 +8227,7 @@ class DayCleanup:
         self._recovery_failed = {}
         self._recovery_handled = set()
         self._receipt_claim_problems = {}
+        self._pictureless_proofs = {}
         self._disposition_identities = {}
         self._held_original_reports = set()
         self._layout_day = None
@@ -8762,7 +8801,7 @@ class DayCleanup:
             ]
             if clips and all(
                 any(
-                    record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                    record.kind in (NOTE_LOST, NOTE_EMPTY)
                     and record.path
                     and record.path.replace("\\", "/")
                     == self._relative(clip.path).replace("\\", "/")
@@ -9150,7 +9189,7 @@ class DayCleanup:
                     clip.path
                     for clip in plan.group.clips
                     if any(
-                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                        record.kind in (NOTE_LOST, NOTE_EMPTY)
                         and record.path
                         and record.path.replace("\\", "/")
                         == self._relative(clip.path).replace("\\", "/")
@@ -9162,7 +9201,7 @@ class DayCleanup:
                 for clip in plan.group.clips:
                     relative = self._relative(clip.path).replace("\\", "/")
                     if os.path.exists(clip.path) and any(
-                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                        record.kind in (NOTE_LOST, NOTE_EMPTY)
                         and record.path
                         and record.path.replace("\\", "/") == relative
                         for record in note.all_records()
@@ -9310,7 +9349,7 @@ class DayCleanup:
                 if os.path.exists(path):
                     relative = self._relative(path).replace("\\", "/")
                     verdict = any(
-                        record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                        record.kind in (NOTE_LOST, NOTE_EMPTY)
                         and record.path
                         and record.path.replace("\\", "/") == relative
                         for record in note.all_records()
@@ -9358,7 +9397,7 @@ class DayCleanup:
                     continue
                 relative = self._relative(clip.path).replace("\\", "/")
                 verdict = any(
-                    record.kind in (NOTE_LOST, NOTE_EMPTY, NOTE_PICTURELESS)
+                    record.kind in (NOTE_LOST, NOTE_EMPTY)
                     and record.path
                     and record.path.replace("\\", "/") == relative
                     for record in note.all_records()
@@ -9370,7 +9409,6 @@ class DayCleanup:
         for path in (
             note.records(NOTE_LOST)
             + note.records(NOTE_EMPTY)
-            + note.records(NOTE_PICTURELESS)
         ):
             if path.path and os.path.exists(self._path_of(path.path)):
                 self._protected_original_paths.add(path.path.replace("\\", "/"))
@@ -10575,9 +10613,9 @@ class DayCleanup:
             stubs = self._recyclable_stub_subset(
                 expectation.stubs, person_name
             )
-            # A stub beside undecided work stays. Only when every combined path
-            # is conclusively resolved as a stub or a protected pictureless
-            # Clip may the recorded result's success authorize moving stubs.
+            pictureless = self._recyclable_pictureless_subset(
+                expectation.pictureless, person_name
+            )
             resolved = {
                 exact_path_key(path) for path in expectation.stubs
             } | {
@@ -10588,8 +10626,8 @@ class DayCleanup:
                 for path in combined
                 if exact_path_key(path) not in resolved
             ]
-            if stubs and not unresolved:
-                self._recycle_and_record(stubs)
+            if not unresolved:
+                self._recycle_and_record(tuple(stubs) + tuple(pictureless))
             self._recycle_stale_handled_originals(person_name)
             return PersonResult(person=person_name)
 
@@ -10633,13 +10671,16 @@ class DayCleanup:
         for original in expectation.silenced:
             self._note_silence_fill(original)
 
-        protected_keys = {
+        pictureless_keys = {
             exact_path_key(path) for path in expectation.pictureless
         }
         disposable: List[str] = []
         for path in combined:
             key = exact_path_key(path)
-            if key in protected_keys:
+            if key in pictureless_keys:
+                verified = self._recyclable_pictureless_subset((path,), person_name)
+                if verified:
+                    disposable.extend(verified)
                 continue
             if key in self._stub_proofs:
                 verified = self._recyclable_stub_subset((path,), person_name)
@@ -11458,13 +11499,16 @@ class DayCleanup:
                     folder, ADOPTED_ORIGINALS_KEPT_DETAIL
                 )
             return PersonResult(person=person_name)
-        protected_keys = {
+        pictureless_keys = {
             exact_path_key(path) for path in expectation.pictureless
         }
         disposable: List[str] = []
         for path in pending:
             key = exact_path_key(path)
-            if key in protected_keys:
+            if key in pictureless_keys:
+                verified = self._recyclable_pictureless_subset((path,), person_name)
+                if verified:
+                    disposable.extend(verified)
                 continue
             if key in self._stub_proofs:
                 verified = self._recyclable_stub_subset((path,), person_name)
@@ -12113,11 +12157,15 @@ class DayCleanup:
             )
 
         # P5: the Windows recycle bin and folder disposal, with verified
-        # payload-free stubs recycled only now that the final-name result is
-        # recorded. Pictureless Originals are deliberately absent and stay kept.
+        # payload-free stubs and audio-only broken Clips recycled only now that
+        # the final-name result is recorded.
         stubs = self._verified_stub_paths(person_name)
+        pictureless = self._verified_pictureless_paths(person_name)
         self._recycle_and_record(
-            healed.originals + self._empty_originals_for(person_name) + stubs
+            healed.originals
+            + self._empty_originals_for(person_name)
+            + stubs
+            + pictureless
         )
         self._recycle_stale_handled_originals(person_name)
 
@@ -13177,11 +13225,69 @@ class DayCleanup:
         ]
         return self._recyclable_stub_subset(candidates, person_name)
 
+    def _remember_pictureless_proof(self, path: str, relative: str) -> None:
+        """Remember the identity of an audio-only broken Original for disposal."""
+        try:
+            identity = file_content_identity(path)
+        except Exception:
+            return
+        if identity is None:
+            return
+        key = exact_path_key(path)
+        self._pictureless_proofs[key] = StubProof(
+            path=path,
+            relative=relative.replace("\\", "/"),
+            identity=identity,
+            kind="pictureless",
+        )
+        self._disposition_identities[key] = identity
+
+    def _recyclable_pictureless_subset(
+        self, paths: Sequence[str], person_name: str
+    ) -> Tuple[str, ...]:
+        """Recheck exact path/identity for each audio-only Original before moving."""
+        if self._android_policy():
+            return ()
+        found: List[str] = []
+        seen: set = set()
+        for path in paths:
+            key = exact_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            proof = self._pictureless_proofs.get(key)
+            if proof is None or not os.path.exists(path):
+                continue
+            problem = self._stub_identity_problem(proof)
+            if problem is not None:
+                self._report_held_original(person_name, path, problem)
+                continue
+            found.append(path)
+        return tuple(found)
+
+    def _verified_pictureless_paths(
+        self, person_name: str, *, only_active_group: bool = True
+    ) -> Tuple[str, ...]:
+        """Return proved audio-only Originals safe to recycle now."""
+        if self._android_policy():
+            return ()
+        active = (
+            {exact_path_key(path) for path in self._active_group_paths}
+            if only_active_group and self._active_group_paths
+            else None
+        )
+        candidates = [
+            proof.path
+            for key, proof in list(self._pictureless_proofs.items())
+            if active is None or key in active
+        ]
+        return self._recyclable_pictureless_subset(candidates, person_name)
+
     @_guarded_mutation("recycling settled stub Originals")
     def _recycle_settled_stubs(
         self, person_name: str, pending: Sequence[str]
     ) -> None:
-        """Recycle proved stubs after a settled no-output day is recorded."""
+        """Recycle proved stubs and audio-only broken Clips after a settled day."""
         if self._android_policy():
             return
         pending_keys = {exact_path_key(path) for path in pending}
@@ -13190,13 +13296,20 @@ class DayCleanup:
             for path in self._verified_stub_paths(person_name)
             if exact_path_key(path) in pending_keys
         ]
-        if not stubs:
+        pictureless = [
+            path
+            for path in self._verified_pictureless_paths(person_name)
+            if exact_path_key(path) in pending_keys
+        ]
+        disposal = stubs + pictureless
+        if not disposal:
             return
-        for path in stubs:
-            proof = self._stub_proofs.get(exact_path_key(path))
+        for path in disposal:
+            key = exact_path_key(path)
+            proof = self._stub_proofs.get(key) or self._pictureless_proofs.get(key)
             if proof is not None:
-                self._disposition_identities[exact_path_key(path)] = proof.identity
-        self._recycle_and_record(tuple(stubs))
+                self._disposition_identities[key] = proof.identity
+        self._recycle_and_record(tuple(disposal))
 
     def _windows_pictureless_state(
         self, path: str, relative: str, kinds: frozenset
@@ -13204,17 +13317,21 @@ class DayCleanup:
         """Return True when Windows proves this Clip has no recoverable picture.
 
         A complete header naming no picture stream, with any non-picture stream
-        or usable real sound, is conclusive. When the header names no streams at
-        all and the bytes were not a proved stub, the payload is unknown and
-        undecided: it blocks the group instead of becoming a loss or omission.
+        or usable real sound, is conclusive: the MP4 holds only sound, so it is
+        broken and its Original may go to the recycle bin. When the header names
+        no streams at all and the bytes were not a proved stub, the payload is
+        unknown and undecided: it blocks the group instead of becoming a loss or
+        omission.
         """
         if "Video" in kinds:
             return False
         if kinds:
+            self._remember_pictureless_proof(path, relative)
             self._note_byte_verdict(relative, NOTE_PICTURELESS)
             return True
         reading = self._sound_reading(path)
         if reading is not None and reading.usable:
+            self._remember_pictureless_proof(path, relative)
             self._note_byte_verdict(relative, NOTE_PICTURELESS)
             return True
         # No picture stream, no sound stream, and not a proved stub: let the
@@ -13289,9 +13406,10 @@ class DayCleanup:
                 )
             if self._windows_pictureless_state(path, relative, kinds):
                 logger.info(
-                    f'{person_name}: "{os.path.basename(path)}" has real sound '
-                    f"or other payload and no recoverable picture, so it is "
-                    f"left out of the day and its Original is kept."
+                    f'{person_name}: "{os.path.basename(path)}" holds only sound '
+                    f"and no picture, so it is broken, left out of the day, and "
+                    f"its Original goes to the recycle bin with the day's other "
+                    f"Clips."
                 )
                 return ClipSurvey(
                     path=path,
@@ -13724,15 +13842,16 @@ class DayCleanup:
         if seconds is None:
             return None
         if not self._android_policy():
-            # Windows picture-first: real sound with no recoverable picture is
-            # omitted and retained, never turned into a black picture, and it
-            # contributes no Missing Time because no recorded picture is proved
-            # lost.
+            # Windows picture-first: an MP4 with real sound and no recoverable
+            # picture is broken. It is omitted from the day and its Original
+            # goes to the recycle bin with the day's other Clips.
+            self._remember_pictureless_proof(path, relative)
             self._note_byte_verdict(relative, NOTE_PICTURELESS)
             logger.info(
                 f'{person_name}: "{os.path.basename(path)}" holds '
                 f"{spoken_seconds(seconds)} of real sound and no picture that can "
-                f"be kept, so it is left out of the day and its Original is kept."
+                f"be kept, so it is broken, left out of the day, and its Original "
+                f"goes to the recycle bin with the day's other Clips."
             )
             return HealedClip(
                 relative=relative,
@@ -15295,6 +15414,15 @@ class DayCleanup:
             detail = PICTURELESS_CLIP_NOTE
         else:
             detail = LOST_REASON
+        # One byte verdict per path, even when an older note used different
+        # wording for the same kind.
+        if any(
+            record.kind == kind
+            and record.path
+            and record.path.replace("\\", "/") == relative.replace("\\", "/")
+            for record in self._note.all_records()
+        ):
+            return
         self._note.append_once(NoteRecord(kind, path=relative, detail=detail))
 
     def _settle_day(self, person_name: str) -> PersonResult:
@@ -17561,9 +17689,9 @@ class DayCleanup:
                     source_problems.append(f"'{clip.relative}': {timing.problem}")
                     continue
                 recorded += timing.declared
-                sound_only += timing.sound_only
-                dead_tail += timing.dead_tail
                 if copied_single:
+                    sound_only += timing.sound_only
+                    dead_tail += timing.dead_tail
                     kept_override = timing.picture_span
                 else:
                     converted_span = Fraction(
@@ -17573,6 +17701,13 @@ class DayCleanup:
                         ),
                         int(cleanup_checks.FRAME_RATE),
                     )
+                    # Re-timing rounds the last picture onto the 30 fps grid,
+                    # which can extend the kept picture past its native end.
+                    # Sound-only time starts after the kept picture, not after
+                    # the native one, or that overlap is counted twice.
+                    overlap = max(Fraction(0), converted_span - timing.picture_span)
+                    sound_only += max(Fraction(0), timing.sound_only - overlap)
+                    dead_tail += timing.dead_tail
                     delta = abs(timing.picture_span - converted_span)
                     cap = (
                         Fraction(
@@ -19912,7 +20047,7 @@ class DayCleanup:
                     entry.dropped += 1
                     entry.verdicts += 1
                 elif kind == NOTE_PICTURELESS:
-                    entry.protected += 1
+                    entry.broken += 1
                     entry.verdicts += 1
                 elif kind == NOTE_STUB:
                     entry.stubs += 1
@@ -19928,7 +20063,7 @@ class DayCleanup:
             if self._named_day_file_for(entry.person) is not None:
                 with_a_day_file.append(entry.person)
                 seen.add(key)
-                if entry.damaged or entry.lost or entry.rescued:
+                if entry.damaged or entry.lost or entry.rescued or entry.broken:
                     healed.append(
                         HealedDayReport(
                             person=entry.person,
@@ -19937,6 +20072,7 @@ class DayCleanup:
                             lost=entry.lost,
                             rescued=entry.rescued,
                             dropped=entry.dropped,
+                            broken=entry.broken,
                         )
                     )
                 elif entry.dropped:
@@ -19952,6 +20088,7 @@ class DayCleanup:
                         dropped=entry.dropped,
                         protected=entry.protected,
                         stubs=entry.stubs,
+                        broken=entry.broken,
                     )
                 )
 

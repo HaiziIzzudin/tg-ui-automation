@@ -658,6 +658,37 @@ def test_sound_only_extension_and_genuine_stop_are_both_accounted(
     assert result.exit_code == EXIT_COMPLETE, result.reason
 
 
+def test_retimed_grid_extension_is_not_counted_twice_against_sound_only(
+    day_folder, tool, bin_folder, clock
+):
+    # A Clip with a long sound-only tail and a tiny final picture packet: the
+    # 30 fps grid extends the kept picture past its native end. That overlap
+    # belongs to the kept picture, not to the sound-only tail left out.
+    person = day_folder / "Alif"
+    person.mkdir()
+    source = write_clip(
+        person,
+        "Alif_260105_231500.mp4",
+        tool,
+        frames=41,
+        seconds=14.699011,
+        converted=448,
+    )
+    tool.shapes[str(source)] = clip_normalizer.PictureShape(640, 360)
+    tool.source_timings[str(source)] = {
+        "duration": 44.919667,
+        "video_time_base": (1, 90000),
+        "packets": [(0, 14.699011)],
+        "audio": (0, 44.919667),
+    }
+
+    result = make_engine(day_folder, tool, bin_folder, clock).run()
+
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    assert (day_folder / "Alif_20260105_231500.mp4").is_file()
+    assert not source.exists()
+
+
 def test_declaration_shorter_than_coverage_still_fails_d7_normally(
     day_folder, tool, bin_folder, clock
 ):

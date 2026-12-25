@@ -329,7 +329,7 @@ _Avoid_: Combined file, daily video
 _Parked swap (ticket 04, Variant A): this rule block and the codec sentence change — a wide one-Clip day keeps its own shape and the recorder's H.264, and the day file's shape depends on how many Clips it came from; one rule block plus one codec clause._
 
 **Original Clip**:
-A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful day — whether clean or healed — and after a one-Clip day is closed, it goes to the Windows recycle bin; so does the person's folder once it is empty. A proved payload-free Stub is the explicit exception: on Windows it may be recycled only after recorded final-name success or a recorded no-output Settled Day where every input settled, and re-proved before any later move. A pictureless Original with real sound/other payload is retained as settled protected evidence. A Clip that could not be read, or that could not be moved to the bin, stays exactly where it lies and is named in the day note.
+A Clip exactly as the recorder wrote it. The Daily Cleanup never destroys one: after a successful day — whether clean or healed — and after a one-Clip day is closed, it goes to the Windows recycle bin; so does the person's folder once it is empty. A proved payload-free Stub is the explicit exception: on Windows it may be recycled only after recorded final-name success or a recorded no-output Settled Day where every input settled, and re-proved before any later move. A Pictureless Original — an MP4 holding only sound and no picture — is broken: it is left out of the day and goes to the recycle bin under the same safety checks. A Clip that could not be read, or that could not be moved to the bin, stays exactly where it lies and is named in the day note.
 _Avoid_: Raw file, source file
 
 **Cleanup Group**:
@@ -393,7 +393,7 @@ The Android placeholder black picture written under kept sound: a placeholder of
 _Avoid_: fake frame, blank video, filler picture
 
 **Settled Day**:
-A day with no day file because nothing in it was ever recorded or readable: every Clip in it was settled — an Empty Clip, a proved payload-free Stub, a proved Pictureless Clip, or a Clip nothing could be read from. The day is finished rather than unfinished; Originals otherwise stay where they lie, except proved stubs may be recycled only on the explicit recorded all-settled no-output exception, and the run says the day is settled, never healed.
+A day with no day file because nothing in it was ever recorded or readable: every Clip in it was settled — an Empty Clip, a proved payload-free Stub, a proved Pictureless Clip, or a Clip nothing could be read from. The day is finished rather than unfinished; Originals otherwise stay where they lie, except proved stubs and broken audio-only Pictureless Clips may be recycled on the explicit recorded all-settled no-output exception, and the run says the day is settled, never healed.
 _Avoid_: empty day, failed day, skipped day
 
 **Group File**:
@@ -401,7 +401,7 @@ One intermediate file the copying join writes for a group of **copies** before t
 _Avoid_: piece, part file
 
 **Healed Day**:
-A day whose day file contains at least one unit that came from a Damaged Clip or that lost at least one Clip as `LOST`. On Windows a Built Picture is not part of a Healed Day because picture-first cleanup omits and protects proved pictureless Clips; Android keeps its own rule. A day whose Clips were all healthy is a clean day, and a day that produced no day file is a Settled Day, never a healed one.
+A day whose day file contains at least one unit that came from a Damaged Clip or that lost at least one Clip as `LOST`, or whose day also had a broken audio-only Pictureless Clip recycled. On Windows a Built Picture is not part of a Healed Day because picture-first cleanup omits broken pictureless Clips; Android keeps its own rule. A day whose Clips were all healthy is a clean day, and a day that produced no day file is a Settled Day, never a healed one.
 _Avoid_: repaired day, salvaged day
 
 **Done Day**:

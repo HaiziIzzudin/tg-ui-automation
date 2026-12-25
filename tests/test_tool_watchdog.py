@@ -60,6 +60,30 @@ def progress(seconds: float) -> str:
     return f"frame=1\nout_time_us={int(seconds * 1_000_000)}\nprogress=continue\n"
 
 
+def test_a_moving_frame_counter_is_a_heartbeat_when_time_is_na():
+    clock = FakeClock()
+    run = ScriptedRun(
+        clock,
+        [
+            f"frame={number}\nout_time_us=N/A\nprogress=continue\n"
+            for number in range(1, 7)
+        ],
+    )
+
+    output = tool_watchdog.watch_progress(
+        run.read_event,
+        window_seconds=120.0,
+        clock=clock.monotonic,
+        stop=run.stop,
+        expect_progress=True,
+    )
+
+    assert run.stopped is False
+    assert "out_time_us=N/A" in output
+    assert tool_watchdog.reported_frames("frame= 42\n") == 42
+    assert tool_watchdog.reported_frames("out_time_us=N/A\n") is None
+
+
 def test_the_window_and_the_sentence_are_the_locked_ones():
     # The ticket locks both: two minutes, and one fixed sentence.
     assert tool_watchdog.WATCHDOG_WINDOW_SECONDS == 120.0

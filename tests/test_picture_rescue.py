@@ -266,16 +266,19 @@ class TestAPicturelessDayIsRescued:
         assert not commands_saying(tool, "black-")
         assert engine.ladder_steps(voice) == ("R0",)
         assert black_lines(day_folder) == []
-        assert voice.is_file()
+        assert not voice.exists()
         assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
+        assert note_kinds(day_folder, cleanup_engine.NOTE_RECYCLED)
         assert note_kinds(day_folder, NOTE_EMPTY) == []
         assert note_kinds(day_folder, NOTE_LOST) == []
         payload = summary_payloads(day_folder)[-1]
         assert "complete=yes" in payload
         assert "lost=0" in payload
         assert "missing=0" in payload
-        assert list(bin_folder.iterdir()) == []
-        assert person.is_dir()
+        assert sorted(path.name for path in bin_folder.iterdir()) == sorted(
+            [person.name, voice.name]
+        )
+        assert not person.exists()
 
     def test_a_zero_picture_clip_with_real_sound_is_omitted_too(
         self, day_folder, tool, bin_folder, clock
@@ -292,7 +295,8 @@ class TestAPicturelessDayIsRescued:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
-        assert path.is_file()
+        assert not path.exists()
+        assert (bin_folder / path.name).is_file()
         assert black_lines(day_folder) == []
         assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
 
@@ -310,7 +314,8 @@ class TestAPicturelessDayIsRescued:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert (day_folder / "Alif_20260105_231500.mp4").is_file()
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
         assert not commands_saying(tool, "color=c=black")
         assert black_lines(day_folder) == []
 
@@ -341,7 +346,8 @@ class TestTheBuiltPictureCountsInTheDay:
         assert "complete=yes" in payload
         assert "missing=0" in payload
         assert black_lines(day_folder) == []
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
 
     def test_a_mixed_day_recording_order_ignores_the_omitted_voice_clip(
         self, day_folder, tool, bin_folder, clock
@@ -359,7 +365,8 @@ class TestTheBuiltPictureCountsInTheDay:
         final = day_folder / "Alif_20260105_232000.mp4"
         assert final.is_file()
         assert written_media(tool, final.name)[0] == 300
-        assert voice.is_file() and not real.exists()
+        assert not voice.exists() and not real.exists()
+        assert (bin_folder / voice.name).is_file()
         assert black_lines(day_folder) == []
 
     def test_a_wholly_pictureless_day_builds_no_output_even_with_switch(
@@ -376,7 +383,8 @@ class TestTheBuiltPictureCountsInTheDay:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not list(day_folder.glob("Alif_20260105_*.mp4"))
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
         assert _sound_only_builds(tool) == []
         assert black_lines(day_folder) == []
 
@@ -399,7 +407,8 @@ class TestTheBuiltPictureCountsInTheDay:
         assert written_media(tool, final.name)[0] == 300
         assert _sound_only_builds(tool) == []
         assert black_lines(day_folder) == []
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -470,8 +479,8 @@ class TestARefusedBuiltPicture:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert runner.builds == []
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
-        assert voice.is_file() and voice.read_bytes() == b"clip bytes"
-        assert list(bin_folder.iterdir()) == []
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
         assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
         assert note_kinds(day_folder, NOTE_BLACK) == []
         assert note_kinds(day_folder, "LOST") == []
@@ -495,7 +504,8 @@ class TestARefusedBuiltPicture:
         ).run()
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert voice.is_file() and voice.read_bytes() == b"clip bytes"
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
         assert result.summary.unfinished == ()
 
@@ -524,7 +534,8 @@ class TestARefusedBuiltPicture:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert base.builds == []
-        assert voice.is_file() and voice.read_bytes() == b"clip bytes"
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
 
 
@@ -549,7 +560,8 @@ class TestTheRescueIsTheLastStepBeforeADrop:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
         assert black_lines(day_folder) == []
-        assert rotten.is_file()
+        assert not rotten.exists()
+        assert (bin_folder / rotten.name).is_file()
         assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
         assert [line for line in note_lines(day_folder) if line.startswith(NOTE_LOST)] == []
 
@@ -748,8 +760,9 @@ def test_generated_mixed_day_retains_the_known_tail_and_full_sound_span(tmp_path
     assert result.exit_code == EXIT_COMPLETE, result.reason
     final = day_folder / "Alif_20261106_230000.mp4"
     assert final.is_file()
-    # Windows picture-first omits the voice-only Clip and retains its Original.
-    assert voice.is_file()
+    # Windows picture-first treats the audio-only Clip as broken and recycles it.
+    assert not voice.exists()
+    assert (bin_folder / voice.name).is_file()
     assert black_lines(day_folder) == []
     assert note_kinds(day_folder, cleanup_engine.NOTE_PICTURELESS)
 
@@ -857,7 +870,8 @@ class TestThePicturelessDayFileSwitch:
         assert not list(day_folder.glob("Alif_20260105_*.mp4"))
         assert _sound_only_builds(tool) == []
         assert black_lines(day_folder) == []
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
 
     def test_a_sound_only_switch_day_never_writes_or_blocks(
         self, day_folder, tool, bin_folder, clock
@@ -876,7 +890,8 @@ class TestThePicturelessDayFileSwitch:
 
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
 
     def test_a_mixed_day_omits_the_sound_only_clip_with_switch(
         self, day_folder, tool, bin_folder, clock
@@ -897,4 +912,5 @@ class TestThePicturelessDayFileSwitch:
         assert written_media(tool, final.name)[0] == 300
         assert black_lines(day_folder) == []
         assert _sound_only_builds(tool) == []
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()

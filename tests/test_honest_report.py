@@ -424,9 +424,10 @@ class TestDroppedAndRescuedMaterialIsSaidPlainly:
         assert "Settled days:   1" in block
         settled = [line for line in block if line.startswith("Settled:")]
         assert len(settled) == 1
-        assert "no recoverable picture" in settled[0]
-        assert "Original was kept" in settled[0]
-        assert voice.is_file()
+        assert "broken" in settled[0]
+        assert "recycled" in settled[0]
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
         assert "missing=0" in summary_payloads(day_folder)[-1]
         # The footnote and the accepted limit both stay.
         assert HEALED_FOOTNOTE_SAID in block

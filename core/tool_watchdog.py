@@ -112,6 +112,43 @@ def reported_seconds(text: str) -> Optional[float]:
     return found
 
 
+def reported_frames(text: str) -> Optional[int]:
+    """Return the frame number a progress report names, or ``None``.
+
+    ffmpeg's progress report can print ``out_time_us=N/A`` while the encoder or
+    muxer is still warming up, even though its ``frame=`` counter is already
+    advancing. A moving frame counter is still the tool's own proof of work.
+    """
+    found: Optional[int] = None
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        if key.strip() == "frame":
+            number = value.strip()
+            if number.isdigit():
+                found = int(number)
+    return found
+
+
+def _advanced_progress(
+    text: str,
+    last_seconds: Optional[float],
+    last_frames: Optional[int],
+) -> tuple:
+    """Return updated progress marks and whether either one moved forward."""
+    advanced = False
+    seconds = reported_seconds(text)
+    if seconds is not None and (last_seconds is None or seconds > last_seconds):
+        last_seconds = seconds
+        advanced = True
+    frames = reported_frames(text)
+    if frames is not None and (last_frames is None or frames > last_frames):
+        last_frames = frames
+        advanced = True
+    return last_seconds, last_frames, advanced
+
+
 def watch_progress(
     read_event: Callable,
     *,
@@ -141,6 +178,7 @@ def watch_progress(
     """
     collector = bounded_capture.BoundedCollector()
     last_time: Optional[float] = None
+    last_frames: Optional[int] = None
     # The window only starts at the first heartbeat unless the job promises
     # progress. A run that never reports a progress line is not measured for
     # silence at all when progress was not promised: silence is the *absence of
@@ -163,10 +201,12 @@ def watch_progress(
             else:
                 text = event
             collector.feed(text.encode("utf-8", errors="replace"))
-            reported = reported_seconds(text)
-            if reported is not None and (last_time is None or reported > last_time):
-                last_time = reported
+            last_time, last_frames, advanced = _advanced_progress(
+                text, last_time, last_frames
+            )
+            if advanced:
                 last_advance = clock()
+
         now = clock()
         expired = _window_expired(
             now=now,
@@ -228,6 +268,7 @@ class _WatchState:
     def __init__(self) -> None:
         self.condition = threading.Condition()
         self.progress_seconds: Optional[float] = None
+        self.progress_frames: Optional[int] = None
         self.progress_generation = 0
         self.done = False
         self.feed_complete = True
@@ -237,6 +278,18 @@ class _WatchState:
         with self.condition:
             if self.progress_seconds is None or seconds > self.progress_seconds:
                 self.progress_seconds = seconds
+                self.progress_generation += 1
+                self.condition.notify_all()
+
+    def offer_report(self, text: str) -> None:
+        """Record a progress report when its time or frame counter moves."""
+        with self.condition:
+            self.progress_seconds, self.progress_frames, advanced = (
+                _advanced_progress(
+                    text, self.progress_seconds, self.progress_frames
+                )
+            )
+            if advanced:
                 self.progress_generation += 1
                 self.condition.notify_all()
 
@@ -265,9 +318,7 @@ class _ProgressTapReducer:
         if record is not None:
             record(text, truncated)
         if not truncated:
-            reported = reported_seconds(text)
-            if reported is not None:
-                self._state.offer_progress(reported)
+            self._state.offer_report(text)
 
     def facts(self):
         if self._inner is None:
@@ -413,6 +464,7 @@ def _run_legacy_source(
 ):
     collector = bounded_capture.BoundedCollector(limits=limits, reducer=reducer)
     last_time: Optional[float] = None
+    last_frames: Optional[int] = None
     last_advance: Optional[float] = None
     started = clock() if expect_progress else None
     feed_complete = True
@@ -436,11 +488,10 @@ def _run_legacy_source(
                 else:
                     text = event
                 collector.feed(text.encode("utf-8", errors="replace"))
-                reported = reported_seconds(text)
-                if reported is not None and (
-                    last_time is None or reported > last_time
-                ):
-                    last_time = reported
+                last_time, last_frames, advanced = _advanced_progress(
+                    text, last_time, last_frames
+                )
+                if advanced:
                     last_advance = clock()
             now = clock()
             expired = _window_expired(

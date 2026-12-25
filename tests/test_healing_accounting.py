@@ -259,9 +259,9 @@ def write_voice_clip(folder, name, tool, *, seconds=10.0, peak_db=-20.0):
 def test_a_pictureless_clip_with_real_sound_is_omitted_and_kept(
     day_folder, tool, bin_folder, clock, day_checks
 ):
-    # Windows picture-first supersedes the old black-picture rescue: no output
-    # is built, the sound-only Original is retained, and no time is reported
-    # missing because no recorded picture is proved lost.
+    # Windows picture-first: the audio-only MP4 is broken. No output is built,
+    # its Original goes to the recycle bin, and no time is reported missing
+    # because no recorded picture is proved lost.
     person = day_folder / "Alif"
     person.mkdir()
     voice = write_voice_clip(
@@ -273,10 +273,11 @@ def test_a_pictureless_clip_with_real_sound_is_omitted_and_kept(
 
     assert result.exit_code == EXIT_COMPLETE, result.reason
     assert not (day_folder / "Alif_20260105_231500.mp4").exists()
-    assert voice.is_file()
-    assert list(bin_folder.iterdir()) == []
+    assert not voice.exists()
+    assert (bin_folder / voice.name).is_file()
     assert note_starts(day_folder, "BLACK") == []
     assert len(note_starts(day_folder, cleanup_engine.NOTE_PICTURELESS)) == 1
+    assert len(note_starts(day_folder, cleanup_engine.NOTE_RECYCLED)) == 1
     assert note_starts(day_folder, "LOST") == []
     assert note_starts(day_folder, "EMPTY") == []
     assert engine.ladder_steps(voice) == ("R0",)

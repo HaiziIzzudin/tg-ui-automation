@@ -435,7 +435,8 @@ class TestAVerdictIsFinalInItsOwnRun:
         empty = note_kinds(day_folder, NOTE_EMPTY)
         assert len(empty) == 1 and stub.name in empty[0]
         assert stub.is_file()
-        assert voice.is_file()
+        assert not voice.exists()
+        assert (bin_folder / voice.name).is_file()
         assert note_kinds(day_folder, "BLACK") == []
         assert note_kinds(day_folder, "PICTURELESS")
         assert not (day_folder / "Alif_20260105_231500.mp4").exists()
