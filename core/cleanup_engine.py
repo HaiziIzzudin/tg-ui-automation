@@ -2218,6 +2218,24 @@ def build_source_packets_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
+def build_source_picture_frames_command(tool_path: str, path: str) -> List[str]:
+    """Return the complete selected-stream read of decoded picture timestamps.
+
+    Each decoded presented picture prints its presentation timestamp and
+    best-effort timestamp in the picture stream's own time base. The bounded
+    reducer checks that they agree and strictly increase, then keeps only a
+    count, endpoints and one ordered sequence digest.
+    """
+    return [
+        resolve_ffprobe_path(tool_path),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "frame=pts,best_effort_timestamp",
+        "-of", "compact",
+        path,
+    ]
+
+
 def build_source_audio_packets_command(tool_path: str, path: str) -> List[str]:
     """Return the ffprobe command that streams the first sound stream's packets."""
     return [
@@ -2359,7 +2377,7 @@ def _parse_source_record(
         return None, {}, False
     pieces = stripped.split("|")
     section = pieces[0].strip()
-    if section not in ("format", "stream", "packet"):
+    if section not in ("format", "stream", "packet", "frame"):
         return None, {}, True
     fields: Dict[str, str] = {}
     malformed = False
@@ -2646,6 +2664,26 @@ class SourcePacketsEvidence(_FailureMarkers):
     unsafe: bool = False
     sequence_digest: str = ""
     payload_hash_seen: bool = False
+
+
+@dataclass(frozen=True)
+class SourcePictureFramesEvidence(_FailureMarkers):
+    """Fixed-size summary of the decoded presented picture timestamps.
+
+    No per-picture timestamps are retained. The count, first and last
+    timestamps and one ordered digest are enough to verify a bounded
+    one-to-one match against independently proved presentation starts.
+    """
+
+    seen: bool = False
+    count: int = 0
+    first_pts: Optional[int] = None
+    last_pts: Optional[int] = None
+    sequence_digest: str = ""
+    ordering_unsafe: bool = False
+    truncated: bool = False
+    malformed: bool = False
+    unsafe: bool = False
 
 
 SOURCE_AUDIO_FRAME_GAP_LIMIT = 1024
@@ -3399,6 +3437,64 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         return super().retained_bytes() + 480
 
 
+class SourcePictureFramesReducer(_ToolEvidenceReducer):
+    """Folds decoded presented picture timestamps into fixed-size facts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen = False
+        self._count = 0
+        self._first_pts: Optional[int] = None
+        self._last_pts: Optional[int] = None
+        self._ordering_unsafe = False
+        self._truncated = False
+        self._malformed = False
+        self._sequence = hashlib.blake2b(digest_size=16)
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            self._truncated = True
+            return
+        section, fields, malformed = _parse_source_record(text)
+        if malformed:
+            self._malformed = True
+        if section is None:
+            return
+        if section != "frame":
+            return
+        pts = _parse_exact_integer(fields.get("pts"))
+        best_effort = _parse_exact_integer(fields.get("best_effort_timestamp"))
+        if pts is None or best_effort is None or pts != best_effort:
+            self._malformed = True
+            return
+        if self._last_pts is not None and pts <= self._last_pts:
+            self._ordering_unsafe = True
+        self._seen = True
+        self._count += 1
+        if self._first_pts is None:
+            self._first_pts = pts
+        self._last_pts = pts
+        self._sequence.update(f"{pts}\n".encode("utf-8"))
+
+    def facts(self) -> SourcePictureFramesEvidence:
+        return SourcePictureFramesEvidence(
+            seen=self._seen,
+            count=self._count,
+            first_pts=self._first_pts,
+            last_pts=self._last_pts,
+            sequence_digest=self._sequence.hexdigest() if self._seen else "",
+            ordering_unsafe=self._ordering_unsafe,
+            truncated=self._truncated,
+            malformed=self._malformed,
+            unsafe=self._truncated or self._malformed or self._ordering_unsafe,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 320
+
+
 class SourceAudioFramesReducer(_ToolEvidenceReducer):
     """Fold the complete ``ashowinfo`` decoded source sound frame report."""
 
@@ -3675,6 +3771,15 @@ def parse_source_packets(output: str) -> SourcePacketsEvidence:
     return reducer.facts()
 
 
+def parse_source_picture_frames(output: str) -> SourcePictureFramesEvidence:
+    """Parse a legacy full-text compact ffprobe decoded-picture report."""
+    reducer = SourcePictureFramesReducer()
+    reducer.stream(output or "")
+    for line in (output or "").splitlines():
+        reducer.record(line, False)
+    return reducer.facts()
+
+
 def build_sound_overlap_command(
     tool_path: str,
     path: str,
@@ -3746,6 +3851,8 @@ def reducer_for_command(command: Sequence[str]):
     if "-show_entries" in arguments:
         index = arguments.index("-show_entries")
         entries = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if "frame=" in entries:
+            return SourcePictureFramesReducer()
         if "packet=" in entries:
             return SourcePacketsReducer()
         if "format=" in entries or "stream=" in entries:
@@ -3958,6 +4065,37 @@ def source_packets_from_outcome(outcome) -> SourcePacketsEvidence:
     """Return exact packet-interval summary from a bounded or legacy outcome."""
     return _source_facts_from_outcome(
         outcome, SourcePacketsEvidence, "source packet report", parse_source_packets
+    )
+
+
+def source_picture_frames_from_outcome(
+    outcome,
+) -> SourcePictureFramesEvidence:
+    """Return decoded presented picture timing from a bounded or legacy outcome."""
+    return _source_facts_from_outcome(
+        outcome,
+        SourcePictureFramesEvidence,
+        "decoded picture timing report",
+        parse_source_picture_frames,
+    )
+
+
+def presentation_packets_evidence(timeline) -> SourcePacketsEvidence:
+    """Return tiling packet evidence built from proved presentation intervals."""
+    return SourcePacketsEvidence(
+        seen=True,
+        count=int(timeline.picture_count),
+        min_start_ticks=int(timeline.first_start_ticks),
+        max_end_ticks=int(timeline.edit_end_ticks),
+        total_duration_ticks=int(timeline.total_duration_ticks),
+        gap_ticks=0,
+        overlap_ticks=0,
+        non_tiling=False,
+        tiling_mismatch_ticks=0,
+        truncated=False,
+        malformed=False,
+        unsafe=False,
+        payload_hash_seen=False,
     )
 
 
@@ -4971,6 +5109,16 @@ MAX_CLIP_STEPS = 7
 # the one that decides, and a rebuild never heals a Clip again — the pieces are
 # exactly the ones the first build had, so a piece a check threw out stays out.
 MAX_DAY_BUILDS = 2
+
+# Strict source-time refusals the Windows presentation-interval reader may
+# examine; every other refusal keeps its existing route and wording.
+_SUPPORTED_PICTURE_INTERVAL_REFUSALS = frozenset(
+    {
+        "the picture intervals have an unexplained gap between them",
+        "the picture intervals overlap each other without explanation",
+        "the picture intervals have a gap or overlap that does not tile together",
+    }
+)
 
 # At most two writes of one unit's copy: the first, and one more when its check
 # refused what came out. A transient fault is often gone by the second run; a
@@ -13902,6 +14050,16 @@ class DayCleanup:
                             allow_empty_sound_packets=self._android_policy(),
                             allow_small_picture_glitch=True,
                         )
+                        if (
+                            not self._android_policy()
+                            and timing.problem
+                            in _SUPPORTED_PICTURE_INTERVAL_REFUSALS
+                        ):
+                            corrected = self._corrected_presentation_timing(
+                                path, header, packets, audio_packets
+                            )
+                            if corrected is not None:
+                                timing = corrected
         except Exception as error:  # tool gone, failed, timeout or bad evidence
             logger.warning(
                 f"Could not measure exact source timing of "
@@ -13916,6 +14074,61 @@ class DayCleanup:
         if timing.usable:
             self._source_timings[key] = timing
         return timing
+
+    def _corrected_presentation_timing(
+        self, path, header, packets, audio_packets
+    ):
+        """Retry a picture-interval refusal through verified MP4 presentation.
+
+        Returns the rebuilt source timing only after the selected track's
+        complete decode/composition tables, edit mapping, and bounded one-to-one
+        match with decoded presented pictures all hold. Any refusal or tool
+        failure leaves the original strict refusal in place.
+        """
+        from . import cleanup_checks
+        from . import source_mp4_timing
+
+        try:
+            timeline = source_mp4_timing.read_picture_presentation_timeline(
+                path, getattr(header, "video_time_base", None)
+            )
+            if timeline.picture_count != getattr(packets, "count", 0):
+                raise source_mp4_timing.PresentationTimelineRefused(
+                    "the proved picture count did not match the packet report"
+                )
+            frame_outcome = self._run(
+                build_source_picture_frames_command(self._tool_path, path)
+            )
+            if outcome_return_code(frame_outcome) != 0:
+                raise source_mp4_timing.PresentationTimelineRefused(
+                    "the decoded picture timing probe failed"
+                )
+            frames = source_picture_frames_from_outcome(frame_outcome)
+            if (
+                frames.count != timeline.picture_count
+                or frames.first_pts != timeline.first_start_ticks
+                or frames.last_pts != timeline.last_start_ticks
+                or frames.sequence_digest != timeline.sequence_digest
+            ):
+                raise source_mp4_timing.PresentationTimelineRefused(
+                    "the decoded presented pictures did not match one-to-one"
+                )
+            corrected_packets = presentation_packets_evidence(timeline)
+            return cleanup_checks.build_source_timing(
+                header,
+                corrected_packets,
+                audio_packets,
+                allow_missing_declaration=self._android_policy(),
+                allow_empty_sound_packets=self._android_policy(),
+                allow_small_picture_glitch=True,
+            )
+        except Exception as error:
+            logger.info(
+                "Corrected picture presentation timing was refused for '%s' (%s).",
+                os.path.basename(path),
+                _one_line(str(error)),
+            )
+            return None
 
     def _cut_and_admit(
         self,
