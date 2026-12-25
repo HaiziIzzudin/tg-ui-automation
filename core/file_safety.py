@@ -6,12 +6,10 @@ physical-file fields, platform-aware child-name comparison and the diagnostic
 case-folded-candidate lookup. Nothing here writes or deletes anything.
 """
 
-import ctypes
 import hashlib
 import os
 import stat
-from ctypes import wintypes
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 IDENTITY_KEYS = ("device", "inode", "size", "mtime_ns")
 
@@ -39,6 +37,35 @@ def sha256_file(path: str) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def file_content_identity(path: str) -> Optional[Dict[str, object]]:
+    """Return stable physical fields and a full content hash for *path*."""
+    try:
+        before = os.lstat(path)
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(before.st_mode)
+        or not stat.S_ISREG(before.st_mode)
+        or is_reparse_point(before)
+    ):
+        return None
+    fields = stat_fields(before)
+    try:
+        digest = sha256_file(path)
+        after = os.lstat(path)
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(after.st_mode)
+        or not stat.S_ISREG(after.st_mode)
+        or stat_fields(after) != fields
+    ):
+        return None
+    result: Dict[str, object] = dict(fields)
+    result["sha256"] = digest
+    return result
 
 
 def exact_path_key(path: str) -> str:
@@ -96,6 +123,9 @@ def names_alias(first: str, second: str) -> bool:
         return True
     if os.name != "nt":
         return False
+    import ctypes
+    from ctypes import wintypes
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     compare = kernel32.CompareStringOrdinal
     compare.argtypes = [

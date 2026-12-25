@@ -172,24 +172,21 @@ from . import clip_normalizer
 from . import config
 from . import day_folders
 from . import index_rebuild
-from .recording_identity import IDENTITY_CSV_NAME
 from . import streams_config
 from . import tool_outcome
 from . import tool_watchdog
-from .day_folders import recording_day_from_folder_name
+from .day_folders import (
+    IDENTITY_CSV_NAME,
+    RECOVERY_LEDGER_NAME,
+    recording_day_from_folder_name,
+)
 from .file_safety import (
     directory_is_case_sensitive,
     exact_path_key,
+    file_content_identity,
     identity_matches,
     is_reparse_point,
     names_alias,
-)
-from .recording_claims import RecordingClaimBook
-from .recovery_ledger import (
-    RECOVERY_LEDGER_NAME,
-    RECOVERY_LEDGER_VERSION,
-    RecoveryLedger,
-    file_content_identity,
 )
 
 logger = logging.getLogger(__name__)
@@ -1766,7 +1763,12 @@ def build_decoded_facts_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
-def build_converted_count_command(tool_path: str, path: str) -> List[str]:
+def build_converted_count_command(
+    tool_path: str,
+    path: str,
+    *,
+    continuous_picture_clock: bool = False,
+) -> List[str]:
     """Return the command that counts *path*'s pictures through the day's conversion.
 
     ``fps=30`` is the last filter every re-encoded picture goes through, so this
@@ -1781,7 +1783,33 @@ def build_converted_count_command(tool_path: str, path: str) -> List[str]:
     picture, which is what a copy or a day file of this project's own making
     always is; a Clip's own shape is still read from one written frame, because a
     phone's rotation note is not visible in the stored numbers.
+
+    With *continuous_picture_clock* the count reads the admitted source through
+    the same Windows re-timed timing rules as the writer: the picture graph
+    stays alive across an in-Clip size change, geometry and pixel format are
+    normalised onto one fixed analysis raster before the explicit rate filter,
+    and the clock is zeroed once after conversion. Older callers, Android and
+    already-written artifact inspections keep their exact command.
     """
+    if continuous_picture_clock:
+        chain = clip_normalizer.retimed_picture_chain(
+            clip_normalizer.LANDSCAPE
+        )
+        return [
+            tool_path,
+            "-hide_banner",
+            "-nostdin",
+            "-v", "info",
+            "-nostats",
+            "-progress", "pipe:1",
+            "-reinit_filter:v:0", "0",
+            "-i", path,
+            "-map", "0:v:0",
+            "-vf", chain,
+            "-fps_mode", "passthrough",
+            "-f", "null",
+            "-",
+        ]
     return [
         tool_path,
         "-hide_banner",
@@ -2221,6 +2249,24 @@ def build_source_packets_command(tool_path: str, path: str) -> List[str]:
     ]
 
 
+def build_source_picture_frames_command(tool_path: str, path: str) -> List[str]:
+    """Return the complete selected-stream read of decoded picture timestamps.
+
+    Each decoded presented picture prints its presentation timestamp and
+    best-effort timestamp in the picture stream's own time base. The bounded
+    reducer checks that they agree and strictly increase, then keeps only a
+    count, endpoints and one ordered sequence digest.
+    """
+    return [
+        resolve_ffprobe_path(tool_path),
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "frame=pts,best_effort_timestamp",
+        "-of", "compact",
+        path,
+    ]
+
+
 def build_source_audio_packets_command(tool_path: str, path: str) -> List[str]:
     """Return the ffprobe command that streams the first sound stream's packets."""
     return [
@@ -2362,7 +2408,7 @@ def _parse_source_record(
         return None, {}, False
     pieces = stripped.split("|")
     section = pieces[0].strip()
-    if section not in ("format", "stream", "packet"):
+    if section not in ("format", "stream", "packet", "frame"):
         return None, {}, True
     fields: Dict[str, str] = {}
     malformed = False
@@ -2649,6 +2695,26 @@ class SourcePacketsEvidence(_FailureMarkers):
     unsafe: bool = False
     sequence_digest: str = ""
     payload_hash_seen: bool = False
+
+
+@dataclass(frozen=True)
+class SourcePictureFramesEvidence(_FailureMarkers):
+    """Fixed-size summary of the decoded presented picture timestamps.
+
+    No per-picture timestamps are retained. The count, first and last
+    timestamps and one ordered digest are enough to verify a bounded
+    one-to-one match against independently proved presentation starts.
+    """
+
+    seen: bool = False
+    count: int = 0
+    first_pts: Optional[int] = None
+    last_pts: Optional[int] = None
+    sequence_digest: str = ""
+    ordering_unsafe: bool = False
+    truncated: bool = False
+    malformed: bool = False
+    unsafe: bool = False
 
 
 SOURCE_AUDIO_FRAME_GAP_LIMIT = 1024
@@ -3402,6 +3468,64 @@ class SourcePacketsReducer(_ToolEvidenceReducer):
         return super().retained_bytes() + 480
 
 
+class SourcePictureFramesReducer(_ToolEvidenceReducer):
+    """Folds decoded presented picture timestamps into fixed-size facts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen = False
+        self._count = 0
+        self._first_pts: Optional[int] = None
+        self._last_pts: Optional[int] = None
+        self._ordering_unsafe = False
+        self._truncated = False
+        self._malformed = False
+        self._sequence = hashlib.blake2b(digest_size=16)
+
+    def record(self, text: str, truncated: bool) -> None:
+        if truncated:
+            self._truncated = True
+            return
+        section, fields, malformed = _parse_source_record(text)
+        if malformed:
+            self._malformed = True
+        if section is None:
+            return
+        if section != "frame":
+            return
+        pts = _parse_exact_integer(fields.get("pts"))
+        best_effort = _parse_exact_integer(fields.get("best_effort_timestamp"))
+        if pts is None or best_effort is None or pts != best_effort:
+            self._malformed = True
+            return
+        if self._last_pts is not None and pts <= self._last_pts:
+            self._ordering_unsafe = True
+        self._seen = True
+        self._count += 1
+        if self._first_pts is None:
+            self._first_pts = pts
+        self._last_pts = pts
+        self._sequence.update(f"{pts}\n".encode("utf-8"))
+
+    def facts(self) -> SourcePictureFramesEvidence:
+        return SourcePictureFramesEvidence(
+            seen=self._seen,
+            count=self._count,
+            first_pts=self._first_pts,
+            last_pts=self._last_pts,
+            sequence_digest=self._sequence.hexdigest() if self._seen else "",
+            ordering_unsafe=self._ordering_unsafe,
+            truncated=self._truncated,
+            malformed=self._malformed,
+            unsafe=self._truncated or self._malformed or self._ordering_unsafe,
+            disk_full=self._markers.disk_full,
+            empty_sound=self._markers.empty_sound,
+        )
+
+    def retained_bytes(self) -> int:
+        return super().retained_bytes() + 320
+
+
 class SourceAudioFramesReducer(_ToolEvidenceReducer):
     """Fold the complete ``ashowinfo`` decoded source sound frame report."""
 
@@ -3678,6 +3802,15 @@ def parse_source_packets(output: str) -> SourcePacketsEvidence:
     return reducer.facts()
 
 
+def parse_source_picture_frames(output: str) -> SourcePictureFramesEvidence:
+    """Parse a legacy full-text compact ffprobe decoded-picture report."""
+    reducer = SourcePictureFramesReducer()
+    reducer.stream(output or "")
+    for line in (output or "").splitlines():
+        reducer.record(line, False)
+    return reducer.facts()
+
+
 def build_sound_overlap_command(
     tool_path: str,
     path: str,
@@ -3749,6 +3882,8 @@ def reducer_for_command(command: Sequence[str]):
     if "-show_entries" in arguments:
         index = arguments.index("-show_entries")
         entries = arguments[index + 1] if index + 1 < len(arguments) else ""
+        if "frame=" in entries:
+            return SourcePictureFramesReducer()
         if "packet=" in entries:
             return SourcePacketsReducer()
         if "format=" in entries or "stream=" in entries:
@@ -3961,6 +4096,37 @@ def source_packets_from_outcome(outcome) -> SourcePacketsEvidence:
     """Return exact packet-interval summary from a bounded or legacy outcome."""
     return _source_facts_from_outcome(
         outcome, SourcePacketsEvidence, "source packet report", parse_source_packets
+    )
+
+
+def source_picture_frames_from_outcome(
+    outcome,
+) -> SourcePictureFramesEvidence:
+    """Return decoded presented picture timing from a bounded or legacy outcome."""
+    return _source_facts_from_outcome(
+        outcome,
+        SourcePictureFramesEvidence,
+        "decoded picture timing report",
+        parse_source_picture_frames,
+    )
+
+
+def presentation_packets_evidence(timeline) -> SourcePacketsEvidence:
+    """Return tiling packet evidence built from proved presentation intervals."""
+    return SourcePacketsEvidence(
+        seen=True,
+        count=int(timeline.picture_count),
+        min_start_ticks=int(timeline.first_start_ticks),
+        max_end_ticks=int(timeline.edit_end_ticks),
+        total_duration_ticks=int(timeline.total_duration_ticks),
+        gap_ticks=0,
+        overlap_ticks=0,
+        non_tiling=False,
+        tiling_mismatch_ticks=0,
+        truncated=False,
+        malformed=False,
+        unsafe=False,
+        payload_hash_seen=False,
     )
 
 
@@ -5072,6 +5238,345 @@ class ExactReview:
     day_verdict: object = None
     copy_measurement: object = None
     day_measurement: object = None
+
+
+# Closed named routes for one complete scratch repair attempt. A caller admits
+# the route and supplies its baseline operations; the route rules own the
+# rewrite rows, unchanged-retry policy and whether the Windows exact reread and
+# sample correction belong to this route. Raw row lists never leave this table.
+_SCRATCH_ROUTE_SINGLE_FILE_WINDOWS = "single-file-windows"
+_SCRATCH_ROUTE_SINGLE_FILE_ANDROID = "single-file-android"
+_SCRATCH_ROUTE_CONSTITUENT_WINDOWS = "constituent-windows"
+_SCRATCH_ROUTE_CONSTITUENT_ANDROID = "constituent-android"
+_SCRATCH_ROUTE_BUILT_PICTURE_ANDROID = "built-picture-android"
+
+
+@dataclass(frozen=True)
+class _ScratchRouteRules:
+    """Closed retry and rewrite rules for one admitted scratch route."""
+
+    route: str
+    rewrite_rows: Tuple[str, ...]
+    allow_unchanged_retry: bool
+    exact_reread: bool
+    sample_correction: bool
+
+
+_SCRATCH_ROUTE_TABLE: Optional[Dict[str, _ScratchRouteRules]] = None
+
+
+def _scratch_route_table() -> Dict[str, _ScratchRouteRules]:
+    """Build the closed route table once, importing check rows lazily."""
+    global _SCRATCH_ROUTE_TABLE
+    if _SCRATCH_ROUTE_TABLE is None:
+        from . import cleanup_checks
+
+        _SCRATCH_ROUTE_TABLE = {
+            _SCRATCH_ROUTE_SINGLE_FILE_WINDOWS: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_SINGLE_FILE_WINDOWS,
+                rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
+                allow_unchanged_retry=True,
+                exact_reread=True,
+                sample_correction=True,
+            ),
+            _SCRATCH_ROUTE_SINGLE_FILE_ANDROID: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_SINGLE_FILE_ANDROID,
+                rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
+                allow_unchanged_retry=True,
+                exact_reread=False,
+                sample_correction=False,
+            ),
+            _SCRATCH_ROUTE_CONSTITUENT_WINDOWS: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_CONSTITUENT_WINDOWS,
+                rewrite_rows=(cleanup_checks.ROW_F4,),
+                allow_unchanged_retry=True,
+                exact_reread=True,
+                sample_correction=True,
+            ),
+            _SCRATCH_ROUTE_CONSTITUENT_ANDROID: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_CONSTITUENT_ANDROID,
+                rewrite_rows=(cleanup_checks.ROW_F4,),
+                allow_unchanged_retry=True,
+                exact_reread=False,
+                sample_correction=False,
+            ),
+            _SCRATCH_ROUTE_BUILT_PICTURE_ANDROID: _ScratchRouteRules(
+                route=_SCRATCH_ROUTE_BUILT_PICTURE_ANDROID,
+                rewrite_rows=(cleanup_checks.ROW_U4,),
+                allow_unchanged_retry=False,
+                exact_reread=False,
+                sample_correction=False,
+            ),
+        }
+    return _SCRATCH_ROUTE_TABLE
+
+
+def _scratch_route_rules(route: str) -> _ScratchRouteRules:
+    """Return the closed route rules for *route*, refusing unknown routes."""
+    rules = _scratch_route_table().get(route)
+    if rules is None:
+        raise ValueError(f"unknown scratch repair route: {route!r}")
+    return rules
+
+
+class _ScratchRepairAttempt:
+    """One complete scratch repair attempt for an admitted route and artifact.
+
+    The caller admits the route and supplies the owned scratch path plus the
+    baseline write and check operations. This owner keeps one baseline write
+    and check, the route's bounded unchanged retry, the Windows exact reread
+    where the route requires it, and the once-permitted targeted rewrite or
+    sample correction together. It returns a proved artifact with its measured
+    proof, or a typed refusal, unavailable measurement or tool fault carrying
+    the check's stage and diagnostics. It never owns an Original, a join, a
+    final name or the day note.
+    """
+
+    def __init__(
+        self,
+        *,
+        person_name: str,
+        route: str,
+        artifact: str,
+        build_command: Callable[[Optional[float]], Sequence[str]],
+        write: Callable[[Sequence[str]], Optional[Failure]],
+        inspect: Callable[[], Tuple[Optional[ProofProblem], object]],
+        discard_failed: Callable[[], None],
+        on_retry: Optional[Callable[[str], None]] = None,
+        exact_inspect: Optional[Callable[[], "ExactReview"]] = None,
+        correct: Optional[
+            Callable[[object, ProofProblem], Optional[ScratchAttemptOutcome]]
+        ] = None,
+    ) -> None:
+        rules = _scratch_route_rules(route)
+        if rules.exact_reread != (exact_inspect is not None):
+            raise ValueError(
+                f"the {route} route {'requires' if rules.exact_reread else 'does not use'} "
+                "exact reread operations"
+            )
+        if rules.sample_correction != (correct is not None):
+            raise ValueError(
+                f"the {route} route {'requires' if rules.sample_correction else 'does not use'} "
+                "a sample correction operation"
+            )
+        self._person_name = person_name
+        self._route = route
+        self._rules = rules
+        self._artifact = artifact
+        self._build_command = build_command
+        self._write = write
+        self._inspect = inspect
+        self._discard_failed = discard_failed
+        self._on_retry = on_retry
+        self._exact_inspect = exact_inspect
+        self._correct = correct
+
+    def run(self) -> ScratchAttemptOutcome:
+        """Run the route's baseline, bounded retry, exact reread and correction."""
+        from . import cleanup_checks
+
+        rules = self._rules
+        artifact = self._artifact
+        command = self._build_command(None)
+        retried = False
+        while True:
+            write_problem = self._write(command)
+            checked = None
+            measured = None
+            if write_problem is None:
+                checked, measured = self._inspect()
+                if checked is None:
+                    return ScratchAttemptOutcome(
+                        "passed",
+                        measured=measured,
+                        artifact_path=artifact,
+                        used_unchanged_retry=retried,
+                    )
+
+            if checked is not None:
+                row = getattr(checked.verdict, "failed", "")
+                failures = getattr(checked.verdict, "failures", ()) or ()
+                endpoint_refusal = bool(
+                    row in rules.rewrite_rows
+                    or any(item in rules.rewrite_rows for item in failures)
+                )
+                if checked.unavailable and row not in rules.rewrite_rows:
+                    self._discard_failed()
+                    return ScratchAttemptOutcome(
+                        "unavailable", checked=checked, used_unchanged_retry=retried
+                    )
+                if self._exact_inspect is not None and endpoint_refusal:
+                    review = self._exact_inspect()
+                    if review.problem is None:
+                        return ScratchAttemptOutcome(
+                            "exact_passed",
+                            measured=(
+                                review.artifact_measurement
+                                if review.artifact_measurement is not None
+                                else review
+                            ),
+                            checked=checked,
+                            artifact_path=artifact,
+                            used_unchanged_retry=retried,
+                            exact_review=review,
+                        )
+                    if self._correct is not None:
+                        corrected = self._correct(review, checked)
+                        if corrected is not None:
+                            return corrected
+                    self._discard_failed()
+                    return ScratchAttemptOutcome(
+                        "exact_failed",
+                        measured=review,
+                        checked=checked,
+                        used_unchanged_retry=retried,
+                        exact_review=review,
+                    )
+                self._discard_failed()
+                if row in rules.rewrite_rows:
+                    decision = cleanup_checks.sound_rewrite_decision(
+                        checked.verdict, stage=checked.stage
+                    )
+                    if decision.unavailable:
+                        return ScratchAttemptOutcome(
+                            "unavailable",
+                            checked=checked,
+                            decision=decision,
+                            used_unchanged_retry=retried,
+                        )
+                    if not decision.rewrite_allowed:
+                        return ScratchAttemptOutcome(
+                            "no_target",
+                            checked=checked,
+                            decision=decision,
+                            used_unchanged_retry=retried,
+                        )
+                    replacement_payload = None
+
+                    def write_replacement(target: float) -> Optional[Failure]:
+                        return self._write(self._build_command(target))
+
+                    def inspect_replacement() -> Optional[Failure]:
+                        nonlocal replacement_payload
+                        replacement, payload = self._inspect()
+                        if replacement is None:
+                            replacement_payload = payload
+                            return None
+                        self._discard_failed()
+                        return self._after_targeted_rewrite_failure(replacement)
+
+                    rewrote, rewrite_problem, wrote = self._one_targeted_rewrite(
+                        self._person_name,
+                        artifact,
+                        decision,
+                        write=write_replacement,
+                        inspect=inspect_replacement,
+                    )
+                    if rewrite_problem is not None:
+                        self._discard_failed()
+                        return ScratchAttemptOutcome(
+                            "rewrite_failed",
+                            measured=replacement_payload,
+                            checked=checked,
+                            decision=decision,
+                            rewrite_problem=rewrite_problem,
+                            write_failed=not wrote,
+                            used_unchanged_retry=retried,
+                        )
+                    return ScratchAttemptOutcome(
+                        "rewritten" if rewrote else "passed",
+                        measured=replacement_payload,
+                        checked=checked,
+                        decision=decision,
+                        artifact_path=artifact,
+                        used_unchanged_retry=retried,
+                    )
+
+            may_retry = (
+                rules.allow_unchanged_retry
+                and write_problem is None
+                and not retried
+            )
+            if may_retry:
+                retried = True
+                plain_so_far = (
+                    write_problem.plain
+                    if write_problem is not None
+                    else checked.sentence
+                )
+                if self._on_retry is not None:
+                    self._on_retry(plain_so_far)
+                command = self._build_command(None)
+                continue
+            stop = (
+                "write_failed" if write_problem is not None else "second_failure"
+            )
+            return ScratchAttemptOutcome(
+                stop,
+                measured=measured,
+                checked=checked,
+                write_problem=write_problem,
+                used_unchanged_retry=retried,
+            )
+
+    def _one_targeted_rewrite(
+        self,
+        person_name: str,
+        artifact: str,
+        decision,
+        *,
+        write: Callable[[float], Optional[Failure]],
+        inspect: Callable[[], Optional[Failure]],
+    ) -> Tuple[bool, Optional[Failure], bool]:
+        """Run the shared one-rewrite contract for one failed scratch artifact."""
+        if not decision.rewrite_allowed or decision.target_seconds is None:
+            return False, None, False
+        target = decision.target_seconds
+        logger.warning(
+            f"{person_name}: the {decision.stage} refused '{artifact}' "
+            f"({decision.reason}); its sound is rewritten once to the proved "
+            f"picture end of {target:.6f} seconds."
+        )
+        write_problem = write(target)
+        if write_problem is not None:
+            return True, Failure(
+                plain=(
+                    "the targeted rewrite at the "
+                    f"{decision.stage} could not be written: "
+                    f"{write_problem.plain}"
+                ),
+                detail=write_problem.detail,
+            ), False
+        inspect_problem = inspect()
+        return True, inspect_problem, True
+
+    @staticmethod
+    def _after_targeted_rewrite_failure(problem: ProofProblem) -> Failure:
+        """Return the plain failure after the one permitted rewrite failed."""
+        from . import cleanup_checks
+
+        row = getattr(problem.verdict, "failed", "")
+        if problem.unavailable:
+            sentence = (
+                f"{problem.sentence}; the proof was still unavailable at the "
+                f"{problem.stage} after one targeted rewrite"
+            )
+        elif problem.stage == STAGE_FIXED_COPY and row == cleanup_checks.ROW_F4:
+            sentence = (
+                "the fixed copy's sound does not end with its pictures after one "
+                f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
+            )
+        elif problem.stage == STAGE_SINGLE_FILE and row == cleanup_checks.ROW_D4:
+            sentence = (
+                "the day file's sound does not end with its pictures after one "
+                f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
+            )
+        else:
+            sentence = (
+                f"{problem.sentence} (after one targeted rewrite the "
+                f"{problem.stage} still refused it)"
+            )
+        return Failure(plain=sentence, detail=problem.detail)
 
 
 class ClipSteps:
@@ -6950,6 +7455,7 @@ class DayCleanup:
             shape=shape,
             encoder=encoder,
             box=box,
+            continuous_picture_clock=self._continuous_picture_clock(),
         )
 
     def _build_copy_command(self, source, output, moment, box, *, encoder, sound):
@@ -6965,6 +7471,7 @@ class DayCleanup:
             encoder=encoder,
             tool_path=self._tool_path,
             sound=sound,
+            continuous_picture_clock=self._continuous_picture_clock(),
         )
 
     def _build_group_join_command(self, list_path, output, moment, paths):
@@ -8963,6 +9470,14 @@ class DayCleanup:
     def _android_policy(self) -> bool:
         return self._file_ops is not None
 
+    def _continuous_picture_clock(self) -> bool:
+        """Whether this run's re-timed writes and checks use one continuous clock.
+
+        Windows keeps the picture graph alive through in-Clip size changes;
+        Android keeps its older timing policy so its writes and checks agree.
+        """
+        return not self._android_policy()
+
     def _android_os(self):
         adapter = getattr(self._file_ops, "adapter", None)
         if adapter is not None:
@@ -9092,6 +9607,8 @@ class DayCleanup:
         """
         if self._android_policy():
             return {}
+        from .recovery_ledger import RecoveryLedger
+
         ledger = RecoveryLedger(
             self._day_folder, is_clip_name=is_clip_file_name
         )
@@ -11939,6 +12456,8 @@ class DayCleanup:
         day = self._layout_day or recording_day_from_folder_name(name)
         if day is None:
             return None
+        from .recording_claims import RecordingClaimBook
+
         book = RecordingClaimBook(parent, prefix)
         folder_key = os.path.normcase(os.path.abspath(folder))
         try:
@@ -13329,9 +13848,10 @@ class DayCleanup:
 
         if built_path not in scratch:
             scratch.append(built_path)
-        outcome = self._run_scratch_attempts(
-            person_name,
-            built_path,
+        outcome = _ScratchRepairAttempt(
+            person_name=person_name,
+            route=_SCRATCH_ROUTE_BUILT_PICTURE_ANDROID,
+            artifact=built_path,
             build_command=lambda target: self._build_black_picture_command(
                 path,
                 built_path,
@@ -13344,10 +13864,7 @@ class DayCleanup:
             write=write,
             inspect=inspect_written,
             discard_failed=lambda: self._remove_quietly(built_path),
-            rewrite_rows=(cleanup_checks.ROW_U4,),
-            allow_unchanged_retry=False,
-            retry_write_failures=False,
-        )
+        ).run()
         repaired = False
         measured = outcome.measured
         if outcome.stop == "write_failed":
@@ -13475,6 +13992,7 @@ class DayCleanup:
                 watched,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
+                continuous_picture_clock=self._continuous_picture_clock(),
             ),
             None,
         )
@@ -13742,6 +14260,7 @@ class DayCleanup:
                 self._watch,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
+                continuous_picture_clock=self._continuous_picture_clock(),
             ),
             None,
         )
@@ -13901,6 +14420,15 @@ class DayCleanup:
                             allow_empty_sound_packets=self._android_policy(),
                             allow_small_picture_glitch=True,
                         )
+                        if (
+                            not self._android_policy()
+                            and timing.may_use_presentation_proof
+                        ):
+                            corrected = self._corrected_presentation_timing(
+                                path, header, packets, audio_packets
+                            )
+                            if corrected is not None:
+                                timing = corrected
         except Exception as error:  # tool gone, failed, timeout or bad evidence
             logger.warning(
                 f"Could not measure exact source timing of "
@@ -13915,6 +14443,61 @@ class DayCleanup:
         if timing.usable:
             self._source_timings[key] = timing
         return timing
+
+    def _corrected_presentation_timing(
+        self, path, header, packets, audio_packets
+    ):
+        """Retry a picture-interval refusal through verified MP4 presentation.
+
+        Returns the rebuilt source timing only after the selected track's
+        complete decode/composition tables, edit mapping, and bounded one-to-one
+        match with decoded presented pictures all hold. Any refusal or tool
+        failure leaves the original strict refusal in place.
+        """
+        from . import cleanup_checks
+        from . import source_mp4_timing
+
+        try:
+            timeline = source_mp4_timing.read_picture_presentation_timeline(
+                path, getattr(header, "video_time_base", None)
+            )
+            if timeline.picture_count != getattr(packets, "count", 0):
+                raise source_mp4_timing.PresentationTimelineRefused(
+                    "the proved picture count did not match the packet report"
+                )
+            frame_outcome = self._run(
+                build_source_picture_frames_command(self._tool_path, path)
+            )
+            if outcome_return_code(frame_outcome) != 0:
+                raise source_mp4_timing.PresentationTimelineRefused(
+                    "the decoded picture timing probe failed"
+                )
+            frames = source_picture_frames_from_outcome(frame_outcome)
+            if (
+                frames.count != timeline.picture_count
+                or frames.first_pts != timeline.first_start_ticks
+                or frames.last_pts != timeline.last_start_ticks
+                or frames.sequence_digest != timeline.sequence_digest
+            ):
+                raise source_mp4_timing.PresentationTimelineRefused(
+                    "the decoded presented pictures did not match one-to-one"
+                )
+            corrected_packets = presentation_packets_evidence(timeline)
+            return cleanup_checks.build_source_timing(
+                header,
+                corrected_packets,
+                audio_packets,
+                allow_missing_declaration=self._android_policy(),
+                allow_empty_sound_packets=self._android_policy(),
+                allow_small_picture_glitch=True,
+            )
+        except Exception as error:
+            logger.info(
+                "Corrected picture presentation timing was refused for '%s' (%s).",
+                os.path.basename(path),
+                _one_line(str(error)),
+            )
+            return None
 
     def _cut_and_admit(
         self,
@@ -15276,22 +15859,27 @@ class DayCleanup:
                 )
             return outcome
 
-        attempt = self._run_scratch_attempts(
-            person_name,
-            temporary_path,
+        single_route = (
+            _SCRATCH_ROUTE_SINGLE_FILE_ANDROID
+            if self._android_policy()
+            else _SCRATCH_ROUTE_SINGLE_FILE_WINDOWS
+        )
+        exact_operations = (
+            {"exact_inspect": inspect_exact, "correct": correct_single}
+            if not self._android_policy()
+            else {}
+        )
+        attempt = _ScratchRepairAttempt(
+            person_name=person_name,
+            route=single_route,
+            artifact=temporary_path,
             build_command=build_command,
             write=write,
             inspect=inspect_ordinary,
             discard_failed=lambda: self._remove_quietly(temporary_path),
-            rewrite_rows=(cleanup_checks.ROW_F4, cleanup_checks.ROW_D4),
             on_retry=warn_retry,
-            exact_inspect=(
-                None if self._android_policy() else inspect_exact
-            ),
-            correct=(
-                None if self._android_policy() else correct_single
-            ),
-        )
+            **exact_operations,
+        ).run()
         correction_record = None
         if attempt.stop == "passed":
             if attempt.used_unchanged_retry:
@@ -15850,6 +16438,7 @@ class DayCleanup:
                 day_box=box,
                 shape_reader=self._read_shape,
                 sound_reader=self._sound_reader,
+                continuous_picture_clock=self._continuous_picture_clock(),
             )
         except MachineToolFault:
             raise
@@ -16654,247 +17243,6 @@ class DayCleanup:
             artifact_path=baseline_path,
         )
 
-    def _run_scratch_attempts(
-        self,
-        person_name: str,
-        artifact: str,
-        *,
-        build_command: Callable[[Optional[float]], Sequence[str]],
-        write: Callable[[Sequence[str]], Optional[Failure]],
-        inspect: Callable[[], Tuple[Optional[ProofProblem], object]],
-        discard_failed: Callable[[], None],
-        rewrite_rows: Tuple[str, ...],
-        allow_unchanged_retry: bool = True,
-        retry_write_failures: bool = False,
-        on_retry: Optional[Callable[[str], None]] = None,
-        exact_inspect: Optional[Callable[[], "ExactReview"]] = None,
-        correct: Optional[Callable[[object, ProofProblem], Optional[ScratchAttemptOutcome]]] = None,
-    ) -> ScratchAttemptOutcome:
-        """Write, check, prove exactly, rewrite once or retry for one scratch file.
-
-        One driver for the single-Clip day file, one unit copy and one Built
-        Picture. When a sound-end row refuses and *exact_inspect* is given, the
-        same owned bytes are read with exact presented endpoints before any
-        deletion or rewrite: a full exact pass keeps those bytes, and any failed
-        or unavailable exact proof stops without a write or unchanged retry.
-        Routes without exact proof keep the existing one-rewrite contract; any
-        other completed check failure gets the route's unchanged retry when
-        allowed. A classified write fault stops the affected person unfinished
-        with no repeated identical attempt; a caller must opt in explicitly if
-        an existing non-fault route needs that retry.
-        """
-        from . import cleanup_checks
-
-        command = build_command(None)
-        retried = False
-        while True:
-            write_problem = write(command)
-            checked = None
-            measured = None
-            if write_problem is None:
-                checked, measured = inspect()
-                if checked is None:
-                    return ScratchAttemptOutcome(
-                        "passed",
-                        measured=measured,
-                        used_unchanged_retry=retried,
-                    )
-
-            if checked is not None:
-                row = getattr(checked.verdict, "failed", "")
-                failures = getattr(checked.verdict, "failures", ()) or ()
-                endpoint_refusal = bool(
-                    row in rewrite_rows
-                    or any(item in rewrite_rows for item in failures)
-                )
-                if checked.unavailable and row not in rewrite_rows:
-                    discard_failed()
-                    return ScratchAttemptOutcome(
-                        "unavailable", checked=checked, used_unchanged_retry=retried
-                    )
-                if exact_inspect is not None and endpoint_refusal:
-                    review = exact_inspect()
-                    if review.problem is None:
-                        return ScratchAttemptOutcome(
-                            "exact_passed",
-                            measured=(
-                                review.artifact_measurement
-                                if review.artifact_measurement is not None
-                                else review
-                            ),
-                            checked=checked,
-                            artifact_path=artifact,
-                            used_unchanged_retry=retried,
-                            exact_review=review,
-                        )
-                    if correct is not None:
-                        corrected = correct(review, checked)
-                        if corrected is not None:
-                            return corrected
-                    discard_failed()
-                    return ScratchAttemptOutcome(
-                        "exact_failed",
-                        measured=review,
-                        checked=checked,
-                        used_unchanged_retry=retried,
-                        exact_review=review,
-                    )
-                discard_failed()
-                if row in rewrite_rows:
-                    decision = cleanup_checks.sound_rewrite_decision(
-                        checked.verdict, stage=checked.stage
-                    )
-                    if decision.unavailable:
-                        return ScratchAttemptOutcome(
-                            "unavailable",
-                            checked=checked,
-                            decision=decision,
-                            used_unchanged_retry=retried,
-                        )
-                    if not decision.rewrite_allowed:
-                        return ScratchAttemptOutcome(
-                            "no_target",
-                            checked=checked,
-                            decision=decision,
-                            used_unchanged_retry=retried,
-                        )
-                    replacement_payload = None
-
-                    def write_replacement(target: float) -> Optional[Failure]:
-                        return write(build_command(target))
-
-                    def inspect_replacement() -> Optional[Failure]:
-                        nonlocal replacement_payload
-                        replacement, payload = inspect()
-                        if replacement is None:
-                            replacement_payload = payload
-                            return None
-                        discard_failed()
-                        return self._after_targeted_rewrite_failure(replacement)
-
-                    rewrote, rewrite_problem, wrote = self._one_targeted_rewrite(
-                        person_name,
-                        artifact,
-                        decision,
-                        write=write_replacement,
-                        inspect=inspect_replacement,
-                    )
-                    if rewrite_problem is not None:
-                        discard_failed()
-                        return ScratchAttemptOutcome(
-                            "rewrite_failed",
-                            measured=replacement_payload,
-                            checked=checked,
-                            decision=decision,
-                            rewrite_problem=rewrite_problem,
-                            write_failed=not wrote,
-                            used_unchanged_retry=retried,
-                        )
-                    return ScratchAttemptOutcome(
-                        "rewritten" if rewrote else "passed",
-                        measured=replacement_payload,
-                        checked=checked,
-                        decision=decision,
-                        used_unchanged_retry=retried,
-                    )
-
-            may_retry = (
-                allow_unchanged_retry
-                and (write_problem is None or retry_write_failures)
-                and not retried
-            )
-            if may_retry:
-                retried = True
-                plain_so_far = (
-                    write_problem.plain
-                    if write_problem is not None
-                    else checked.sentence
-                )
-                if on_retry is not None:
-                    on_retry(plain_so_far)
-                command = build_command(None)
-                continue
-            stop = (
-                "write_failed"
-                if write_problem is not None and not retry_write_failures
-                else "second_failure"
-            )
-            return ScratchAttemptOutcome(
-                stop,
-                measured=measured,
-                checked=checked,
-                write_problem=write_problem,
-                used_unchanged_retry=retried,
-            )
-
-    def _one_targeted_rewrite(
-        self,
-        person_name: str,
-        artifact: str,
-        decision,
-        *,
-        write: Callable[[float], Optional[Failure]],
-        inspect: Callable[[], Optional[Failure]],
-    ) -> Tuple[bool, Optional[Failure], bool]:
-        """Run the shared one-rewrite contract for one failed scratch artifact.
-
-        *decision* is ``cleanup_checks.sound_rewrite_decision(...)``. The rewrite
-        is allowed only when it names a measured target on the proved clock.
-        ``write`` receives that target, replaces the scratch file, and returns a
-        :class:`Failure` only when the tool could not write it. ``inspect`` reads
-        the replacement from scratch and returns its failure, if any. Returns
-        whether a rewrite ran, its failure, and whether the replacement write
-        itself succeeded; the caller owns the route's report.
-        """
-        if not decision.rewrite_allowed or decision.target_seconds is None:
-            return False, None, False
-        target = decision.target_seconds
-        logger.warning(
-            f"{person_name}: the {decision.stage} refused '{artifact}' "
-            f"({decision.reason}); its sound is rewritten once to the proved "
-            f"picture end of {target:.6f} seconds."
-        )
-        write_problem = write(target)
-        if write_problem is not None:
-            return True, Failure(
-                plain=(
-                    "the targeted rewrite at the "
-                    f"{decision.stage} could not be written: "
-                    f"{write_problem.plain}"
-                ),
-                detail=write_problem.detail,
-            ), False
-        inspect_problem = inspect()
-        return True, inspect_problem, True
-
-    @staticmethod
-    def _after_targeted_rewrite_failure(problem: ProofProblem) -> Failure:
-        """Return the plain failure after the one permitted rewrite failed."""
-        from . import cleanup_checks
-
-        row = getattr(problem.verdict, "failed", "")
-        if problem.unavailable:
-            sentence = (
-                f"{problem.sentence}; the proof was still unavailable at the "
-                f"{problem.stage} after one targeted rewrite"
-            )
-        elif problem.stage == STAGE_FIXED_COPY and row == cleanup_checks.ROW_F4:
-            sentence = (
-                "the fixed copy's sound does not end with its pictures after one "
-                f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
-            )
-        elif problem.stage == STAGE_SINGLE_FILE and row == cleanup_checks.ROW_D4:
-            sentence = (
-                "the day file's sound does not end with its pictures after one "
-                f"targeted rewrite: {problem.verdict.reason} (the {problem.stage})"
-            )
-        else:
-            sentence = (
-                f"{problem.sentence} (after one targeted rewrite the "
-                f"{problem.stage} still refused it)"
-            )
-        return Failure(plain=sentence, detail=problem.detail)
-
     @staticmethod
     def _copy_problem(verdict) -> str:
         """Return the one sentence a human reads for a Fixed Copy that failed.
@@ -17316,7 +17664,13 @@ class DayCleanup:
         or unsafe bounded feed is not a clean unanswered conversion and raises
         :class:`EvidenceUnavailable` instead.
         """
-        outcome = self._run(build_converted_count_command(self._tool_path, path))
+        outcome = self._run(
+            build_converted_count_command(
+                self._tool_path,
+                path,
+                continuous_picture_clock=self._continuous_picture_clock(),
+            )
+        )
         converted = decoded_facts_from_outcome(outcome)
         return_code = outcome_return_code(outcome)
         if return_code != 0:
@@ -17883,22 +18237,27 @@ class DayCleanup:
                     f"({plain_so_far}); it is written once more."
                 )
 
-            attempt = self._run_scratch_attempts(
-                person_name,
-                copy_path,
+            constituent_route = (
+                _SCRATCH_ROUTE_CONSTITUENT_ANDROID
+                if self._android_policy()
+                else _SCRATCH_ROUTE_CONSTITUENT_WINDOWS
+            )
+            exact_operations = (
+                {"exact_inspect": inspect_exact, "correct": correct_copy}
+                if not self._android_policy()
+                else {}
+            )
+            attempt = _ScratchRepairAttempt(
+                person_name=person_name,
+                route=constituent_route,
+                artifact=copy_path,
                 build_command=build_command,
                 write=write,
                 inspect=inspect,
                 discard_failed=lambda: self._remove_quietly(copy_path),
-                rewrite_rows=(cleanup_checks.ROW_F4,),
                 on_retry=warn_retry,
-                exact_inspect=(
-                    None if self._android_policy() else inspect_exact
-                ),
-                correct=(
-                    None if self._android_policy() else correct_copy
-                ),
-            )
+                **exact_operations,
+            ).run()
             if attempt.stop == "corrected":
                 measured = attempt.measured
                 copy_path = attempt.artifact_path
@@ -18196,6 +18555,7 @@ class DayCleanup:
             day_box=day_box,
             shape_reader=self._read_shape,
             sound_reader=self._sound_reader,
+            continuous_picture_clock=self._continuous_picture_clock(),
         )
         if require_exact and measured is not None:
             exact = cleanup_checks.read_exact_for_copy(
