@@ -1327,6 +1327,7 @@ def make_engine(
     leftover_originals="finish",
     requested_encoder=None,
     repair=None,
+    hardware_only=False,
 ):
     """Build the engine with every boundary faked.
 
@@ -1389,6 +1390,7 @@ def make_engine(
         leftover_originals=leftover_originals,
         requested_encoder=requested_encoder,
         repair=repair,
+        hardware_only=hardware_only,
     )
 
 

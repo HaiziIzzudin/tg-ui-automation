@@ -178,6 +178,7 @@ from . import tool_outcome
 from . import tool_watchdog
 from .day_folders import (
     IDENTITY_CSV_NAME,
+    PROMOTION_LEDGER_NAME,
     RECOVERY_LEDGER_NAME,
     recording_day_from_folder_name,
 )
@@ -7183,6 +7184,7 @@ _STOP_BLOCKED_MUTATION_PREFIXES = (
     "adopting an unrecorded day file",
     "recovering a legacy day file",
     "reconciling cleanup recovery records",
+    "reconciling hardware promotion records",
     "disposing leftover Originals",
 )
 
@@ -7264,9 +7266,12 @@ class DayCleanup:
         mutation_guard=None,
         hardware_check=None,
         process_supervisor=None,
+        hardware_only: bool = False,
     ) -> None:
         self._gate = gate
         self._hardware_check = hardware_check
+        self._hardware_only = bool(hardware_only)
+        self._promotion_holds: set = set()
         # Optional cooperative stop check for a planned reboot handoff. It is
         # consulted only between whole persons/groups, never during a
         # publication or disposition step already in flight.
@@ -8414,6 +8419,7 @@ class DayCleanup:
         self._guard_waited = False
         self._recovery_failed = {}
         self._recovery_handled = set()
+        self._promotion_holds = set()
         self._receipt_claim_problems = {}
         self._pictureless_proofs = {}
         self._disposition_identities = {}
@@ -10002,33 +10008,194 @@ class DayCleanup:
 
     @_guarded_mutation("reconciling cleanup recovery records")
     def _reconcile_recovery(self, layout: DayLayout) -> RecoveryOutcome:
-        if self._disposition is None:
-            return RecoveryOutcome()
-        hook = getattr(self._disposition, "reconcile", None)
-        if hook is None:
-            return RecoveryOutcome()
-        context = RecoveryContext(
-            day_folder=self._day_folder,
-            note=self._note,
-            layout=layout,
-            file_ops=self._file_ops,
-            input_guard=self._input_guard,
-            before_change=self._before_recovery_change,
+        outcome = RecoveryOutcome()
+        if self._disposition is not None:
+            hook = getattr(self._disposition, "reconcile", None)
+            if hook is not None:
+                context = RecoveryContext(
+                    day_folder=self._day_folder,
+                    note=self._note,
+                    layout=layout,
+                    file_ops=self._file_ops,
+                    input_guard=self._input_guard,
+                    before_change=self._before_recovery_change,
+                )
+                try:
+                    outcome = hook(context)
+                except Exception as error:
+                    return RecoveryOutcome(
+                        fatal=(
+                            "The recovery records could not be checked before "
+                            "continuing, so nothing was moved or rebuilt: "
+                            f"{_one_line(str(error))}"
+                        )
+                    )
+                if not isinstance(outcome, RecoveryOutcome):
+                    return RecoveryOutcome(
+                        fatal=(
+                            "The recovery check did not return a usable answer; "
+                            "nothing was moved."
+                        )
+                    )
+        if self._file_ops is not None:
+            return outcome
+        promotion = self._reconcile_promotion_records(layout)
+        if promotion.fatal:
+            return RecoveryOutcome(
+                fatal=promotion.fatal,
+                messages=outcome.messages + promotion.messages,
+                changed=outcome.changed,
+            )
+        failed = tuple(outcome.failed) + tuple(promotion.failed)
+        messages = tuple(outcome.messages) + tuple(promotion.messages)
+        handled = tuple(
+            dict.fromkeys(
+                tuple(outcome.handled_persons) + tuple(promotion.handled_persons)
+            )
+        )
+        return RecoveryOutcome(
+            failed=failed,
+            messages=messages,
+            changed=bool(outcome.changed or promotion.changed),
+            handled_persons=handled,
+            fatal="",
+        )
+
+    def _reconcile_promotion_records(
+        self, layout: DayLayout
+    ) -> "promotion_record.PromotionRecoveryResult":
+        from . import promotion_record
+
+        if self._note is None:
+            return promotion_record.PromotionRecoveryResult()
+        done_paths = self._recorded_day_file_names()
+        recycled_paths = {
+            record.path.replace("\\", "/")
+            for record in self._note.records(NOTE_RECYCLED)
+            if record.path
+        }
+        result = promotion_record.reconcile_promotion_records(
+            self._day_folder,
+            hardware_only=self._hardware_only,
+            done_paths=done_paths,
+            recycled_paths=recycled_paths,
+            prove_final=self._prove_promoted_record,
+            record_outcome=self._record_promoted_outcome,
+            recycle=self._recycle_promoted_original,
+            dispose_folder=self._dispose_recovered_folder,
+            check_guards=self._promotion_guard_problem,
+        )
+        for path, reason in result.holds_by_path:
+            self._promotion_holds.add(path)
+            if self._note is not None and path:
+                self._note.append_once(
+                    NoteRecord(NOTE_SKIPPED, path=path, detail=reason)
+                )
+        return result
+
+    def _prove_promoted_record(
+        self, final_path: str, record: "promotion_record.PromotionRecord"
+    ) -> Optional[str]:
+        """Repeat the exact final-name proof freshly for a recorded promotion."""
+        from . import cleanup_checks
+
+        clip_paths = []
+        for binding in record.originals:
+            candidate = self._path_of(binding.relative_path)
+            if os.path.isfile(candidate):
+                clip_paths.append(candidate)
+        if not clip_paths:
+            return (
+                "no authorized Original remains to prove the final file freshly"
+            )
+        expectation = self._day_file_expectation(record.person, clip_paths)
+        if not expectation.measured:
+            return expectation.problem or "the Clips do not add up to a day file"
+        if os.path.basename(final_path) != expectation.name:
+            return (
+                f'its name is not the name this day would write, '
+                f'"{expectation.name}"'
+            )
+        try:
+            proof = cleanup_checks.prove_day_file(
+                self._tool_path,
+                final_path,
+                expectation.pieces,
+                self._watch,
+                expected_name=expectation.name,
+                merged=record.record_kind == NOTE_MERGED,
+                groups_joined=self._groups_joined(len(expectation.pieces)),
+                require_exact=True,
+                admitted=expectation.admitted_exact,
+            )
+        except Exception as error:
+            return _one_line(str(error))
+        if not proof.passed:
+            return proof.reason
+        return None
+
+    def _record_promoted_outcome(
+        self, record: "promotion_record.PromotionRecord"
+    ) -> None:
+        """Write the durable completion verdict for a recovered promotion."""
+        for kind, path, detail in record.auxiliary_records:
+            self._note.append_once(NoteRecord(kind, path=path, detail=detail))
+        self._note.append(
+            NoteRecord(
+                record.record_kind,
+                path=record.destination,
+                detail=record.record_detail,
+            )
         )
         try:
-            outcome = hook(context)
-        except Exception as error:
-            return RecoveryOutcome(
-                fatal=(
-                    "The recovery records could not be checked before continuing, "
-                    f"so nothing was moved or rebuilt: {_one_line(str(error))}"
-                )
+            descriptor = os.open(self._note.path, os.O_RDWR)
+        except OSError:
+            descriptor = None
+        if descriptor is not None:
+            try:
+                os.fsync(descriptor)
+            except OSError:
+                pass
+            finally:
+                os.close(descriptor)
+
+    def _recycle_promoted_original(self, path: str) -> None:
+        self._capture_disposition_identity(path)
+        self._recycle_and_record((path,))
+
+    def _dispose_recovered_folder(self, person: str, folder: str) -> None:
+        if not os.path.isdir(folder):
+            return
+        day_file = (
+            self._named_day_file_for(person)
+            or self._unrecorded_day_file_for(person)
+            or ""
+        )
+        if not day_file:
+            return
+        self._dispose_person_folder(
+            PromotedDay(
+                person=person,
+                person_folder=folder,
+                day_file=day_file,
+                folders=self._active_folders(folder),
             )
-        if not isinstance(outcome, RecoveryOutcome):
-            return RecoveryOutcome(
-                fatal="The recovery check did not return a usable answer; nothing was moved."
+        )
+
+    def _promotion_guard_problem(
+        self, action: str, record: "promotion_record.PromotionRecord"
+    ) -> Optional[str]:
+        if self._input_guard is not None:
+            problem = self._guard_recheck("commit")
+            if problem is not None:
+                return problem
+        folder = day_folders.person_folder_path(self._day_folder, record.person)
+        recording_hold = self._folder_recording_hold(folder)
+        if recording_hold:
+            return (
+                f"{action} was refused because the Person Folder {recording_hold}"
             )
-        return outcome
+        return None
 
     def _before_recovery_change(self, action: str) -> Optional[str]:
         if self._input_guard is None:
@@ -10738,6 +10905,15 @@ class DayCleanup:
         intruder = self._unrecorded_day_file_for(person_name)
         if intruder is None:
             return None
+
+        if self._hardware_only:
+            return self._block_stray_day_file(
+                person_name,
+                intruder,
+                "no hardware promotion record explains this final file, so "
+                "hardware-only mode holds it without adopting, moving or "
+                "overwriting it",
+            )
 
         if self.stray_day_file == STRAY_DAY_FILE_PARK:
             if self._park_stray_day_file(person_name, intruder):
@@ -12071,6 +12247,132 @@ class DayCleanup:
 
     @_guarded_mutation("publishing a day file or disposing Originals")
     def _promote_day_file(
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        temporary_path: str,
+        final_path: str,
+        record_kind: str,
+        record_detail: str,
+        prove: Callable[[str], Optional[str]],
+        silenced: Sequence[str] = (),
+        built_pictures: bool = True,
+    ) -> Union[PromotedDay, PersonResult]:
+        """Publish a finished day file; hardware-only output binds a record first."""
+        if not self._hardware_only:
+            return self._promote_day_file_ordinary(
+                person_name,
+                healed,
+                temporary_path,
+                final_path,
+                record_kind,
+                record_detail,
+                prove,
+                silenced,
+                built_pictures,
+            )
+        return self._promote_day_file_with_record(
+            person_name,
+            healed,
+            temporary_path,
+            final_path,
+            record_kind,
+            record_detail,
+            prove,
+            silenced,
+            built_pictures,
+        )
+
+    def _promote_day_file_with_record(
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        temporary_path: str,
+        final_path: str,
+        record_kind: str,
+        record_detail: str,
+        prove: Callable[[str], Optional[str]],
+        silenced: Sequence[str] = (),
+        built_pictures: bool = True,
+    ) -> Union[PromotedDay, PersonResult]:
+        """Bind the narrow promotion record before the ordinary move."""
+        from . import promotion_record
+
+        authorized: List[str] = []
+        seen = set()
+        for path in (
+            list(healed.originals)
+            + list(self._empty_originals_for(person_name))
+            + list(self._verified_stub_paths(person_name))
+            + list(self._verified_pictureless_paths(person_name))
+        ):
+            if not os.path.isfile(path):
+                continue
+            key = exact_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            authorized.append(path)
+        try:
+            bindings = promotion_record.freeze_originals(
+                self._day_folder, authorized
+            )
+            record = promotion_record.bind_promotion_record(
+                day_folder=self._day_folder,
+                person=person_name,
+                staged_path=temporary_path,
+                final_path=final_path,
+                originals=bindings,
+                record_kind=record_kind,
+                record_detail=record_detail,
+            )
+            promotion_record.append_promotion_record(self._day_folder, record)
+        except promotion_record.PromotionRecordError as error:
+            return self._promotion_failed(
+                person_name,
+                "the day file was not moved because its promotion could not be "
+                f"bound durably: {error}",
+                self._relative(temporary_path),
+            )
+        try:
+            result = self._promote_day_file_ordinary(
+                person_name,
+                healed,
+                temporary_path,
+                final_path,
+                record_kind,
+                record_detail,
+                prove,
+                silenced,
+                built_pictures,
+            )
+        except BaseException:
+            # The durable record stays for the next run to recognize.
+            raise
+        if isinstance(result, PromotedDay):
+            try:
+                promotion_record.remove_promotion_record(
+                    self._day_folder, record.token
+                )
+            except promotion_record.PromotionRecordError:
+                pass
+            return result
+        done_here = bool(
+            self._done_mark_kind_for(self._relative(final_path))
+        )
+        staged_still_there = os.path.isfile(temporary_path)
+        if not done_here and (
+            staged_still_there or not os.path.lexists(final_path)
+        ):
+            try:
+                promotion_record.remove_promotion_record(
+                    self._day_folder, record.token
+                )
+            except promotion_record.PromotionRecordError:
+                pass
+        return result
+
+    def _promote_day_file_ordinary(
         self,
         person_name: str,
         healed: HealedPerson,
@@ -19691,7 +19993,11 @@ class DayCleanup:
         recorded = self._recorded_day_file_names()
         with os.scandir(self._day_folder) as entries:
             for entry in sorted(entries, key=lambda item: item.name.casefold()):
-                if entry.name == DAY_NOTE_NAME or entry.name.startswith(TEMP_PREFIX):
+                if (
+                    entry.name == DAY_NOTE_NAME
+                    or entry.name == PROMOTION_LEDGER_NAME
+                    or entry.name.startswith(TEMP_PREFIX)
+                ):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     try:
@@ -20062,6 +20368,7 @@ class DayCleanup:
             name == DAY_NOTE_NAME
             or name == RECOVERY_LEDGER_NAME
             or name == IDENTITY_CSV_NAME
+            or name == PROMOTION_LEDGER_NAME
             or name.startswith(TEMP_PREFIX)
         )
 

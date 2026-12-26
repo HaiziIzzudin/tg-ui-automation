@@ -21,6 +21,7 @@ DAY_FOLDER_DATE_FORMAT = "%Y%m%d"
 # Bookkeeping files a cleanup must recognise at the top of a Day Folder on
 # every platform, including the cleanup-only Android bundle.
 RECOVERY_LEDGER_NAME = "cleanup-recovery.json"
+PROMOTION_LEDGER_NAME = "cleanup-promotion.json"
 IDENTITY_CSV_NAME = "recording-identity.csv"
 
 
