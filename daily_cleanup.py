@@ -50,6 +50,7 @@ PROFILE = platform_entry.select_platform()
 CHECK_SWITCH = "--check-cleanup"
 CHECK_SWITCH_SHORT = "--check"
 ENCODER_SWITCH = "--encoder"
+HARDWARE_SWITCH = "--hardware-only"
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ if PROFILE == platform_entry.WINDOWS:
     from core import clip_normalizer
     from core import config
     from core import handoff
+    from core import hardware_encoding
     from core import index_rebuild
     from core import logging_setup
     from core import streams_config
@@ -161,6 +163,15 @@ if PROFILE == platform_entry.WINDOWS:
             help=(
                 "use exactly this video encoder instead of choosing one; fails "
                 "when it is unknown or cannot encode on this machine"
+            ),
+        )
+        parser.add_argument(
+            HARDWARE_SWITCH,
+            dest="hardware_only",
+            action="store_true",
+            help=(
+                "require a proved physical GPU encoder for every new video "
+                "encode; with --check, report hardware readiness only"
             ),
         )
         return parser
@@ -295,6 +306,10 @@ if PROFILE == platform_entry.WINDOWS:
         print_result(result)
         return result.exit_code
 
+    def hardware_probe(tool_path: str):
+        """Return the hardware readiness probe used by the check mode."""
+        return hardware_encoding.HardwareProbe(tool_path=tool_path)
+
     def tool_path_from_settings() -> str:
         """Return the recording tool the settings name, defaulting to ``ffmpeg``."""
         return config.parse_text(
@@ -319,7 +334,12 @@ if PROFILE == platform_entry.WINDOWS:
             list(sys.argv[1:]) if argv is None else list(argv)
         )
         configure_logging()
-        encoder_problem = encoder_name_problem(arguments.encoder)
+        if arguments.hardware_only:
+            encoder_problem = hardware_encoding.hardware_encoder_problem(
+                arguments.encoder
+            )
+        else:
+            encoder_problem = encoder_name_problem(arguments.encoder)
         if encoder_problem is not None:
             logger.error(encoder_problem)
             return EXIT_BAD_INPUT
@@ -331,15 +351,18 @@ if PROFILE == platform_entry.WINDOWS:
                     f"'{day_folder}' is not a folder, so it cannot be checked."
                 )
                 return EXIT_BAD_INPUT
+            extra_arguments = {}
+            if arguments.hardware_only:
+                probe = hardware_probe(tool_path_from_settings())
+                pin = arguments.encoder
+                extra_arguments["hardware_check"] = lambda: probe.check(pin=pin)
+            elif arguments.encoder is not None:
+                extra_arguments["requested_encoder"] = arguments.encoder
             engine = DayCleanup(
                 day_folder,
                 tool_path=tool_path_from_settings(),
                 untrunc_path=untrunc_path_from_settings(),
-                **(
-                    {"requested_encoder": arguments.encoder}
-                    if arguments.encoder is not None
-                    else {}
-                ),
+                **extra_arguments,
             )
             return print_readiness(engine)
 
@@ -359,6 +382,13 @@ if PROFILE == platform_entry.WINDOWS:
                 f"cleaned."
             )
             return EXIT_BAD_INPUT
+        if arguments.hardware_only:
+            _outcome(
+                "Mode: hardware-only. Hardware-only cleanup runs are not available "
+                "in this build yet; only the hardware-only readiness check "
+                "(--check-cleanup --hardware-only) is supported. Nothing was changed."
+            )
+            return EXIT_STOPPED
 
         return run_hand_run(day_folder, arguments.encoder)
 

@@ -7222,8 +7222,10 @@ class DayCleanup:
         scratch_ledger=None,
         scratch_sweeper=None,
         mutation_guard=None,
+        hardware_check=None,
     ) -> None:
         self._gate = gate
+        self._hardware_check = hardware_check
         # Optional cooperative stop check for a planned reboot handoff. It is
         # consulted only between whole persons/groups, never during a
         # publication or disposition step already in flight.
@@ -7725,23 +7727,60 @@ class DayCleanup:
         ready = True
         problem = ""
 
-        capability = self._capability_probe()
-        if capability.ready:
-            lines.append(f"Recording tool: ready. {capability.reason}")
-        else:
-            ready = False
-            if self._requested_encoder is not None:
-                lines.append(f"Recording tool: {capability.reason}")
-            else:
-                lines.append(
-                    f"Recording tool: {capability.reason} Set STREAMS_FFMPEG_PATH "
-                    f"(default '{clip_normalizer.DEFAULT_VIDEO_TOOL}') to the tool's "
-                    f"location, then check again."
+        if self._hardware_check is not None:
+            try:
+                hardware = self._hardware_check()
+            except Exception as error:
+                logger.warning(
+                    f"Hardware readiness could not be checked: {error}"
                 )
-            problem = (
-                "the recording tool is not ready (see the line above); nothing "
-                "was changed"
-            )
+                hardware = None
+                lines.append(
+                    "Recording tool: hardware readiness could not be checked "
+                    f"({error}). Nothing was changed."
+                )
+                ready = False
+                problem = (
+                    "the recording tool is not ready (see the line above); nothing "
+                    "was changed"
+                )
+            if hardware is not None:
+                lines.extend(hardware.report_lines())
+                if hardware.recording_ready:
+                    lines.append(f"Recording tool: ready. {hardware.recording_reason}")
+                elif hardware.tool_problem:
+                    lines.append(
+                        f"Recording tool: {hardware.recording_reason} Set "
+                        f"STREAMS_FFMPEG_PATH (default "
+                        f"'{clip_normalizer.DEFAULT_VIDEO_TOOL}') to the tool's "
+                        f"location, then check again."
+                    )
+                else:
+                    lines.append(f"Recording tool: {hardware.recording_reason}")
+                if not hardware.ready:
+                    ready = False
+                    problem = hardware.problem or (
+                        "the recording tool is not ready (see the line above); "
+                        "nothing was changed"
+                    )
+        else:
+            capability = self._capability_probe()
+            if capability.ready:
+                lines.append(f"Recording tool: ready. {capability.reason}")
+            else:
+                ready = False
+                if self._requested_encoder is not None:
+                    lines.append(f"Recording tool: {capability.reason}")
+                else:
+                    lines.append(
+                        f"Recording tool: {capability.reason} Set STREAMS_FFMPEG_PATH "
+                        f"(default '{clip_normalizer.DEFAULT_VIDEO_TOOL}') to the tool's "
+                        f"location, then check again."
+                    )
+                problem = (
+                    "the recording tool is not ready (see the line above); nothing "
+                    "was changed"
+                )
 
         if self._repair is not None:
             repair_readiness = self._repair.check_readiness()
