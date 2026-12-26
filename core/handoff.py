@@ -554,14 +554,13 @@ def _day_folder_stat_key(day_folder: Optional[str]) -> Optional[List[int]]:
 
 
 def _identity_suffix(identity: ProcessIdentity) -> str:
+    # A live process id is unique on this machine; the exact creation time is
+    # kept inside the marker and compared on every force-eligibility read, so a
+    # tiny clock-conversion difference between two readers cannot hide a live
+    # invocation's own checkpoint.
     if identity.pid is None:
         return ""
-    create_time = identity.create_time
-    if isinstance(create_time, (int, float)) and not isinstance(create_time, bool):
-        stamp = f"{float(create_time):.6f}".replace(".", "_")
-    else:
-        stamp = "unknown"
-    return f"-{int(identity.pid)}-{stamp}"
+    return f"-{int(identity.pid)}"
 
 
 def _worker_paths(
