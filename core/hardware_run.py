@@ -86,6 +86,8 @@ class GroupAttemptOutcome:
     records: Tuple[NoteRecord, ...]
     messages: Tuple[str, ...]
     day_look: Optional[object]
+    hardware_failures: Tuple[object, ...] = ()
+    encode_intervals: Tuple[object, ...] = ()
 
 
 def _scratch_token(run_token: str, person: str, attempt: int) -> str:
@@ -188,6 +190,7 @@ def plan_group_attempt(
     except BaseException:
         shutil.rmtree(note_dir, ignore_errors=True)
         raise
+    worker._attempt_person = person
     if cancel_requested is not None:
         parent_stop = worker._stop_requested
 
@@ -227,6 +230,10 @@ def run_group_attempt(attempt: GroupAttempt) -> GroupAttemptOutcome:
         records = tuple(all_records[attempt.baseline_records :])
         messages = tuple(worker._run_messages)
         look = worker._day_looks.get(attempt.person)
+        failures = tuple(getattr(worker, "_hardware_failures", ()) or ())
+        intervals = tuple(
+            getattr(worker, "_hardware_encode_intervals", ()) or ()
+        )
     finally:
         attempt.cleanup_scratch()
     return GroupAttemptOutcome(
@@ -235,6 +242,8 @@ def run_group_attempt(attempt: GroupAttempt) -> GroupAttemptOutcome:
         records=records,
         messages=messages,
         day_look=look,
+        hardware_failures=failures,
+        encode_intervals=intervals,
     )
 
 

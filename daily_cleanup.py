@@ -382,12 +382,20 @@ if PROFILE == platform_entry.WINDOWS:
         if hardware_only:
             probe = hardware_probe(tool_path_from_settings())
             hardware_check, resolver = _hardware_probe_runner(probe, encoder)
+
+            def hardware_reprobe(target):
+                method = getattr(probe, "reprobe_busy", None)
+                if method is None:
+                    return None
+                return method(target)
+
             extra.update(
                 {
                     "hardware_only": True,
                     "hardware_pin": encoder,
                     "hardware_check": hardware_check,
                     "hardware_target_resolver": resolver,
+                    "hardware_reprobe": hardware_reprobe,
                 }
             )
         engine = DayCleanup(

@@ -891,6 +891,123 @@ def _busy_diagnosis(output: str) -> bool:
     return any(pattern in lowered for pattern in patterns)
 
 
+# Runtime fault classification.  Only clearly target-specific initialization or
+# encoding failures may quarantine a target and earn a whole-group replacement.
+# Ambiguous input, proof, disk and publication failures deliberately match
+# nothing here and keep the ordinary safe refusal rules.
+_DISK_FAILURE_MARKERS = (
+    "no space left on device",
+    "disk full",
+    "not enough space",
+    "insufficient disk",
+)
+_ADAPTER_FAILURE_MARKERS = (
+    "no nvenc capable devices found",
+    "nvenc capable devices found",
+    "cannot load nvcuda",
+    "failed to load nvcuda",
+    "nvcuda.dll",
+    "minimum required nvidia driver",
+    "driver does not support",
+    "device not found",
+    "no such device",
+    "device removed",
+    "dxgi_error_device_removed",
+    "dxgi_error_device_hung",
+    "device creation failed",
+    "failed to create device",
+    "failed to initialize device",
+    "failed to initialise device",
+    "device initialization failed",
+    "device initialisation failed",
+    "amf initialisation failed",
+    "amf initialization failed",
+    "failed to initialise vaapi",
+    "failed to initialize vaapi",
+    "hw device init failed",
+    "hardware device init failed",
+    "cannot initialize hardware",
+    "cannot initialise hardware",
+    "adapter lost",
+    "adapter not found",
+    "adapter unavailable",
+    "gpu lost",
+    "gpu removed",
+    "gpu not found",
+    "gpu unavailable",
+    "failed to open the hardware device",
+    "error opening hardware device",
+    "mfx_err_device_failed",
+    "mfx_err_device_lost",
+)
+_CODEC_FAILURE_MARKERS = (
+    "unsupported profile",
+    "profile not supported",
+    "profile is not supported",
+    "unsupported codec",
+    "codec not supported",
+    "codec is not supported",
+    "unknown encoder",
+    "encoder not found",
+    "no such encoder",
+    "unsupported pixel format",
+    "pixel format not supported",
+    "pixel format is not supported",
+    "unsupported option",
+    "option not found",
+    "error setting option",
+    "failed to set option",
+    "unrecognized option",
+    "preset not supported",
+    "unsupported preset",
+    "profile unknown",
+    "invalid profile",
+    "error while opening encoder",
+    "error opening encoder",
+    "failed to open encoder",
+    "encoder initialization failed",
+    "encoder initialisation failed",
+    "unsupported encoder",
+)
+
+
+def busy_diagnosis(output: str) -> bool:
+    """Return True for an explicitly diagnosed external busy target."""
+    return _busy_diagnosis(str(output or ""))
+
+
+def classify_runtime_failure(output: str) -> str:
+    """Classify a failed hardware encode: busy, adapter, codec, or ''.
+
+    Empty means the failure is not clearly target-specific (or is a disk
+    failure) and must not authorize a target switch.
+    """
+    lowered = str(output or "").lower()
+    if any(marker in lowered for marker in _DISK_FAILURE_MARKERS):
+        return ""
+    if _busy_diagnosis(lowered):
+        return "busy"
+    if any(marker in lowered for marker in _ADAPTER_FAILURE_MARKERS):
+        return "adapter"
+    if any(marker in lowered for marker in _CODEC_FAILURE_MARKERS):
+        return "codec"
+    return ""
+
+
+def target_words(target) -> str:
+    """Return one unambiguous plain label for a proved target."""
+    adapter = getattr(target, "adapter", None)
+    encoder = getattr(target, "encoder", None)
+    binding = getattr(target, "binding", None)
+    if adapter is None or encoder is None or binding is None:
+        return getattr(target, "label", lambda: str(target))()
+    return (
+        f"{adapter.description} [{adapter.identity}] via "
+        f"{getattr(target, 'backend', '')} ({getattr(encoder, 'name', encoder)}, "
+        f"{binding.selector})"
+    )
+
+
 def _progress_values(output: str) -> Tuple[Optional[int], Optional[int]]:
     frames: Optional[int] = None
     microseconds: Optional[int] = None
@@ -995,6 +1112,10 @@ class HardwareProbe:
         # Verdicts are kept for this invocation only, keyed on the physical
         # adapter, executable identity, recipe and explicit binding.
         self._cache: Dict[Tuple, ProbeVerdict] = {}
+        # One bounded busy re-probe per target for this invocation, shared by
+        # startup readiness and runtime retry decisions.
+        self._busy_reprobed: set = set()
+        self._busy_lock = threading.Lock()
 
     def _run(self, command: Sequence[str]) -> CommandOutcome:
         try:
@@ -1151,6 +1272,50 @@ class HardwareProbe:
             return "the test Clip held no decodable sound"
         return None
 
+    def reprobe_busy(
+        self,
+        target: HardwareTarget,
+        box: Optional[clip_normalizer.PictureShape] = None,
+    ) -> Optional[HardwareTarget]:
+        """Spend this target's one runtime busy re-probe after the cooldown.
+
+        Returns the re-proved target when it works, or ``None`` when the
+        allowance was already used or the target is still busy/broken.
+        """
+        if not isinstance(target, HardwareTarget):
+            return None
+        recipe = recipe_for(target.encoder, box) if box is not None else target.recipe
+        candidate = HardwareCandidate(
+            adapter=target.adapter,
+            encoder=target.encoder,
+            backend=target.backend,
+            binding=target.binding,
+        )
+        executable_identity = self._executable_identity(self.tool_path)
+        key = self._cache_key(candidate, recipe, executable_identity)
+        with self._busy_lock:
+            if key in self._busy_reprobed:
+                return None
+            self._busy_reprobed.add(key)
+        self._sleep(BUSY_COOLDOWN_SECONDS)
+        verdict = self._measure(candidate, recipe)
+        if verdict.target is not None:
+            with self._busy_lock:
+                self._cache[key] = verdict
+            return verdict.target
+        reason = verdict.failure
+        if verdict.busy:
+            reason = f"{reason} (still busy after one 30-second re-probe)"
+        final = ProbeVerdict(
+            target=None,
+            failure=reason,
+            busy=False,
+            timed_out=verdict.timed_out,
+        )
+        with self._busy_lock:
+            self._cache[key] = final
+        return None
+
     def check(
         self,
         pin: Optional[str] = None,
@@ -1218,13 +1383,35 @@ class HardwareProbe:
                 failures.append(Skip(subject, verdict.failure))
 
         # One bounded re-probe after the fixed cooldown, only when no other
-        # proved target is already usable.
+        # proved target is already usable.  The allowance is per target for the
+        # whole invocation, so a startup re-probe also spends any runtime one.
         if not targets and pending_busy:
-            self._sleep(BUSY_COOLDOWN_SECONDS)
             retried: List[Tuple[HardwareCandidate, Recipe, ProbeVerdict]] = []
+            fresh = []
             for candidate, recipe, first in pending_busy:
-                verdict = self._measure(candidate, recipe)
                 key = self._cache_key(candidate, recipe, executable_identity)
+                with self._busy_lock:
+                    already = key in self._busy_reprobed
+                if already:
+                    final = ProbeVerdict(
+                        target=None,
+                        failure=(
+                            f"{first.failure} (the one 30-second re-probe for "
+                            "this target was already used)"
+                        ),
+                        busy=False,
+                        timed_out=first.timed_out,
+                    )
+                    self._cache[key] = final
+                    retried.append((candidate, recipe, final))
+                else:
+                    fresh.append((candidate, recipe, first, key))
+            if fresh:
+                self._sleep(BUSY_COOLDOWN_SECONDS)
+            for candidate, recipe, first, key in fresh:
+                with self._busy_lock:
+                    self._busy_reprobed.add(key)
+                verdict = self._measure(candidate, recipe)
                 if verdict.target is not None:
                     self._cache[key] = verdict
                     targets.append(verdict.target)

@@ -12,10 +12,10 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import clip_normalizer, hardware_run
+from . import clip_normalizer, hardware_encoding, hardware_run
 from .cleanup_engine import (
     NOTE_EMPTY,
     NOTE_LOST,
@@ -128,6 +128,8 @@ class DiskReservation:
 
     def written_by_volume(self, day_folder: str) -> Dict[str, int]:
         found: Dict[str, int] = {}
+        if not self.token:
+            return found
         prefix = f"{TEMP_PREFIX}{self.token}-"
         for root, _dirs, names in os.walk(day_folder):
             for name in names:
@@ -187,6 +189,25 @@ class _Job:
     results_before: set = field(default_factory=set)
     publish_started: bool = False
     disk_deferred_logged: bool = False
+    attempts_used: int = 0
+    failed_targets: set = field(default_factory=set)
+    failed_attempts: list = field(default_factory=list)
+    retry_requested: bool = False
+    replacement_attempted: bool = False
+    is_retry: bool = False
+
+
+_target_words = hardware_encoding.target_words
+
+
+def _target_key(target) -> tuple:
+    if target is None:
+        return ("", "", "")
+    return (
+        target.adapter.identity,
+        target.encoder.name,
+        target.binding.selector,
+    )
 
 
 class HardwareCoordinator:
@@ -210,6 +231,13 @@ class HardwareCoordinator:
         self.stopping = False
         self.reported: set = set()
         self._last_disk_person = ""
+        # Runtime target availability for this invocation only.
+        self.quarantined_adapters: set = set()
+        self.quarantined_targets: set = set()
+        self.busy_targets: set = set()
+        self.busy_reprobe_called: set = set()
+        self.busy_reprobe_inflight: set = set()
+        self._encode_intervals: list = []
         self.day_volume = _volume_key(engine._day_folder)
         targets = tuple(getattr(engine, "_hardware_targets", ()) or ())
         if not targets and engine._hardware_target is not None:
@@ -463,10 +491,30 @@ class HardwareCoordinator:
                 return True
         return False
 
-    def _select_target(self):
+    def _target_allowed(self, target, job: Optional[_Job] = None) -> bool:
+        if target.encoder.name not in hardware_encoding.hardware_encoder_names():
+            return False
+        if target.adapter.identity in self.quarantined_adapters:
+            return False
+        key = _target_key(target)
+        if key in self.quarantined_targets or key in self.busy_targets:
+            return False
+        if job is not None and key in job.failed_targets:
+            return False
+        if getattr(self.engine, "_hardware_pin", None) is not None:
+            if target.encoder.name != self.engine._hardware_pin:
+                return False
+        return True
+
+    def _allowed_targets(self, job: Optional[_Job] = None) -> List[object]:
+        return [
+            target for target in self.targets if self._target_allowed(target, job)
+        ]
+
+    def _select_target(self, job: Optional[_Job] = None):
         idle = [
             target
-            for target in self.targets
+            for target in self._allowed_targets(job)
             if target.adapter.identity not in self.busy_adapters
         ]
         if not idle:
@@ -574,7 +622,7 @@ class HardwareCoordinator:
             return None
         self.engine._space_was_tight = True
         song = self._voice(
-            job.person, needed + aggregate, weights, floor, aggregate
+            job.person, free, needed + aggregate, weights, floor, aggregate
         )
         logger.warning(song)
         return song
@@ -646,10 +694,22 @@ class HardwareCoordinator:
             job.state = "done"
             job.done = True
             return "pre_failed", None
-        target = self._select_target()
+        target = self._select_target(job)
         if target is None:
             if not self.targets:
                 reason = "hardware-only mode has no proved hardware target for this group"
+                job.pre_failed = PersonResult.failed(
+                    job.person, reason, machine_fault=True
+                )
+                job.pre_kind = "plan_refused"
+                job.state = "done"
+                job.done = True
+                return "pre_failed", None
+            if not self._allowed_targets(job):
+                reason = (
+                    "no allowed proved hardware target remains for this group "
+                    "after hardware quarantine for this run; nothing was changed"
+                )
                 job.pre_failed = PersonResult.failed(
                     job.person, reason, machine_fault=True
                 )
@@ -700,6 +760,7 @@ class HardwareCoordinator:
             job.attempt = attempt
             job.target = target
             job.adapter_identity = target.adapter.identity
+            job.attempts_used = 1
             job.claims_held = True
             job.device_held = True
             self.busy_adapters.add(job.adapter_identity)
@@ -734,6 +795,17 @@ class HardwareCoordinator:
             job
             for job in self.jobs.values()
             if job.state == "running" and job.thread is not None
+        ]
+
+    def _active_jobs(self) -> List[_Job]:
+        return [
+            job
+            for job in self.jobs.values()
+            if job.index not in self.reported
+            and (
+                (job.state == "running" and job.thread is not None)
+                or job.state == "retry_wait"
+            )
         ]
 
     def _fill_slots(self) -> Tuple[str, str]:
@@ -947,6 +1019,26 @@ class HardwareCoordinator:
             self.left.append(result)
             self._release_job(job)
             return None
+        if not job.outcome.result.handled:
+            outcome = job.outcome
+            if (
+                not outcome.result.refuses_run
+                and job.attempts_used < 2
+                and not job.retry_requested
+            ):
+                decision = self._retry_decision(job, outcome)
+                if decision is not None:
+                    return self._begin_retry_wait(job, outcome, decision)
+            # No retry: this is a final failure. Still quarantine a broken
+            # target for the other groups in this run.
+            classification, reason, target = self._classify_failure(job, outcome)
+            if classification:
+                self._quarantine_target(job, target, classification, reason)
+            return self._finalize_failure(job, outcome, replacement_ran=False)
+        return self._publish_or_apply(job)
+
+    def _publish_or_apply(self, job: _Job) -> Optional[DayResult]:
+        engine = self.engine
         job.publish_started = True
         try:
             result = hardware_run.finish_group_attempt(
@@ -973,9 +1065,440 @@ class HardwareCoordinator:
             self._release_job(job)
             return None
         job.publish_started = False
+        if job.replacement_attempted and result.handled and job.failed_attempts:
+            old = job.failed_attempts[0]
+            message = (
+                f"{job.person}: the group was rebuilt by a different hardware "
+                f"attempt on {_target_words(job.target)} after hardware target "
+                f"{old['target_words']} failed: {old['reason']}."
+            )
+            logger.warning(message)
+            engine._run_messages.append(message)
         stop_result = self._apply_result(job, result)
         self._release_job(job)
         return stop_result
+
+    # ------------------------------------------------------------------
+    # Runtime fault classification and one whole-group replacement
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _brief(text: str, limit: int = 240) -> str:
+        collapsed = " ".join(str(text or "").split())
+        if len(collapsed) <= limit:
+            return collapsed
+        return collapsed[:limit].rstrip() + " ..."
+
+    def _classify_failure(self, job: _Job, outcome) -> Tuple[str, str, object]:
+        target = job.target
+        failures = tuple(getattr(outcome, "hardware_failures", ()) or ())
+        found: List[Tuple[str, str]] = []
+        for failure in failures:
+            text = str(getattr(failure, "output", "") or "")
+            lowered = text.casefold()
+            if lowered.startswith("hardware binding refused:"):
+                if "could not prove the day's" in lowered or "re-proving the day box" in lowered:
+                    found.append(("adapter", text))
+                continue
+            category = hardware_encoding.classify_runtime_failure(text)
+            if category:
+                found.append((category, text))
+        if found:
+            rank = {"adapter": 0, "codec": 1, "busy": 2}
+            found.sort(key=lambda item: rank.get(item[0], 9))
+            category, text = found[0]
+            return category, self._brief(text), target
+        return "", self._brief(getattr(outcome.result, "reason", "")), target
+
+    def _quarantine_target(
+        self, job: _Job, target, classification: str, reason: str
+    ) -> None:
+        if target is None:
+            return
+        key = _target_key(target)
+        words = _target_words(target)
+        if classification == "adapter":
+            self.quarantined_adapters.add(target.adapter.identity)
+            self.busy_targets.discard(key)
+            logger.error(
+                f"{job.person}: hardware adapter {words} was quarantined for this "
+                f"run after a target-specific failure: {reason}"
+            )
+        elif classification == "codec":
+            self.quarantined_targets.add(key)
+            self.busy_targets.discard(key)
+            logger.error(
+                f"{job.person}: hardware target {words} was quarantined for this "
+                f"run after a codec/recipe-specific failure: {reason}"
+            )
+        elif classification == "busy":
+            self.busy_targets.add(key)
+            logger.warning(
+                f"{job.person}: hardware target {words} is externally busy: "
+                f"{reason}"
+            )
+            self._schedule_busy_reprobe(target)
+
+    def _schedule_busy_reprobe(self, target) -> None:
+        key = _target_key(target)
+        if key in self.busy_reprobe_called:
+            return
+        self.busy_reprobe_called.add(key)
+        callback = getattr(self.engine, "_hardware_reprobe", None)
+        if callback is None:
+            self.quarantined_targets.add(key)
+            self.busy_targets.discard(key)
+            return
+        self.busy_reprobe_inflight.add(key)
+
+        def worker() -> None:
+            refreshed = None
+            try:
+                refreshed = callback(target)
+            except Exception as error:
+                logger.warning(
+                    f"the one busy re-probe of {_target_words(target)} failed: {error}"
+                )
+            with self.cond:
+                self.busy_reprobe_inflight.discard(key)
+                self.busy_targets.discard(key)
+                if (
+                    refreshed is not None
+                    and target.adapter.identity not in self.quarantined_adapters
+                    and key not in self.quarantined_targets
+                ):
+                    updated = list(self.targets)
+                    for index, item in enumerate(updated):
+                        if _target_key(item) == key:
+                            updated[index] = refreshed
+                            break
+                    self.targets = tuple(updated)
+                    logger.info(
+                        f"hardware target {_target_words(refreshed)} proved usable "
+                        "after its one 30-second busy re-probe"
+                    )
+                else:
+                    self.quarantined_targets.add(key)
+                    logger.error(
+                        f"hardware target {_target_words(target)} is unavailable for "
+                        "this run after its one busy re-probe"
+                    )
+                self.cond.notify_all()
+
+        thread = threading.Thread(
+            target=worker,
+            name=f"hardware-busy-reprobe-{key[1]}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _retry_decision(self, job: _Job, outcome):
+        category, reason, target = self._classify_failure(job, outcome)
+        if category not in ("adapter", "codec", "busy"):
+            return None
+        if target is None:
+            return None
+        return (category, reason, target)
+
+    def _begin_retry_wait(self, job: _Job, outcome, decision) -> Optional[DayResult]:
+        engine = self.engine
+        category, reason, target = decision
+        key = _target_key(target)
+        target_words = _target_words(target)
+        job.failed_targets.add(key)
+        job.failed_attempts.append(
+            {
+                "attempt": job.attempts_used,
+                "target_words": target_words,
+                "classification": category,
+                "reason": reason,
+            }
+        )
+        self._quarantine_target(job, target, category, reason)
+        # The writer has stopped once the worker outcome exists; retire only
+        # this attempt's owned scratch while keeping admission and reservation.
+        self._retire_failed_attempt(job)
+        job.retry_requested = True
+        job.is_retry = True
+        job.state = "retry_wait"
+        job.done = False
+        message = (
+            f"{job.person}: hardware attempt {job.attempts_used} on "
+            f"{target_words} failed ({category}): {reason}. One whole-group "
+            "replacement hardware attempt is allowed."
+        )
+        logger.error(message)
+        engine._run_messages.append(message)
+        return None
+
+    def _retire_failed_attempt(self, job: _Job) -> None:
+        if job.thread is not None and job.thread.is_alive():
+            job.thread.join(timeout=5.0)
+        with self.cond:
+            if job.holder is not None:
+                job.holder.token = ""
+                job.holder.repair_reserve = 0
+            if job.device_held:
+                self.busy_adapters.discard(job.adapter_identity)
+                job.device_held = False
+                self.cond.notify_all()
+        self.retire_failed_attempt_scratch(job)
+
+    def _start_replacement(self, job: _Job, target) -> Optional[DayResult]:
+        engine = self.engine
+        hook = lambda _person, _survey, reserve: self._reserve_repair(job, reserve)
+        with self.cond:
+            try:
+                attempt = hardware_run.plan_group_attempt(
+                    engine,
+                    job.person,
+                    list(job.clip_paths),
+                    list(job.folders),
+                    attempt=2,
+                    target=target,
+                    cancel_requested=self.cancel_event.is_set,
+                    repair_reserve_hook=hook,
+                )
+            except hardware_run.HardwareGroupRefused as error:
+                reason = (
+                    f"{job.person}: the replacement hardware attempt could not be "
+                    f"planned safely: {error}"
+                )
+                logger.error(reason)
+                result = PersonResult.failed(job.person, reason, machine_fault=True)
+                engine._record_group_outcome(job.person, "unfinished", reason)
+                self.left.append(result)
+                self._release_job(job)
+                return None
+            job.attempt = attempt
+            job.target = target
+            job.adapter_identity = target.adapter.identity
+            job.attempts_used = 2
+            job.replacement_attempted = True
+            job.device_held = True
+            self.busy_adapters.add(job.adapter_identity)
+            self.usage[job.adapter_identity] = (
+                self.usage.get(job.adapter_identity, 0) + 1
+            )
+            if job.holder is not None:
+                job.holder.token = attempt.worker._run_token
+                job.holder.repair_reserve = 0
+            job.state = "running"
+            job.done = False
+            job.outcome = None
+            job.error = ""
+            job.worker_stop = False
+            logger.warning(
+                f"{job.person}: replacement hardware attempt 2 starts on "
+                f"{_target_words(target)}."
+            )
+            engine._run_messages.append(
+                f"{job.person}: replacement hardware attempt 2 starts on "
+                f"{_target_words(target)}."
+            )
+            thread = threading.Thread(
+                target=self._worker_main,
+                args=(job,),
+                name=f"hardware-group-{job.person}-retry",
+                daemon=True,
+            )
+            job.thread = thread
+            thread.start()
+        return None
+
+    def _finalize_failure(
+        self,
+        job: _Job,
+        outcome,
+        *,
+        replacement_ran: bool,
+        last_classification: str = "",
+        last_reason: str = "",
+        last_target=None,
+        no_alternative: bool = False,
+    ) -> Optional[DayResult]:
+        engine = self.engine
+        raw_result = outcome.result
+        if raw_result.refuses_run:
+            return self._finalize_raw(job, outcome, None)
+        combined = ""
+        if job.failed_attempts:
+            entries = list(job.failed_attempts)
+            if job.replacement_attempted and outcome is job.outcome:
+                # Include the replacement's own final reason.
+                if last_reason or raw_result.reason:
+                    entries.append(
+                        {
+                            "attempt": 2,
+                            "target_words": _target_words(last_target or job.target),
+                            "classification": last_classification or "none",
+                            "reason": last_reason or self._brief(raw_result.reason),
+                        }
+                    )
+            pieces = [
+                f"{job.person}: the group was left unfinished after "
+                f"{len(entries)} hardware attempt(s)."
+            ]
+            for entry in entries:
+                pieces.append(
+                    f"attempt {entry['attempt']} on {entry['target_words']} "
+                    f"failed ({entry['classification'] or 'not hardware-specific'}): "
+                    f"{entry['reason']}."
+                )
+            if replacement_ran:
+                pieces.append("A different hardware attempt ran.")
+            elif no_alternative:
+                pieces.append(
+                    "No other allowed proved hardware target was available, so "
+                    "no different hardware attempt ran."
+                )
+            pieces.append("Every Original was kept.")
+            combined = " ".join(pieces)
+            message = combined
+            logger.error(message)
+            try:
+                engine._run_messages.append(message)
+            except Exception:
+                pass
+        return self._finalize_raw(job, outcome, combined or None)
+
+    def _finalize_raw(self, job: _Job, outcome, combined_reason) -> Optional[DayResult]:
+        engine = self.engine
+        job.publish_started = True
+        try:
+            result = hardware_run.finish_group_attempt(engine, job.attempt, outcome)
+        except (HandoffStopRequestedTypes) as stop_error:
+            logger.warning(
+                f"{job.person}: failure handling stopped safely: {stop_error}"
+            )
+            return self._stop_for_handoff(keep_job=job)
+        except BaseException as unexpected:
+            logger.exception(
+                f"{job.person}: the serialized publisher stopped unexpectedly"
+            )
+            job.publish_started = False
+            reason = (
+                "the hardware group could not be published safely: "
+                f"{unexpected}"
+            )
+            result = PersonResult.failed(job.person, reason, machine_fault=True)
+            engine._record_group_outcome(job.person, "unfinished", reason)
+            self.left.append(result)
+            self._release_job(job)
+            return None
+        job.publish_started = False
+        if combined_reason and not result.handled:
+            result = replace(result, reason=combined_reason)
+        stop_result = self._apply_result(job, result)
+        self._release_job(job)
+        return stop_result
+
+    def _exhaust_retry_without_alternative(self, job: _Job) -> Optional[DayResult]:
+        outcome = job.outcome
+        if outcome is None:
+            reason = (
+                f"{job.person}: the group was left unfinished; no other allowed "
+                "proved hardware target was available, so no different hardware "
+                "attempt ran. Every Original was kept."
+            )
+            engine = self.engine
+            result = PersonResult.failed(job.person, reason, machine_fault=True)
+            engine._record_group_outcome(job.person, "unfinished", reason)
+            self.left.append(result)
+            logger.error(reason)
+            self._release_job(job)
+            return None
+        return self._finalize_failure(
+            job,
+            outcome,
+            replacement_ran=False,
+            no_alternative=True,
+        )
+
+    def _service_retries(self) -> Optional[DayResult]:
+        for job in sorted(self.jobs.values(), key=lambda item: item.index):
+            if not job.is_retry or job.index in self.reported:
+                continue
+            if job.state == "retry_wait":
+                if self.stop_requested():
+                    return self._stop_for_handoff()
+                target = self._select_target(job)
+                if target is None:
+                    allowed = self._allowed_targets(job)
+                    waiting_for_busy = any(
+                        _target_key(item) in self.busy_reprobe_inflight
+                        and item.adapter.identity not in self.quarantined_adapters
+                        and _target_key(item) not in self.quarantined_targets
+                        and _target_key(item) not in job.failed_targets
+                        and _target_key(item) in self.busy_targets
+                        and (
+                            getattr(self.engine, "_hardware_pin", None) is None
+                            or item.encoder.name == self.engine._hardware_pin
+                        )
+                        for item in self.targets
+                    )
+                    if not allowed and not waiting_for_busy:
+                        stop_result = self._exhaust_retry_without_alternative(job)
+                        if stop_result is not None:
+                            return stop_result
+                        continue
+                    continue
+                problem = self._disk_problem_existing()
+                if problem is not None:
+                    if any(
+                        other is not job
+                        and other.state == "running"
+                        and other.thread is not None
+                        for other in self.jobs.values()
+                    ):
+                        continue
+                    return self._stop_for_disk(
+                        problem,
+                        reason=f"not enough room to retry {job.person}'s day",
+                        person=job.person,
+                    )
+                stop_result = self._start_replacement(job, target)
+                if stop_result is not None:
+                    return stop_result
+            elif job.state == "running" and job.done:
+                if job.outcome is None:
+                    if job.worker_stop:
+                        return self._stop_for_handoff()
+                    reason = (
+                        job.error
+                        or "the replacement hardware group worker left no result"
+                    )
+                    result = PersonResult.failed(
+                        job.person,
+                        f"{job.person}: {reason}; Every Original was kept.",
+                        machine_fault=True,
+                    )
+                    self.engine._record_group_outcome(
+                        job.person, "unfinished", result.reason
+                    )
+                    self.left.append(result)
+                    self._release_job(job)
+                    continue
+                outcome = job.outcome
+                if outcome.result.handled:
+                    stop_result = self._publish_or_apply(job)
+                    if stop_result is not None:
+                        return stop_result
+                    continue
+                classification, reason, target = self._classify_failure(job, outcome)
+                if classification:
+                    self._quarantine_target(job, target, classification, reason)
+                stop_result = self._finalize_failure(
+                    job,
+                    outcome,
+                    replacement_ran=True,
+                    last_classification=classification,
+                    last_reason=reason,
+                    last_target=target or job.target,
+                )
+                if stop_result is not None:
+                    return stop_result
+        return None
 
     # ------------------------------------------------------------------
     # Stop paths
@@ -1016,7 +1539,7 @@ class HardwareCoordinator:
             job
             for job in self.jobs.values()
             if job.index not in self.reported
-            and job.state in ("running", "done")
+            and job.state in ("running", "done", "retry_wait")
             and job.claims_held
         ]
         self._cancel_and_join()
@@ -1050,7 +1573,7 @@ class HardwareCoordinator:
         while True:
             if self.stop_requested():
                 return self._stop_for_handoff()
-            if self._running_jobs():
+            if self._active_jobs():
                 below = engine._disk_below_floor_problem(
                     "while groups were being built"
                 )
@@ -1060,6 +1583,10 @@ class HardwareCoordinator:
                         reason="the disk filled while groups were being built",
                     )
             self._gate_poll()
+            stop_result = self._service_retries()
+            if stop_result is not None:
+                self._cancel_and_join()
+                return stop_result
             progressed = False
             while self.next_index < len(self.plans):
                 index = self.next_index
@@ -1091,7 +1618,14 @@ class HardwareCoordinator:
                 self.next_index += 1
                 progressed = True
             if self.next_index >= len(self.plans):
-                break
+                still_retrying = any(
+                    job.is_retry
+                    and job.index not in self.reported
+                    and job.state in ("retry_wait", "running")
+                    for job in self.jobs.values()
+                )
+                if not still_retrying:
+                    break
             status, message = self._fill_slots()
             if status == "stop":
                 return self._stop_for_handoff()
@@ -1102,6 +1636,10 @@ class HardwareCoordinator:
                     reason=f"not enough room for {person}'s day",
                     person=person,
                 )
+            stop_result = self._service_retries()
+            if stop_result is not None:
+                self._cancel_and_join()
+                return stop_result
             if progressed:
                 continue
             with self.cond:
@@ -1111,9 +1649,7 @@ class HardwareCoordinator:
         )
 
     def _stop_after_barrier(self, outcome: DayResult) -> DayResult:
-        if self._running_jobs() or any(
-            job.state == "running" for job in self.jobs.values()
-        ):
+        if self._active_jobs():
             self._cancel_and_join()
         return outcome
 

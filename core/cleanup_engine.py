@@ -1094,6 +1094,56 @@ def describe_tool_failure(
 
 
 @dataclass(frozen=True)
+class HardwareCommandFailure:
+    """One failed hardware video-writing command seen by a staged worker."""
+
+    encoder_name: str
+    adapter_identity: str
+    adapter_description: str
+    backend: str
+    selector: str
+    return_code: int
+    output: str
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class HardwareEncodeInterval:
+    """One real hardware encode interval, useful as live-run evidence."""
+
+    person: str
+    adapter_identity: str
+    adapter_description: str
+    backend: str
+    encoder_name: str
+    selector: str
+    started: float
+    ended: float
+    return_code: int
+
+
+def _hardware_target_parts(target) -> Tuple[str, str, str, str, str]:
+    """Return adapter identity/description, backend, encoder name, selector."""
+    adapter = getattr(target, "adapter", None)
+    encoder = getattr(target, "encoder", None)
+    binding = getattr(target, "binding", None)
+    return (
+        str(getattr(adapter, "identity", "") or ""),
+        str(getattr(adapter, "description", "") or ""),
+        str(getattr(target, "backend", "") or ""),
+        str(getattr(encoder, "name", encoder) or ""),
+        str(getattr(binding, "selector", "") or ""),
+    )
+
+
+def _target_words(target) -> str:
+    identity, description, backend, encoder, selector = _hardware_target_parts(target)
+    return (
+        f"{description} [{identity}] via {backend} ({encoder}, {selector})"
+    )
+
+
+@dataclass(frozen=True)
 class DiskRule:
     """The two recording levels and the headroom rule, in bytes.
 
@@ -7294,6 +7344,7 @@ class DayCleanup:
         hardware_target=None,
         hardware_pin: Optional[str] = None,
         hardware_target_resolver=None,
+        hardware_reprobe=None,
         stage_only: bool = False,
         scratch_token: Optional[str] = None,
     ) -> None:
@@ -7304,6 +7355,10 @@ class DayCleanup:
         self._hardware_targets: Tuple[object, ...] = ()
         self._hardware_pin = hardware_pin
         self._hardware_target_resolver = hardware_target_resolver
+        self._hardware_reprobe = hardware_reprobe
+        self._hardware_failures: List[HardwareCommandFailure] = []
+        self._hardware_encode_intervals: List[HardwareEncodeInterval] = []
+        self._attempt_person = ""
         self._stage_only = bool(stage_only)
         self._staged_result: Optional[StagedDay] = None
         # Optional parallel-worker hooks: the coordinator's cancellation check
@@ -7434,6 +7489,12 @@ class DayCleanup:
             self._default_watch = True
         else:
             self._watch_run = lambda command: self._run(command)
+        # Observe every hardware video-writing command so a runtime failure can
+        # be classified from the tool's own words, and so live verification can
+        # read the actual adapter/encoder intervals.
+        self._run = self._observe_hardware_writes(self._run)
+        if self._default_watch or watch_runner is not None:
+            self._watch_run = self._observe_hardware_writes(self._watch_run)
         # Reading a picture's size needs the tool's raw bytes, not its text, so the
         # reader is its own injection. Tests replace it, so no test starts a tool
         # for its own bytes; the default is the real measurement.
@@ -8151,6 +8212,117 @@ class DayCleanup:
             return reader(tool, path)
 
         return guarded
+
+    @staticmethod
+    def _is_hardware_video_write(command: Sequence[str]) -> bool:
+        parts = [str(part) for part in command]
+        if "-c:v" not in parts:
+            return False
+        position = parts.index("-c:v")
+        if position + 1 >= len(parts):
+            return False
+        encoder = parts[position + 1]
+        if encoder == "copy":
+            return False
+        if parts and parts[-1] == "-":
+            return False
+        return True
+
+    def _observe_hardware_writes(self, runner: Callable) -> Callable:
+        def observed(command, *args, **kwargs):
+            target = self._hardware_target
+            if (
+                not self._hardware_only
+                or target is None
+                or not self._is_hardware_video_write(command)
+            ):
+                return runner(command, *args, **kwargs)
+            person = self._attempt_person or "group"
+            identity, description, backend, encoder, selector = (
+                _hardware_target_parts(target)
+            )
+            started = self._clock()
+            output_name = os.path.basename(str(command[-1])) if command else ""
+            logger.info(
+                f"{person}: hardware encode started on {_target_words(target)} "
+                f"for {output_name} at {started:.3f}."
+            )
+            try:
+                outcome = runner(command, *args, **kwargs)
+            except BaseException as error:
+                ended = self._clock()
+                self._hardware_encode_intervals.append(
+                    HardwareEncodeInterval(
+                        person=person,
+                        adapter_identity=identity,
+                        adapter_description=description,
+                        backend=backend,
+                        encoder_name=encoder,
+                        selector=selector,
+                        started=started,
+                        ended=ended,
+                        return_code=-1,
+                    )
+                )
+                self._hardware_failures.append(
+                    HardwareCommandFailure(
+                        encoder_name=encoder,
+                        adapter_identity=identity,
+                        adapter_description=description,
+                        backend=backend,
+                        selector=selector,
+                        return_code=-1,
+                        output=f"the hardware encode could not run: {error}",
+                    )
+                )
+                logger.info(
+                    f"{person}: hardware encode stopped on {_target_words(target)} "
+                    f"for {output_name} at {ended:.3f} ({error})."
+                )
+                raise
+            ended = self._clock()
+            try:
+                code = outcome_return_code(outcome)
+                diagnostic = outcome_diagnostic(outcome)
+                ok = tool_outcome.outcome_succeeded(outcome)
+            except Exception:
+                code = 0
+                diagnostic = ""
+                ok = True
+            self._hardware_encode_intervals.append(
+                HardwareEncodeInterval(
+                    person=person,
+                    adapter_identity=identity,
+                    adapter_description=description,
+                    backend=backend,
+                    encoder_name=encoder,
+                    selector=selector,
+                    started=started,
+                    ended=ended,
+                    return_code=code,
+                )
+            )
+            logger.info(
+                f"{person}: hardware encode ended on {_target_words(target)} "
+                f"for {output_name} at {ended:.3f} (status {code}, "
+                f"{ended - started:.2f}s)."
+            )
+            if not ok:
+                self._hardware_failures.append(
+                    HardwareCommandFailure(
+                        encoder_name=encoder,
+                        adapter_identity=identity,
+                        adapter_description=description,
+                        backend=backend,
+                        selector=selector,
+                        return_code=code,
+                        output=diagnostic,
+                        timed_out=False,
+                    )
+                )
+            return outcome
+
+        return observed
 
     def _run_watched(
         self,
@@ -10792,6 +10964,22 @@ class DayCleanup:
                 return built
             promoted = built
         except clip_normalizer.HardwareBindingRefused as error:
+            if self._hardware_only:
+                target = self._hardware_target
+                identity, description, backend, encoder, selector = (
+                    _hardware_target_parts(target)
+                )
+                self._hardware_failures.append(
+                    HardwareCommandFailure(
+                        encoder_name=encoder,
+                        adapter_identity=identity,
+                        adapter_description=description,
+                        backend=backend,
+                        selector=selector,
+                        return_code=-1,
+                        output=f"hardware binding refused: {error}",
+                    )
+                )
             self._note_attempts(person_name, pending)
             reason = (
                 "hardware-only video encoding was refused before the day could "
