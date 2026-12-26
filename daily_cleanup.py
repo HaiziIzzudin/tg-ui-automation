@@ -28,11 +28,31 @@ Require every new video encode to use one proved physical GPU encoder:
 
     python daily_cleanup.py --hardware-only "D:\\Recordings\\Clips-20260105"
 
-The hardware-only flag lasts for one invocation, takes no saved setting, and
-never falls back to a software video encoder. With ``--encoder NAME`` it limits
-eligible hardware to that exact encoder; a CPU or unknown name ends with code 2.
-When no hardware target passes its test, the run ends with code 1 before the
-day note or any Clip is touched, even for a day that would only copy video.
+The hardware-only flag is manual, lasts for one invocation, takes no saved
+setting and has no environment default; automatic cleanup never adds it. Remove
+the flag to return to normal behavior. It never falls back to a software video
+encoder. Eligible devices are physical PCI GPUs from NVIDIA (NVENC), AMD (AMF)
+or Intel (QSV) that pass a real encode test; virtual/software displays, non-PCI
+adapters and backends with no matching physical GPU are excluded. One exact
+Clip group stays on one proved device and never mixes targets; independent
+groups may encode at the same time on different proved devices.
+
+With ``--encoder NAME`` under ``--hardware-only`` the pin must be a hardware
+name: ``hevc_nvenc``, ``h264_nvenc``, ``hevc_amf``, ``h264_amf``,
+``hevc_qsv`` or ``h264_qsv``. A CPU name (``libx264``, ``libx265``) or unknown
+name ends with code 2. A known hardware pin with no usable proved device ends
+with code 1 before the day note or any Clip is touched.
+
+CPU work is still allowed outside video encoding: decoding, filters, audio,
+copying unchanged picture and joining copies all run normally. Only a new video
+encode must use the one proved hardware target. A failed or interrupted group is
+left unfinished with every Original kept and the run ends with code 1; other
+independent groups may already have finished. A later run can finish what is
+left, and an already completed group is not rebuilt.
+
+Intel QSV hardware and identical-model physical GPU pairs are not yet live
+verified on this project's test machines; treat them as unverified until a live
+two-device check covers them.
 
 An unknown encoder name ends with code 2; one that cannot encode on this
 machine ends with code 1 before any Clip is touched.
@@ -160,6 +180,34 @@ if PROFILE == platform_entry.WINDOWS:
                 "Close, tidy, and report one Day Folder. Point it at the folder of "
                 "the day to clean."
             ),
+            epilog=(
+                "Hardware-only cleanup (manual opt-in, one invocation only):\n"
+                "  python daily_cleanup.py --hardware-only DAY_FOLDER\n"
+                "  python daily_cleanup.py --check --hardware-only [DAY_FOLDER]\n"
+                "  python daily_cleanup.py --hardware-only --encoder hevc_nvenc DAY_FOLDER\n"
+                "\n"
+                "Readiness aliases --check and --check-cleanup change nothing.\n"
+                "Eligible devices: proved physical PCI GPUs from NVIDIA (NVENC), "
+                "AMD (AMF) or Intel (QSV). Virtual/software displays, non-PCI "
+                "adapters and backends with no matching physical GPU are excluded.\n"
+                "Valid hardware pins: hevc_nvenc, h264_nvenc, hevc_amf, h264_amf, "
+                "hevc_qsv, h264_qsv. CPU pins (libx264, libx265) or unknown names "
+                "end with code 2.\n"
+                "One exact Clip group uses one proved device and never mixes "
+                "targets; independent groups may encode at the same time on "
+                "different proved devices.\n"
+                "CPU work is still allowed for decode, filters, audio, copy and "
+                "joining copies; only new video encoding requires the proved GPU.\n"
+                "A failed or unfinished group keeps every Original and ends with "
+                "code 1; code 0 means complete/ready, code 2 means bad input. "
+                "Already completed groups are not rebuilt.\n"
+                "Remove --hardware-only to return to normal behavior. There is no "
+                "saved setting and no environment default; automatic cleanup never "
+                "adds this flag.\n"
+                "Unverified: Intel QSV hardware and identical-model physical GPU "
+                "pairs (not covered by live two-device tests).\n"
+            ),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
         )
         parser.add_argument(
             "day_folder",
@@ -172,7 +220,8 @@ if PROFILE == platform_entry.WINDOWS:
             dest="check",
             action="store_true",
             help=(
-                "report whether this machine is ready to clean, and change nothing"
+                "report whether this machine is ready to clean, and change nothing; "
+                "with --hardware-only report hardware readiness only"
             ),
         )
         parser.add_argument(
@@ -182,7 +231,10 @@ if PROFILE == platform_entry.WINDOWS:
             metavar="NAME",
             help=(
                 "use exactly this video encoder instead of choosing one; fails "
-                "when it is unknown or cannot encode on this machine"
+                "when it is unknown or cannot encode on this machine. With "
+                "--hardware-only accept only hardware names (hevc_nvenc, "
+                "h264_nvenc, hevc_amf, h264_amf, hevc_qsv, h264_qsv); CPU or "
+                "unknown names end with code 2"
             ),
         )
         parser.add_argument(
@@ -192,7 +244,11 @@ if PROFILE == platform_entry.WINDOWS:
             help=(
                 "require a proved physical GPU encoder for every new video "
                 "encode, with no software fallback; this invocation only (no "
-                "saved setting). With --check, report hardware readiness only"
+                "saved setting), no environment default. CPU work outside video "
+                "encoding (decode, filters, audio, copy, joins) is still allowed. "
+                "One proved device per group. Failed or unfinished groups keep "
+                "all Originals and end with code 1. Remove the flag to return to "
+                "normal behavior. With --check, report hardware readiness only"
             ),
         )
         return parser

@@ -1,0 +1,2001 @@
+{
+  "ticket": "18-08 live verification and operator guide",
+  "verified_on": "2026-12-26/2026-12-27 local time (Windows 11)",
+  "test_overrides": {
+    "CLEANUP_GATE": "off",
+    "CLEANUP_GATE_SETTLE_SECONDS": "0"
+  },
+  "machine": {
+    "ffmpeg_path": "C:\\Users\\user\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0-full_build\\bin\\ffmpeg.EXE",
+    "ffmpeg_version": [
+      "ffmpeg version 9.0-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+      "built with gcc 16.1.0 (Rev2, Built by MSYS2 project)",
+      "configuration: --enable-gpl --enable-version3 --enable-static --disable-w32threads --disable-autodetect --enable-cairo --enable-fontconfig --enable-iconv --enable-gnutls --enable-lcms2 --enable-libxml2 --enable-gmp --enable-bzlib --enable-lzma --enable-libsnappy --enable-zlib --enable-librist --enable-libsrt --enable-libssh --enable-libzmq --enable-avisynth --enable-libbluray --enable-libcaca --enable-libdvdnav --enable-libdvdread --enable-sdl2 --enable-libaribb24 --enable-libaribcaption --enable-libdav1d --enable-libdavs2 --enable-libopenjpeg --enable-libquirc --enable-libuavs3d --enable-libxevd --enable-libzvbi --enable-liboapv --enable-libqrencode --enable-librav1e --enable-libsvtav1 --enable-libvvenc --enable-libwebp --enable-libx264 --enable-libx265 --enable-libxavs2 --enable-libxeve --enable-libxvid --enable-libaom --enable-libjxl --enable-libsvtjpegxs --enable-libvpx --enable-mediafoundation --enable-libass --enable-frei0r --enable-libfreetype --enable-libfribidi --enable-libharfbuzz --enable-liblensfun --enable-libvidstab --enable-libvmaf --enable-libzimg --enable-amf --enable-cuda-llvm --enable-cuvid --enable-dxva2 --enable-d3d11va --enable-d3d12va --enable-ffnvcodec --enable-libvpl --enable-nvdec --enable-nvenc --enable-vaapi --enable-vulkan --enable-libplacebo --enable-opencl --enable-libcdio --enable-openal --enable-libgme --enable-libmodplug --enable-libopenmpt --enable-libopencore-amrwb --enable-libmp3lame --enable-libshine --enable-libtheora --enable-libtwolame --enable-libvo-amrwbenc --enable-libcodec2 --enable-libilbc --enable-libgsm --enable-liblc3 --enable-libopencore-amrnb --enable-libopus --enable-libspeex --enable-libvorbis --enable-ladspa --enable-libbs2b --enable-libflite --enable-libmysofa --enable-librubberband --enable-libsoxr --enable-chromaprint --enable-whisper"
+    ],
+    "ffprobe_version": [
+      "ffprobe version 9.0-full_build-www.gyan.dev Copyright (c) 2007-2026 the FFmpeg developers"
+    ],
+    "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+    "video_controllers": [
+      {
+        "Name": "Parsec Virtual Display Adapter",
+        "DriverVersion": "0.45.0.0",
+        "DriverDate": "/Date(1706140800000)/",
+        "AdapterCompatibility": "Parsec Cloud, Inc.",
+        "PNPDeviceID": "ROOT\\DISPLAY\\0000"
+      },
+      {
+        "Name": "AMD RadeonT 660M",
+        "DriverVersion": "32.0.21045.35002",
+        "DriverDate": "/Date(1796860800000)/",
+        "AdapterCompatibility": "Advanced Micro Devices, Inc.",
+        "PNPDeviceID": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041"
+      },
+      {
+        "Name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "DriverVersion": "32.0.16.1062",
+        "DriverDate": "/Date(1781136000000)/",
+        "AdapterCompatibility": "NVIDIA",
+        "PNPDeviceID": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009"
+      }
+    ],
+    "video_drivers": [
+      {
+        "DeviceName": "AMD RadeonT 660M",
+        "DriverVersion": "32.0.21045.35002",
+        "DriverDate": "/Date(1791763200000)/",
+        "DriverProviderName": "Advanced Micro Devices, Inc."
+      },
+      {
+        "DeviceName": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "DriverVersion": "32.0.16.1062",
+        "DriverDate": "/Date(1793923200000)/",
+        "DriverProviderName": "NVIDIA"
+      },
+      {
+        "DeviceName": "Parsec Virtual Display Adapter",
+        "DriverVersion": "0.45.0.0",
+        "DriverDate": "/Date(1706140800000)/",
+        "DriverProviderName": "Parsec Cloud, Inc."
+      }
+    ]
+  },
+  "proved_targets": [
+    {
+      "adapter": {
+        "identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+        "description": "AMD RadeonT 660M",
+        "vendor_id": 4098,
+        "device_id": 5761,
+        "luid_low": 65485,
+        "luid_high": 0,
+        "dxgi_indices": [
+          0
+        ],
+        "backend": "AMF",
+        "location": "PCI bus 6, device 0, function 0"
+      },
+      "encoder": "hevc_amf",
+      "codec_family": "H.265",
+      "backend": "AMF",
+      "binding": {
+        "backend": "AMF",
+        "selector": "d3d11va dx:0",
+        "init_arguments": [
+          "-init_hw_device",
+          "d3d11va=dx:0"
+        ],
+        "output_arguments": [],
+        "dxgi_index": 0,
+        "expected_vendor_id": 4098,
+        "expected_device_id": 5761,
+        "expected_description": "AMD RadeonT 660M",
+        "cuda_ordinal": null,
+        "cuda_name": ""
+      },
+      "init_arguments": [
+        "-init_hw_device",
+        "d3d11va=dx:0"
+      ],
+      "output_arguments": [],
+      "video_arguments": [
+        "-c:v",
+        "hevc_amf",
+        "-quality",
+        "high_quality",
+        "-rc",
+        "vbr_peak",
+        "-b:v",
+        "800k",
+        "-maxrate",
+        "1000k",
+        "-bufsize",
+        "2000k",
+        "-profile:v",
+        "main"
+      ],
+      "recipe": {
+        "family": "H.265",
+        "encoder_name": "hevc_amf",
+        "video_arguments": [
+          "-c:v",
+          "hevc_amf",
+          "-quality",
+          "high_quality",
+          "-rc",
+          "vbr_peak",
+          "-b:v",
+          "800k",
+          "-maxrate",
+          "1000k",
+          "-bufsize",
+          "2000k",
+          "-profile:v",
+          "main"
+        ],
+        "picture_chain": "scale=1280:720,setsar=1,fps=30,setpts=PTS-STARTPTS",
+        "audio_chain": "aresample=48000,aformat=channel_layouts=stereo,dynaudnorm=f=10:g=3:m=35",
+        "pixel_format": "yuv420p",
+        "audio_codec": "aac",
+        "audio_bitrate": "192k",
+        "frame_rate": 30,
+        "metadata_flags": "use_metadata_tags",
+        "probe_seconds": "0.2",
+        "expected_picture_frames": 6,
+        "box_width": 1280,
+        "box_height": 720
+      }
+    },
+    {
+      "adapter": {
+        "identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+        "description": "AMD RadeonT 660M",
+        "vendor_id": 4098,
+        "device_id": 5761,
+        "luid_low": 65485,
+        "luid_high": 0,
+        "dxgi_indices": [
+          0
+        ],
+        "backend": "AMF",
+        "location": "PCI bus 6, device 0, function 0"
+      },
+      "encoder": "h264_amf",
+      "codec_family": "H.264",
+      "backend": "AMF",
+      "binding": {
+        "backend": "AMF",
+        "selector": "d3d11va dx:0",
+        "init_arguments": [
+          "-init_hw_device",
+          "d3d11va=dx:0"
+        ],
+        "output_arguments": [],
+        "dxgi_index": 0,
+        "expected_vendor_id": 4098,
+        "expected_device_id": 5761,
+        "expected_description": "AMD RadeonT 660M",
+        "cuda_ordinal": null,
+        "cuda_name": ""
+      },
+      "init_arguments": [
+        "-init_hw_device",
+        "d3d11va=dx:0"
+      ],
+      "output_arguments": [],
+      "video_arguments": [
+        "-c:v",
+        "h264_amf",
+        "-quality",
+        "high_quality",
+        "-rc",
+        "vbr_peak",
+        "-b:v",
+        "800k",
+        "-maxrate",
+        "1000k",
+        "-bufsize",
+        "2000k",
+        "-profile:v",
+        "high"
+      ],
+      "recipe": {
+        "family": "H.264",
+        "encoder_name": "h264_amf",
+        "video_arguments": [
+          "-c:v",
+          "h264_amf",
+          "-quality",
+          "high_quality",
+          "-rc",
+          "vbr_peak",
+          "-b:v",
+          "800k",
+          "-maxrate",
+          "1000k",
+          "-bufsize",
+          "2000k",
+          "-profile:v",
+          "high"
+        ],
+        "picture_chain": "scale=1280:720,setsar=1,fps=30,setpts=PTS-STARTPTS",
+        "audio_chain": "aresample=48000,aformat=channel_layouts=stereo,dynaudnorm=f=10:g=3:m=35",
+        "pixel_format": "yuv420p",
+        "audio_codec": "aac",
+        "audio_bitrate": "192k",
+        "frame_rate": 30,
+        "metadata_flags": "use_metadata_tags",
+        "probe_seconds": "0.2",
+        "expected_picture_frames": 6,
+        "box_width": 1280,
+        "box_height": 720
+      }
+    },
+    {
+      "adapter": {
+        "identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+        "description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "vendor_id": 4318,
+        "device_id": 9634,
+        "luid_low": 73543,
+        "luid_high": 0,
+        "dxgi_indices": [
+          1
+        ],
+        "backend": "NVENC",
+        "location": "PCI bus 1, device 0, function 0"
+      },
+      "encoder": "hevc_nvenc",
+      "codec_family": "H.265",
+      "backend": "NVENC",
+      "binding": {
+        "backend": "NVENC",
+        "selector": "-gpu 0",
+        "init_arguments": [],
+        "output_arguments": [
+          "-gpu",
+          "0"
+        ],
+        "dxgi_index": 1,
+        "expected_vendor_id": 4318,
+        "expected_device_id": 9634,
+        "expected_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "cuda_ordinal": 0,
+        "cuda_name": "NVIDIA GeForce RTX 3050 Laptop GPU"
+      },
+      "init_arguments": [],
+      "output_arguments": [
+        "-gpu",
+        "0"
+      ],
+      "video_arguments": [
+        "-c:v",
+        "hevc_nvenc",
+        "-preset",
+        "p7",
+        "-tune",
+        "hq",
+        "-rc",
+        "vbr",
+        "-cq",
+        "23",
+        "-b:v",
+        "0",
+        "-maxrate",
+        "1000k",
+        "-bufsize",
+        "2000k",
+        "-profile:v",
+        "main",
+        "-spatial-aq",
+        "1",
+        "-gpu",
+        "0"
+      ],
+      "recipe": {
+        "family": "H.265",
+        "encoder_name": "hevc_nvenc",
+        "video_arguments": [
+          "-c:v",
+          "hevc_nvenc",
+          "-preset",
+          "p7",
+          "-tune",
+          "hq",
+          "-rc",
+          "vbr",
+          "-cq",
+          "23",
+          "-b:v",
+          "0",
+          "-maxrate",
+          "1000k",
+          "-bufsize",
+          "2000k",
+          "-profile:v",
+          "main",
+          "-spatial-aq",
+          "1"
+        ],
+        "picture_chain": "scale=1280:720,setsar=1,fps=30,setpts=PTS-STARTPTS",
+        "audio_chain": "aresample=48000,aformat=channel_layouts=stereo,dynaudnorm=f=10:g=3:m=35",
+        "pixel_format": "yuv420p",
+        "audio_codec": "aac",
+        "audio_bitrate": "192k",
+        "frame_rate": 30,
+        "metadata_flags": "use_metadata_tags",
+        "probe_seconds": "0.2",
+        "expected_picture_frames": 6,
+        "box_width": 1280,
+        "box_height": 720
+      }
+    },
+    {
+      "adapter": {
+        "identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+        "description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "vendor_id": 4318,
+        "device_id": 9634,
+        "luid_low": 73543,
+        "luid_high": 0,
+        "dxgi_indices": [
+          1
+        ],
+        "backend": "NVENC",
+        "location": "PCI bus 1, device 0, function 0"
+      },
+      "encoder": "h264_nvenc",
+      "codec_family": "H.264",
+      "backend": "NVENC",
+      "binding": {
+        "backend": "NVENC",
+        "selector": "-gpu 0",
+        "init_arguments": [],
+        "output_arguments": [
+          "-gpu",
+          "0"
+        ],
+        "dxgi_index": 1,
+        "expected_vendor_id": 4318,
+        "expected_device_id": 9634,
+        "expected_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "cuda_ordinal": 0,
+        "cuda_name": "NVIDIA GeForce RTX 3050 Laptop GPU"
+      },
+      "init_arguments": [],
+      "output_arguments": [
+        "-gpu",
+        "0"
+      ],
+      "video_arguments": [
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p7",
+        "-tune",
+        "hq",
+        "-rc",
+        "vbr",
+        "-cq",
+        "23",
+        "-b:v",
+        "0",
+        "-maxrate",
+        "1000k",
+        "-bufsize",
+        "2000k",
+        "-profile:v",
+        "high",
+        "-spatial-aq",
+        "1",
+        "-gpu",
+        "0"
+      ],
+      "recipe": {
+        "family": "H.264",
+        "encoder_name": "h264_nvenc",
+        "video_arguments": [
+          "-c:v",
+          "h264_nvenc",
+          "-preset",
+          "p7",
+          "-tune",
+          "hq",
+          "-rc",
+          "vbr",
+          "-cq",
+          "23",
+          "-b:v",
+          "0",
+          "-maxrate",
+          "1000k",
+          "-bufsize",
+          "2000k",
+          "-profile:v",
+          "high",
+          "-spatial-aq",
+          "1"
+        ],
+        "picture_chain": "scale=1280:720,setsar=1,fps=30,setpts=PTS-STARTPTS",
+        "audio_chain": "aresample=48000,aformat=channel_layouts=stereo,dynaudnorm=f=10:g=3:m=35",
+        "pixel_format": "yuv420p",
+        "audio_codec": "aac",
+        "audio_bitrate": "192k",
+        "frame_rate": 30,
+        "metadata_flags": "use_metadata_tags",
+        "probe_seconds": "0.2",
+        "expected_picture_frames": 6,
+        "box_width": 1280,
+        "box_height": 720
+      }
+    }
+  ],
+  "readiness_reports": {
+    "check_cleanup_hardware_only_exit_0": "2026-12-27 00:01:49,980 [INFO] Readiness check; nothing will be changed.\n\n2026-12-27 00:01:49,980 [INFO] Mode: hardware-only. Video encoding must use one proved hardware target; software video encoders are not allowed.\n\n2026-12-27 00:01:49,980 [INFO] Hardware eligible: AMD RadeonT 660M via AMF, PCI bus 6, device 0, function 0: hevc_amf, h264_amf; NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, PCI bus 1, device 0, function 0: hevc_nvenc, h264_nvenc\n\n2026-12-27 00:01:49,980 [INFO] Hardware proved: AMD RadeonT 660M via AMF, PCI bus 6, device 0, function 0: hevc_amf, h264_amf; NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, PCI bus 1, device 0, function 0: hevc_nvenc, h264_nvenc\n\n2026-12-27 00:01:49,981 [INFO] Hardware excluded: DXGI adapter 2 (AMD RadeonT 660M): virtual or non-PCI adapter (ROOT\\DISPLAY\\0000), not a physical GPU; DXGI adapter 3 (Microsoft Basic Render Driver): software renderer, not a physical GPU; QSV encoders: no supported physical adapter from that vendor was found; not tried; Media Foundation encoders: outside this build: no proved adapter binding; Vulkan encoders: outside this build: no proved adapter binding; VAAPI encoders: outside this build: no proved adapter binding\n\n2026-12-27 00:01:49,981 [INFO] Recording tool: ready. the recording tool 'ffmpeg' is ready for hardware-only encoding, using hevc_amf on AMD RadeonT 660M (AMF, d3d11va dx:0).\n\n2026-12-27 00:01:49,981 [INFO] Index rebuild tool: ready. It rebuilt a test Clip from its test reference.\n\n2026-12-27 00:01:49,981 [INFO] Recycle helper: ready. Originals go to the recycle bin.\n\n2026-12-27 00:01:49,981 [INFO] Write access: not checked, because no Day Folder was given. Pass the Day Folder as well to check writing.\n\n2026-12-27 00:01:49,981 [INFO] Ready to clean.\n\n",
+    "pin_libx264_exit_2": "2026-12-27 00:01:52,153 [ERROR] Encoder 'libx264' is a software encoder and cannot be used with --hardware-only. Hardware-only choices: hevc_nvenc, hevc_qsv, hevc_amf, h264_nvenc, h264_qsv, h264_amf.\n\n",
+    "pin_not_an_encoder_exit_2": "2026-12-27 00:01:54,224 [ERROR] Unknown encoder 'not_an_encoder'. Hardware-only choices: hevc_nvenc, hevc_qsv, hevc_amf, h264_nvenc, h264_qsv, h264_amf.\n\n",
+    "pin_hevc_qsv_exit_1": "2026-12-27 00:01:57,555 [INFO] Readiness check; nothing will be changed.\n\n2026-12-27 00:01:57,556 [INFO] Mode: hardware-only. Video encoding must use one proved hardware target; software video encoders are not allowed.\n\n2026-12-27 00:01:57,556 [INFO] Hardware eligible: none\n\n2026-12-27 00:01:57,556 [INFO] Hardware proved: none\n\n2026-12-27 00:01:57,556 [INFO] Hardware excluded: DXGI adapter 2 (AMD RadeonT 660M): virtual or non-PCI adapter (ROOT\\DISPLAY\\0000), not a physical GPU; DXGI adapter 3 (Microsoft Basic Render Driver): software renderer, not a physical GPU; QSV encoders: no supported physical adapter from that vendor was found; not tried; Media Foundation encoders: outside this build: no proved adapter binding; Vulkan encoders: outside this build: no proved adapter binding; VAAPI encoders: outside this build: no proved adapter binding\n\n2026-12-27 00:01:57,556 [INFO] Hardware failure: The exact hardware encoder 'hevc_qsv' is unavailable on this machine: no positively identified adapter offers that encoder (DXGI adapter 2 (AMD RadeonT 660M): virtual or non-PCI adapter (ROOT\\DISPLAY\\0000), not a physical GPU; DXGI adapter 3 (Microsoft Basic Render Driver): software renderer, not a physical GPU; QSV encoders: no supported physical adapter from that vendor was found; not tried; Media Foundation encoders: outside this build: no proved adapter binding; Vulkan encoders: outside this build: no proved adapter binding; VAAPI encoders: outside this build: no proved adapter binding). No other encoder was used; nothing was changed.\n\n2026-12-27 00:01:57,556 [INFO] Recording tool: The exact hardware encoder 'hevc_qsv' is unavailable on this machine: no positively identified adapter offers that encoder (DXGI adapter 2 (AMD RadeonT 660M): virtual or non-PCI adapter (ROOT\\DISPLAY\\0000), not a physical GPU; DXGI adapter 3 (Microsoft Basic Render Driver): software renderer, not a physical GPU; QSV encoders: no supported physical adapter from that vendor was found; not tried; Media Foundation encoders: outside this build: no proved adapter binding; Vulkan encoders: outside this build: no proved adapter binding; VAAPI encoders: outside this build: no proved adapter binding). No other encoder was used; nothing was changed.\n\n2026-12-27 00:01:57,556 [INFO] Index rebuild tool: ready. It rebuilt a test Clip from its test reference.\n\n2026-12-27 00:01:57,556 [INFO] Recycle helper: ready. Originals go to the recycle bin.\n\n2026-12-27 00:01:57,556 [INFO] Write access: not checked, because no Day Folder was given. Pass the Day Folder as well to check writing.\n\n2026-12-27 00:01:57,557 [INFO] Not ready to clean; see the lines above.\n\n"
+  },
+  "live_runs": {
+    "ordinary_two_adapter": {
+      "args": [
+        "--hardware-only",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\ordinary18-Clips-20260105"
+      ],
+      "exit_code": 0,
+      "started_wall": "2026-12-26T23:56:39",
+      "ended_wall": "2026-12-26T23:58:04",
+      "encode_count": 4,
+      "encodes": [
+        {
+          "line": "2026-12-26 23:57:20,802 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-1155c178-copy-01-.daycleanup-tmp-1155c178-Alice_20260105_230000.mp4 at 176671.578.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-1155c178-copy-01-.daycleanup-tmp-1155c178-Alice_20260105_230000.mp4",
+          "monotonic_start": 176671.578,
+          "monotonic_end": 176674.0,
+          "return_code": 0,
+          "seconds": 2.42,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:57:21,521 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-84fa174e-copy-01-.daycleanup-tmp-84fa174e-Bob_20260105_230100.mp4 at 176672.296.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-84fa174e-copy-01-.daycleanup-tmp-84fa174e-Bob_20260105_230100.mp4",
+          "monotonic_start": 176672.296,
+          "monotonic_end": 176674.812,
+          "return_code": 0,
+          "seconds": 2.52,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:57:30,517 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-1155c178-copy-02-.daycleanup-tmp-1155c178-Alice_20260105_230000.mp4 at 176681.281.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-1155c178-copy-02-.daycleanup-tmp-1155c178-Alice_20260105_230000.mp4",
+          "monotonic_start": 176681.281,
+          "monotonic_end": 176683.718,
+          "return_code": 0,
+          "seconds": 2.44,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:57:31,234 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-84fa174e-copy-02-.daycleanup-tmp-84fa174e-Bob_20260105_230100.mp4 at 176682.000.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-84fa174e-copy-02-.daycleanup-tmp-84fa174e-Bob_20260105_230100.mp4",
+          "monotonic_start": 176682.0,
+          "monotonic_end": 176684.593,
+          "return_code": 0,
+          "seconds": 2.59,
+          "end_match": true
+        }
+      ],
+      "group_targets": {
+        "Alice": [
+          {
+            "adapter_description": "AMD RadeonT 660M",
+            "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+            "backend": "AMF",
+            "encoder": "hevc_amf",
+            "selector": "d3d11va dx:0"
+          }
+        ],
+        "Bob": [
+          {
+            "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+            "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+            "backend": "NVENC",
+            "encoder": "hevc_nvenc",
+            "selector": "-gpu 0"
+          }
+        ]
+      },
+      "cross_adapter_overlaps": [
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176671.578,
+          "end_a": 176674.0,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176672.296,
+          "end_b": 176674.812,
+          "overlap_seconds": 1.704
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176681.281,
+          "end_a": 176683.718,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176682.0,
+          "end_b": 176684.593,
+          "overlap_seconds": 1.718
+        }
+      ],
+      "staged_paths_observed": [
+        "Alice\\.daycleanup-tmp-1155c178-Alice_20260105_230000.mp4",
+        "Alice\\.daycleanup-tmp-1155c178-copy-01-.daycleanup-tmp-1155c178-Alice_20260105_230000.mp4",
+        "Alice\\.daycleanup-tmp-1155c178-copy-02-.daycleanup-tmp-1155c178-Alice_20260105_230000.mp4",
+        "Alice\\.daycleanup-tmp-1155c178-join-01.txt",
+        "Bob\\.daycleanup-tmp-84fa174e-Bob_20260105_230100.mp4",
+        "Bob\\.daycleanup-tmp-84fa174e-copy-01-.daycleanup-tmp-84fa174e-Bob_20260105_230100.mp4",
+        "Bob\\.daycleanup-tmp-84fa174e-copy-02-.daycleanup-tmp-84fa174e-Bob_20260105_230100.mp4",
+        "Bob\\.daycleanup-tmp-84fa174e-join-01.txt"
+      ],
+      "final_names_observed": [
+        "Alice_20260105_230000.mp4",
+        "Bob_20260105_230100.mp4"
+      ],
+      "observed_ffmpeg_video_codecs": [
+        "h264_amf",
+        "h264_nvenc",
+        "hevc_amf",
+        "hevc_nvenc",
+        "png"
+      ],
+      "note_excerpt": [
+        "MERGED    Alice_20260105_230000.mp4  from 2 Clips, 7.0 seconds",
+        "MERGED    Bob_20260105_230100.mp4  from 2 Clips, 7.0 seconds",
+        "PROMOTED  Alice_20260105_230000.mp4  Alice: the day file passed every check, so it is now at the top of the day folder \"ordinary18-Clips-20260105\" and her folder is in the recycle bin.",
+        "PROMOTED  Bob_20260105_230100.mp4  Bob: the day file passed every check, so it is now at the top of the day folder \"ordinary18-Clips-20260105\" and her folder is in the recycle bin.",
+        "SUMMARY   day=2026-01-05 people=2 fixed=0 merged=2 recycled=4 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=2",
+        "SUMMARY   People:         2 (all finished)",
+        "SUMMARY   Files fixed:    0",
+        "SUMMARY   Files merged:   2",
+        "SUMMARY   Files recycled: 4",
+        "SUMMARY   Files skipped:  0",
+        "SUMMARY   Picture:        Alice - wide frame 1280x720, picture H.265",
+        "SUMMARY   Picture:        Bob - wide frame 1280x720, picture H.265",
+        "SUMMARY   Group:          Alice - new result (Alice_20260105_230000.mp4)",
+        "SUMMARY   Group:          Bob - new result (Bob_20260105_230100.mp4)",
+        "SUMMARY   Folders recycled: 2",
+        "SUMMARY   Day complete:   yes",
+        "COMPLETE  2026-12-26T23:58:04"
+      ],
+      "output_probe": {
+        "Alice_20260105_230000.mp4": {
+          "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\ordinary18-Clips-20260105\\Alice_20260105_230000.mp4",
+          "ffprobe": {
+            "programs": [],
+            "stream_groups": [],
+            "streams": [
+              {
+                "index": 0,
+                "codec_name": "hevc",
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "r_frame_rate": "30/1"
+              },
+              {
+                "index": 1,
+                "codec_name": "aac",
+                "codec_type": "audio",
+                "sample_rate": "48000",
+                "channels": 2,
+                "r_frame_rate": "0/0"
+              }
+            ],
+            "format": {
+              "duration": "7.000000"
+            }
+          },
+          "video_decode_rc": 0,
+          "audio_decode_rc": 0,
+          "stderr": ""
+        },
+        "Bob_20260105_230100.mp4": {
+          "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\ordinary18-Clips-20260105\\Bob_20260105_230100.mp4",
+          "ffprobe": {
+            "programs": [],
+            "stream_groups": [],
+            "streams": [
+              {
+                "index": 0,
+                "codec_name": "hevc",
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "r_frame_rate": "30/1"
+              },
+              {
+                "index": 1,
+                "codec_name": "aac",
+                "codec_type": "audio",
+                "sample_rate": "48000",
+                "channels": 2,
+                "r_frame_rate": "0/0"
+              }
+            ],
+            "format": {
+              "duration": "7.000000"
+            }
+          },
+          "video_decode_rc": 0,
+          "audio_decode_rc": 0,
+          "stderr": ""
+        }
+      }
+    },
+    "nested_two_adapter": {
+      "args": [
+        "--hardware-only",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\nested18-Clips-20260105"
+      ],
+      "exit_code": 0,
+      "started_wall": "2026-12-26T23:58:25",
+      "ended_wall": "2026-12-26T23:59:17",
+      "encode_count": 42,
+      "encodes": [
+        {
+          "line": "2026-12-26 23:58:47,802 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-01-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176758.578.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-01-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176758.578,
+          "monotonic_end": 176758.906,
+          "return_code": 0,
+          "seconds": 0.33,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:47,861 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-01-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176758.625.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-01-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176758.625,
+          "monotonic_end": 176759.109,
+          "return_code": 0,
+          "seconds": 0.48,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:48,634 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-02-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176759.406.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-02-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176759.406,
+          "monotonic_end": 176759.734,
+          "return_code": 0,
+          "seconds": 0.33,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:48,845 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-02-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176759.609.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-02-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176759.609,
+          "monotonic_end": 176760.078,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:49,455 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-03-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176760.218.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-03-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176760.218,
+          "monotonic_end": 176760.578,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:49,843 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-03-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176760.609.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-03-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176760.609,
+          "monotonic_end": 176761.093,
+          "return_code": 0,
+          "seconds": 0.48,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:50,280 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-04-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176761.046.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-04-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176761.046,
+          "monotonic_end": 176761.39,
+          "return_code": 0,
+          "seconds": 0.34,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:50,827 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-04-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176761.593.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-04-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176761.593,
+          "monotonic_end": 176762.062,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:51,091 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-05-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176761.859.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-05-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176761.859,
+          "monotonic_end": 176762.187,
+          "return_code": 0,
+          "seconds": 0.33,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:51,909 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-06-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176762.671.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-06-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176762.671,
+          "monotonic_end": 176763.015,
+          "return_code": 0,
+          "seconds": 0.34,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:51,821 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-05-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176762.593.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-05-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176762.593,
+          "monotonic_end": 176763.031,
+          "return_code": 0,
+          "seconds": 0.44,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:52,742 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-07-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176763.515.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-07-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176763.515,
+          "monotonic_end": 176763.843,
+          "return_code": 0,
+          "seconds": 0.33,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:52,772 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-06-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176763.546.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-06-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176763.546,
+          "monotonic_end": 176763.984,
+          "return_code": 0,
+          "seconds": 0.44,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:53,559 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-08-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176764.328.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-08-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176764.328,
+          "monotonic_end": 176764.671,
+          "return_code": 0,
+          "seconds": 0.34,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:53,732 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-07-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176764.500.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-07-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176764.5,
+          "monotonic_end": 176764.984,
+          "return_code": 0,
+          "seconds": 0.48,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:54,404 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-09-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176765.171.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-09-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176765.171,
+          "monotonic_end": 176765.531,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:54,740 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-08-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176765.515.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-08-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176765.515,
+          "monotonic_end": 176766.0,
+          "return_code": 0,
+          "seconds": 0.48,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:55,264 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-10-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176766.031.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-10-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176766.031,
+          "monotonic_end": 176766.421,
+          "return_code": 0,
+          "seconds": 0.39,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:55,944 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-09-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176766.718.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-09-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176766.718,
+          "monotonic_end": 176767.218,
+          "return_code": 0,
+          "seconds": 0.5,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:56,258 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-11-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176767.031.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-11-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176767.031,
+          "monotonic_end": 176767.39,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:56,964 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-10-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176767.734.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-10-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176767.734,
+          "monotonic_end": 176768.203,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:57,124 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-12-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176767.890.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-12-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176767.89,
+          "monotonic_end": 176768.234,
+          "return_code": 0,
+          "seconds": 0.34,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:57,985 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-13-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176768.750.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-13-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176768.75,
+          "monotonic_end": 176769.109,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:57,978 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-11-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176768.750.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-11-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176768.75,
+          "monotonic_end": 176769.218,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:58,817 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-14-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176769.593.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-14-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176769.593,
+          "monotonic_end": 176769.953,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:58,982 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-12-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176769.750.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-12-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176769.75,
+          "monotonic_end": 176770.218,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:59,691 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-15-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176770.468.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-15-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176770.468,
+          "monotonic_end": 176770.812,
+          "return_code": 0,
+          "seconds": 0.34,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:58:59,975 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-13-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176770.750.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-13-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176770.75,
+          "monotonic_end": 176771.234,
+          "return_code": 0,
+          "seconds": 0.48,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:00,533 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-16-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176771.296.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-16-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176771.296,
+          "monotonic_end": 176771.687,
+          "return_code": 0,
+          "seconds": 0.39,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:00,993 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-14-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176771.765.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-14-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176771.765,
+          "monotonic_end": 176772.234,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:01,397 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-17-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176772.171.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-17-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176772.171,
+          "monotonic_end": 176772.531,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:01,995 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-15-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176772.765.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-15-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176772.765,
+          "monotonic_end": 176773.25,
+          "return_code": 0,
+          "seconds": 0.48,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:02,281 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-18-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176773.046.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-18-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176773.046,
+          "monotonic_end": 176773.421,
+          "return_code": 0,
+          "seconds": 0.38,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:03,044 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-16-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176773.812.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-16-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176773.812,
+          "monotonic_end": 176774.296,
+          "return_code": 0,
+          "seconds": 0.48,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:03,184 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-19-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176773.953.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-19-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176773.953,
+          "monotonic_end": 176774.312,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:04,044 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-20-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176774.812.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-20-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176774.812,
+          "monotonic_end": 176775.156,
+          "return_code": 0,
+          "seconds": 0.34,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:04,054 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-17-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176774.828.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-17-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176774.828,
+          "monotonic_end": 176775.296,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:04,918 [INFO] Alice: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2ed8deb4-copy-21-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4 at 176775.687.",
+          "person": "Alice",
+          "adapter_description": "AMD RadeonT 660M",
+          "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+          "backend": "AMF",
+          "encoder": "hevc_amf",
+          "selector": "d3d11va dx:0",
+          "output_basename": ".daycleanup-tmp-2ed8deb4-copy-21-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+          "monotonic_start": 176775.687,
+          "monotonic_end": 176776.046,
+          "return_code": 0,
+          "seconds": 0.36,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:05,076 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-18-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176775.843.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-18-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176775.843,
+          "monotonic_end": 176776.359,
+          "return_code": 0,
+          "seconds": 0.52,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:06,105 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-19-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176776.875.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-19-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176776.875,
+          "monotonic_end": 176777.328,
+          "return_code": 0,
+          "seconds": 0.45,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:07,047 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-20-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176777.812.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-20-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176777.812,
+          "monotonic_end": 176778.281,
+          "return_code": 0,
+          "seconds": 0.47,
+          "end_match": true
+        },
+        {
+          "line": "2026-12-26 23:59:08,024 [INFO] Bob: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-d57689fc-copy-21-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4 at 176778.796.",
+          "person": "Bob",
+          "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+          "backend": "NVENC",
+          "encoder": "hevc_nvenc",
+          "selector": "-gpu 0",
+          "output_basename": ".daycleanup-tmp-d57689fc-copy-21-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+          "monotonic_start": 176778.796,
+          "monotonic_end": 176779.296,
+          "return_code": 0,
+          "seconds": 0.5,
+          "end_match": true
+        }
+      ],
+      "group_targets": {
+        "Alice": [
+          {
+            "adapter_description": "AMD RadeonT 660M",
+            "adapter_identity": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+            "backend": "AMF",
+            "encoder": "hevc_amf",
+            "selector": "d3d11va dx:0"
+          }
+        ],
+        "Bob": [
+          {
+            "adapter_description": "NVIDIA GeForce RTX 3050 Laptop GPU",
+            "adapter_identity": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+            "backend": "NVENC",
+            "encoder": "hevc_nvenc",
+            "selector": "-gpu 0"
+          }
+        ]
+      },
+      "cross_adapter_overlaps": [
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176758.578,
+          "end_a": 176758.906,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176758.625,
+          "end_b": 176759.109,
+          "overlap_seconds": 0.281
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176759.406,
+          "end_a": 176759.734,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176759.609,
+          "end_b": 176760.078,
+          "overlap_seconds": 0.125
+        },
+        {
+          "person_a": "Bob",
+          "adapter_a": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_a": "hevc_nvenc",
+          "start_a": 176760.609,
+          "end_a": 176761.093,
+          "person_b": "Alice",
+          "adapter_b": "AMD RadeonT 660M",
+          "encoder_b": "hevc_amf",
+          "start_b": 176761.046,
+          "end_b": 176761.39,
+          "overlap_seconds": 0.047
+        },
+        {
+          "person_a": "Bob",
+          "adapter_a": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_a": "hevc_nvenc",
+          "start_a": 176761.593,
+          "end_a": 176762.062,
+          "person_b": "Alice",
+          "adapter_b": "AMD RadeonT 660M",
+          "encoder_b": "hevc_amf",
+          "start_b": 176761.859,
+          "end_b": 176762.187,
+          "overlap_seconds": 0.203
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176762.671,
+          "end_a": 176763.015,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176762.593,
+          "end_b": 176763.031,
+          "overlap_seconds": 0.344
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176763.515,
+          "end_a": 176763.843,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176763.546,
+          "end_b": 176763.984,
+          "overlap_seconds": 0.297
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176764.328,
+          "end_a": 176764.671,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176764.5,
+          "end_b": 176764.984,
+          "overlap_seconds": 0.171
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176765.171,
+          "end_a": 176765.531,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176765.515,
+          "end_b": 176766.0,
+          "overlap_seconds": 0.016
+        },
+        {
+          "person_a": "Bob",
+          "adapter_a": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_a": "hevc_nvenc",
+          "start_a": 176766.718,
+          "end_a": 176767.218,
+          "person_b": "Alice",
+          "adapter_b": "AMD RadeonT 660M",
+          "encoder_b": "hevc_amf",
+          "start_b": 176767.031,
+          "end_b": 176767.39,
+          "overlap_seconds": 0.187
+        },
+        {
+          "person_a": "Bob",
+          "adapter_a": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_a": "hevc_nvenc",
+          "start_a": 176767.734,
+          "end_a": 176768.203,
+          "person_b": "Alice",
+          "adapter_b": "AMD RadeonT 660M",
+          "encoder_b": "hevc_amf",
+          "start_b": 176767.89,
+          "end_b": 176768.234,
+          "overlap_seconds": 0.313
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176768.75,
+          "end_a": 176769.109,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176768.75,
+          "end_b": 176769.218,
+          "overlap_seconds": 0.359
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176769.593,
+          "end_a": 176769.953,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176769.75,
+          "end_b": 176770.218,
+          "overlap_seconds": 0.203
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176770.468,
+          "end_a": 176770.812,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176770.75,
+          "end_b": 176771.234,
+          "overlap_seconds": 0.062
+        },
+        {
+          "person_a": "Bob",
+          "adapter_a": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_a": "hevc_nvenc",
+          "start_a": 176771.765,
+          "end_a": 176772.234,
+          "person_b": "Alice",
+          "adapter_b": "AMD RadeonT 660M",
+          "encoder_b": "hevc_amf",
+          "start_b": 176772.171,
+          "end_b": 176772.531,
+          "overlap_seconds": 0.063
+        },
+        {
+          "person_a": "Bob",
+          "adapter_a": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_a": "hevc_nvenc",
+          "start_a": 176772.765,
+          "end_a": 176773.25,
+          "person_b": "Alice",
+          "adapter_b": "AMD RadeonT 660M",
+          "encoder_b": "hevc_amf",
+          "start_b": 176773.046,
+          "end_b": 176773.421,
+          "overlap_seconds": 0.204
+        },
+        {
+          "person_a": "Bob",
+          "adapter_a": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_a": "hevc_nvenc",
+          "start_a": 176773.812,
+          "end_a": 176774.296,
+          "person_b": "Alice",
+          "adapter_b": "AMD RadeonT 660M",
+          "encoder_b": "hevc_amf",
+          "start_b": 176773.953,
+          "end_b": 176774.312,
+          "overlap_seconds": 0.343
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176774.812,
+          "end_a": 176775.156,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176774.828,
+          "end_b": 176775.296,
+          "overlap_seconds": 0.328
+        },
+        {
+          "person_a": "Alice",
+          "adapter_a": "AMD RadeonT 660M",
+          "encoder_a": "hevc_amf",
+          "start_a": 176775.687,
+          "end_a": 176776.046,
+          "person_b": "Bob",
+          "adapter_b": "NVIDIA GeForce RTX 3050 Laptop GPU",
+          "encoder_b": "hevc_nvenc",
+          "start_b": 176775.843,
+          "end_b": 176776.359,
+          "overlap_seconds": 0.203
+        }
+      ],
+      "staged_paths_observed": [
+        "Alice\\.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-01-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-02-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-03-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-04-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-05-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-06-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-07-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-08-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-09-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-10-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-11-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-12-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-13-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-14-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-15-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-16-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-17-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-18-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-19-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-20-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-copy-21-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-group-01-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-group-02-.daycleanup-tmp-2ed8deb4-Alice_20260105_210000.mp4",
+        "Alice\\.daycleanup-tmp-2ed8deb4-join-01.txt",
+        "Alice\\.daycleanup-tmp-2ed8deb4-join-02.txt",
+        "Alice\\.daycleanup-tmp-2ed8deb4-join-03.txt",
+        "Bob\\.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-01-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-02-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-03-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-04-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-05-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-06-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-07-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-08-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-09-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-10-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-11-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-12-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-13-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-14-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-15-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-16-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-17-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-18-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-19-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-20-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-copy-21-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-group-01-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-group-02-.daycleanup-tmp-d57689fc-Bob_20260105_220000.mp4",
+        "Bob\\.daycleanup-tmp-d57689fc-join-01.txt",
+        "Bob\\.daycleanup-tmp-d57689fc-join-02.txt",
+        "Bob\\.daycleanup-tmp-d57689fc-join-03.txt"
+      ],
+      "final_names_observed": [
+        "Alice_20260105_210000.mp4",
+        "Bob_20260105_220000.mp4"
+      ],
+      "observed_ffmpeg_video_codecs": [
+        "h264_amf",
+        "h264_nvenc",
+        "hevc_amf",
+        "hevc_nvenc",
+        "png"
+      ],
+      "note_excerpt": [
+        "MERGED    Alice_20260105_210000.mp4  from 21 Clips, 21.0 seconds",
+        "MERGED    Bob_20260105_220000.mp4  from 21 Clips, 21.0 seconds",
+        "PROMOTED  Alice_20260105_210000.mp4  Alice: the day file passed every check, so it is now at the top of the day folder \"nested18-Clips-20260105\" and her folder is in the recycle bin.",
+        "PROMOTED  Bob_20260105_220000.mp4  Bob: the day file passed every check, so it is now at the top of the day folder \"nested18-Clips-20260105\" and her folder is in the recycle bin.",
+        "SUMMARY   day=2026-01-05 people=2 fixed=0 merged=2 recycled=42 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=2",
+        "SUMMARY   People:         2 (all finished)",
+        "SUMMARY   Files fixed:    0",
+        "SUMMARY   Files merged:   2",
+        "SUMMARY   Files recycled: 42",
+        "SUMMARY   Files skipped:  0",
+        "SUMMARY   Picture:        Alice - wide frame 1280x720, picture H.265",
+        "SUMMARY   Picture:        Bob - wide frame 1280x720, picture H.265",
+        "SUMMARY   Group:          Alice - new result (Alice_20260105_210000.mp4)",
+        "SUMMARY   Group:          Bob - new result (Bob_20260105_220000.mp4)",
+        "SUMMARY   Folders recycled: 2",
+        "SUMMARY   Day complete:   yes",
+        "COMPLETE  2026-12-26T23:59:17"
+      ],
+      "output_probe": {
+        "Alice_20260105_210000.mp4": {
+          "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\nested18-Clips-20260105\\Alice_20260105_210000.mp4",
+          "ffprobe": {
+            "programs": [],
+            "stream_groups": [],
+            "streams": [
+              {
+                "index": 0,
+                "codec_name": "hevc",
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "r_frame_rate": "30/1"
+              },
+              {
+                "index": 1,
+                "codec_name": "aac",
+                "codec_type": "audio",
+                "sample_rate": "48000",
+                "channels": 2,
+                "r_frame_rate": "0/0"
+              }
+            ],
+            "format": {
+              "duration": "21.000000"
+            }
+          },
+          "video_decode_rc": 0,
+          "audio_decode_rc": 0,
+          "stderr": ""
+        },
+        "Bob_20260105_220000.mp4": {
+          "path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\nested18-Clips-20260105\\Bob_20260105_220000.mp4",
+          "ffprobe": {
+            "programs": [],
+            "stream_groups": [],
+            "streams": [
+              {
+                "index": 0,
+                "codec_name": "hevc",
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "r_frame_rate": "30/1"
+              },
+              {
+                "index": 1,
+                "codec_name": "aac",
+                "codec_type": "audio",
+                "sample_rate": "48000",
+                "channels": 2,
+                "r_frame_rate": "0/0"
+              }
+            ],
+            "format": {
+              "duration": "21.000000"
+            }
+          },
+          "video_decode_rc": 0,
+          "audio_decode_rc": 0,
+          "stderr": ""
+        }
+      }
+    },
+    "copy_only": {
+      "args": [
+        "--hardware-only",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\copyonly18-Clips-20260105"
+      ],
+      "exit_code": 0,
+      "started_wall": "2026-12-26T23:53:42",
+      "ended_wall": "2026-12-26T23:54:19",
+      "encode_count": 0,
+      "encodes": [],
+      "group_targets": {},
+      "cross_adapter_overlaps": [],
+      "staged_paths_observed": [
+        "Cara\\.daycleanup-tmp-68326b07-Cara_20260105_220000.mp4"
+      ],
+      "final_names_observed": [
+        "Cara_20260105_220000.mp4"
+      ],
+      "observed_ffmpeg_video_codecs": [
+        "copy",
+        "h264_amf",
+        "h264_nvenc",
+        "hevc_amf",
+        "hevc_nvenc",
+        "png"
+      ],
+      "note_excerpt": [
+        "FIXED     Cara_20260105_220000.mp4  single-clip, 3.0 seconds",
+        "PROMOTED  Cara_20260105_220000.mp4  Cara: the day file passed every check, so it is now at the top of the day folder \"copyonly18-Clips-20260105\" and her folder is in the recycle bin.",
+        "SUMMARY   day=2026-01-05 people=1 fixed=1 merged=0 recycled=1 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=1",
+        "SUMMARY   People:         1 (all finished)",
+        "SUMMARY   Files fixed:    1",
+        "SUMMARY   Files merged:   0",
+        "SUMMARY   Files recycled: 1",
+        "SUMMARY   Files skipped:  0",
+        "SUMMARY   Picture:        Cara - wide frame 1280x720, picture H.264 (the recorder's own, copied untouched)",
+        "SUMMARY   Group:          Cara - new result (Cara_20260105_220000.mp4)",
+        "SUMMARY   Folders recycled: 1",
+        "SUMMARY   Day complete:   yes",
+        "COMPLETE  2026-12-26T23:54:18"
+      ],
+      "output_probe": {
+        "ffprobe": {
+          "programs": [],
+          "stream_groups": [],
+          "streams": [
+            {
+              "codec_name": "h264",
+              "codec_type": "video",
+              "width": 1280,
+              "height": 720,
+              "r_frame_rate": "30/1"
+            },
+            {
+              "codec_name": "aac",
+              "codec_type": "audio",
+              "sample_rate": "48000",
+              "channels": 2,
+              "r_frame_rate": "0/0"
+            }
+          ],
+          "format": {
+            "duration": "3.000000"
+          }
+        },
+        "video_decode_rc": 0,
+        "audio_decode_rc": 0,
+        "stderr": ""
+      }
+    },
+    "ordinary_no_option": {
+      "args": [
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\compare18-Clips-20260105"
+      ],
+      "exit_code": 0,
+      "started_wall": "2026-12-26T23:54:22",
+      "ended_wall": "2026-12-26T23:55:37",
+      "observed_ffmpeg_video_codecs": [
+        "hevc_nvenc",
+        "png"
+      ],
+      "log_key_lines": [
+        "2026-12-26 23:54:25,615 [INFO] Video encoding uses H.265 on the NVIDIA encoder (hevc_nvenc).",
+        "2026-12-26 23:55:05,662 [INFO] Carol: 2 Clips became one Merged Clip 'Carol_20260105_230000.mp4' of 7.0 seconds.",
+        "2026-12-26 23:55:35,495 [INFO] Dave: 2 Clips became one Merged Clip 'Dave_20260105_230100.mp4' of 7.0 seconds.",
+        "2026-12-26 23:55:36,204 [INFO] Carol: the day file passed every check, so it is now at the top of the day folder \"compare18-Clips-20260105\" and her folder is in the recycle bin.",
+        "2026-12-26 23:55:36,215 [INFO] Dave: the day file passed every check, so it is now at the top of the day folder \"compare18-Clips-20260105\" and her folder is in the recycle bin.",
+        "2026-12-26 23:55:37,704 [INFO]   Files fixed:    0",
+        "2026-12-26 23:55:37,705 [INFO]   Files merged:   2",
+        "2026-12-26 23:55:37,705 [INFO]   Files recycled: 4",
+        "2026-12-26 23:55:37,707 [INFO]   Day complete:   yes",
+        "2026-12-26 23:55:37,707 [INFO] Day complete:   yes."
+      ],
+      "note_excerpt": [
+        "MERGED    Carol_20260105_230000.mp4  from 2 Clips, 7.0 seconds",
+        "MERGED    Dave_20260105_230100.mp4  from 2 Clips, 7.0 seconds",
+        "PROMOTED  Carol_20260105_230000.mp4  Carol: the day file passed every check, so it is now at the top of the day folder \"compare18-Clips-20260105\" and her folder is in the recycle bin.",
+        "PROMOTED  Dave_20260105_230100.mp4  Dave: the day file passed every check, so it is now at the top of the day folder \"compare18-Clips-20260105\" and her folder is in the recycle bin.",
+        "SUMMARY   day=2026-01-05 people=2 fixed=0 merged=2 recycled=4 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=2",
+        "SUMMARY   People:         2 (all finished)",
+        "SUMMARY   Files fixed:    0",
+        "SUMMARY   Files merged:   2",
+        "SUMMARY   Files recycled: 4",
+        "SUMMARY   Files skipped:  0",
+        "SUMMARY   Picture:        Carol - wide frame 1280x720, picture H.265",
+        "SUMMARY   Picture:        Dave - wide frame 1280x720, picture H.265",
+        "SUMMARY   Group:          Carol - new result (Carol_20260105_230000.mp4)",
+        "SUMMARY   Group:          Dave - new result (Dave_20260105_230100.mp4)",
+        "SUMMARY   Folders recycled: 2",
+        "SUMMARY   Day complete:   yes",
+        "COMPLETE  2026-12-26T23:55:37"
+      ],
+      "output_probe": {
+        "Carol_20260105_230000.mp4": {
+          "ffprobe": {
+            "programs": [],
+            "stream_groups": [],
+            "streams": [
+              {
+                "codec_name": "hevc",
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "r_frame_rate": "30/1"
+              },
+              {
+                "codec_name": "aac",
+                "codec_type": "audio",
+                "sample_rate": "48000",
+                "channels": 2,
+                "r_frame_rate": "0/0"
+              }
+            ],
+            "format": {
+              "duration": "7.000000"
+            }
+          },
+          "video_decode_rc": 0,
+          "audio_decode_rc": 0,
+          "stderr": ""
+        },
+        "Dave_20260105_230100.mp4": {
+          "ffprobe": {
+            "programs": [],
+            "stream_groups": [],
+            "streams": [
+              {
+                "codec_name": "hevc",
+                "codec_type": "video",
+                "width": 1280,
+                "height": 720,
+                "r_frame_rate": "30/1"
+              },
+              {
+                "codec_name": "aac",
+                "codec_type": "audio",
+                "sample_rate": "48000",
+                "channels": 2,
+                "r_frame_rate": "0/0"
+              }
+            ],
+            "format": {
+              "duration": "7.000000"
+            }
+          },
+          "video_decode_rc": 0,
+          "audio_decode_rc": 0,
+          "stderr": ""
+        }
+      }
+    },
+    "reruns_completed": {
+      "ordinary_day_hardware_only": {
+        "args": [
+          "--hardware-only",
+          "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\ordinary18-Clips-20260105"
+        ],
+        "exit_code": 0,
+        "encode_count": 0,
+        "staged_paths_observed": [],
+        "snapshot_unchanged": true,
+        "log_key_lines": [
+          "2026-12-26 23:58:10,941 [INFO] Mode: hardware-only. Every new video encode must use one proved physical GPU target; software video encoders are not allowed. No proved target means nothing is changed.",
+          "2026-12-26 23:58:18,808 [INFO]   Files fixed:    0",
+          "2026-12-26 23:58:18,809 [INFO]   Files merged:   2",
+          "2026-12-26 23:58:18,809 [INFO]   Files recycled: 4",
+          "2026-12-26 23:58:18,810 [INFO]   Day complete:   yes",
+          "2026-12-26 23:58:18,810 [INFO] Day complete:   yes."
+        ]
+      },
+      "earlier_nested_group_day_hardware_and_ordinary": {
+        "hardware_only_exit": 0,
+        "hardware_only_encode_count": 0,
+        "ordinary_exit": 0,
+        "ordinary_encode_count": 0,
+        "snapshot_unchanged_hardware": true,
+        "snapshot_unchanged_ordinary": true
+      }
+    },
+    "test_recycler_substitute": {
+      "day": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\recycler18-Clips-20260105",
+      "exit_code": 0,
+      "recycle_calls": [
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\recycler18-Clips-20260105\\Eve\\Eve_20260105_230000.mp4",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\recycler18-Clips-20260105\\Eve\\Eve_20260105_230500.mp4",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\recycler18-Clips-20260105\\Frank\\Frank_20260105_230100.mp4",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\recycler18-Clips-20260105\\Frank\\Frank_20260105_230600.mp4",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\recycler18-Clips-20260105\\Eve",
+        "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify18\\recycler18-Clips-20260105\\Frank"
+      ],
+      "bin_entries": [
+        {
+          "name": "Eve",
+          "kind": "folder",
+          "children": []
+        },
+        {
+          "name": "Eve_20260105_230000.mp4",
+          "kind": "file",
+          "size": 54908
+        },
+        {
+          "name": "Eve_20260105_230500.mp4",
+          "kind": "file",
+          "size": 37765
+        },
+        {
+          "name": "Frank",
+          "kind": "folder",
+          "children": []
+        },
+        {
+          "name": "Frank_20260105_230100.mp4",
+          "kind": "file",
+          "size": 55000
+        },
+        {
+          "name": "Frank_20260105_230600.mp4",
+          "kind": "file",
+          "size": 37695
+        }
+      ],
+      "remaining_files": [
+        "Eve_20260105_230000.mp4",
+        "Frank_20260105_230100.mp4",
+        "cleanup-day.txt",
+        "cleanup-promotion.json"
+      ],
+      "encode_count": 4,
+      "note_excerpt": [
+        "MERGED    Eve_20260105_230000.mp4  from 2 Clips, 5.0 seconds",
+        "RECYCLED  Eve/Eve_20260105_230000.mp4",
+        "RECYCLED  Eve/Eve_20260105_230500.mp4",
+        "MERGED    Frank_20260105_230100.mp4  from 2 Clips, 5.0 seconds",
+        "RECYCLED  Frank/Frank_20260105_230100.mp4",
+        "RECYCLED  Frank/Frank_20260105_230600.mp4",
+        "PROMOTED  Eve_20260105_230000.mp4  Eve: the day file passed every check, so it is now at the top of the day folder \"recycler18-Clips-20260105\" and her folder is in the recycle bin.",
+        "PROMOTED  Frank_20260105_230100.mp4  Frank: the day file passed every check, so it is now at the top of the day folder \"recycler18-Clips-20260105\" and her folder is in the recycle bin.",
+        "SUMMARY   day=2026-01-05 people=2 fixed=0 merged=2 recycled=4 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=2",
+        "SUMMARY   Day:            2026-01-05",
+        "SUMMARY   People:         2 (all finished)",
+        "SUMMARY   Files fixed:    0",
+        "SUMMARY   day=2026-01-05 people=2 fixed=0 merged=2 recycled=4 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=2",
+        "SUMMARY   Day complete:   yes",
+        "COMPLETE  2026-12-27T00:00:08"
+      ],
+      "log_key_lines": [
+        "2026-12-27 00:00:03,005 [INFO] Eve: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-1974a290-copy-01-.daycleanup-tmp-1974a290-Eve_20260105_230000.mp4 at 176833.781.",
+        "2026-12-27 00:00:03,060 [INFO] Frank: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-2157a516-copy-01-.daycleanup-tmp-2157a516-Frank_20260105_230100.mp4 at 176833.828.",
+        "2026-12-27 00:00:03,615 [INFO] Eve: hardware encode ended on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-1974a290-copy-01-.daycleanup-tmp-1974a290-Eve_20260105_230000.mp4 at 176834.390 (status 0, 0.61s).",
+        "2026-12-27 00:00:03,789 [INFO] Frank: hardware encode ended on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-2157a516-copy-01-.daycleanup-tmp-2157a516-Frank_20260105_230100.mp4 at 176834.562 (status 0, 0.73s).",
+        "2026-12-27 00:00:04,349 [INFO] Eve: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-1974a290-copy-02-.daycleanup-tmp-1974a290-Eve_20260105_230000.mp4 at 176835.125.",
+        "2026-12-27 00:00:04,607 [INFO] Frank: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-2157a516-copy-02-.daycleanup-tmp-2157a516-Frank_20260105_230100.mp4 at 176835.375.",
+        "2026-12-27 00:00:04,869 [INFO] Eve: hardware encode ended on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-1974a290-copy-02-.daycleanup-tmp-1974a290-Eve_20260105_230000.mp4 at 176835.640 (status 0, 0.52s).",
+        "2026-12-27 00:00:05,169 [INFO] Frank: hardware encode ended on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-2157a516-copy-02-.daycleanup-tmp-2157a516-Frank_20260105_230100.mp4 at 176835.937 (status 0, 0.56s).",
+        "2026-12-27 00:00:08,497 [INFO] Eve: the day file passed every check, so it is now at the top of the day folder \"recycler18-Clips-20260105\" and her folder is in the recycle bin.",
+        "2026-12-27 00:00:08,499 [INFO] Frank: the day file passed every check, so it is now at the top of the day folder \"recycler18-Clips-20260105\" and her folder is in the recycle bin."
+      ]
+    }
+  },
+  "unverified_combinations": [
+    "Intel QSV hardware encoding (no Intel physical GPU on this machine; hevc_qsv pin exits 1 as unavailable)",
+    "Pairs of two identical-model physical GPUs (this machine has one AMD and one NVIDIA adapter)"
+  ],
+  "notes": [
+    "Every new video encode in the hardware-only live runs logged one proved hardware target; no libx264/libx265 video encoder appeared in the observed ffmpeg command lines (the h264_* codecs seen during readiness probes are hardware probes; png is an image helper, not video output).",
+    "Per-group target sets contain exactly one adapter/encoder; never a mixed-target group.",
+    "Staged temporary artifacts (.daycleanup-tmp...) were observed inside the workers' scratch before final names appeared at the top of the Day Folder, and the log recorded the final-name proof sentence before publication was recorded as complete."
+  ]
+}

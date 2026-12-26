@@ -473,9 +473,17 @@ Follow these steps to clean one day safely and understand what stays.
    .\.venv\Scripts\python.exe daily_cleanup.py --check-cleanup "D:\Videos\Recordings-20261201\Clips-20260105"
    ```
 
-   (`--check` is the short form.)
+   (`--check` is the short form; both `--check` and `--check-cleanup` work with or without a Day Folder.)
 2. Know what it does: asks whether this machine is ready (recording tool, index-rebuild program and recycle helper, and whether the requested encoder works). It runs a tiny real encode/tool probe and, when given a Day Folder, creates and immediately removes one tiny probe file in that folder to prove writes work. It never touches a Clip, note or recording.
 3. Read the exit code: `0` ready, `1` not ready, `2` bad input.
+4. For hardware-only readiness, add `--hardware-only` to either alias:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --check --hardware-only "D:\Videos\Recordings-20261201\Clips-20260105"
+   .\.venv\Scripts\python.exe daily_cleanup.py --check-cleanup --hardware-only
+   ```
+
+   The report lists **Hardware eligible** physical devices, **Hardware proved** devices that passed a real encode test, and **Hardware excluded** adapters (virtual/software displays, non-PCI adapters, and backends with no matching physical GPU). With no proved target the check ends with code `1` and changes nothing.
 
 ### Step 3 - Run cleanup by hand
 
@@ -492,6 +500,24 @@ Follow these steps to clean one day safely and understand what stays.
    - **`1`** stopped/refused, day unfinished or not ready;
    - **`2`** bad input (not a folder, folder name lacks a day, unknown encoder name, unusable settings/arguments).
 4. Know `--encoder NAME`: pins one encoder instead of choosing a ladder. Valid names: `hevc_nvenc`, `hevc_qsv`, `hevc_amf`, `libx265`, `h264_nvenc`, `h264_qsv`, `h264_amf`, `libx264`. Unknown name ends with code `2`; a known encoder that cannot encode on this machine ends with code `1` before touching a Clip and never falls back.
+
+### Step 3A - Use hardware-only cleanup (manual opt-in)
+
+1. Know what it is: `--hardware-only` is a manual flag for one invocation. It requires every **new video encode** to use one proved physical GPU encoder, with no software video encoder fallback. It is not saved in settings, has no environment default, and automatic cleanup never adds it. Remove the flag to return to the usual cleanup behavior. Both readiness aliases `--check` and `--check-cleanup` work with `--hardware-only`, with or without a Day Folder; they change nothing and report hardware readiness only.
+2. Run:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --hardware-only "D:\Videos\Recordings-20261201\Clips-20260105"
+   .\.venv\Scripts\python.exe daily_cleanup.py --hardware-only --encoder hevc_nvenc "D:\Videos\Recordings-20261201\Clips-20260105"
+   ```
+
+3. Know the valid hardware pins with `--encoder NAME` under `--hardware-only`: `hevc_nvenc`, `h264_nvenc`, `hevc_amf`, `h264_amf`, `hevc_qsv`, `h264_qsv`. A CPU pin (`libx264`, `libx265`) or an unknown name is refused with exit code `2` before any work. A recognized hardware pin with no usable proved device ends with code `1` before the day note or any Clip is touched, even for a copy-only day.
+4. Know eligible and excluded devices: eligible devices are physical PCI GPUs from NVIDIA (NVENC), AMD (AMF) or Intel (QSV) whose real encode test passes on this machine. Excluded are virtual/software displays (for example Parsec or Microsoft Basic Render Driver), non-PCI adapters, and a backend with no matching physical vendor GPU. The check prints the exact eligible, proved and excluded lists.
+5. Know scheduling: one exact Clip group stays on one proved device and never mixes targets. Independent groups may run at the same time on different proved devices (for example one group on AMD AMF and another on NVIDIA NVENC). The day note still reports groups in their usual order.
+6. Know what CPU work is still allowed: decoding, filters, picture and sound measurements, audio encoding, copying an unchanged picture and joining copies are normal CPU/tool work. Only a new video encode must use the proved GPU target.
+7. Know failure and unfinished outcomes: if hardware is unavailable, a target fails, or a group stops before publication, the group stays unfinished with every Original kept, the day is not marked complete, and the command ends with exit code `1`. Independent safe groups may already have finished and earlier published files stand. A later run can finish what is left. An already completed group is never rebuilt or rewritten.
+8. Know the exit codes: `0` complete or ready, `1` stopped/refused/unfinished or not ready, `2` bad input or bad/CPU encoder pin under `--hardware-only`.
+9. Know what is not yet live-verified: Intel QSV hardware and pairs of identical-model physical GPUs. The live two-adapter record on this machine covers one AMD AMF adapter and one NVIDIA NVENC adapter; see `docs/verification/18-cleanup-hardware-encoding-live.md`.
 
 ### Step 4 - Satisfy the Processing Gate
 
