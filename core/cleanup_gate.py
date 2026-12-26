@@ -195,13 +195,17 @@ class ProcessingGate:
         now = self._clock()
         self._working = False
         if self.state == STATE_FINISHING:
-            self.state = STATE_HELD
-            self._latest = self._hostile_reading or self._latest
-            self._log_held(self._latest)
-            self._hold_started = now
-            self._next_hourly = now + _STILL_HOLDING_SECONDS
-            self._next_ask = now + self.poll_seconds
+            self._land_hold(now)
         self._current_person = None
+
+    def _land_hold(self, now: float) -> None:
+        """Finish draining and land the held state with its timed lines."""
+        self.state = STATE_HELD
+        self._latest = self._hostile_reading or self._latest
+        self._log_held(self._latest)
+        self._hold_started = now
+        self._next_hourly = now + _STILL_HOLDING_SECONDS
+        self._next_ask = now + self.poll_seconds
 
     def note_activity(self) -> None:
         """Poll the facts while a Current Day File is in hand, when due."""
@@ -226,13 +230,7 @@ class ProcessingGate:
             return
         self._parallel_active.discard(person_name)
         if self.state == STATE_FINISHING and not self._parallel_active:
-            now = self._clock()
-            self.state = STATE_HELD
-            self._latest = self._hostile_reading or self._latest
-            self._log_held(self._latest)
-            self._hold_started = now
-            self._next_hourly = now + _STILL_HOLDING_SECONDS
-            self._next_ask = now + self.poll_seconds
+            self._land_hold(self._clock())
 
     def parallel_poll(self) -> None:
         """Sample the facts without blocking while groups build or settle."""
@@ -247,12 +245,7 @@ class ProcessingGate:
         now = self._clock()
         if self.state == STATE_FINISHING:
             if not self._parallel_active:
-                self.state = STATE_HELD
-                self._latest = self._hostile_reading or self._latest
-                self._log_held(self._latest)
-                self._hold_started = now
-                self._next_hourly = now + _STILL_HOLDING_SECONDS
-                self._next_ask = now + self.poll_seconds
+                self._land_hold(now)
                 return
             if now < self._next_ask:
                 return

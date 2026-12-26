@@ -35,6 +35,21 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
+_CREATE_SUSPENDED = 0x00000004
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+
+
+class _ThreadEntry32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ThreadID", ctypes.c_uint32),
+        ("th32OwnerProcessID", ctypes.c_uint32),
+        ("tpBasePri", ctypes.c_long),
+        ("tpDeltaPri", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32),
+    ]
 
 
 class _JobBasicLimitInformation(ctypes.Structure):
@@ -114,6 +129,46 @@ class _KillOnCloseJob:
             self._kernel32.CloseHandle(self._handle)
         except Exception:
             pass
+
+
+def _resume_process_threads(pid: int) -> None:
+    """Resume every thread of a freshly created suspended Windows process."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    kernel32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    kernel32.OpenThread.restype = ctypes.c_void_p
+    kernel32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise OSError(_last_error_words())
+    entry = _ThreadEntry32()
+    entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+    resumed = 0
+    try:
+        found = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if int(entry.th32OwnerProcessID) == int(pid):
+                thread = kernel32.OpenThread(
+                    _THREAD_SUSPEND_RESUME, False, int(entry.th32ThreadID)
+                )
+                if not thread:
+                    raise OSError(_last_error_words())
+                try:
+                    previous = kernel32.ResumeThread(thread)
+                    if previous == 0xFFFFFFFF:
+                        raise OSError(_last_error_words())
+                    resumed += 1
+                finally:
+                    kernel32.CloseHandle(thread)
+            found = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    if not resumed:
+        raise OSError("the new tool process had no suspended thread to resume")
 
 
 def _create_kill_on_close_job() -> _KillOnCloseJob:
@@ -205,6 +260,9 @@ class ToolSupervisor:
                 if creationflags is None
                 else creationflags
             )
+            hold_suspended = _IS_WINDOWS and self._job is not None
+            if hold_suspended:
+                flags |= _CREATE_SUSPENDED
             process = subprocess.Popen(
                 list(command),
                 stdin=stdin,
@@ -215,6 +273,8 @@ class ToolSupervisor:
             try:
                 if self._job is not None:
                     self._job.place(process.pid)
+                if hold_suspended:
+                    _resume_process_threads(process.pid)
             except Exception as error:
                 try:
                     process.kill()

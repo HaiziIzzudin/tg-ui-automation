@@ -456,7 +456,13 @@ def write_safe_stop_ack(
     try:
         if identity is None:
             identity = current_process_identity()
-        if identity is None or identity.pid is None:
+        if identity is None or identity.pid is None or int(identity.pid) <= 0:
+            return False
+        if (
+            not isinstance(identity.create_time, (int, float))
+            or isinstance(identity.create_time, bool)
+            or float(identity.create_time) <= 0
+        ):
             return False
         payload = {
             "version": STATE_VERSION,
@@ -494,24 +500,35 @@ def read_safe_stop_ack(
         return False
     if payload.get("version") != STATE_VERSION or payload.get("safe") is not True:
         return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
     if payload.get("pid") != pid:
         return False
     if program and payload.get("program") != program:
         return False
     stored = payload.get("create_time")
+    if (
+        not isinstance(stored, (int, float))
+        or isinstance(stored, bool)
+        or float(stored) <= 0
+    ):
+        return False
     if create_time is not None:
-        if not isinstance(stored, (int, float)) or isinstance(stored, bool):
+        if not isinstance(create_time, (int, float)) or isinstance(
+            create_time, bool
+        ):
             return False
         if abs(float(stored) - float(create_time)) > 0.05:
             return False
     if day_folder:
         stored_folder = str(payload.get("day_folder") or "")
-        if stored_folder:
-            stored_key = payload.get(
-                "day_folder_physical"
-            ) or day_folder_physical_key(stored_folder)
-            if str(stored_key) != day_folder_physical_key(day_folder):
-                return False
+        if not stored_folder:
+            return False
+        stored_key = payload.get(
+            "day_folder_physical"
+        ) or day_folder_physical_key(stored_folder)
+        if str(stored_key) != day_folder_physical_key(day_folder):
+            return False
     return True
 
 

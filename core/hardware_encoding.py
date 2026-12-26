@@ -648,17 +648,28 @@ class CommandOutcome:
 
 
 def run_command(
-    command: Sequence[str], timeout: float = PROBE_TIMEOUT_SECONDS
+    command: Sequence[str],
+    timeout: float = PROBE_TIMEOUT_SECONDS,
+    *,
+    spawn: Optional[Callable] = None,
 ) -> CommandOutcome:
     """Run one short command with a hard timeout and bounded retained output."""
     try:
-        process = subprocess.Popen(
-            list(command),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        if spawn is not None:
+            process = spawn(
+                list(command),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        else:
+            process = subprocess.Popen(
+                list(command),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
     except OSError as error:
         return CommandOutcome(
             return_code=-1,
@@ -1102,9 +1113,15 @@ class HardwareProbe:
         sleep: Optional[Callable[[float], None]] = None,
         executable_identity: Optional[Callable[[str], str]] = None,
         work_dir: Optional[str] = None,
+        supervisor: Optional[object] = None,
     ) -> None:
         self.tool_path = tool_path
-        self._runner = runner or run_command
+        self._supervisor = supervisor
+        self._spawn = getattr(supervisor, "spawn", None) if supervisor is not None else None
+        if runner is None:
+            self._runner = self._default_runner
+        else:
+            self._runner = runner
         self._discover = discover or discover_inventory
         self._sleep = sleep or time.sleep
         self._executable_identity = executable_identity or default_executable_identity
@@ -1115,7 +1132,44 @@ class HardwareProbe:
         # One bounded busy re-probe per target for this invocation, shared by
         # startup readiness and runtime retry decisions.
         self._busy_reprobed: set = set()
-        self._busy_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._busy_lock = self._lock
+        self._adapter_locks: Dict[str, threading.Lock] = {}
+
+    def _default_runner(self, command: Sequence[str], timeout: float) -> CommandOutcome:
+        return run_command(command, timeout=timeout, spawn=self._spawn)
+
+    def _adapter_lock(self, adapter_identity: str) -> threading.Lock:
+        with self._lock:
+            lock = self._adapter_locks.get(adapter_identity)
+            if lock is None:
+                lock = threading.Lock()
+                self._adapter_locks[adapter_identity] = lock
+            return lock
+
+    def _stopping(self) -> bool:
+        if self._supervisor is None:
+            return False
+        try:
+            return bool(getattr(self._supervisor, "stopping", False))
+        except Exception:
+            return False
+
+    def _cooldown(self, seconds: float, stop_event=None) -> bool:
+        """Wait the fixed cooldown; return False when stopped before it ends."""
+        if stop_event is None:
+            if self._stopping():
+                return False
+            self._sleep(seconds)
+            return True
+        remaining = float(seconds)
+        while remaining > 0:
+            if stop_event.is_set() or self._stopping():
+                return False
+            step = min(remaining, 0.25)
+            self._sleep(step)
+            remaining -= step
+        return not (stop_event.is_set() or self._stopping())
 
     def _run(self, command: Sequence[str]) -> CommandOutcome:
         try:
@@ -1169,12 +1223,16 @@ class HardwareProbe:
         executable_identity: str,
     ) -> ProbeVerdict:
         key = self._cache_key(candidate, recipe, executable_identity)
-        cached = self._cache.get(key)
-        if cached is not None:
-            return cached
-        verdict = self._measure(candidate, recipe)
-        self._cache[key] = verdict
-        return verdict
+        adapter_lock = self._adapter_lock(candidate.adapter.identity)
+        with adapter_lock:
+            with self._lock:
+                cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+            verdict = self._measure(candidate, recipe)
+            with self._lock:
+                self._cache[key] = verdict
+            return verdict
 
     def _measure(self, candidate: HardwareCandidate, recipe: Recipe) -> ProbeVerdict:
         base = self._work_dir or tempfile.gettempdir()
@@ -1276,11 +1334,15 @@ class HardwareProbe:
         self,
         target: HardwareTarget,
         box: Optional[clip_normalizer.PictureShape] = None,
+        *,
+        stop_event=None,
     ) -> Optional[HardwareTarget]:
         """Spend this target's one runtime busy re-probe after the cooldown.
 
         Returns the re-proved target when it works, or ``None`` when the
         allowance was already used or the target is still busy/broken.
+        A set *stop_event* makes the cooldown wait and the probe itself
+        cancellable, and no verdict is cached after a stop.
         """
         if not isinstance(target, HardwareTarget):
             return None
@@ -1293,14 +1355,23 @@ class HardwareProbe:
         )
         executable_identity = self._executable_identity(self.tool_path)
         key = self._cache_key(candidate, recipe, executable_identity)
-        with self._busy_lock:
+        with self._lock:
             if key in self._busy_reprobed:
                 return None
             self._busy_reprobed.add(key)
-        self._sleep(BUSY_COOLDOWN_SECONDS)
-        verdict = self._measure(candidate, recipe)
+        if not self._cooldown(BUSY_COOLDOWN_SECONDS, stop_event):
+            return None
+        if stop_event is not None and stop_event.is_set():
+            return None
+        adapter_lock = self._adapter_lock(candidate.adapter.identity)
+        with adapter_lock:
+            if stop_event is not None and stop_event.is_set():
+                return None
+            verdict = self._measure(candidate, recipe)
+        if stop_event is not None and stop_event.is_set():
+            return None
         if verdict.target is not None:
-            with self._busy_lock:
+            with self._lock:
                 self._cache[key] = verdict
             return verdict.target
         reason = verdict.failure
@@ -1312,8 +1383,9 @@ class HardwareProbe:
             busy=False,
             timed_out=verdict.timed_out,
         )
-        with self._busy_lock:
-            self._cache[key] = final
+        with self._lock:
+            if stop_event is None or not stop_event.is_set():
+                self._cache[key] = final
         return None
 
     def check(
@@ -1340,9 +1412,10 @@ class HardwareProbe:
             inventory = RawInventory(problems=(f"device discovery failed: {error}",))
         plan = plan_candidates(inventory, pin=pin)
         present_adapters = {(adapter.identity, adapter.luid) for adapter in plan.adapters}
-        for key in list(self._cache):
-            if (key[0], key[1]) not in present_adapters:
-                del self._cache[key]
+        with self._lock:
+            for key in list(self._cache):
+                if (key[0], key[1]) not in present_adapters:
+                    del self._cache[key]
         skips = list(plan.skips)
         for problem in inventory.problems:
             skips.append(Skip("device discovery", problem))
@@ -1390,8 +1463,12 @@ class HardwareProbe:
             fresh = []
             for candidate, recipe, first in pending_busy:
                 key = self._cache_key(candidate, recipe, executable_identity)
-                with self._busy_lock:
-                    already = key in self._busy_reprobed
+                with self._lock:
+                    if key in self._busy_reprobed:
+                        already = True
+                    else:
+                        already = False
+                        self._busy_reprobed.add(key)
                 if already:
                     final = ProbeVerdict(
                         target=None,
@@ -1402,18 +1479,20 @@ class HardwareProbe:
                         busy=False,
                         timed_out=first.timed_out,
                     )
-                    self._cache[key] = final
+                    with self._lock:
+                        self._cache[key] = final
                     retried.append((candidate, recipe, final))
                 else:
                     fresh.append((candidate, recipe, first, key))
             if fresh:
-                self._sleep(BUSY_COOLDOWN_SECONDS)
+                self._cooldown(BUSY_COOLDOWN_SECONDS)
             for candidate, recipe, first, key in fresh:
-                with self._busy_lock:
-                    self._busy_reprobed.add(key)
-                verdict = self._measure(candidate, recipe)
+                adapter_lock = self._adapter_lock(candidate.adapter.identity)
+                with adapter_lock:
+                    verdict = self._measure(candidate, recipe)
                 if verdict.target is not None:
-                    self._cache[key] = verdict
+                    with self._lock:
+                        self._cache[key] = verdict
                     targets.append(verdict.target)
                 else:
                     reason = verdict.failure
@@ -1425,7 +1504,8 @@ class HardwareProbe:
                         busy=False,
                         timed_out=verdict.timed_out,
                     )
-                    self._cache[key] = final
+                    with self._lock:
+                        self._cache[key] = final
                     retried.append((candidate, recipe, final))
             pending_busy = retried
         else:
@@ -1440,7 +1520,8 @@ class HardwareProbe:
                     ),
                     busy=True,
                 )
-                self._cache[key] = final
+                with self._lock:
+                    self._cache[key] = final
                 retried.append((candidate, recipe, final))
             pending_busy = retried
 

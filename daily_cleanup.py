@@ -436,13 +436,20 @@ if PROFILE == platform_entry.WINDOWS:
         if encoder is not None and not hardware_only:
             extra["requested_encoder"] = encoder
         if hardware_only:
-            probe = hardware_probe(tool_path_from_settings())
+            probe = _probe_with_supervisor(
+                tool_path_from_settings(), boundary.supervisor
+            )
             hardware_check, resolver = _hardware_probe_runner(probe, encoder)
 
-            def hardware_reprobe(target):
+            def hardware_reprobe(target, stop_event=None):
                 method = getattr(probe, "reprobe_busy", None)
                 if method is None:
                     return None
+                if stop_event is not None:
+                    try:
+                        return method(target, stop_event=stop_event)
+                    except TypeError:
+                        pass
                 return method(target)
 
             extra.update(
@@ -510,9 +517,18 @@ if PROFILE == platform_entry.WINDOWS:
             return EXIT_STOPPED
         return result.exit_code
 
-    def hardware_probe(tool_path: str):
+    def hardware_probe(tool_path: str, supervisor=None):
         """Return the hardware readiness probe used by the check mode."""
-        return hardware_encoding.HardwareProbe(tool_path=tool_path)
+        return hardware_encoding.HardwareProbe(
+            tool_path=tool_path, supervisor=supervisor
+        )
+
+    def _probe_with_supervisor(tool_path: str, supervisor):
+        """Build the probe through injectable seam, keeping owners' probing safe."""
+        try:
+            return hardware_probe(tool_path, supervisor=supervisor)
+        except TypeError:
+            return hardware_probe(tool_path)
 
     def tool_path_from_settings() -> str:
         """Return the recording tool the settings name, defaulting to ``ffmpeg``."""
@@ -558,7 +574,9 @@ if PROFILE == platform_entry.WINDOWS:
             supervisor = ToolSupervisor()
             extra_arguments = {}
             if arguments.hardware_only:
-                probe = hardware_probe(tool_path_from_settings())
+                probe = _probe_with_supervisor(
+                    tool_path_from_settings(), supervisor
+                )
                 pin = arguments.encoder
                 extra_arguments["hardware_check"] = lambda: probe.check(pin=pin)
             elif arguments.encoder is not None:
@@ -571,9 +589,16 @@ if PROFILE == platform_entry.WINDOWS:
                 **extra_arguments,
             )
             try:
-                return print_readiness(engine)
+                code = print_readiness(engine)
             finally:
-                supervisor.shutdown_and_confirm()
+                tools_ok, tools_reason = supervisor.shutdown_and_confirm()
+            if not tools_ok:
+                logger.warning(
+                    "Owned cleanup tools could not be confirmed stopped "
+                    f"({tools_reason}); the check cannot report a safe exit."
+                )
+                return EXIT_STOPPED
+            return code
 
         if day_folder is None:
             logger.error(

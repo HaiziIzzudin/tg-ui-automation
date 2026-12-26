@@ -279,6 +279,18 @@ _Avoid_: List mode, list recording switch, streams toggle
 
 ## Daily organization
 
+**Hardware-only**:
+The manual Windows Daily Cleanup opt-in (`--hardware-only`, one invocation only, never saved or used by automatic cleanup) in which every new video encode must be bound to one proved hardware target, with no software video encoder fallback. Decode, filters, audio, copying and proof checks may still use the CPU. A missing target refuses with exit code `1` before the day note or media is touched; removing the option restores ordinary cleanup.
+_Avoid_: GPU mode, forced encoding, saved hardware setting
+
+**Target**:
+One proved hardware encoder choice for Daily Cleanup: a physical adapter, backend, explicit selector, codec and cleanup picture recipe that produced a disposable Clip with independently verified picture, sound, decoding and positive binding evidence for the current invocation. Listings, successful initialization and exit status alone never prove a target; an exact pin filters targets and never renames one.
+_Avoid_: GPU, device (without adapter identity), advertised encoder, probed device
+
+**Hardware Group**:
+One Windows Cleanup Group run as a unit on one proved hardware target: all new encoded picture artifacts for that person's day use the same target, while different groups may run concurrently on different physical adapters. At most one group is in flight per physical adapter, independent groups report in existing group order, and a failed group gets at most one whole-group replacement on another allowed target in fresh scratch.
+_Avoid_: job, work item, GPU thread, encoding batch
+
 **Recording Day**:
 The day a Clip belongs to, set by the effective Schedule (including Special Dates and clipped tails) and not by the calendar: a Clip that lands after midnight inside a surviving Time Range that started the previous day belongs to that previous day, and among overlapping ranges the earliest actual start owns the day. A moment outside every effective Time Range, and every moment with no Schedule file, takes its plain calendar date. Latched by the recorder at each recording start, so a Schedule edited mid-day never moves a Clip that is already open. The identity CSV never replaces this latch.
 _Avoid_: Calendar day, folder date

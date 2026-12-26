@@ -770,7 +770,7 @@ def test_disk_reservation_accounts_for_retry_without_discounting_leftover_scratc
     folder.mkdir()
     volume = hardware_parallel._volume_key(str(folder))
     reservation = hardware_parallel.DiskReservation(
-        job_index=0,
+        group_index=0,
         token="",
         note_dir=str(tmp_path / "no-note-dir"),
         base_peaks={volume: 4000},

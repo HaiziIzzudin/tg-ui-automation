@@ -6097,6 +6097,7 @@ class GroupPlan:
     recorded: List[str] = field(default_factory=list)
     unrecorded: List[str] = field(default_factory=list)
     planned_name: str = ""
+    promotion_hold: bool = False
 
 
 @dataclass(frozen=True)
@@ -7402,6 +7403,7 @@ class DayCleanup:
             "process_supervisor": process_supervisor,
         }
         self._promotion_holds: set = set()
+        self._promotion_hold_reasons: Dict[str, str] = {}
         # Optional cooperative stop check for a planned reboot handoff. It is
         # consulted only between whole persons/groups, never during a
         # publication or disposition step already in flight.
@@ -8747,6 +8749,7 @@ class DayCleanup:
         self._recovery_failed = {}
         self._recovery_handled = set()
         self._promotion_holds = set()
+        self._promotion_hold_reasons = {}
         self._receipt_claim_problems = {}
         self._pictureless_proofs = {}
         self._disposition_identities = {}
@@ -9431,6 +9434,16 @@ class DayCleanup:
             planned_name = ""
             if group.clips:
                 planned_name = day_file_name(group.person, group.clips[0].name)
+            promotion_hold = False
+            if not hold:
+                held_paths = list(pending)
+                held_paths.extend(clip.path for clip in group.clips)
+                held_paths.extend(recorded)
+                held_paths.extend(unrecorded)
+                if planned_name:
+                    held_paths.append(os.path.join(self._day_folder, planned_name))
+                hold = self._held_promotion_reason(group.person, held_paths)
+                promotion_hold = bool(hold)
             plans.append(
                 GroupPlan(
                     group=group,
@@ -9439,6 +9452,7 @@ class DayCleanup:
                     recorded=recorded,
                     unrecorded=unrecorded,
                     planned_name=planned_name,
+                    promotion_hold=promotion_hold,
                 )
             )
         # A recorded top-level result can exist with no clip of that exact name
@@ -9452,10 +9466,13 @@ class DayCleanup:
             if parsed.date != layout.day or parsed.person in known_people:
                 continue
             known_people.add(parsed.person)
+            hold = self._held_promotion_reason(parsed.person, (path,))
             plans.append(
                 GroupPlan(
                     group=ClipGroup(person=parsed.person, clips=(), folders=()),
                     recorded=[path],
+                    hold=hold,
+                    promotion_hold=bool(hold),
                 )
             )
 
@@ -9691,7 +9708,7 @@ class DayCleanup:
                 for clip in plan.group.clips
                 if os.path.exists(clip.path)
             ]
-            if plan.hold and (pending or held_existing):
+            if plan.hold and (pending or held_existing or plan.promotion_hold):
                 self._record_group_outcome(person, "unfinished", plan.hold)
                 for path in pending or held_existing:
                     relative = self._relative(path).replace("\\", "/")
@@ -10501,11 +10518,37 @@ class DayCleanup:
         )
         for path, reason in result.holds_by_path:
             self._promotion_holds.add(path)
+            key = str(path or "").replace("\\", "/").casefold()
+            if key:
+                self._promotion_hold_reasons[key] = reason
             if self._note is not None and path:
                 self._note.append_once(
                     NoteRecord(NOTE_SKIPPED, path=path, detail=reason)
                 )
         return result
+
+    def _held_promotion_reason(
+        self, person: str = "", paths: Sequence[str] = ()
+    ) -> str:
+        """Return the hold reason when this person or path is held by recovery."""
+        if person and person in self._recovery_failed:
+            stored = self._recovery_failed.get(person)
+            if isinstance(stored, tuple) and len(stored) > 1:
+                return str(stored[1])
+            return str(stored or f"{person}: its recovery record was not resolved")
+        for path in paths:
+            if not path:
+                continue
+            candidates = {
+                self._relative(path).replace("\\", "/").casefold(),
+                str(path).replace("\\", "/").casefold(),
+                os.path.basename(str(path)).casefold(),
+            }
+            for key in candidates:
+                reason = self._promotion_hold_reasons.get(key)
+                if reason:
+                    return reason
+        return ""
 
     def _prove_promoted_record(
         self, final_path: str, record: "promotion_record.PromotionRecord"
@@ -11349,6 +11392,13 @@ class DayCleanup:
         if intruder is None:
             return None
 
+        held_reason = self._held_promotion_reason(person_name, (intruder,))
+        if held_reason:
+            return self._block_stray_day_file(
+                person_name,
+                intruder,
+                held_reason,
+            )
         if self._hardware_only:
             return self._block_stray_day_file(
                 person_name,

@@ -1399,7 +1399,7 @@ class TestCooperativeWorkers:
 
         class Child:
             pid = 5151
-            create_time = None
+            create_time = 99.0
 
             def __init__(self):
                 self.alive = True
@@ -1413,7 +1413,9 @@ class TestCooperativeWorkers:
 
         def sleep(_seconds):
             handoff.write_safe_stop_ack(
-                "daily_cleanup", handoff.ProcessIdentity(5151, None)
+                "daily_cleanup",
+                handoff.ProcessIdentity(5151, 99.0),
+                day_folder=r"D:\Recordings\Clips-20240101",
             )
             child.alive = False
 

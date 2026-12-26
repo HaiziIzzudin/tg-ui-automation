@@ -612,7 +612,7 @@ def test_reservation_does_not_double_count_bytes_already_on_disk(tmp_path):
     folder.mkdir()
     token = "abc12345"
     reservation = hardware_parallel.DiskReservation(
-        job_index=0,
+        group_index=0,
         token=token,
         note_dir=str(tmp_path / "no-note-dir"),
         base_peaks={hardware_parallel._volume_key(str(folder)): 1000},
