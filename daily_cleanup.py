@@ -61,6 +61,7 @@ if PROFILE == platform_entry.WINDOWS:
     from core import clip_normalizer
     from core import config
     from core import cleanup_stop
+    from core import folder_lease
     from core import handoff
     from core import index_rebuild
     from core import logging_setup
@@ -125,6 +126,12 @@ if PROFILE == platform_entry.WINDOWS:
         """Log one required outcome line and keep it visible at any level."""
         logger.info(message)
         if not logger.isEnabledFor(logging.INFO):
+            print(terminal_color.colorize_text(message, sys.stdout))
+
+    def _refusal(message: str) -> None:
+        """Log one refusal line and keep it visible even at reduced log levels."""
+        logger.error(message)
+        if not logger.isEnabledFor(logging.ERROR):
             print(terminal_color.colorize_text(message, sys.stdout))
 
     def build_parser() -> argparse.ArgumentParser:
@@ -206,13 +213,18 @@ if PROFILE == platform_entry.WINDOWS:
 
     @contextmanager
     def day_folder_lease(day_folder: str):
-        """Seam for the physical Day Folder lease (owned by ticket 18-01).
+        """Hold the shared physical Day Folder lease for the whole run.
 
-        The default holding nothing lets this ticket land independently; the
-        integrated entry replaces this body with the crash-released Windows
-        folder lease. The stop recheck below runs inside it either way.
+        The lease is keyed to the opened directory's physical volume and file
+        identity, so an alias of the same folder collides while an independent
+        Day Folder does not. It stays held through final writes, cancellation
+        and confirmed child shutdown.
         """
-        yield
+        lease = folder_lease.acquire_folder_lease(str(day_folder))
+        try:
+            yield
+        finally:
+            lease.release()
 
     def stop_after_lease_acquired() -> bool:
         """Recheck reboot/stop state once the folder lease is held."""
@@ -256,14 +268,22 @@ if PROFILE == platform_entry.WINDOWS:
                 "start a new Daily Cleanup."
             )
             return EXIT_STOPPED
-        with day_folder_lease(str(day_folder)):
-            if stop_after_lease_acquired():
-                logger.warning(
-                    "A planned Windows reboot handoff started before this Daily "
-                    "Cleanup acquired its Day Folder; stopping before any work."
-                )
-                return EXIT_STOPPED
-            return _run_hand_run_under_lease(day_folder, encoder)
+        try:
+            with day_folder_lease(str(day_folder)):
+                if stop_after_lease_acquired():
+                    logger.warning(
+                        "A planned Windows reboot handoff started before this "
+                        "Daily Cleanup acquired its Day Folder; stopping before "
+                        "any work."
+                    )
+                    return EXIT_STOPPED
+                return _run_hand_run_under_lease(day_folder, encoder)
+        except folder_lease.FolderLeaseBusy:
+            _refusal(folder_lease.ALREADY_RUNNING_MESSAGE)
+            return EXIT_STOPPED
+        except folder_lease.FolderLeaseRefused as error:
+            _refusal(str(error))
+            return EXIT_STOPPED
 
     def _run_hand_run_under_lease(
         day_folder: str, encoder: Optional[str] = None

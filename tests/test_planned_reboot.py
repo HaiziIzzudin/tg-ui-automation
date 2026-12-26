@@ -1221,6 +1221,7 @@ class TestStartupAndEntryPoints:
         handoff.HandoffStateStore().update(
             lambda _c: handoff.new_state("idle", boot_identity="boot-A")
         )
+        (tmp_path / "Clips-20240101").mkdir()
 
         class FakeEngine:
             def __init__(self, *args, **kwargs):
