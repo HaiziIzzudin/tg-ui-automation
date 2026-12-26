@@ -617,3 +617,85 @@ def test_hand_run_wires_gate_settings_into_the_engine(tmp_path, monkeypatch):
     assert daily_cleanup.run_hand_run(str(folder)) == 0
     assert isinstance(seen["gate"], ProcessingGate)
     assert seen["gate"].mode == "off"
+
+
+# ----------------------------------------------------------------------
+# Ticket 18-06: non-blocking parallel admission
+# ----------------------------------------------------------------------
+
+
+def test_parallel_gate_drains_admitted_groups_then_needs_fresh_settling(caplog):
+    clock = FakeClock()
+    gate, state = make_gate(clock, count=0, threshold=2, settle=300, poll=30)
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
+        assert gate.begin() is True
+        base = clock.now
+        gate.parallel_started("Alice")
+        gate.parallel_started("Bob")
+        assert gate.parallel_try_admit() is True
+        # The machine turns hostile while both groups build: admission closes.
+        state["count"] = 2
+        assert gate.parallel_try_admit() is False
+        assert gate.state == "finishing then holding"
+        # A light reading while draining earns no settling credit.
+        clock.now = base + 30
+        state["count"] = 0
+        gate.parallel_poll()
+        assert gate.state == "finishing then holding"
+        gate.parallel_ended("Alice")
+        assert gate.state == "finishing then holding"
+        gate.parallel_ended("Bob")
+        assert gate.state == "held"
+        # Fresh light reading only starts the full settling stretch.
+        clock.now = base + 60
+        gate.parallel_poll()
+        assert gate.state == "opened"
+        assert gate.parallel_try_admit() is False
+        clock.now = base + 60 + 300
+        gate.parallel_poll()
+        assert gate.state == "hold ended"
+        assert gate.parallel_try_admit() is True
+    held = [line for line in lines(caplog) if "is holding the processing" in line]
+    assert len(held) == 1
+
+
+def test_parallel_gate_hostile_with_no_active_group_holds_at_once(caplog):
+    clock = FakeClock()
+    gate, state = make_gate(clock, count=0, threshold=2, settle=300, poll=30)
+    with caplog.at_level(logging.INFO, logger="core.cleanup_gate"):
+        assert gate.begin() is True
+        base = clock.now
+        state["count"] = 5
+        assert gate.parallel_try_admit() is False
+        assert gate.state == "held"
+        # Light immediately begins settling, but not before.
+        clock.now = base + 30
+        state["count"] = 0
+        gate.parallel_poll()
+        assert gate.state == "opened"
+        assert gate.parallel_try_admit() is False
+        # Hostile resets the settling stretch.
+        clock.now = base + 60
+        state["count"] = 5
+        gate.parallel_poll()
+        assert gate.state == "held"
+        clock.now = base + 90
+        state["count"] = 0
+        gate.parallel_poll()
+        assert gate.state == "opened"
+        clock.now = base + 90 + 299
+        gate.parallel_poll()
+        assert gate.state == "opened"
+        clock.now = base + 90 + 300
+        gate.parallel_poll()
+        assert gate.state == "hold ended"
+
+
+def test_parallel_gate_off_always_admits_without_tracking():
+    clock = FakeClock()
+    gate, _state = make_gate(clock, mode=GATE_OFF)
+    assert gate.begin() is True
+    assert gate.parallel_try_admit() is True
+    gate.parallel_started("Alice")
+    gate.parallel_ended("Alice")
+    assert gate.parallel_try_admit() is True

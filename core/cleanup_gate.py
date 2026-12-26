@@ -108,6 +108,9 @@ class ProcessingGate:
         self._working = False
         self._next_work_poll = 0.0
         self._hostile_reading: Optional[Reading] = None
+        # Parallel admission keeps its own set of admitted groups. The ordinary
+        # single Current Day File fields above stay untouched.
+        self._parallel_active: set = set()
 
     # ------------------------------------------------------------------
     # The engine's boundary
@@ -206,6 +209,129 @@ class ProcessingGate:
             self._note_activity()
         except Exception as error:
             logger.debug(f"The Processing Gate could not re-read its facts: {error}")
+
+    # ------------------------------------------------------------------
+    # Non-blocking admission for parallel hardware-only groups
+    # ------------------------------------------------------------------
+
+    def parallel_started(self, person_name: str) -> None:
+        """Mark one admitted group as in hand on the parallel coordinator."""
+        if self.mode == GATE_OFF:
+            return
+        self._parallel_active.add(person_name)
+
+    def parallel_ended(self, person_name: str = "") -> None:
+        """Mark one admitted group finished; land the hold once all drain."""
+        if self.mode == GATE_OFF:
+            return
+        self._parallel_active.discard(person_name)
+        if self.state == STATE_FINISHING and not self._parallel_active:
+            now = self._clock()
+            self.state = STATE_HELD
+            self._latest = self._hostile_reading or self._latest
+            self._log_held(self._latest)
+            self._hold_started = now
+            self._next_hourly = now + _STILL_HOLDING_SECONDS
+            self._next_ask = now + self.poll_seconds
+
+    def parallel_poll(self) -> None:
+        """Sample the facts without blocking while groups build or settle."""
+        try:
+            self._parallel_poll()
+        except Exception as error:
+            logger.debug(f"The Processing Gate could not re-read its facts: {error}")
+
+    def _parallel_poll(self) -> None:
+        if self.mode == GATE_OFF or self.state is None:
+            return
+        now = self._clock()
+        if self.state == STATE_FINISHING:
+            if not self._parallel_active:
+                self.state = STATE_HELD
+                self._latest = self._hostile_reading or self._latest
+                self._log_held(self._latest)
+                self._hold_started = now
+                self._next_hourly = now + _STILL_HOLDING_SECONDS
+                self._next_ask = now + self.poll_seconds
+                return
+            if now < self._next_ask:
+                return
+            self._next_ask = now + self.poll_seconds
+            reading = self._read()
+            if not reading.light:
+                self._hostile_reading = reading
+                self._latest = reading
+            # A light reading while draining earns no settling credit.
+            return
+        if self.state == STATE_HELD:
+            if now < self._next_ask:
+                return
+            reading = self._read()
+            self._latest = reading
+            if reading.light:
+                self._enter_opened(now)
+            else:
+                self._next_ask = now + self.poll_seconds
+            return
+        if self.state == STATE_OPENED:
+            if now >= self._settle_deadline:
+                reading = self._read()
+                self._latest = reading
+                now = self._clock()
+                if not reading.light:
+                    self._enter_held(reading, now)
+                    return
+                self._log_hold_ended()
+                self.state = STATE_OPEN
+                return
+            if now >= self._next_ask:
+                reading = self._read()
+                self._latest = reading
+                self._next_ask = now + self.poll_seconds
+                if not reading.light:
+                    self._enter_held(reading, now)
+            return
+        if self.state == STATE_OPEN:
+            # Sample while builds are active; a hostile reading closes admission
+            # and starts draining the already admitted groups.
+            if now < self._next_ask:
+                return
+            self._next_ask = now + self.poll_seconds
+            reading = self._read()
+            self._latest = reading
+            if not reading.light:
+                self._enter_parallel_hostile(reading, now)
+
+    def _enter_parallel_hostile(self, reading: Reading, now: float) -> None:
+        self._hostile_reading = reading
+        self._latest = reading
+        if self._parallel_active:
+            if self.state != STATE_FINISHING:
+                self.state = STATE_FINISHING
+                logger.info(
+                    "The Processing Gate turned hostile: the admitted Current "
+                    "Day Files are being finished first, then the processing holds."
+                )
+            self._next_ask = now + self.poll_seconds
+        else:
+            self._enter_held(reading, now)
+
+    def parallel_try_admit(self) -> bool:
+        """Answer non-blockingly whether one new group may be admitted now."""
+        if self.mode == GATE_OFF:
+            return True
+        if self.state is None:
+            return False
+        if self.state != STATE_OPEN:
+            return False
+        now = self._clock()
+        reading = self._read()
+        self._latest = reading
+        if reading.light:
+            self._next_ask = now + self.poll_seconds
+            return True
+        self._enter_parallel_hostile(reading, now)
+        return False
 
     def _note_activity(self) -> None:
         if self.mode == GATE_OFF or not self._working:

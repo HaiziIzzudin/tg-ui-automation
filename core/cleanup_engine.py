@@ -7301,10 +7301,16 @@ class DayCleanup:
         self._hardware_check = hardware_check
         self._hardware_only = bool(hardware_only)
         self._hardware_target = hardware_target
+        self._hardware_targets: Tuple[object, ...] = ()
         self._hardware_pin = hardware_pin
         self._hardware_target_resolver = hardware_target_resolver
         self._stage_only = bool(stage_only)
         self._staged_result: Optional[StagedDay] = None
+        # Optional parallel-worker hooks: the coordinator's cancellation check
+        # and its atomic repair-reserve expansion. Ordinary and serial runs
+        # leave both unset and keep their existing behaviour.
+        self._cancel_requested = None
+        self._repair_reserve_hook = None
         self._boundary_kwargs = {
             "tool_path": tool_path,
             "untrunc_path": untrunc_path,
@@ -7964,6 +7970,14 @@ class DayCleanup:
                 elif self._hardware_only and not self._stage_only:
                     from . import hardware_encoding
 
+                    targets = tuple(hardware.targets)
+                    if self._hardware_pin is not None:
+                        targets = tuple(
+                            target
+                            for target in targets
+                            if target.encoder.name == self._hardware_pin
+                        )
+                    self._hardware_targets = targets
                     selected = hardware_encoding.select_target(
                         hardware, pin=self._hardware_pin
                     )
@@ -8109,15 +8123,22 @@ class DayCleanup:
             requested_name=self._requested_encoder,
         )
 
+    def _tool_stop_requested(self) -> bool:
+        """True when a handoff stop or the coordinator's cancel reached us."""
+        cancel = self._cancel_requested
+        if cancel is not None:
+            try:
+                if cancel():
+                    return True
+            except Exception:
+                pass
+        return self._process_supervisor is not None and self._handoff_stop_requested()
+
     def _stop_guarded_tool(self, runner: Callable) -> Callable:
         """Refuse a new tool launch once a handoff stop reached this run."""
 
         def guarded(*args, **kwargs):
-            if (
-                self._process_supervisor is not None
-                and self._mutation_depth == 0
-                and self._handoff_stop_requested()
-            ):
+            if self._mutation_depth == 0 and self._tool_stop_requested():
                 raise HandoffStopRequested()
             return runner(*args, **kwargs)
 
@@ -8125,11 +8146,7 @@ class DayCleanup:
 
     def _stop_guarded_shape(self, reader: Callable) -> Callable:
         def guarded(tool: str, path: str):
-            if (
-                self._process_supervisor is not None
-                and self._mutation_depth == 0
-                and self._handoff_stop_requested()
-            ):
+            if self._mutation_depth == 0 and self._tool_stop_requested():
                 raise HandoffStopRequested()
             return reader(tool, path)
 
@@ -8150,11 +8167,7 @@ class DayCleanup:
         """
         if expect_progress is None:
             expect_progress = "-progress" in command
-        if (
-            self._process_supervisor is not None
-            and self._mutation_depth == 0
-            and self._handoff_stop_requested()
-        ):
+        if self._mutation_depth == 0 and self._tool_stop_requested():
             raise HandoffStopRequested()
         # On Windows ffmpeg's progress report can sit in a buffered pipe for a
         # long time before its first line arrives, especially on a large write
@@ -9481,6 +9494,10 @@ class DayCleanup:
     ) -> DayResult:
         """Clean one Windows day through exact Clip-name groups."""
         note = self._note
+        if self._hardware_only:
+            from . import hardware_parallel
+
+            return hardware_parallel.run_hardware_group_day(self, layout, left)
         plans = self._plan_exact_groups(layout)
         failed_key = {item.person for item in left}
 
@@ -9790,6 +9807,16 @@ class DayCleanup:
                     machine_fault=True,
                 )
 
+        return self._finish_exact_group_day(layout, plans, left)
+
+    def _finish_exact_group_day(
+        self,
+        layout: DayLayout,
+        plans: Sequence[GroupPlan],
+        left: List[PersonResult],
+    ) -> DayResult:
+        """Shared exact-group tail: unsafe folders, closeout and the verdict."""
+        note = self._note
         for path in layout.unsafe_folders:
             relative = self._relative(path).replace("\\", "/")
             detail = (
@@ -16123,6 +16150,13 @@ class DayCleanup:
         reserve_bytes = self.repair_reserve_bytes(survey)
         if not reserve_bytes:
             return None
+        hook = self._repair_reserve_hook
+        if hook is not None:
+            problem = hook(person_name, survey, reserve_bytes)
+            if problem:
+                self._space_was_tight = True
+                logger.warning(problem)
+            return problem
         return self._gate_for(
             person_name,
             [entry.path for entry in survey],

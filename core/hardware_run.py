@@ -154,9 +154,13 @@ def plan_group_attempt(
     folders: Sequence[str],
     *,
     attempt: int = 1,
+    target=None,
+    cancel_requested=None,
+    repair_reserve_hook=None,
 ) -> GroupAttempt:
     """Freeze the group's Originals and create its isolated staged worker."""
-    if engine._hardware_target is None:
+    selected = target if target is not None else engine._hardware_target
+    if selected is None:
         raise HardwareGroupRefused(
             "hardware-only mode has no proved hardware target for this group"
         )
@@ -171,7 +175,7 @@ def plan_group_attempt(
     note_path = os.path.join(note_dir, "worker-day-note.txt")
     try:
         worker = engine._spawn_group_worker(
-            hardware_target=engine._hardware_target,
+            hardware_target=selected,
             scratch_token=token,
             note_path=note_path,
             note_records=tuple(engine._note.all_records()),
@@ -184,6 +188,23 @@ def plan_group_attempt(
     except BaseException:
         shutil.rmtree(note_dir, ignore_errors=True)
         raise
+    if cancel_requested is not None:
+        parent_stop = worker._stop_requested
+
+        def combined_stop():
+            try:
+                if cancel_requested():
+                    return True
+            except Exception:
+                pass
+            if parent_stop is not None:
+                return bool(parent_stop())
+            return False
+
+        worker._stop_requested = combined_stop
+        worker._cancel_requested = cancel_requested
+    if repair_reserve_hook is not None:
+        worker._repair_reserve_hook = repair_reserve_hook
     return GroupAttempt(
         person=person,
         clip_paths=tuple(clip_paths),
