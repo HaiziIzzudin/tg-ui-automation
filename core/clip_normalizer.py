@@ -1766,18 +1766,33 @@ def parse_picture_shape(output: bytes) -> Optional[PictureShape]:
     return PictureShape(width=width, height=height)
 
 
-def read_picture_shape(tool_path: str, source_path: str) -> Optional[PictureShape]:
+def read_picture_shape(
+    tool_path: str, source_path: str, *, spawn=None
+) -> Optional[PictureShape]:
     """Measure *source_path*'s picture by writing one frame and reading its size.
 
     This is the only place the pipeline starts a process for its own picture
     bytes rather than a text answer, so the pipe is opened directly here and
     kept outside the text-capture change. A tool that cannot start, or writes
     nothing, gives ``None``: the caller decides what an unreadable picture means
-    for its own kind of Clip.
+    for its own kind of Clip. *spawn* lets the caller put the short tool under
+    its owned lifetime and stop supervision.
     """
+    command = list(build_picture_shape_command(tool_path, source_path))
     try:
+        if spawn is not None:
+            process = spawn(command)
+            try:
+                output, _ = process.communicate()
+            except BaseException:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+                raise
+            return parse_picture_shape(output or b"")
         completed = subprocess.run(
-            list(build_picture_shape_command(tool_path, source_path)),
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

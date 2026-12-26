@@ -38,6 +38,7 @@ import argparse
 import logging
 import os
 import sys
+from contextlib import contextmanager
 from typing import Optional, Sequence
 
 from core import platform_entry
@@ -59,11 +60,13 @@ if PROFILE == platform_entry.WINDOWS:
 
     from core import clip_normalizer
     from core import config
+    from core import cleanup_stop
     from core import handoff
     from core import index_rebuild
     from core import logging_setup
     from core import streams_config
     from core import terminal_color
+    from core.tool_supervisor import ToolSupervisor
 
     terminal_color.prepare_console()
     from core.cleanup_engine import (
@@ -201,6 +204,23 @@ if PROFILE == platform_entry.WINDOWS:
         )
         return EXIT_COMPLETE if readiness.ready else EXIT_STOPPED
 
+    @contextmanager
+    def day_folder_lease(day_folder: str):
+        """Seam for the physical Day Folder lease (owned by ticket 18-01).
+
+        The default holding nothing lets this ticket land independently; the
+        integrated entry replaces this body with the crash-released Windows
+        folder lease. The stop recheck below runs inside it either way.
+        """
+        yield
+
+    def stop_after_lease_acquired() -> bool:
+        """Recheck reboot/stop state once the folder lease is held."""
+        return (
+            handoff.handoff_blocks_new_work("daily_cleanup")
+            or handoff.handoff_stop_requested("daily_cleanup")
+        )
+
     def print_result(result: DayResult) -> None:
         """Print the day's summary, every line the run left behind, and the ending."""
         for message in result.messages:
@@ -222,6 +242,9 @@ if PROFILE == platform_entry.WINDOWS:
         recording guard itself demands. The five cleanup switches come from that
         same settings object, so this program names no environment variable and no
         default of its own: a new value is one edit, inside the settings module.
+
+        The raw reboot refusal happens before the lease; the same stop state is
+        checked again once the lease is held and before any mutation or tool.
         """
         problem = encoder_name_problem(encoder)
         if problem is not None:
@@ -233,6 +256,18 @@ if PROFILE == platform_entry.WINDOWS:
                 "start a new Daily Cleanup."
             )
             return EXIT_STOPPED
+        with day_folder_lease(str(day_folder)):
+            if stop_after_lease_acquired():
+                logger.warning(
+                    "A planned Windows reboot handoff started before this Daily "
+                    "Cleanup acquired its Day Folder; stopping before any work."
+                )
+                return EXIT_STOPPED
+            return _run_hand_run_under_lease(day_folder, encoder)
+
+    def _run_hand_run_under_lease(
+        day_folder: str, encoder: Optional[str] = None
+    ) -> int:
         settings = config.Config()
         rule = disk_rule_from_settings()
         if rule.ignore:
@@ -241,25 +276,11 @@ if PROFILE == platform_entry.WINDOWS:
                 "or refuse for low free space."
             )
 
-        def stop_for_handoff() -> bool:
-            return handoff.handoff_stop_requested("daily_cleanup")
-
-        worker_identity = handoff.current_process_identity()
-        handoff.record_worker_checkpoint(
-            "daily_cleanup",
-            safe=True,
-            identity=worker_identity,
-            phase="boundary",
-            day_folder=str(day_folder),
+        boundary = cleanup_stop.CleanupStopBoundary(
+            "daily_cleanup", str(day_folder)
         )
-
-        def mutation_guard(detail: str):
-            return handoff.worker_mutation_guard(
-                "daily_cleanup",
-                detail,
-                identity=worker_identity,
-                day_folder=str(day_folder),
-            )
+        stop_for_handoff = boundary.stop_requested
+        boundary.record_safe_checkpoint(phase="boundary")
 
         gate = ProcessingGate(
             mode=settings.cleanup_gate,
@@ -282,17 +303,46 @@ if PROFILE == platform_entry.WINDOWS:
             leftover_originals=settings.leftover_originals,
             gate=gate,
             stop_requested=stop_for_handoff,
-            mutation_guard=mutation_guard,
+            mutation_guard=boundary.mutation_guard,
+            process_supervisor=boundary.supervisor,
             **({"requested_encoder": encoder} if encoder is not None else {}),
         )
-        result = engine.run()
-        if stop_for_handoff():
-            logger.info(
-                "The Daily Cleanup stopped safely for the planned Windows "
-                "reboot handoff; its resumable status is saved."
+        try:
+            result = engine.run()
+        except BaseException:
+            # Never claim a safe stop after an unexpected exit; still stop any
+            # owned tools before the lease can be released.
+            boundary.shutdown_tools()
+            boundary.mark_durable_boundary(safe=False)
+            raise
+        tools_ok, tools_reason = boundary.shutdown_tools()
+        if not tools_ok:
+            logger.warning(
+                "Owned cleanup tools could not be confirmed stopped "
+                f"({tools_reason}); no safe stop is acknowledged."
             )
-            handoff.write_safe_stop_ack("daily_cleanup")
+        boundary.mark_durable_boundary(safe=tools_ok)
+        if stop_for_handoff():
+            if tools_ok:
+                acknowledged, ack_reason = boundary.acknowledge_safe_stop()
+                if acknowledged:
+                    logger.info(
+                        "The Daily Cleanup stopped safely for the planned "
+                        "Windows reboot handoff; its resumable status is saved."
+                    )
+                else:
+                    logger.warning(
+                        "The Daily Cleanup could not acknowledge a safe stop "
+                        f"({ack_reason})."
+                    )
+            else:
+                logger.warning(
+                    "The Daily Cleanup did not acknowledge a safe stop because "
+                    "its owned tools could not be confirmed stopped."
+                )
         print_result(result)
+        if not tools_ok:
+            return EXIT_STOPPED
         return result.exit_code
 
     def tool_path_from_settings() -> str:
@@ -331,17 +381,22 @@ if PROFILE == platform_entry.WINDOWS:
                     f"'{day_folder}' is not a folder, so it cannot be checked."
                 )
                 return EXIT_BAD_INPUT
+            supervisor = ToolSupervisor()
             engine = DayCleanup(
                 day_folder,
                 tool_path=tool_path_from_settings(),
                 untrunc_path=untrunc_path_from_settings(),
+                process_supervisor=supervisor,
                 **(
                     {"requested_encoder": arguments.encoder}
                     if arguments.encoder is not None
                     else {}
                 ),
             )
-            return print_readiness(engine)
+            try:
+                return print_readiness(engine)
+            finally:
+                supervisor.shutdown_and_confirm()
 
         if day_folder is None:
             logger.error(

@@ -157,6 +157,7 @@ import functools
 import os
 import re
 import shutil
+import subprocess
 import stat as stat_module
 import time
 import uuid
@@ -2490,6 +2491,33 @@ class StagedInputChanged(Exception):
 
 class RepairUnavailable(Exception):
     """A repair capability an answer would need is not available on Android."""
+
+
+class MutationGuardDenied(Exception):
+    """Raised when a protected mutation may not write.
+
+    The guard's yielded acquisition Boolean is the authority: a denied guard
+    never lets the mutation body run, so a publication, disposal or note write
+    cannot happen while a force stop owns the guarded step. The run stops
+    without writing a verdict or a completion record.
+    """
+
+    def __init__(self, detail: str = "") -> None:
+        self.detail = detail
+        message = "the cleanup's protected mutation guard was not obtained"
+        if detail:
+            message += f" ({detail})"
+        super().__init__(message)
+
+
+class HandoffStopRequested(Exception):
+    """Raised when a stop request prevents new work or a new tool launch."""
+
+    def __init__(self, reason: str = "") -> None:
+        self.reason = reason or (
+            "the cleanup stopped safely for the planned Windows reboot handoff"
+        )
+        super().__init__(self.reason)
 
 
 class ClipUnreadable(Exception):
@@ -7147,6 +7175,18 @@ class DayDisposition:
         return RecoveryOutcome()
 
 
+# A stop that has already arrived must not let a new publication or recovery
+# write begin; the already-entered guarded step and the stop's own summary and
+# closeout still finish to their durable boundary.
+_STOP_BLOCKED_MUTATION_PREFIXES = (
+    "publishing a day file",
+    "adopting an unrecorded day file",
+    "recovering a legacy day file",
+    "reconciling cleanup recovery records",
+    "disposing leftover Originals",
+)
+
+
 def _guarded_mutation(detail: str):
     """Wrap one mutation method in the cleanup's shared unsafe-mutation guard."""
 
@@ -7222,6 +7262,7 @@ class DayCleanup:
         scratch_ledger=None,
         scratch_sweeper=None,
         mutation_guard=None,
+        process_supervisor=None,
     ) -> None:
         self._gate = gate
         # Optional cooperative stop check for a planned reboot handoff. It is
@@ -7278,13 +7319,21 @@ class DayCleanup:
                 self._initial_safe_hook = None
         self._tool_path = tool_path
         self._untrunc_path = index_rebuild.resolve_tool_path(untrunc_path)
-        raw_run = runner or run_bounded_cleanup_command
-        self._run = _guard_tool_runner(raw_run)
+        self._process_supervisor = process_supervisor
+        if runner is None and process_supervisor is not None:
+            raw_run = lambda command: bounded_capture.run_bounded_command(
+                command,
+                reducer=reducer_for_command(command),
+                spawn=process_supervisor.spawn,
+            )
+        else:
+            raw_run = runner or run_bounded_cleanup_command
+        self._run = self._stop_guarded_tool(_guard_tool_runner(raw_run))
         # The index-rebuild program prints no progress at all, so the watchdog has
         # no heartbeat to listen to and must never judge it. It stays on the
         # ordinary bounded boundary, deliberately, while every video-tool run is
         # watched. Its own rebuild wrapper keeps its typed launch answer.
-        self._rebuild_run = rebuild_runner or raw_run
+        self._rebuild_run = self._stop_guarded_tool(rebuild_runner or raw_run)
         self._watchdog_seconds = watchdog_seconds
         # The seam every long tool run goes through. When no runner was supplied,
         # the real one watches the tool's own progress lines, so a run that falls
@@ -7294,7 +7343,9 @@ class DayCleanup:
         # so a test that swaps the runner after construction is still honoured.
         self._default_watch = False
         if watch_runner is not None:
-            self._watch_run = _guard_tool_runner(watch_runner)
+            self._watch_run = self._stop_guarded_tool(
+                _guard_tool_runner(watch_runner)
+            )
         elif runner is None:
             # _run_watched raises the same typed machine fault for a launch error.
             self._watch_run = self._run_watched
@@ -7304,12 +7355,27 @@ class DayCleanup:
         # Reading a picture's size needs the tool's raw bytes, not its text, so the
         # reader is its own injection. Tests replace it, so no test starts a tool
         # for its own bytes; the default is the real measurement.
-        self._read_shape = shape_reader or clip_normalizer.read_picture_shape
+        if shape_reader is not None:
+            base_shape = shape_reader
+        elif process_supervisor is not None:
+            base_shape = lambda tool, path: clip_normalizer.read_picture_shape(
+                tool,
+                path,
+                spawn=lambda command: process_supervisor.spawn(
+                    command, stderr=subprocess.DEVNULL
+                ),
+            )
+        else:
+            base_shape = clip_normalizer.read_picture_shape
+        self._read_shape = self._stop_guarded_shape(base_shape)
         self._sound_reader = sound_reader
         self._encoder_chooser = encoder_chooser
         self._requested_encoder = requested_encoder
+        probe_runner = runner
+        if probe_runner is None and process_supervisor is not None:
+            probe_runner = self._run
         self._capability_probe = capability_probe or (
-            lambda: self._probe_capability(runner)
+            lambda: self._probe_capability(probe_runner)
         )
         # The index-rebuild program proves itself by rebuilding the shipped test
         # pair, so the answer is a real short job and never a version number. It
@@ -7681,7 +7747,9 @@ class DayCleanup:
 
         Nested guards share one outer lock, so a worker that is merely reading
         or building scratch files is outside this guard and remains eligible
-        for a forced stop at a recoverable boundary.
+        for a forced stop at a recoverable boundary. A handoff stop that has
+        already been observed refuses a *new* publication or recovery write;
+        an already-entered guarded step is allowed to reach its durable end.
         """
         callback = self._mutation_callback
         if callback is None:
@@ -7694,9 +7762,17 @@ class DayCleanup:
             finally:
                 self._mutation_depth -= 1
             return
+        if (
+            self._process_supervisor is not None
+            and self._handoff_stop_requested()
+            and detail.startswith(_STOP_BLOCKED_MUTATION_PREFIXES)
+        ):
+            raise HandoffStopRequested()
         self._mutation_depth = 1
         try:
-            with callback(detail):
+            with callback(detail) as permitted:
+                if permitted is False:
+                    raise MutationGuardDenied(detail)
                 yield
         finally:
             self._mutation_depth = 0
@@ -7847,6 +7923,32 @@ class DayCleanup:
             requested_name=self._requested_encoder,
         )
 
+    def _stop_guarded_tool(self, runner: Callable) -> Callable:
+        """Refuse a new tool launch once a handoff stop reached this run."""
+
+        def guarded(*args, **kwargs):
+            if (
+                self._process_supervisor is not None
+                and self._mutation_depth == 0
+                and self._handoff_stop_requested()
+            ):
+                raise HandoffStopRequested()
+            return runner(*args, **kwargs)
+
+        return guarded
+
+    def _stop_guarded_shape(self, reader: Callable) -> Callable:
+        def guarded(tool: str, path: str):
+            if (
+                self._process_supervisor is not None
+                and self._mutation_depth == 0
+                and self._handoff_stop_requested()
+            ):
+                raise HandoffStopRequested()
+            return reader(tool, path)
+
+        return guarded
+
     def _run_watched(
         self,
         command: Sequence[str],
@@ -7862,12 +7964,21 @@ class DayCleanup:
         """
         if expect_progress is None:
             expect_progress = "-progress" in command
+        if (
+            self._process_supervisor is not None
+            and self._mutation_depth == 0
+            and self._handoff_stop_requested()
+        ):
+            raise HandoffStopRequested()
         # On Windows ffmpeg's progress report can sit in a buffered pipe for a
         # long time before its first line arrives, especially on a large write
         # whose filter graph is still warming up. Judge silence from the first
         # real heartbeat onward: after that the usual window applies, but a
         # slow honest start is never mistaken for a hung tool.
         try:
+            options = {}
+            if self._process_supervisor is not None:
+                options["spawn"] = self._process_supervisor.spawn
             return tool_watchdog.run_watched_command(
                 command,
                 window_seconds=self._watchdog_seconds,
@@ -7875,6 +7986,7 @@ class DayCleanup:
                 tick=self._gate_beat,
                 reducer=reducer_for_command(command),
                 expect_progress=False,
+                **options,
             )
         except OSError as error:
             raise MachineToolFault(
@@ -8202,6 +8314,43 @@ class DayCleanup:
     def run(self) -> DayResult:
         """Clean the Day Folder, or explain why the day is left unfinished.
 
+        A denied protected write or a handoff stop before new work ends the run
+        safely without writing a verdict note; no completion record is invented.
+        """
+        self._active_layout = None
+        try:
+            return self._run_day()
+        except (MutationGuardDenied, HandoffStopRequested) as stopped:
+            reason = (
+                stopped.reason
+                if isinstance(stopped, HandoffStopRequested)
+                else str(stopped)
+            )
+            logger.warning(
+                f"The Daily Cleanup stopped safely before writing: {reason}"
+            )
+            summary = None
+            layout = self._active_layout
+            if layout is not None and self._note is not None:
+                try:
+                    summary = self._summarise(
+                        layout,
+                        complete=False,
+                        problem=reason,
+                        machine_fault=True,
+                    )
+                except Exception:
+                    summary = None
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=summary,
+                messages=(),
+                reason=reason,
+            )
+
+    def _run_day(self) -> DayResult:
+        """Clean the Day Folder, or explain why the day is left unfinished.
+
         The order is fixed: preflight, the note, the folder's contents, the
         still-growing guard, then the people one by one. Nothing is written
         before the preflight passes, so a refused run leaves the folder exactly
@@ -8278,6 +8427,16 @@ class DayCleanup:
                     reason="the run was stopped while waiting at the Processing Gate",
                 )
 
+        if self._process_supervisor is not None and self._handoff_stop_requested():
+            return DayResult(
+                exit_code=EXIT_STOPPED,
+                summary=None,
+                reason=(
+                    "the run was stopped before any work or tool dispatch for "
+                    "the planned Windows reboot handoff"
+                ),
+            )
+
         readiness = self.check_readiness()
         if not readiness.ready:
             return DayResult(
@@ -8331,6 +8490,7 @@ class DayCleanup:
                 messages=(f"The Day Folder could not be read: {error}",),
                 reason="the Day Folder could not be read",
             )
+        self._active_layout = layout
 
         recovery = self._reconcile_recovery(layout)
         if recovery.fatal:
@@ -10183,6 +10343,10 @@ class DayCleanup:
             if not isinstance(built, PromotedDay):
                 return built
             promoted = built
+        except (MutationGuardDenied, HandoffStopRequested):
+            # A denied protected write or a stop before new work ends the run
+            # without writing attempts or any other verdict into the note.
+            raise
         except IndexRebuildToolGone:
             # The tool answered its startup check and cannot be started now. The
             # person's day stops where it is: no day file, no done mark, every
