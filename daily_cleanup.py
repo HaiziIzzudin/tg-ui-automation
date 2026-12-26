@@ -59,6 +59,7 @@ if PROFILE == platform_entry.WINDOWS:
 
     from core import clip_normalizer
     from core import config
+    from core import folder_lease
     from core import handoff
     from core import index_rebuild
     from core import logging_setup
@@ -122,6 +123,12 @@ if PROFILE == platform_entry.WINDOWS:
         """Log one required outcome line and keep it visible at any level."""
         logger.info(message)
         if not logger.isEnabledFor(logging.INFO):
+            print(terminal_color.colorize_text(message, sys.stdout))
+
+    def _refusal(message: str) -> None:
+        """Log one refusal line and keep it visible even at reduced log levels."""
+        logger.error(message)
+        if not logger.isEnabledFor(logging.ERROR):
             print(terminal_color.colorize_text(message, sys.stdout))
 
     def build_parser() -> argparse.ArgumentParser:
@@ -233,67 +240,81 @@ if PROFILE == platform_entry.WINDOWS:
                 "start a new Daily Cleanup."
             )
             return EXIT_STOPPED
-        settings = config.Config()
-        rule = disk_rule_from_settings()
-        if rule.ignore:
-            logger.warning(
-                "Disk space constraints are ignored: the cleanup will not stop "
-                "or refuse for low free space."
-            )
+        # One shared fail-fast lease for every mutating Windows run. It is taken
+        # after folder validation and reboot refusal, and held through the gate
+        # wait, readiness, publication and confirmed safe shutdown.
+        try:
+            lease = folder_lease.acquire_folder_lease(str(day_folder))
+        except folder_lease.FolderLeaseBusy:
+            _refusal(folder_lease.ALREADY_RUNNING_MESSAGE)
+            return EXIT_STOPPED
+        except folder_lease.FolderLeaseRefused as error:
+            _refusal(str(error))
+            return EXIT_STOPPED
+        try:
+            settings = config.Config()
+            rule = disk_rule_from_settings()
+            if rule.ignore:
+                logger.warning(
+                    "Disk space constraints are ignored: the cleanup will not stop "
+                    "or refuse for low free space."
+                )
 
-        def stop_for_handoff() -> bool:
-            return handoff.handoff_stop_requested("daily_cleanup")
+            def stop_for_handoff() -> bool:
+                return handoff.handoff_stop_requested("daily_cleanup")
 
-        worker_identity = handoff.current_process_identity()
-        handoff.record_worker_checkpoint(
-            "daily_cleanup",
-            safe=True,
-            identity=worker_identity,
-            phase="boundary",
-            day_folder=str(day_folder),
-        )
-
-        def mutation_guard(detail: str):
-            return handoff.worker_mutation_guard(
+            worker_identity = handoff.current_process_identity()
+            handoff.record_worker_checkpoint(
                 "daily_cleanup",
-                detail,
+                safe=True,
                 identity=worker_identity,
+                phase="boundary",
                 day_folder=str(day_folder),
             )
 
-        gate = ProcessingGate(
-            mode=settings.cleanup_gate,
-            threshold=settings.cleanup_gate_count,
-            settle_seconds=settings.cleanup_gate_settle_seconds,
-            poll_seconds=settings.cleanup_gate_poll_seconds,
-            stop_requested=stop_for_handoff,
-        )
-        engine = DayCleanup(
-            day_folder,
-            tool_path=tool_path_from_settings(),
-            untrunc_path=untrunc_path_from_settings(),
-            disk_warn_bytes=rule.warn_bytes,
-            disk_stop_bytes=rule.stop_bytes,
-            ignore_disk_constraints=rule.ignore,
-            empty_clips=settings.empty_clips,
-            pictureless_day_file=settings.pictureless_day_file,
-            thin_days=settings.thin_days,
-            stray_day_file=settings.stray_day_file,
-            leftover_originals=settings.leftover_originals,
-            gate=gate,
-            stop_requested=stop_for_handoff,
-            mutation_guard=mutation_guard,
-            **({"requested_encoder": encoder} if encoder is not None else {}),
-        )
-        result = engine.run()
-        if stop_for_handoff():
-            logger.info(
-                "The Daily Cleanup stopped safely for the planned Windows "
-                "reboot handoff; its resumable status is saved."
+            def mutation_guard(detail: str):
+                return handoff.worker_mutation_guard(
+                    "daily_cleanup",
+                    detail,
+                    identity=worker_identity,
+                    day_folder=str(day_folder),
+                )
+
+            gate = ProcessingGate(
+                mode=settings.cleanup_gate,
+                threshold=settings.cleanup_gate_count,
+                settle_seconds=settings.cleanup_gate_settle_seconds,
+                poll_seconds=settings.cleanup_gate_poll_seconds,
+                stop_requested=stop_for_handoff,
             )
-            handoff.write_safe_stop_ack("daily_cleanup")
-        print_result(result)
-        return result.exit_code
+            engine = DayCleanup(
+                day_folder,
+                tool_path=tool_path_from_settings(),
+                untrunc_path=untrunc_path_from_settings(),
+                disk_warn_bytes=rule.warn_bytes,
+                disk_stop_bytes=rule.stop_bytes,
+                ignore_disk_constraints=rule.ignore,
+                empty_clips=settings.empty_clips,
+                pictureless_day_file=settings.pictureless_day_file,
+                thin_days=settings.thin_days,
+                stray_day_file=settings.stray_day_file,
+                leftover_originals=settings.leftover_originals,
+                gate=gate,
+                stop_requested=stop_for_handoff,
+                mutation_guard=mutation_guard,
+                **({"requested_encoder": encoder} if encoder is not None else {}),
+            )
+            result = engine.run()
+            if stop_for_handoff():
+                logger.info(
+                    "The Daily Cleanup stopped safely for the planned Windows "
+                    "reboot handoff; its resumable status is saved."
+                )
+                handoff.write_safe_stop_ack("daily_cleanup")
+            print_result(result)
+            return result.exit_code
+        finally:
+            lease.release()
 
     def tool_path_from_settings() -> str:
         """Return the recording tool the settings name, defaulting to ``ffmpeg``."""
