@@ -24,6 +24,16 @@ Pin one video encoder instead of letting the cleanup choose:
 
     python daily_cleanup.py --encoder libx264 "D:\\Recordings\\Clips-20260105"
 
+Require every new video encode to use one proved physical GPU encoder:
+
+    python daily_cleanup.py --hardware-only "D:\\Recordings\\Clips-20260105"
+
+The hardware-only flag lasts for one invocation, takes no saved setting, and
+never falls back to a software video encoder. With ``--encoder NAME`` it limits
+eligible hardware to that exact encoder; a CPU or unknown name ends with code 2.
+When no hardware target passes its test, the run ends with code 1 before the
+day note or any Clip is touched, even for a day that would only copy video.
+
 An unknown encoder name ends with code 2; one that cannot encode on this
 machine ends with code 1 before any Clip is touched.
 
@@ -181,7 +191,8 @@ if PROFILE == platform_entry.WINDOWS:
             action="store_true",
             help=(
                 "require a proved physical GPU encoder for every new video "
-                "encode; with --check, report hardware readiness only"
+                "encode, with no software fallback; this invocation only (no "
+                "saved setting). With --check, report hardware readiness only"
             ),
         )
         return parser
@@ -223,15 +234,19 @@ if PROFILE == platform_entry.WINDOWS:
         return EXIT_COMPLETE if readiness.ready else EXIT_STOPPED
 
     @contextmanager
-    def day_folder_lease(day_folder: str):
+    def day_folder_lease(day_folder: str, *, require_local: bool = False):
         """Hold the shared physical Day Folder lease for the whole run.
 
         The lease is keyed to the opened directory's physical volume and file
         identity, so an alias of the same folder collides while an independent
         Day Folder does not. It stays held through final writes, cancellation
-        and confirmed child shutdown.
+        and confirmed child shutdown. Hardware-only adds ``require_local`` so a
+        shared or network folder is refused unless exclusion across writers can
+        be proved.
         """
-        lease = folder_lease.acquire_folder_lease(str(day_folder))
+        lease = folder_lease.acquire_folder_lease(
+            str(day_folder), require_local=require_local
+        )
         try:
             yield
         finally:
@@ -257,7 +272,12 @@ if PROFILE == platform_entry.WINDOWS:
 
         _outcome(result.ending_line())
 
-    def run_hand_run(day_folder: str, encoder: Optional[str] = None) -> int:
+    def run_hand_run(
+        day_folder: str,
+        encoder: Optional[str] = None,
+        *,
+        hardware_only: bool = False,
+    ) -> int:
         """Clean one Day Folder and return the exit code the run earns.
 
         The disk levels are read once here from the same settings the List Recorder
@@ -269,26 +289,45 @@ if PROFILE == platform_entry.WINDOWS:
         The raw reboot refusal happens before the lease; the same stop state is
         checked again once the lease is held and before any mutation or tool.
         """
-        problem = encoder_name_problem(encoder)
+        problem = (
+            hardware_encoding.hardware_encoder_problem(encoder)
+            if hardware_only
+            else encoder_name_problem(encoder)
+        )
         if problem is not None:
             logger.error(problem)
             return EXIT_BAD_INPUT
         if handoff.handoff_blocks_new_work("daily_cleanup"):
-            logger.warning(
+            message = (
                 "A planned Windows reboot handoff is in progress; refusing to "
                 "start a new Daily Cleanup."
             )
+            if hardware_only:
+                _refusal(message)
+            else:
+                logger.warning(message)
             return EXIT_STOPPED
         try:
-            with day_folder_lease(str(day_folder)):
+            lease_context = (
+                day_folder_lease(str(day_folder), require_local=True)
+                if hardware_only
+                else day_folder_lease(str(day_folder))
+            )
+            with lease_context:
                 if stop_after_lease_acquired():
-                    logger.warning(
+                    message = (
                         "A planned Windows reboot handoff started before this "
                         "Daily Cleanup acquired its Day Folder; stopping before "
                         "any work."
                     )
+                    if hardware_only:
+                        _refusal(message)
+                    else:
+                        logger.warning(message)
                     return EXIT_STOPPED
-                return _run_hand_run_under_lease(day_folder, encoder)
+                return _run_hand_run_under_lease(
+                    day_folder, encoder, hardware_only=hardware_only
+                )
         except folder_lease.FolderLeaseBusy:
             _refusal(folder_lease.ALREADY_RUNNING_MESSAGE)
             return EXIT_STOPPED
@@ -296,8 +335,25 @@ if PROFILE == platform_entry.WINDOWS:
             _refusal(str(error))
             return EXIT_STOPPED
 
+    def _hardware_probe_runner(probe, encoder: Optional[str]):
+        """Return the fresh readiness call and the matching Day Box resolver."""
+
+        def hardware_check():
+            return probe.check(pin=encoder)
+
+        def resolver(target, box):
+            readiness = probe.check(pin=target.encoder.name, box=box)
+            return hardware_encoding.same_binding_target(
+                readiness.targets, target
+            )
+
+        return hardware_check, resolver
+
     def _run_hand_run_under_lease(
-        day_folder: str, encoder: Optional[str] = None
+        day_folder: str,
+        encoder: Optional[str] = None,
+        *,
+        hardware_only: bool = False,
     ) -> int:
         settings = config.Config()
         rule = disk_rule_from_settings()
@@ -320,6 +376,20 @@ if PROFILE == platform_entry.WINDOWS:
             poll_seconds=settings.cleanup_gate_poll_seconds,
             stop_requested=stop_for_handoff,
         )
+        extra = {}
+        if encoder is not None and not hardware_only:
+            extra["requested_encoder"] = encoder
+        if hardware_only:
+            probe = hardware_probe(tool_path_from_settings())
+            hardware_check, resolver = _hardware_probe_runner(probe, encoder)
+            extra.update(
+                {
+                    "hardware_only": True,
+                    "hardware_pin": encoder,
+                    "hardware_check": hardware_check,
+                    "hardware_target_resolver": resolver,
+                }
+            )
         engine = DayCleanup(
             day_folder,
             tool_path=tool_path_from_settings(),
@@ -336,7 +406,7 @@ if PROFILE == platform_entry.WINDOWS:
             stop_requested=stop_for_handoff,
             mutation_guard=boundary.mutation_guard,
             process_supervisor=boundary.supervisor,
-            **({"requested_encoder": encoder} if encoder is not None else {}),
+            **extra,
         )
         try:
             result = engine.run()
@@ -459,11 +529,13 @@ if PROFILE == platform_entry.WINDOWS:
             return EXIT_BAD_INPUT
         if arguments.hardware_only:
             _outcome(
-                "Mode: hardware-only. Hardware-only cleanup runs are not available "
-                "in this build yet; only the hardware-only readiness check "
-                "(--check-cleanup --hardware-only) is supported. Nothing was changed."
+                "Mode: hardware-only. Every new video encode must use one proved "
+                "physical GPU target; software video encoders are not allowed. "
+                "No proved target means nothing is changed."
             )
-            return EXIT_STOPPED
+            return run_hand_run(
+                day_folder, arguments.encoder, hardware_only=True
+            )
 
         return run_hand_run(day_folder, arguments.encoder)
 

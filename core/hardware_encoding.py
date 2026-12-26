@@ -557,6 +557,83 @@ class HardwareTarget:
         )
 
 
+def target_box_matches(
+    target: HardwareTarget, box: Optional[clip_normalizer.PictureShape]
+) -> bool:
+    """Return True when *target* proved the recipe for this Day Box."""
+    if box is None:
+        return True
+    return (
+        target.recipe.box_width == box.width
+        and target.recipe.box_height == box.height
+    )
+
+
+def _busy_keys(busy: Sequence) -> set:
+    keys = set()
+    for item in busy:
+        if isinstance(item, HardwareTarget):
+            keys.add((item.adapter.identity, item.encoder.name, item.binding.selector))
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            keys.add(tuple(item))
+        else:
+            keys.add(item)
+    return keys
+
+
+def _target_busy(target: HardwareTarget, busy_keys: set) -> bool:
+    full = (target.adapter.identity, target.encoder.name, target.binding.selector)
+    return (
+        target in busy_keys
+        or full in busy_keys
+        or (target.adapter.identity, target.encoder.name) in busy_keys
+        or target.encoder.name in busy_keys
+    )
+
+
+def select_target(
+    readiness: HardwareReadiness,
+    pin: Optional[str] = None,
+    busy: Sequence = (),
+) -> Optional[HardwareTarget]:
+    """Choose one proved target, preferring H.265 over H.264 when both are idle.
+
+    The exact pin is a filter, never a rename: no target of another encoder is
+    ever returned for a pinned run. Ties keep the stable run-local adapter order
+    the probe reported.
+    """
+    if not readiness.ready:
+        return None
+    busy_keys = _busy_keys(busy)
+    candidates = [target for target in readiness.targets if not _target_busy(target, busy_keys)]
+    if pin is not None:
+        candidates = [target for target in candidates if target.encoder.name == pin]
+    if not candidates:
+        return None
+
+    def order(item):
+        index, target = item
+        family_rank = 0 if target.codec_family == clip_normalizer.FAMILY_H265 else 1
+        return (family_rank, index)
+
+    return min(enumerate(candidates), key=order)[1]
+
+
+def same_binding_target(
+    targets: Sequence[HardwareTarget], wanted: HardwareTarget
+) -> Optional[HardwareTarget]:
+    """Return the target with *wanted*'s exact adapter/encoder/selector, if proved."""
+    for target in targets:
+        if (
+            target.adapter.identity == wanted.adapter.identity
+            and target.adapter.luid == wanted.adapter.luid
+            and target.encoder.name == wanted.encoder.name
+            and target.binding.selector == wanted.binding.selector
+        ):
+            return target
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Bounded command runner
 # ---------------------------------------------------------------------------

@@ -220,8 +220,12 @@ def _retimed_write_command(
     *,
     movflags: str,
     map_metadata: bool = False,
+    hardware_target=None,
 ) -> List[str]:
     """Build one Windows re-timed write from its owned input arguments."""
+    _chosen, video_arguments = _target_arguments(hardware_target)
+    if hardware_target is None:
+        video_arguments = tuple(encoder.video_arguments())
     sound_filter = (
         sound_chain(sound)
         if sound is not None and sound.has_usable_sound
@@ -234,7 +238,7 @@ def _retimed_write_command(
         "-map", "[v]",
         "-map", f"{sound_index}:a:0",
         "-af", sound_filter,
-        *encoder.video_arguments(),
+        *video_arguments,
         "-pix_fmt", TARGET_PIXEL_FORMAT,
         "-fps_mode", "passthrough",
         "-c:a", TARGET_AUDIO_CODEC,
@@ -677,6 +681,90 @@ class NoEncoderAvailable(Exception):
     """
 
 
+class HardwareBindingRefused(Exception):
+    """A hardware-only writer was called without a usable proved target.
+
+    The caller refuses before any process is launched.  No default or software
+    encoder is ever chosen as a substitute.
+    """
+
+
+def _target_parts(target) -> Tuple[object, Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]:
+    """Validate a proved hardware target and return its encoder and argument parts."""
+    target_encoder = getattr(target, "encoder", None)
+    initial = getattr(target, "init_arguments", None)
+    output = getattr(target, "output_arguments", None)
+    video = getattr(target, "video_arguments", None)
+    if (
+        target_encoder is None
+        or getattr(target_encoder, "name", "")
+        not in encoder_names()
+        or not callable(initial)
+        or not callable(output)
+        or not callable(video)
+    ):
+        raise HardwareBindingRefused(
+            "the hardware target does not carry an explicit encoder and binding"
+        )
+    recipe = getattr(target, "recipe", None)
+    if recipe is not None and getattr(recipe, "encoder_name", target_encoder.name) != target_encoder.name:
+        raise HardwareBindingRefused(
+            "the hardware target's recipe names another encoder"
+        )
+    return (
+        target_encoder,
+        tuple(str(part) for part in initial()),
+        tuple(str(part) for part in output()),
+        tuple(str(part) for part in video()),
+    )
+
+
+def _writer_choice(
+    encoder,
+    hardware_target,
+    tool_path: str,
+    runner,
+):
+    """Return (chosen encoder, hardware target) or refuse a mismatched binding."""
+    if hardware_target is None:
+        return (encoder or choose_encoder(tool_path, runner)), None
+    target_encoder, _initial, _output, _video = _target_parts(hardware_target)
+    if encoder is not None:
+        wanted = getattr(encoder, "name", "")
+        if wanted != target_encoder.name:
+            raise HardwareBindingRefused(
+                f"the writer was given encoder '{wanted or encoder}' but its "
+                f"hardware target is '{target_encoder.name}'"
+            )
+    return target_encoder, hardware_target
+
+
+def _target_arguments(hardware_target) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Return (init arguments before inputs, video arguments in output scope)."""
+    if hardware_target is None:
+        return (), ()
+    _target_encoder, initial, _output, video = _target_parts(hardware_target)
+    return initial, video
+
+
+def _require_target_box(hardware_target, box) -> None:
+    """Refuse a hardware target that did not prove this command's Day Box."""
+    if hardware_target is None or box is None:
+        return
+    recipe = getattr(hardware_target, "recipe", None)
+    if recipe is None:
+        return
+    if (
+        int(getattr(recipe, "box_width", -1)) != int(box.width)
+        or int(getattr(recipe, "box_height", -1)) != int(box.height)
+    ):
+        raise HardwareBindingRefused(
+            f"the hardware target proved a {getattr(recipe, 'box_width', '?')}x"
+            f"{getattr(recipe, 'box_height', '?')} Day Box, not the "
+            f"{box.width}x{box.height} box this command writes"
+        )
+
+
 # ---------------------------------------------------------------------------
 # The one process boundary
 # ---------------------------------------------------------------------------
@@ -1103,6 +1191,7 @@ def build_normalize_command(
     runner=None,
     shape: Optional[PictureShape] = None,
     box: Optional[PictureShape] = None,
+    hardware_target=None,
 ) -> List[str]:
     """Return the command that turns one Clip into the day's box.
 
@@ -1118,19 +1207,25 @@ def build_normalize_command(
 
     *encoder* is the rung chosen once per run; it is looked up when omitted. The
     creation time is stamped explicitly and the metadata is asked for by hand,
-    because a re-encode drops it otherwise.
+    because a re-encode drops it otherwise.  When *hardware_target* is given the
+    encode is explicitly bound to it and the default chooser is never used.
     """
-    chosen = encoder or choose_encoder(tool_path, runner)
+    chosen, hardware = _writer_choice(encoder, hardware_target, tool_path, runner)
+    initial, video_arguments = _target_arguments(hardware)
+    if hardware is None:
+        video_arguments = tuple(chosen.video_arguments())
     moment = format_creation_time(creation_time)
     target = box or (box_for(shape) if shape is not None else LANDSCAPE)
+    _require_target_box(hardware, target)
     chain = picture_chain(target)
-    video = chosen.video_arguments()
+    video = video_arguments
     return [
         tool_path,
         "-hide_banner",
         "-nostdin",
         "-v", "error",
         "-y",
+        *initial,
         "-i", source_path,
         "-filter_complex",
         f"[0:v]{chain}[v];[0:a]{AUDIO_NORMALIZER}[a]",
@@ -1157,6 +1252,7 @@ def build_single_clip_command(
     runner=None,
     box: Optional[PictureShape] = None,
     continuous_picture_clock: bool = False,
+    hardware_target=None,
 ) -> List[str]:
     """Return the command that closes one Clip under the one-box rule.
 
@@ -1209,6 +1305,16 @@ def build_single_clip_command(
             shape is not None
             and shape.matches(box)
         )
+    if hardware_target is not None:
+        target_encoder = getattr(hardware_target, "encoder", None)
+        if encoder is not None and getattr(encoder, "name", "") != getattr(
+            target_encoder, "name", ""
+        ):
+            raise HardwareBindingRefused(
+                "the writer's encoder does not match its hardware target"
+            )
+        _target_parts(hardware_target)
+
     common = [
         tool_path,
         "-hide_banner",
@@ -1231,7 +1337,13 @@ def build_single_clip_command(
         # The picture is not the Day Box, so it has to be rebuilt into it with the
         # day's one fitting mode. This is the same graph every copy of a bigger
         # day uses, which is what makes a one-Clip day look like any other day.
-        chosen = encoder or choose_encoder(tool_path, runner)
+        chosen, hardware = _writer_choice(
+            encoder, hardware_target, tool_path, runner
+        )
+        _require_target_box(hardware, target)
+        initial, video_arguments = _target_arguments(hardware)
+        if hardware is None:
+            video_arguments = tuple(chosen.video_arguments())
         sound_index = 0
         if continuous_picture_clock:
             # Keep the picture graph alive through in-Clip size changes, isolate
@@ -1239,6 +1351,9 @@ def build_single_clip_command(
             # the explicit fps filter's timestamps through unchanged.
             picture_input = list(common)
             position = picture_input.index("-i")
+            if initial:
+                picture_input[position:position] = list(initial)
+                position = picture_input.index("-i")
             picture_input[position:position] = ["-reinit_filter:v:0", "0"]
             if sound is not None and not sound.has_usable_sound:
                 picture_input = [*picture_input, *silent_sound_input(sound)]
@@ -1253,7 +1368,11 @@ def build_single_clip_command(
                 sound_index,
                 movflags=FINISHED_METADATA_FLAGS,
                 map_metadata=True,
+                hardware_target=hardware,
             )
+        if initial:
+            position = common.index("-i")
+            common = [*common[:position], *initial, *common[position:]]
         if sound is not None and not sound.has_usable_sound:
             common = [*common, *silent_sound_input(sound)]
             sound_index = 1
@@ -1269,7 +1388,7 @@ def build_single_clip_command(
             f"[{sound_index}:a]{sound_filter}[a]",
             "-map", "[v]",
             "-map", "[a]",
-            *chosen.video_arguments(),
+            *video_arguments,
             "-pix_fmt", TARGET_PIXEL_FORMAT,
             "-c:a", TARGET_AUDIO_CODEC,
             "-b:a", TARGET_AUDIO_BITRATE,
@@ -1378,6 +1497,7 @@ def build_copy_command(
     runner=None,
     sound: Optional[SoundFacts] = None,
     continuous_picture_clock: bool = False,
+    hardware_target=None,
 ) -> List[str]:
     """Return the command that writes one Clip's own copy in the day's format.
 
@@ -1407,7 +1527,13 @@ def build_copy_command(
     so it does not pay for ``faststart``. The creation time is stamped afresh
     because a re-encode drops it silently.
     """
-    chosen = encoder or choose_encoder(tool_path, runner)
+    chosen, hardware = _writer_choice(
+        encoder, hardware_target, tool_path, runner
+    )
+    _require_target_box(hardware, box)
+    initial, video_arguments = _target_arguments(hardware)
+    if hardware is None:
+        video_arguments = tuple(chosen.video_arguments())
     moment = format_creation_time(creation_time)
 
     if continuous_picture_clock:
@@ -1427,6 +1553,7 @@ def build_copy_command(
                 "-nostdin",
                 "-v", "error",
                 "-y",
+                *initial,
                 *inputs,
             ],
             output_path,
@@ -1436,6 +1563,7 @@ def build_copy_command(
             sound,
             sound_index,
             movflags=METADATA_FLAGS,
+            hardware_target=hardware,
         )
 
     inputs: List[str] = ["-i", source_path]
@@ -1451,6 +1579,7 @@ def build_copy_command(
         "-nostdin",
         "-v", "error",
         "-y",
+        *initial,
         *inputs,
         "-filter_complex", ";".join(
             [
@@ -1461,7 +1590,7 @@ def build_copy_command(
         ),
         "-map", "[v]",
         "-map", "[a]",
-        *chosen.video_arguments(),
+        *video_arguments,
         "-pix_fmt", TARGET_PIXEL_FORMAT,
         "-c:a", TARGET_AUDIO_CODEC,
         "-b:a", TARGET_AUDIO_BITRATE,
@@ -1629,6 +1758,7 @@ def build_black_picture_command(
     encoder: Optional[Encoder] = None,
     runner=None,
     sound_seconds: Optional[float] = None,
+    hardware_target=None,
 ) -> List[str]:
     """Return the command that builds a black picture under a Clip's real sound.
 
@@ -1648,7 +1778,13 @@ def build_black_picture_command(
     ordinary unit: the caller checks it, and its copy joins the day like any
     other.
     """
-    chosen = encoder or choose_encoder(tool_path, runner)
+    chosen, hardware = _writer_choice(
+        encoder, hardware_target, tool_path, runner
+    )
+    _require_target_box(hardware, box)
+    initial, video_arguments = _target_arguments(hardware)
+    if hardware is None:
+        video_arguments = tuple(chosen.video_arguments())
     moment = format_creation_time(creation_time)
     frames = whole_frame_ceiling(picture_seconds)
     length = frames / TARGET_FRAME_RATE
@@ -1659,13 +1795,14 @@ def build_black_picture_command(
         "-nostdin",
         "-v", "error",
         "-y",
+        *initial,
         *black_picture_input(picture_seconds, box),
         "-i", source_path,
         "-filter_complex",
         f"[0:v]{picture_chain(box)}[v];[1:a]{black_picture_pad_chain(target)}[a]",
         "-map", "[v]",
         "-map", "[a]",
-        *chosen.video_arguments(),
+        *video_arguments,
         "-pix_fmt", TARGET_PIXEL_FORMAT,
         "-c:a", TARGET_AUDIO_CODEC,
         "-b:a", TARGET_AUDIO_BITRATE,

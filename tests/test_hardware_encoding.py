@@ -807,10 +807,25 @@ class TestHardwareCommandLine:
         assert "STREAMS_FFMPEG_PATH" in printed
         assert "Not ready to clean" in printed
 
-    def test_real_run_with_hardware_only_is_refused_until_run_is_wired(
+    def test_real_run_with_hardware_only_refuses_before_note_or_media_when_no_target(
         self, tmp_path, monkeypatch, capsys
     ):
         patch_ordinary_checks(monkeypatch)
+        inventory = amd_inventory()
+        tool = FakeTool()
+        failing = EncodeSpec(status=1, output="AMF encoder failed: unsupported profile")
+        tool.script("hevc_amf", "d3d11va dx:0", failing)
+        tool.script("h264_amf", "d3d11va dx:0", failing)
+        probe = hw.HardwareProbe(
+            tool_path="ffmpeg",
+            runner=tool.runner,
+            discover=lambda: inventory,
+            sleep=lambda _s: None,
+            executable_identity=lambda _p: "tool|1",
+        )
+        monkeypatch.setattr(
+            daily_cleanup, "hardware_probe", lambda tool_path: FakeProbe(probe.check())
+        )
         folder = tmp_path / "Clips-20260105"
         folder.mkdir()
         clip_folder = folder / "Alif"
@@ -821,9 +836,11 @@ class TestHardwareCommandLine:
         assert daily_cleanup.main(["--hardware-only", str(folder)]) == EXIT_STOPPED
         printed = capsys.readouterr().out
         assert "Mode: hardware-only" in printed
-        assert "not available in this build yet" in printed
+        assert "Hardware failure:" in printed
         assert clip.read_bytes() == b"clip bytes"
-        assert not (folder / "cleanup_day_note.json").exists()
+        assert not (folder / "cleanup-day.txt").exists()
+        assert sorted(path.name for path in folder.iterdir()) == ["Alif"]
+        assert all("libx" not in " ".join(cmd) for cmd in tool.encode_calls)
 
         # Invalid input still wins with code 2.
         assert daily_cleanup.main(["--hardware-only", str(tmp_path / "missing")]) == EXIT_BAD_INPUT

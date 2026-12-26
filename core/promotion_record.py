@@ -96,6 +96,10 @@ class PromotionRecord:
     day_folder_device: int = 0
     day_folder_inode: int = 0
     destination_case_sensitive: bool = False
+    # Originals frozen before the build that are known and must stay in place
+    # (for example a damaged Clip left out of the day).  They are revalidated
+    # with the authorized set but are never recycled and never count as late.
+    preserved_originals: Tuple[OriginalBinding, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -105,6 +109,9 @@ class PromotionRecord:
             "destination": self.destination,
             "staged_identity": dict(self.staged_identity),
             "originals": [item.to_dict() for item in self.originals],
+            "preserved_originals": [
+                item.to_dict() for item in self.preserved_originals
+            ],
             "record_kind": self.record_kind,
             "record_detail": self.record_detail,
             "auxiliary_records": [list(item) for item in self.auxiliary_records],
@@ -145,6 +152,14 @@ class PromotionRecord:
             )
         originals = tuple(
             OriginalBinding.from_dict(item) for item in raw_originals
+        )
+        raw_preserved = data.get("preserved_originals", [])
+        if not isinstance(raw_preserved, list):
+            raise PromotionRecordError(
+                "a promotion record's preserved Original set is malformed"
+            )
+        preserved = tuple(
+            OriginalBinding.from_dict(item) for item in raw_preserved
         )
         record_kind = data.get("record_kind", "FIXED")
         if record_kind not in ("FIXED", "MERGED"):
@@ -198,6 +213,7 @@ class PromotionRecord:
             destination_case_sensitive=bool(
                 data.get("destination_case_sensitive", False)
             ),
+            preserved_originals=preserved,
         )
 
 
@@ -343,6 +359,7 @@ def bind_promotion_record(
     record_kind: str,
     record_detail: str,
     auxiliary_records: Sequence[Tuple[str, str, str]] = (),
+    preserved_originals: Sequence[OriginalBinding] = (),
     token: Optional[str] = None,
 ) -> PromotionRecord:
     """Build and validate the durable record for one intended promotion."""
@@ -369,6 +386,10 @@ def bind_promotion_record(
         item if isinstance(item, OriginalBinding) else OriginalBinding.from_dict(item)
         for item in originals
     )
+    preserved_bindings = tuple(
+        item if isinstance(item, OriginalBinding) else OriginalBinding.from_dict(item)
+        for item in preserved_originals
+    )
     device, inode = _folder_identity(folder)
     return PromotionRecord(
         token=token or uuid.uuid4().hex,
@@ -386,6 +407,7 @@ def bind_promotion_record(
         day_folder_device=device,
         day_folder_inode=inode,
         destination_case_sensitive=directory_is_case_sensitive(folder),
+        preserved_originals=preserved_bindings,
     )
 
 
@@ -591,7 +613,12 @@ def check_originals(
     allow_missing_recycled: bool = False,
 ) -> OriginalsState:
     """Recheck frozen Original membership and exact physical/content identity."""
-    frozen = {item.relative_path: item for item in record.originals}
+    authorized_frozen = {
+        item.relative_path: item for item in record.originals
+    }
+    frozen = dict(authorized_frozen)
+    for item in record.preserved_originals:
+        frozen.setdefault(item.relative_path, item)
     folders = set()
     for relative in list(frozen) + [record.staged_relative]:
         parts = relative.split("/")
@@ -616,7 +643,8 @@ def check_originals(
         if current is None or not identity_matches(binding.identity, current):
             mismatched.append(relative)
             continue
-        authorized.append(path)
+        if relative in authorized_frozen:
+            authorized.append(path)
     late: List[str] = []
     for relative, path in actual.items():
         if relative in frozen:
@@ -742,6 +770,7 @@ class PromotionPublisher:
         record_kind: str,
         record_detail: str,
         auxiliary_records: Sequence[Tuple[str, str, str]] = (),
+        preserved_originals: Sequence[OriginalBinding] = (),
         token: Optional[str] = None,
     ) -> PublicationResult:
         with _guarded(self.guard, "publishing a day file or disposing Originals") as permitted:
@@ -759,6 +788,7 @@ class PromotionPublisher:
                 record_kind=record_kind,
                 record_detail=record_detail,
                 auxiliary_records=auxiliary_records,
+                preserved_originals=preserved_originals,
                 token=token,
             )
 
@@ -772,6 +802,7 @@ class PromotionPublisher:
         record_kind: str,
         record_detail: str,
         auxiliary_records: Sequence[Tuple[str, str, str]],
+        preserved_originals: Sequence[OriginalBinding],
         token: Optional[str],
     ) -> PublicationResult:
         try:
@@ -784,6 +815,7 @@ class PromotionPublisher:
                 record_kind=record_kind,
                 record_detail=record_detail,
                 auxiliary_records=auxiliary_records,
+                preserved_originals=preserved_originals,
                 token=token,
             )
         except PromotionRecordError as error:

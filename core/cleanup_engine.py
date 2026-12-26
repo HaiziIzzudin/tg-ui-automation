@@ -6453,6 +6453,30 @@ class PromotedDay:
 
 
 @dataclass(frozen=True)
+class StagedDay:
+    """A proved day file still in the worker's private scratch, not yet published.
+
+    It carries the exact staged path, intended final path, route (single-Clip
+    versus merged), the proof callback for the final name, the auxiliary note
+    records and the Originals the worker admitted for disposal after publication.
+    The worker never moves it, writes the shared note or recycles anything.
+    """
+
+    person: str
+    staged_path: str
+    final_path: str
+    record_kind: str
+    record_detail: str
+    healed: HealedPerson
+    prove_final: Callable[[str], Optional[str]]
+    silenced: Tuple[str, ...] = ()
+    built_pictures: bool = True
+    auxiliary_records: Tuple[Tuple[str, str, str], ...] = ()
+    authorized_originals: Tuple[str, ...] = ()
+    folder: str = ""
+
+
+@dataclass(frozen=True)
 class DayFileExpectation:
     """What a day file at the top would have to hold, measured from her Clips.
 
@@ -7267,10 +7291,55 @@ class DayCleanup:
         hardware_check=None,
         process_supervisor=None,
         hardware_only: bool = False,
+        hardware_target=None,
+        hardware_pin: Optional[str] = None,
+        hardware_target_resolver=None,
+        stage_only: bool = False,
+        scratch_token: Optional[str] = None,
     ) -> None:
         self._gate = gate
         self._hardware_check = hardware_check
         self._hardware_only = bool(hardware_only)
+        self._hardware_target = hardware_target
+        self._hardware_pin = hardware_pin
+        self._hardware_target_resolver = hardware_target_resolver
+        self._stage_only = bool(stage_only)
+        self._staged_result: Optional[StagedDay] = None
+        self._boundary_kwargs = {
+            "tool_path": tool_path,
+            "untrunc_path": untrunc_path,
+            "index_check": index_check,
+            "rebuild_runner": rebuild_runner,
+            "runner": runner,
+            "watch_runner": watch_runner,
+            "watchdog_seconds": watchdog_seconds,
+            "shape_reader": shape_reader,
+            "sound_reader": sound_reader,
+            "encoder_chooser": encoder_chooser,
+            "requested_encoder": requested_encoder,
+            "capability_probe": capability_probe,
+            "recycle": recycle,
+            "recycle_probe": recycle_probe,
+            "free_space_bytes": free_space_bytes,
+            "clock": clock,
+            "wall_clock": wall_clock,
+            "sleep": sleep,
+            "max_wait_seconds": max_wait_seconds,
+            "wait_poll_seconds": wait_poll_seconds,
+            "growth_check_seconds": growth_check_seconds,
+            "disk_warn_bytes": disk_warn_bytes,
+            "disk_stop_bytes": disk_stop_bytes,
+            "ignore_disk_constraints": ignore_disk_constraints,
+            "empty_clips": empty_clips,
+            "pictureless_day_file": pictureless_day_file,
+            "thin_days": thin_days,
+            "stray_day_file": stray_day_file,
+            "leftover_originals": leftover_originals,
+            "gate": gate,
+            "stop_requested": stop_requested,
+            "mutation_guard": mutation_guard,
+            "process_supervisor": process_supervisor,
+        }
         self._promotion_holds: set = set()
         # Optional cooperative stop check for a planned reboot handoff. It is
         # consulted only between whole persons/groups, never during a
@@ -7411,7 +7480,7 @@ class DayCleanup:
         # a tool left over from an earlier run - a stuck encoder, a merge that
         # never ended - cannot be holding this run's name open when the finished
         # file is moved up to the top.
-        self._run_token = uuid.uuid4().hex[:8]
+        self._run_token = scratch_token or uuid.uuid4().hex[:8]
         self._max_wait_seconds = max_wait_seconds
         self._wait_poll_seconds = wait_poll_seconds
         self._growth_check_seconds = growth_check_seconds
@@ -7527,6 +7596,41 @@ class DayCleanup:
     # Platform extension helpers
     # ------------------------------------------------------------------
 
+    def _hardware_target_for_box(self, box):
+        """Return the proved target whose recipe covers *box*, or refuse."""
+        if not self._hardware_only:
+            return None
+        target = self._hardware_target
+        if target is None:
+            raise clip_normalizer.HardwareBindingRefused(
+                "hardware-only mode has no proved hardware target bound to this "
+                "video writer"
+            )
+        from . import hardware_encoding
+
+        if hardware_encoding.target_box_matches(target, box):
+            return target
+        if self._hardware_target_resolver is None:
+            raise clip_normalizer.HardwareBindingRefused(
+                f"the proved target was tested in a {target.recipe.box_width}x"
+                f"{target.recipe.box_height} Day Box, not the day's "
+                f"{box.width}x{box.height} box, so no hardware encode may run"
+            )
+        resolved = self._hardware_target_resolver(target, box)
+        if resolved is None:
+            raise clip_normalizer.HardwareBindingRefused(
+                f"the proved target could not prove the day's "
+                f"{box.width}x{box.height} Day Box, so no hardware encode may run"
+            )
+        match = hardware_encoding.same_binding_target((resolved,), target)
+        if match is None or not hardware_encoding.target_box_matches(match, box):
+            raise clip_normalizer.HardwareBindingRefused(
+                "re-proving the Day Box returned a different adapter, encoder, "
+                "binding or recipe, so it was refused"
+            )
+        self._hardware_target = resolved
+        return resolved
+
     def _build_black_picture_command(
         self, source, output, seconds, moment, box, encoder, sound_seconds=None
     ):
@@ -7539,9 +7643,16 @@ class DayCleanup:
                 source, output, seconds, moment, box,
                 sound_seconds=sound_seconds,
             )
+        hardware_target = self._hardware_target_for_box(box)
         return clip_normalizer.build_black_picture_command(
             self._tool_path, source, output, seconds, moment, box,
-            encoder=encoder, sound_seconds=sound_seconds,
+            encoder=(
+                hardware_target.encoder
+                if hardware_target is not None and encoder is None
+                else encoder
+            ),
+            sound_seconds=sound_seconds,
+            hardware_target=hardware_target,
         )
 
     def _build_single_clip_command(
@@ -7551,6 +7662,7 @@ class DayCleanup:
             return self._media.single_clip_command(
                 source, output, moment, sound=sound, shape=shape, box=box
             )
+        hardware_target = self._hardware_target_for_box(box)
         return clip_normalizer.build_single_clip_command(
             source,
             output,
@@ -7561,6 +7673,7 @@ class DayCleanup:
             encoder=encoder,
             box=box,
             continuous_picture_clock=self._continuous_picture_clock(),
+            hardware_target=hardware_target,
         )
 
     def _build_copy_command(self, source, output, moment, box, *, encoder, sound):
@@ -7568,6 +7681,9 @@ class DayCleanup:
             return self._media.copy_command(
                 source, output, moment, box, sound=sound
             )
+        hardware_target = self._hardware_target_for_box(box)
+        if hardware_target is not None and encoder is None:
+            encoder = hardware_target.encoder
         return clip_normalizer.build_copy_command(
             source,
             output,
@@ -7577,6 +7693,7 @@ class DayCleanup:
             tool_path=self._tool_path,
             sound=sound,
             continuous_picture_clock=self._continuous_picture_clock(),
+            hardware_target=hardware_target,
         )
 
     def _build_group_join_command(self, list_path, output, moment, paths):
@@ -7844,6 +7961,21 @@ class DayCleanup:
                         "the recording tool is not ready (see the line above); "
                         "nothing was changed"
                     )
+                elif self._hardware_only and not self._stage_only:
+                    from . import hardware_encoding
+
+                    selected = hardware_encoding.select_target(
+                        hardware, pin=self._hardware_pin
+                    )
+                    if selected is None:
+                        ready = False
+                        problem = (
+                            "no proved hardware target matches this run, so "
+                            "nothing was changed"
+                        )
+                        lines.append(f"Hardware failure: {problem}")
+                    else:
+                        self._hardware_target = selected
         else:
             capability = self._capability_probe()
             if capability.ready:
@@ -7958,7 +8090,17 @@ class DayCleanup:
         The default keeps the Windows ladder (H.265 first).  An Android run
         supplies a chooser that pins software H.264 with no fallback rung.  A
         requested encoder is tried alone and never falls back to another rung.
+        Hardware-only never invokes the ordinary chooser: it returns the
+        encoder of the one proved target bound to this run.
         """
+        if self._hardware_only:
+            whether = self._hardware_target
+            if whether is None:
+                raise clip_normalizer.HardwareBindingRefused(
+                    "hardware-only mode has no proved hardware target bound to "
+                    "this run, so no encoder was chosen"
+                )
+            return whether.encoder
         if self._encoder_chooser is not None:
             return self._encoder_chooser()
         return clip_normalizer.choose_encoder(
@@ -9266,6 +9408,74 @@ class DayCleanup:
             return "already", os.path.basename(after[0])
         return "settled", ""
 
+    def _spawn_group_worker(
+        self,
+        *,
+        hardware_target,
+        scratch_token: str,
+        note_path: str,
+        note_records: Sequence[NoteRecord],
+        layout_day: Optional[datetime.date],
+        folder_records: Dict[str, "FolderRecord"],
+        settled: set,
+        active_folders: Sequence[str],
+        active_paths: Sequence[str],
+    ) -> "DayCleanup":
+        """Create one isolated staged worker for a hardware-only group attempt."""
+        options = dict(self._boundary_kwargs)
+        options.update(
+            {
+                "hardware_only": True,
+                "hardware_target": hardware_target,
+                "hardware_target_resolver": self._hardware_target_resolver,
+                "hardware_pin": None,
+                "requested_encoder": None,
+                "encoder_chooser": None,
+                "stage_only": True,
+                "scratch_token": scratch_token,
+                "mutation_guard": None,
+                "recycle": None,
+                "recycle_probe": lambda: None,
+            }
+        )
+        worker = DayCleanup(self._day_folder, **options)
+        # The worker's recycle seam refuses loudly if anything ever reaches it:
+        # only the coordinator may dispose of Originals.
+        def refuse_recycle(_path, _person=""):
+            raise RuntimeError("a staged worker must not dispose of Originals")
+
+        worker._recycle = refuse_recycle
+        worker._mutation_callback = None
+        worker._initial_safe_hook = None
+        private_note = DayNote(note_path, note_records)
+        worker._note = private_note
+        worker._note_start_count = len(note_records)
+        worker._layout_day = layout_day
+        worker._folder_records = dict(folder_records)
+        worker._settled = set(settled)
+        worker._defer_folder_closeout = True
+        worker._active_group_folders = tuple(active_folders)
+        worker._active_group_paths = tuple(active_paths)
+        worker._people_visited = set()
+        worker._staged_result = None
+        return worker
+
+    def _finish_hardware_group(
+        self,
+        person: str,
+        clip_paths: Sequence[str],
+        folders: Sequence[str],
+        attempt_number: int = 1,
+    ) -> PersonResult:
+        """Run one hardware-only group through the isolated worker and publisher."""
+        from . import hardware_run
+
+        attempt = hardware_run.plan_group_attempt(
+            self, person, clip_paths, folders, attempt=attempt_number
+        )
+        outcome = hardware_run.run_group_attempt(attempt)
+        return hardware_run.finish_group_attempt(self, attempt, outcome)
+
     def _run_exact_group_day(
         self, layout: DayLayout, left: List[PersonResult]
     ) -> DayResult:
@@ -9498,7 +9708,12 @@ class DayCleanup:
             self._active_group_paths = tuple(clip_paths)
             results_before = set(self._recorded_results_for_group(person))
             try:
-                result = self.finish_person(person, clip_paths)
+                if self._hardware_only:
+                    result = self._finish_hardware_group(
+                        person, clip_paths, folders
+                    )
+                else:
+                    result = self.finish_person(person, clip_paths)
             finally:
                 self._gate_person_ended(person)
                 self._active_group_folders = ()
@@ -10546,9 +10761,19 @@ class DayCleanup:
                 )
             else:
                 built = self._finish_several_units(person_name, healed)
-            if not isinstance(built, PromotedDay):
+            if not isinstance(built, (PromotedDay, StagedDay)):
                 return built
             promoted = built
+        except clip_normalizer.HardwareBindingRefused as error:
+            self._note_attempts(person_name, pending)
+            reason = (
+                "hardware-only video encoding was refused before the day could "
+                f"be built: {error}"
+            )
+            logger.error(f"{person_name}: {reason}")
+            return PersonResult.failed(
+                person_name, reason, machine_fault=True
+            )
         except (MutationGuardDenied, HandoffStopRequested):
             # A denied protected write or a stop before new work ends the run
             # without writing attempts or any other verdict into the note.
@@ -10672,6 +10897,9 @@ class DayCleanup:
         # P6 is asked last, once the ladder's own scratch is gone, so "the folder
         # holds nothing" is a fact about the folder as a human will find it.
         if promoted is not None:
+            if self._stage_only:
+                self._staged_result = promoted
+                return PersonResult(person=person_name)
             if self._disposition is not None:
                 return PersonResult(person=person_name)
             return self._dispose_person_folder(promoted)
@@ -12229,6 +12457,17 @@ class DayCleanup:
             return datetime.datetime.max
         return clip_moment(name)
 
+    def _scratch_prefix(self) -> str:
+        """Return the owned-scratch name prefix for this attempt.
+
+        Ordinary and Android runs keep the historical prefix byte for byte.
+        Hardware-only workers add their unique run/group/attempt token so two
+        attempts can never collide on one scratch name.
+        """
+        if self._hardware_only or self._stage_only:
+            return f"{TEMP_PREFIX}{self._run_token}-"
+        return TEMP_PREFIX
+
     def _day_temporary_path(self, folder: str, final_path: str) -> str:
         """Return the day file's temporary path, unique to this run.
 
@@ -12259,6 +12498,18 @@ class DayCleanup:
         built_pictures: bool = True,
     ) -> Union[PromotedDay, PersonResult]:
         """Publish a finished day file; hardware-only output binds a record first."""
+        if self._stage_only:
+            return self._stage_day(
+                person_name,
+                healed,
+                temporary_path,
+                final_path,
+                record_kind,
+                record_detail,
+                prove,
+                silenced,
+                built_pictures,
+            )
         if not self._hardware_only:
             return self._promote_day_file_ordinary(
                 person_name,
@@ -12281,6 +12532,59 @@ class DayCleanup:
             prove,
             silenced,
             built_pictures,
+        )
+
+    def _stage_day(
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        temporary_path: str,
+        final_path: str,
+        record_kind: str,
+        record_detail: str,
+        prove: Callable[[str], Optional[str]],
+        silenced: Sequence[str] = (),
+        built_pictures: bool = True,
+    ) -> StagedDay:
+        """Keep a proved day file staged; the coordinator owns publication."""
+        authorized: List[str] = []
+        seen = set()
+        for path in (
+            list(healed.originals)
+            + list(self._empty_originals_for(person_name))
+            + list(self._verified_stub_paths(person_name))
+            + list(self._verified_pictureless_paths(person_name))
+        ):
+            if not os.path.isfile(path):
+                continue
+            key = exact_path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            authorized.append(path)
+        auxiliary: List[Tuple[str, str, str]] = [
+            (NOTE_SILENCE, self._relative(original), SILENCE_FILL_NOTE)
+            for original in silenced
+        ]
+        if built_pictures:
+            auxiliary.extend(
+                (NOTE_BLACK, clip.relative, BLACK_PICTURE_NOTE)
+                for clip in healed.clips
+                if clip.picture_built
+            )
+        return StagedDay(
+            person=person_name,
+            staged_path=temporary_path,
+            final_path=final_path,
+            record_kind=record_kind,
+            record_detail=record_detail,
+            healed=healed,
+            prove_final=prove,
+            silenced=tuple(silenced),
+            built_pictures=bool(built_pictures),
+            auxiliary_records=tuple(auxiliary),
+            authorized_originals=tuple(authorized),
+            folder=os.path.dirname(temporary_path),
         )
 
     def _promote_day_file_with_record(
@@ -14408,7 +14712,8 @@ class DayCleanup:
         seconds = answer.picture_rescue_seconds
         folder = os.path.dirname(path)
         built_path = os.path.join(
-            folder, f"{TEMP_PREFIX}black-{os.path.basename(path)}"
+            folder,
+            f"{self._scratch_prefix()}black-{os.path.basename(path)}",
         )
         self._remove_quietly(built_path)
         self._register_owned_scratch(built_path)
@@ -15154,7 +15459,7 @@ class DayCleanup:
         cutting = source or path
         pattern = os.path.join(
             os.path.dirname(path),
-            f"{TEMP_PREFIX}piece-%03d-{os.path.basename(path)}",
+            f"{self._scratch_prefix()}piece-%03d-{os.path.basename(path)}",
         )
         cut = self._attempt(
             f"cutting '{relative}' into pieces",
@@ -15388,9 +15693,12 @@ class DayCleanup:
 
         folder = os.path.dirname(piece_path)
         base = os.path.basename(piece_path)
-        if base.startswith(TEMP_PREFIX):
+        prefix = self._scratch_prefix()
+        if base.startswith(prefix):
+            base = base[len(prefix):]
+        elif base.startswith(TEMP_PREFIX):
             base = base[len(TEMP_PREFIX):]
-        built_path = os.path.join(folder, f"{TEMP_PREFIX}silent-{base}")
+        built_path = os.path.join(folder, f"{prefix}silent-{base}")
         self._remove_quietly(built_path)
         self._register_owned_scratch(built_path)
         try:
@@ -15586,7 +15894,7 @@ class DayCleanup:
             return None
 
         output = os.path.join(
-            os.path.dirname(path), f"{TEMP_PREFIX}rebuilt-{basename}"
+            os.path.dirname(path), f"{self._scratch_prefix()}rebuilt-{basename}"
         )
         self._remove_quietly(output)
         self._register_owned_scratch(output)
@@ -16073,7 +16381,7 @@ class DayCleanup:
             for index, unit in enumerate(units, start=1):
                 copy_path = os.path.join(
                     folder,
-                    f"{TEMP_PREFIX}sound-{index:02d}-{os.path.basename(temporary_path)}",
+                    f"{self._scratch_prefix()}sound-{index:02d}-{os.path.basename(temporary_path)}",
                 )
                 self._register_owned_scratch(copy_path)
                 outcome = self._watch(
@@ -16146,7 +16454,7 @@ class DayCleanup:
             ),
             built_pictures=False,
         )
-        if isinstance(outcome, PromotedDay):
+        if isinstance(outcome, (PromotedDay, StagedDay)):
             # A day with no picture has no box to warn about: its Picture line is
             # the sound-only one, and neither warning sentence applies.
             self._remember_day_look(person_name, None, False)
@@ -16762,6 +17070,16 @@ class DayCleanup:
         if problem is not None:
             self._remove_quietly(temporary_path)
             reason = say_plainly(problem.plain, problem.detail)
+            if self._hardware_only:
+                # A refused hardware encode or unavailable proof is an
+                # operational failure, never evidence that the Original Clip
+                # is damaged or empty. Only the retryable attempt line is kept.
+                self._note_attempts(person_name, [unit.original])
+                return PersonResult.failed(
+                    person_name,
+                    f"{relative_source}: {reason}; the Original was kept",
+                    machine_fault=True,
+                )
             self._note.append_once(
                 NoteRecord(NOTE_UNREADABLE, path=relative_source, detail=reason)
             )
@@ -16832,7 +17150,7 @@ class DayCleanup:
                 else []
             ),
         )
-        if isinstance(outcome, PromotedDay):
+        if isinstance(outcome, (PromotedDay, StagedDay)):
             self._remember_day_look(
                 person_name,
                 day_box,
@@ -18635,7 +18953,7 @@ class DayCleanup:
                 if clip.facts.sound_needs_fill and not clip.piece
             ],
         )
-        if isinstance(outcome, PromotedDay):
+        if isinstance(outcome, (PromotedDay, StagedDay)):
             self._remember_day_look(
                 person_name,
                 day_box,
@@ -18700,7 +19018,7 @@ class DayCleanup:
             relative = self._relative(unit.path)
             name = relative
             copy_path = os.path.join(
-                folder, f"{TEMP_PREFIX}copy-{index:02d}-{base}"
+                folder, f"{self._scratch_prefix()}copy-{index:02d}-{base}"
             )
 
             baseline_target_holder: dict = {}
@@ -19351,7 +19669,7 @@ class DayCleanup:
         group_paths: List[str] = []
         for index, group in enumerate(groups, start=1):
             group_path = os.path.join(
-                folder, f"{TEMP_PREFIX}group-{index:02d}-{base}"
+                folder, f"{self._scratch_prefix()}group-{index:02d}-{base}"
             )
             self._register_owned_scratch(group_path)
             problem = self._join_files(
@@ -19390,7 +19708,9 @@ class DayCleanup:
         failure cannot leave it behind.
         """
         folder = os.path.dirname(output_path)
-        list_path = os.path.join(folder, f"{TEMP_PREFIX}join-{number:02d}.txt")
+        list_path = os.path.join(
+            folder, f"{self._scratch_prefix()}join-{number:02d}.txt"
+        )
         self._register_owned_scratch(list_path)
         with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("ffconcat version 1.0\n")
