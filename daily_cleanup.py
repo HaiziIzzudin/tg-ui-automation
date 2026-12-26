@@ -38,6 +38,7 @@ import argparse
 import logging
 import os
 import sys
+from contextlib import contextmanager
 from typing import Optional, Sequence
 
 from core import platform_entry
@@ -60,6 +61,7 @@ if PROFILE == platform_entry.WINDOWS:
 
     from core import clip_normalizer
     from core import config
+    from core import cleanup_stop
     from core import folder_lease
     from core import handoff
     from core import hardware_encoding
@@ -67,6 +69,7 @@ if PROFILE == platform_entry.WINDOWS:
     from core import logging_setup
     from core import streams_config
     from core import terminal_color
+    from core.tool_supervisor import ToolSupervisor
 
     terminal_color.prepare_console()
     from core.cleanup_engine import (
@@ -219,6 +222,28 @@ if PROFILE == platform_entry.WINDOWS:
         )
         return EXIT_COMPLETE if readiness.ready else EXIT_STOPPED
 
+    @contextmanager
+    def day_folder_lease(day_folder: str):
+        """Hold the shared physical Day Folder lease for the whole run.
+
+        The lease is keyed to the opened directory's physical volume and file
+        identity, so an alias of the same folder collides while an independent
+        Day Folder does not. It stays held through final writes, cancellation
+        and confirmed child shutdown.
+        """
+        lease = folder_lease.acquire_folder_lease(str(day_folder))
+        try:
+            yield
+        finally:
+            lease.release()
+
+    def stop_after_lease_acquired() -> bool:
+        """Recheck reboot/stop state once the folder lease is held."""
+        return (
+            handoff.handoff_blocks_new_work("daily_cleanup")
+            or handoff.handoff_stop_requested("daily_cleanup")
+        )
+
     def print_result(result: DayResult) -> None:
         """Print the day's summary, every line the run left behind, and the ending."""
         for message in result.messages:
@@ -240,6 +265,9 @@ if PROFILE == platform_entry.WINDOWS:
         recording guard itself demands. The five cleanup switches come from that
         same settings object, so this program names no environment variable and no
         default of its own: a new value is one edit, inside the settings module.
+
+        The raw reboot refusal happens before the lease; the same stop state is
+        checked again once the lease is held and before any mutation or tool.
         """
         problem = encoder_name_problem(encoder)
         if problem is not None:
@@ -251,81 +279,102 @@ if PROFILE == platform_entry.WINDOWS:
                 "start a new Daily Cleanup."
             )
             return EXIT_STOPPED
-        # One shared fail-fast lease for every mutating Windows run. It is taken
-        # after folder validation and reboot refusal, and held through the gate
-        # wait, readiness, publication and confirmed safe shutdown.
         try:
-            lease = folder_lease.acquire_folder_lease(str(day_folder))
+            with day_folder_lease(str(day_folder)):
+                if stop_after_lease_acquired():
+                    logger.warning(
+                        "A planned Windows reboot handoff started before this "
+                        "Daily Cleanup acquired its Day Folder; stopping before "
+                        "any work."
+                    )
+                    return EXIT_STOPPED
+                return _run_hand_run_under_lease(day_folder, encoder)
         except folder_lease.FolderLeaseBusy:
             _refusal(folder_lease.ALREADY_RUNNING_MESSAGE)
             return EXIT_STOPPED
         except folder_lease.FolderLeaseRefused as error:
             _refusal(str(error))
             return EXIT_STOPPED
+
+    def _run_hand_run_under_lease(
+        day_folder: str, encoder: Optional[str] = None
+    ) -> int:
+        settings = config.Config()
+        rule = disk_rule_from_settings()
+        if rule.ignore:
+            logger.warning(
+                "Disk space constraints are ignored: the cleanup will not stop "
+                "or refuse for low free space."
+            )
+
+        boundary = cleanup_stop.CleanupStopBoundary(
+            "daily_cleanup", str(day_folder)
+        )
+        stop_for_handoff = boundary.stop_requested
+        boundary.record_safe_checkpoint(phase="boundary")
+
+        gate = ProcessingGate(
+            mode=settings.cleanup_gate,
+            threshold=settings.cleanup_gate_count,
+            settle_seconds=settings.cleanup_gate_settle_seconds,
+            poll_seconds=settings.cleanup_gate_poll_seconds,
+            stop_requested=stop_for_handoff,
+        )
+        engine = DayCleanup(
+            day_folder,
+            tool_path=tool_path_from_settings(),
+            untrunc_path=untrunc_path_from_settings(),
+            disk_warn_bytes=rule.warn_bytes,
+            disk_stop_bytes=rule.stop_bytes,
+            ignore_disk_constraints=rule.ignore,
+            empty_clips=settings.empty_clips,
+            pictureless_day_file=settings.pictureless_day_file,
+            thin_days=settings.thin_days,
+            stray_day_file=settings.stray_day_file,
+            leftover_originals=settings.leftover_originals,
+            gate=gate,
+            stop_requested=stop_for_handoff,
+            mutation_guard=boundary.mutation_guard,
+            process_supervisor=boundary.supervisor,
+            **({"requested_encoder": encoder} if encoder is not None else {}),
+        )
         try:
-            settings = config.Config()
-            rule = disk_rule_from_settings()
-            if rule.ignore:
-                logger.warning(
-                    "Disk space constraints are ignored: the cleanup will not stop "
-                    "or refuse for low free space."
-                )
-
-            def stop_for_handoff() -> bool:
-                return handoff.handoff_stop_requested("daily_cleanup")
-
-            worker_identity = handoff.current_process_identity()
-            handoff.record_worker_checkpoint(
-                "daily_cleanup",
-                safe=True,
-                identity=worker_identity,
-                phase="boundary",
-                day_folder=str(day_folder),
-            )
-
-            def mutation_guard(detail: str):
-                return handoff.worker_mutation_guard(
-                    "daily_cleanup",
-                    detail,
-                    identity=worker_identity,
-                    day_folder=str(day_folder),
-                )
-
-            gate = ProcessingGate(
-                mode=settings.cleanup_gate,
-                threshold=settings.cleanup_gate_count,
-                settle_seconds=settings.cleanup_gate_settle_seconds,
-                poll_seconds=settings.cleanup_gate_poll_seconds,
-                stop_requested=stop_for_handoff,
-            )
-            engine = DayCleanup(
-                day_folder,
-                tool_path=tool_path_from_settings(),
-                untrunc_path=untrunc_path_from_settings(),
-                disk_warn_bytes=rule.warn_bytes,
-                disk_stop_bytes=rule.stop_bytes,
-                ignore_disk_constraints=rule.ignore,
-                empty_clips=settings.empty_clips,
-                pictureless_day_file=settings.pictureless_day_file,
-                thin_days=settings.thin_days,
-                stray_day_file=settings.stray_day_file,
-                leftover_originals=settings.leftover_originals,
-                gate=gate,
-                stop_requested=stop_for_handoff,
-                mutation_guard=mutation_guard,
-                **({"requested_encoder": encoder} if encoder is not None else {}),
-            )
             result = engine.run()
-            if stop_for_handoff():
-                logger.info(
-                    "The Daily Cleanup stopped safely for the planned Windows "
-                    "reboot handoff; its resumable status is saved."
+        except BaseException:
+            # Never claim a safe stop after an unexpected exit; still stop any
+            # owned tools before the lease can be released.
+            boundary.shutdown_tools()
+            boundary.mark_durable_boundary(safe=False)
+            raise
+        tools_ok, tools_reason = boundary.shutdown_tools()
+        if not tools_ok:
+            logger.warning(
+                "Owned cleanup tools could not be confirmed stopped "
+                f"({tools_reason}); no safe stop is acknowledged."
+            )
+        boundary.mark_durable_boundary(safe=tools_ok)
+        if stop_for_handoff():
+            if tools_ok:
+                acknowledged, ack_reason = boundary.acknowledge_safe_stop()
+                if acknowledged:
+                    logger.info(
+                        "The Daily Cleanup stopped safely for the planned "
+                        "Windows reboot handoff; its resumable status is saved."
+                    )
+                else:
+                    logger.warning(
+                        "The Daily Cleanup could not acknowledge a safe stop "
+                        f"({ack_reason})."
+                    )
+            else:
+                logger.warning(
+                    "The Daily Cleanup did not acknowledge a safe stop because "
+                    "its owned tools could not be confirmed stopped."
                 )
-                handoff.write_safe_stop_ack("daily_cleanup")
-            print_result(result)
-            return result.exit_code
-        finally:
-            lease.release()
+        print_result(result)
+        if not tools_ok:
+            return EXIT_STOPPED
+        return result.exit_code
 
     def hardware_probe(tool_path: str):
         """Return the hardware readiness probe used by the check mode."""
@@ -372,6 +421,7 @@ if PROFILE == platform_entry.WINDOWS:
                     f"'{day_folder}' is not a folder, so it cannot be checked."
                 )
                 return EXIT_BAD_INPUT
+            supervisor = ToolSupervisor()
             extra_arguments = {}
             if arguments.hardware_only:
                 probe = hardware_probe(tool_path_from_settings())
@@ -383,9 +433,13 @@ if PROFILE == platform_entry.WINDOWS:
                 day_folder,
                 tool_path=tool_path_from_settings(),
                 untrunc_path=untrunc_path_from_settings(),
+                process_supervisor=supervisor,
                 **extra_arguments,
             )
-            return print_readiness(engine)
+            try:
+                return print_readiness(engine)
+            finally:
+                supervisor.shutdown_and_confirm()
 
         if day_folder is None:
             logger.error(

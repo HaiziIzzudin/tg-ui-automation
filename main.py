@@ -2785,7 +2785,7 @@ class CleanupChild:
         self._child = None
         self._child_identity = None
 
-    def _verify_cleanup_exit(self) -> tuple:
+    def _verify_cleanup_exit(self, descendants=()) -> tuple:
         child = self._child
         if child is None:
             return True, ""
@@ -2799,7 +2799,12 @@ class CleanupChild:
         ident = self._child_identity
         create_time = getattr(ident, "create_time", None) if ident else None
         ack = (
-            handoff.read_safe_stop_ack(pid, create_time, program="daily_cleanup")
+            handoff.read_safe_stop_ack(
+                pid,
+                create_time,
+                program="daily_cleanup",
+                day_folder=self._day_folder or "",
+            )
             if pid is not None
             else False
         )
@@ -2809,6 +2814,10 @@ class CleanupChild:
             gone, reason = handoff.identity_is_gone(ident)
             if not gone:
                 return False, reason
+        if descendants:
+            gone, reason = handoff.verify_identities_gone(descendants)
+            if not gone:
+                return False, f"a Daily Cleanup child tool survived: {reason}"
         return True, ""
 
     def stop_cooperatively(self, timeout_seconds=90.0, clock=None, sleep=None) -> tuple:
@@ -2818,12 +2827,18 @@ class CleanupChild:
         checkpoint, after finishing any publication or disposition already in
         flight. This method never signals, terminates, or kills it; success is
         a verified exit code 0 or matching durable acknowledgment with proof
-        that the process is gone.
+        that the process and every owned child tool are gone.
         """
         if self._child is None:
             return True, ""
+        descendants, tree_problem = handoff.descendant_identities(self._pid())
+        if descendants is None:
+            return (
+                False,
+                f"the Daily Cleanup's owned tools could not be checked ({tree_problem})",
+            )
         if not self.is_running():
-            ok, reason = self._verify_cleanup_exit()
+            ok, reason = self._verify_cleanup_exit(descendants)
             self._child = None
             self._child_identity = None
             return ok, reason
@@ -2837,7 +2852,7 @@ class CleanupChild:
                     "the Daily Cleanup did not stop within the cooperative budget",
                 )
             sleep(self.POLL_INTERVAL_SECONDS)
-        ok, reason = self._verify_cleanup_exit()
+        ok, reason = self._verify_cleanup_exit(descendants)
         self._child = None
         self._child_identity = None
         if ok:
@@ -3771,6 +3786,19 @@ def _reboot_capture_worker_identities():
             if ident.create_time is None:
                 return None, "the running Daily Cleanup cannot be positively identified"
             identities.append(ident)
+        try:
+            cleanup_running = cleanup.is_running()
+        except Exception:
+            cleanup_running = False
+        if cleanup_running and ident is not None and ident.pid is not None:
+            tree, problem = handoff.descendant_identities(ident.pid)
+            if tree is None:
+                return (
+                    None,
+                    "the Daily Cleanup's owned tools could not be accounted for: "
+                    f"{problem}",
+                )
+            identities.extend(tree)
     for obs_identity in reboot_owned_obs_identities():
         if (
             getattr(obs_identity, "pid", None) is not None

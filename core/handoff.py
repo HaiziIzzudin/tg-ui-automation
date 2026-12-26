@@ -445,6 +445,7 @@ def write_safe_stop_ack(
     identity: Optional[ProcessIdentity] = None,
     *,
     directory: Optional[str] = None,
+    day_folder: str = "",
 ) -> bool:
     """Record that *program* reached a safe stopping point, then keep it durable.
 
@@ -463,6 +464,8 @@ def write_safe_stop_ack(
             "pid": identity.pid,
             "create_time": identity.create_time,
             "safe": True,
+            "day_folder": str(day_folder or ""),
+            "day_folder_physical": day_folder_physical_key(day_folder),
             "recorded_at": time.time(),
         }
         atomic_write_json(_ack_path(identity.pid, directory), payload)
@@ -478,6 +481,7 @@ def read_safe_stop_ack(
     *,
     program: str = "",
     directory: Optional[str] = None,
+    day_folder: str = "",
 ) -> bool:
     """Return True when a matching positive safe-stop acknowledgment exists."""
     try:
@@ -500,6 +504,14 @@ def read_safe_stop_ack(
             return False
         if abs(float(stored) - float(create_time)) > 0.05:
             return False
+    if day_folder:
+        stored_folder = str(payload.get("day_folder") or "")
+        if stored_folder:
+            stored_key = payload.get(
+                "day_folder_physical"
+            ) or day_folder_physical_key(stored_folder)
+            if str(stored_key) != day_folder_physical_key(day_folder):
+                return False
     return True
 
 
@@ -508,18 +520,96 @@ def read_safe_stop_ack(
 # ---------------------------------------------------------------------------
 
 
-def _worker_paths(program: str, directory: Optional[str] = None) -> Tuple[str, str]:
-    safe_program = "".join(
+def _safe_program_name(program: str) -> str:
+    return "".join(
         character if character.isalnum() or character in "-_" else "_"
         for character in str(program)
     ) or "worker"
-    folder = os.path.join(
+
+
+def worker_folder(directory: Optional[str] = None) -> str:
+    return os.path.join(
         os.path.abspath(directory or state_directory()), WORKERS_FOLDER
     )
+
+
+def day_folder_physical_key(day_folder: Optional[str]) -> str:
+    """Return the physical spelling of a Day Folder, for identity checks."""
+    if not day_folder:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.abspath(str(day_folder))))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.abspath(str(day_folder)))
+
+
+def _day_folder_stat_key(day_folder: Optional[str]) -> Optional[List[int]]:
+    if not day_folder:
+        return None
+    try:
+        info = os.stat(str(day_folder))
+        return [int(info.st_dev), int(info.st_ino)]
+    except (OSError, ValueError):
+        return None
+
+
+def _identity_suffix(identity: ProcessIdentity) -> str:
+    # A live process id is unique on this machine; the exact creation time is
+    # kept inside the marker and compared on every force-eligibility read, so a
+    # tiny clock-conversion difference between two readers cannot hide a live
+    # invocation's own checkpoint.
+    if identity.pid is None:
+        return ""
+    return f"-{int(identity.pid)}"
+
+
+def _worker_paths(
+    program: str,
+    directory: Optional[str] = None,
+    identity: Optional[ProcessIdentity] = None,
+) -> Tuple[str, str]:
+    safe_program = _safe_program_name(program)
+    folder = worker_folder(directory)
+    suffix = _identity_suffix(identity) if identity is not None else ""
     return (
-        os.path.join(folder, f"{safe_program}.json"),
-        os.path.join(folder, f"{safe_program}.lock"),
+        os.path.join(folder, f"{safe_program}{suffix}.json"),
+        os.path.join(folder, f"{safe_program}{suffix}.lock"),
     )
+
+
+def _matching_worker_markers(
+    program: str, directory: Optional[str] = None
+) -> List[str]:
+    folder = worker_folder(directory)
+    safe_program = _safe_program_name(program)
+    if not os.path.isdir(folder):
+        return []
+    matches = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        stem = name[:-5]
+        if stem == safe_program or stem.startswith(safe_program + "-"):
+            matches.append(os.path.join(folder, name))
+    return sorted(matches)
+
+
+def _parse_worker_checkpoint(
+    payload: object, program: str, where: str
+) -> Tuple[Optional[dict], str]:
+    if not isinstance(payload, dict):
+        return None, "the worker checkpoint is not a JSON object"
+    if payload.get("version") != STATE_VERSION:
+        return None, "the worker checkpoint version is unknown"
+    if payload.get("program") != str(program):
+        return None, "the worker checkpoint belongs to another program"
+    if not isinstance(payload.get("safe"), bool):
+        return None, "the worker checkpoint does not say whether it is safe"
+    return payload, ""
 
 
 def record_worker_checkpoint(
@@ -532,13 +622,17 @@ def record_worker_checkpoint(
     day_folder: str = "",
     directory: Optional[str] = None,
 ) -> bool:
-    """Durably record whether an owned worker is at a safe recovery boundary."""
+    """Durably record whether an owned worker is at a safe recovery boundary.
+
+    The marker belongs to one positive process identity, so two Daily Cleanup
+    runs inside different Day Folders never overwrite one another's status.
+    """
     try:
         if identity is None:
             identity = current_process_identity()
         if identity is None or identity.pid is None:
             return False
-        marker_path, _lock_path = _worker_paths(program, directory)
+        marker_path, _lock_path = _worker_paths(program, directory, identity)
         payload = {
             "version": STATE_VERSION,
             "program": str(program),
@@ -548,6 +642,8 @@ def record_worker_checkpoint(
             "phase": str(phase),
             "detail": str(detail),
             "day_folder": str(day_folder or ""),
+            "day_folder_physical": day_folder_physical_key(day_folder),
+            "day_folder_stat": _day_folder_stat_key(day_folder),
             "updated_at": time.time(),
         }
         atomic_write_json(marker_path, payload)
@@ -558,9 +654,54 @@ def record_worker_checkpoint(
 
 
 def read_worker_checkpoint(
-    program: str, *, directory: Optional[str] = None
+    program: str,
+    *,
+    directory: Optional[str] = None,
+    identity: Optional[ProcessIdentity] = None,
+    day_folder: Optional[str] = None,
 ) -> Tuple[Optional[dict], str]:
-    marker_path, _lock_path = _worker_paths(program, directory)
+    """Read one worker's checkpoint, scoped by identity when known.
+
+    Without an identity the one matching marker is returned for compatibility;
+    when several invocations of the same program have markers, the caller must
+    name the positive identity it is asking about.
+    """
+    if identity is not None and identity.pid is not None:
+        marker_path, _lock_path = _worker_paths(program, directory, identity)
+        try:
+            with open(marker_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except FileNotFoundError:
+            return None, "the worker checkpoint does not exist"
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return None, f"the worker checkpoint could not be read ({exc})"
+        parsed, problem = _parse_worker_checkpoint(payload, program, marker_path)
+        if parsed is None:
+            return None, problem
+        if day_folder and parsed.get("day_folder"):
+            stored_key = parsed.get("day_folder_physical") or day_folder_physical_key(
+                parsed.get("day_folder")
+            )
+            if stored_key != day_folder_physical_key(day_folder):
+                return None, "the worker checkpoint names a different Day Folder"
+        return parsed, ""
+    paths = _matching_worker_markers(program, directory)
+    if day_folder:
+        wanted = day_folder_physical_key(day_folder)
+        paths = [
+            path
+            for path in paths
+            if _marker_day_folder_key(path, program) == wanted
+        ]
+    if not paths:
+        return None, "the worker checkpoint does not exist"
+    if len(paths) > 1:
+        return (
+            None,
+            "more than one worker checkpoint matches this program; name "
+            "the positive process identity",
+        )
+    marker_path = paths[0]
     try:
         with open(marker_path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -568,15 +709,21 @@ def read_worker_checkpoint(
         return None, "the worker checkpoint does not exist"
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return None, f"the worker checkpoint could not be read ({exc})"
+    return _parse_worker_checkpoint(payload, program, marker_path)
+
+
+def _marker_day_folder_key(marker_path: str, program: str) -> str:
+    try:
+        with open(marker_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return ""
     if not isinstance(payload, dict):
-        return None, "the worker checkpoint is not a JSON object"
-    if payload.get("version") != STATE_VERSION:
-        return None, "the worker checkpoint version is unknown"
-    if payload.get("program") != str(program):
-        return None, "the worker checkpoint belongs to another program"
-    if not isinstance(payload.get("safe"), bool):
-        return None, "the worker checkpoint does not say whether it is safe"
-    return payload, ""
+        return ""
+    stored = payload.get("day_folder_physical") or day_folder_physical_key(
+        payload.get("day_folder")
+    )
+    return str(stored or "")
 
 
 def _acquire_worker_lock(fd: int, *, timeout: float) -> bool:
@@ -641,13 +788,13 @@ def worker_mutation_guard(
     for that same lock without waiting, so a worker in an unproved mutation is
     never killed; a worker at an ordinary boundary is not holding it.
     """
-    marker_path, lock_path = _worker_paths(program, directory)
+    if identity is None:
+        identity = current_process_identity()
+    marker_path, lock_path = _worker_paths(program, directory, identity)
     folder = os.path.dirname(marker_path)
     fd = None
     acquired = False
     try:
-        if identity is None:
-            identity = current_process_identity()
         _ensure_directory(folder)
         fd = os.open(
             lock_path,
@@ -655,6 +802,23 @@ def worker_mutation_guard(
             0o600,
         )
         acquired = _acquire_worker_lock(fd, timeout=lock_timeout)
+        if not acquired:
+            # A forced stop is inside the same guarded step. The worker must not
+            # write and must not claim a safe boundary it has not reached.
+            try:
+                record_worker_checkpoint(
+                    program,
+                    safe=False,
+                    identity=identity,
+                    phase="guard_denied",
+                    detail=detail,
+                    day_folder=day_folder,
+                    directory=directory,
+                )
+            except Exception:
+                pass
+            yield False
+            return
         record_worker_checkpoint(
             program,
             safe=False,
@@ -664,20 +828,21 @@ def worker_mutation_guard(
             day_folder=day_folder,
             directory=directory,
         )
-        yield acquired
+        yield True
     finally:
-        try:
-            record_worker_checkpoint(
-                program,
-                safe=True,
-                identity=identity,
-                phase="boundary",
-                detail="",
-                day_folder=day_folder,
-                directory=directory,
-            )
-        except Exception:
-            pass
+        if acquired:
+            try:
+                record_worker_checkpoint(
+                    program,
+                    safe=True,
+                    identity=identity,
+                    phase="boundary",
+                    detail="",
+                    day_folder=day_folder,
+                    directory=directory,
+                )
+            except Exception:
+                pass
         if fd is not None:
             if acquired:
                 _release_worker_lock(fd)
@@ -701,7 +866,7 @@ def worker_force_eligibility(
     until it finishes checking and terminating the worker, so the worker cannot
     enter a guarded publication or disposal step in between.
     """
-    marker_path, lock_path = _worker_paths(program, directory)
+    marker_path, lock_path = _worker_paths(program, directory, identity)
     if identity is None or identity.pid is None or identity.create_time is None:
         yield False, f"{program} has no positive process identity"
         return
@@ -728,8 +893,14 @@ def worker_force_eligibility(
                 "cannot be force-closed",
             )
             return
-        payload, problem = read_worker_checkpoint(program, directory=directory)
+        payload, problem = read_worker_checkpoint(
+            program, directory=directory, identity=identity
+        )
         if payload is None:
+            others = _matching_worker_markers(program, directory)
+            if any(os.path.abspath(path) != os.path.abspath(marker_path) for path in others):
+                yield False, f"{program}'s checkpoint belongs to another process"
+                return
             yield False, problem or f"{program}'s safe boundary is not proved"
             return
         if payload.get("pid") != identity.pid:
@@ -752,15 +923,34 @@ def worker_force_eligibility(
             )
             return
         stored_day = str(payload.get("day_folder") or "")
-        if day_folder and stored_day and os.path.normcase(
-            os.path.abspath(stored_day)
-        ) != os.path.normcase(os.path.abspath(str(day_folder))):
-            yield (
-                False,
-                f"{program}'s checkpoint names a different Day Folder, so its "
-                "interruption boundary is not proved",
-            )
-            return
+        if day_folder:
+            if not stored_day:
+                yield (
+                    False,
+                    f"{program}'s checkpoint names no Day Folder, so its "
+                    "interruption boundary is not proved",
+                )
+                return
+            stored_key = payload.get(
+                "day_folder_physical"
+            ) or day_folder_physical_key(stored_day)
+            wanted_key = day_folder_physical_key(day_folder)
+            if str(stored_key) != wanted_key:
+                yield (
+                    False,
+                    f"{program}'s checkpoint names a different Day Folder, so its "
+                    "interruption boundary is not proved",
+                )
+                return
+            stored_stat = payload.get("day_folder_stat")
+            wanted_stat = _day_folder_stat_key(day_folder)
+            if stored_stat and wanted_stat and list(stored_stat) != wanted_stat:
+                yield (
+                    False,
+                    f"{program}'s checkpoint names a different physical Day "
+                    "Folder, so its interruption boundary is not proved",
+                )
+                return
         yield True, ""
     finally:
         if fd is not None:
