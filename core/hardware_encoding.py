@@ -246,6 +246,7 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
     and unmatched devices are reported as skips.
     """
     skips: List[Skip] = []
+    virtual_entries: List[Tuple[str, DxgiAdapter, PnpAdapter]] = []
     pnp_by_luid: Dict[Tuple[int, int], PnpAdapter] = {}
     for pnp in inventory.pnp:
         pnp_by_luid.setdefault(pnp.luid, pnp)
@@ -265,12 +266,7 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
             )
             continue
         if not _is_physical_pnp(pnp.instance_id):
-            skips.append(
-                Skip(
-                    label,
-                    f"virtual or non-PCI adapter ({pnp.instance_id}), not a physical GPU",
-                )
-            )
+            virtual_entries.append((label, dxgi, pnp))
             continue
         key = pnp.instance_id.upper()
         if key not in grouped:
@@ -286,6 +282,29 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
                 )
             )
         grouped[key].append(dxgi)
+
+    physical_models = {
+        (entry.vendor_id, entry.device_id, entry.description.casefold())
+        for key in group_order
+        for entry in grouped[key]
+    }
+    for label, dxgi, pnp in virtual_entries:
+        model = (dxgi.vendor_id, dxgi.device_id, dxgi.description.casefold())
+        if model in physical_models:
+            skips.append(
+                Skip(
+                    label,
+                    f"display-only alias ({pnp.instance_id}) of the physical "
+                    f"{dxgi.description}; that GPU is already counted once",
+                )
+            )
+        else:
+            skips.append(
+                Skip(
+                    label,
+                    f"virtual or non-PCI adapter ({pnp.instance_id}), not a physical GPU",
+                )
+            )
 
     cuda_by_luid: Dict[Tuple[int, int], CudaDevice] = {}
     for device in inventory.cuda:

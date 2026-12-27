@@ -269,6 +269,31 @@ class TestHardwarePolicy:
         ]
         assert any("counted once" in skip.reason for skip in plan.skips)
 
+    def test_integrated_gpu_is_usable_and_display_alias_is_explained(self):
+        inventory = hw.RawInventory(
+            dxgi=(
+                hw.DxgiAdapter(0, 201, 0, "NVIDIA GeForce RTX 3050 Laptop GPU", 0x10DE, 0x25A2),
+                hw.DxgiAdapter(1, 202, 0, "AMD RadeonT 660M", 0x1002, 0x1681),
+                hw.DxgiAdapter(2, 203, 0, "AMD RadeonT 660M", 0x1002, 0x1681),
+            ),
+            pnp=(
+                hw.PnpAdapter(r"PCI\VEN_10DE&DEV_25A2\4&1&0&0009", 201, 0, "PCI bus 1"),
+                hw.PnpAdapter(r"PCI\VEN_1002&DEV_1681\4&1&0&0041", 202, 0, "PCI bus 6"),
+                hw.PnpAdapter(r"ROOT\DISPLAY\0000", 203, 0, ""),
+            ),
+            cuda=(hw.CudaDevice(0, "NVIDIA GeForce RTX 3050 Laptop GPU", 201, 0),),
+        )
+        plan = hw.plan_candidates(inventory)
+        assert any("AMD RadeonT 660M" in a.description for a in plan.adapters)
+        assert [c.encoder.name for c in plan.candidates if "AMD" in c.adapter.description] == [
+            "hevc_amf",
+            "h264_amf",
+        ]
+        text = "\n".join(skip.line() for skip in plan.skips)
+        assert "display-only alias" in text
+        assert "already counted once" in text
+        assert "virtual or non-PCI adapter" not in text
+
     def test_positively_identified_identical_cards_are_two_targets(self):
         first = nvidia_inventory(
             ordinal=0,
