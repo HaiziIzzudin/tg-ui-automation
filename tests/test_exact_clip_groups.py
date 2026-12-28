@@ -527,7 +527,7 @@ class TestDispositionAndFolderCloseout:
         assert "still holds 1 entry" in block
         assert "Alice/.hidden-marker" in block
 
-    def test_active_recording_claim_keeps_the_empty_folder(
+    def test_emptied_claimed_recording_folder_is_recycled(
         self, day_folder, tool, bin_folder, clock, tmp_path
     ):
         book = recording_claims.RecordingClaimBook(str(tmp_path), "Clips")
@@ -542,12 +542,11 @@ class TestDispositionAndFolderCloseout:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert (day_folder / "Alice_20260105_230000.mp4").is_file()
         assert not clip.exists()
-        assert person.is_dir()
-        assert bin_names(bin_folder) == [clip.name]
-        block = "\n".join(summary_block(day_folder))
-        assert "claimed for recording" in block
+        assert not person.exists()
+        assert bin_names(bin_folder) == sorted(["Alice", clip.name])
+        assert "Alice - folder recycled" in "\n".join(summary_block(day_folder))
 
-    def test_active_clip_reservation_keeps_the_empty_folder(
+    def test_emptied_reserved_clip_folder_is_recycled(
         self, day_folder, tool, bin_folder, clock, tmp_path
     ):
         book = recording_claims.RecordingClaimBook(str(tmp_path), "Clips")
@@ -569,10 +568,9 @@ class TestDispositionAndFolderCloseout:
         assert result.exit_code == EXIT_COMPLETE, result.reason
         assert (day_folder / "Bob_20260105_230000.mp4").is_file()
         assert not clip.exists()
-        assert person.is_dir()
-        assert bin_names(bin_folder) == [clip.name]
-        block = "\n".join(summary_block(day_folder))
-        assert "reserved Clip slot for recording" in block
+        assert not person.exists()
+        assert bin_names(bin_folder) == sorted(["Bob", clip.name])
+        assert "Bob - folder recycled" in "\n".join(summary_block(day_folder))
 
     def test_replaced_folder_identity_keeps_the_folder(
         self, day_folder, tool, bin_folder, clock

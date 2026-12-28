@@ -5989,6 +5989,28 @@ class DayNote:
             self._rewrite(updated)
         return changed
 
+    def remove_finished_day(self, old_path: str) -> bool:
+        """Drop the done mark of a finished day that was merged and replaced.
+
+        The manual merge-leftovers run builds one new day file from the recorded
+        day file and the leftover Originals, then records the new file. The old
+        finished record must not keep counting as a second day file for the same
+        person, so only its FIXED or MERGED line is removed.
+        """
+        wanted = self._path_key(old_path)
+        kept = [
+            record
+            for record in self._records
+            if not (
+                record.kind in (NOTE_FIXED, NOTE_MERGED)
+                and self._path_key(record.path) == wanted
+            )
+        ]
+        changed = len(kept) != len(self._records)
+        if changed:
+            self._rewrite(kept)
+        return changed
+
     def set_summary(self, records: Sequence[NoteRecord]) -> None:
         """Replace the note's summary block with *records*.
 
@@ -7327,6 +7349,7 @@ class DayCleanup:
         thin_days: str = THIN_DAYS_KEEP,
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
         leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
+        merge_leftovers: bool = False,
         gate=None,
         stop_requested=None,
         media=None,
@@ -7397,6 +7420,7 @@ class DayCleanup:
             "thin_days": thin_days,
             "stray_day_file": stray_day_file,
             "leftover_originals": leftover_originals,
+            "merge_leftovers": merge_leftovers,
             "gate": gate,
             "stop_requested": stop_requested,
             "mutation_guard": mutation_guard,
@@ -7414,6 +7438,7 @@ class DayCleanup:
         self._repair = repair
         self._file_ops = file_ops
         self._strict_prior_results = bool(strict_prior_results)
+        self.merge_leftovers = bool(merge_leftovers)
         self._staging_root = staging_root
         self._scratch_ledger = scratch_ledger
         self._scratch_sweeper = scratch_sweeper
@@ -9139,9 +9164,14 @@ class DayCleanup:
                     return self._stopped_at_gate(layout, left)
                 self._gate_person_started(person)
                 try:
-                    finished = self._finish_leftover_originals(
-                        person, promoted, pending_paths
-                    )
+                    if self.merge_leftovers:
+                        finished = self._merge_leftovers_into_day(
+                            person, promoted, pending_paths
+                        )
+                    else:
+                        finished = self._finish_leftover_originals(
+                            person, promoted, pending_paths
+                        )
                 finally:
                     self._gate_person_ended(person)
                 if not finished.handled:
@@ -9868,10 +9898,16 @@ class DayCleanup:
                 self._gate_person_started(person)
                 self._active_group_folders = folders
                 self._active_group_paths = tuple(clip_paths)
+                results_before = set(self._recorded_results_for_group(person))
                 try:
-                    finished = self._finish_leftover_originals(
-                        person, recorded_result, pending
-                    )
+                    if self.merge_leftovers:
+                        finished = self._merge_leftovers_into_day(
+                            person, recorded_result, pending
+                        )
+                    else:
+                        finished = self._finish_leftover_originals(
+                            person, recorded_result, pending
+                        )
                 finally:
                     self._gate_person_ended(person)
                     self._active_group_folders = ()
@@ -9881,6 +9917,11 @@ class DayCleanup:
                     self._record_group_outcome(
                         person, "unfinished", finished.reason
                     )
+                elif self.merge_leftovers:
+                    kind, detail = self._group_result_kind(
+                        person, finished, results_before
+                    )
+                    self._record_group_outcome(person, kind, detail)
                 else:
                     detail = os.path.basename(recorded_result)
                     still = [
@@ -11428,6 +11469,169 @@ class DayCleanup:
     # ------------------------------------------------------------------
 
     @_guarded_mutation("disposing leftover Originals")
+    def _merge_leftovers_into_day(
+        self, person_name: str, day_file: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Manual recovery: heal the leftover Clips and merge them with the day.
+
+        This is the explicit ``--merge-leftovers`` path. It lets one already
+        finished person have her remaining Clips processed, then joins those
+        units with her recorded day file in filename timestamp order into one
+        new day file. The old day file is kept untouched until the new file
+        passes its final proof, then it is recycled with the leftover Originals
+        and its old done mark is removed from the note.
+        """
+        if not pending:
+            return PersonResult(person=person_name)
+        try:
+            old_name = parse_clip_name(os.path.basename(day_file))
+            if old_name is None:
+                return PersonResult.failed(
+                    person_name,
+                    f"the recorded day file \"{os.path.basename(day_file)}\" "
+                    "does not have a Clip-shaped name, so it cannot be merged",
+                )
+            measured_old = self._measured_unit(day_file)
+            if (
+                measured_old is None
+                or getattr(measured_old, "damaged", False)
+                or measured_old.pictures <= 0
+            ):
+                return PersonResult.failed(
+                    person_name,
+                    f"the recorded day file \"{os.path.basename(day_file)}\" "
+                    "could not be read whole, so it was left as it is",
+                )
+            old_shape = (
+                getattr(measured_old, "frame", None)
+                or self._surveyed_shape(day_file)
+            )
+            survey = self._heal_units(person_name, pending)
+            room_problem = self._repair_room_problem(person_name, survey)
+            if room_problem is not None:
+                return PersonResult.failed(
+                    person_name,
+                    room_problem,
+                    refuses_run=True,
+                    machine_fault=True,
+                )
+            shapes = list(self._counted_shapes(survey))
+            if old_shape is not None:
+                shapes.append(old_shape)
+            box = clip_normalizer.pick_day_box(shapes)
+            stretched = box.width != box.height and any(
+                shape is not None
+                and shape.width * box.height != shape.height * box.width
+                for shape in shapes
+            )
+            logger.info(
+                f"{person_name}: the merged day is written in its "
+                f"{_box_word(box)} box ({box.width}x{box.height})."
+            )
+            scratch: List[str] = []
+            try:
+                healed = self._from_survey(
+                    person_name,
+                    survey,
+                    scratch,
+                    box=box,
+                    stretched=stretched,
+                )
+                if not healed.units:
+                    # Nothing from the leftovers can enter a day file. The day
+                    # itself stays as recorded; settle any Empty verdicts.
+                    self._recycle_stale_handled_originals(person_name)
+                    return PersonResult(person=person_name)
+                old_unit = PreparedClip(
+                    path=day_file,
+                    name=old_name,
+                    facts=self._facts_from_measurement(
+                        day_file, measured_old, shape=old_shape
+                    ),
+                )
+                old_clip = HealedClip(
+                    relative=self._relative(day_file), units=(old_unit,)
+                )
+                units = sorted(
+                    list(healed.units) + [old_unit],
+                    key=lambda unit: clip_moment(unit.name),
+                )
+                combined = HealedPerson(
+                    units=tuple(units),
+                    clips=tuple(list(healed.clips) + [old_clip]),
+                    box=box,
+                    stretched=stretched,
+                )
+                coverage = self._coverage_problem(person_name, combined)
+                if coverage is not None:
+                    logger.error(f"{person_name}: {coverage}.")
+                    return PersonResult.failed(person_name, coverage)
+                final_path = None
+                for unit in units:
+                    candidate = os.path.join(
+                        self._day_folder,
+                        day_file_name(person_name, unit.name),
+                    )
+                    if exact_path_key(candidate) == exact_path_key(day_file):
+                        continue
+                    final_path = candidate
+                    break
+                if final_path is None:
+                    return PersonResult.failed(
+                        person_name,
+                        "the recorded day file and every leftover Clip carry the "
+                        "same start time, so no distinct merged day file name "
+                        "could be chosen",
+                    )
+                outcome = self._finish_several_units(
+                    person_name, combined, final_path_override=final_path
+                )
+            finally:
+                self._remove_scratch(scratch)
+        except (MutationGuardDenied, HandoffStopRequested):
+            raise
+        except IndexRebuildToolGone:
+            return PersonResult.stopped_by_index_tool(person_name)
+        except tool_watchdog.ToolWentSilent:
+            return PersonResult.stopped_by_silent_tool(person_name)
+        except CorruptSoundClip as error:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_UNREADABLE,
+                    path=error.relative,
+                    detail=error.detail,
+                )
+            )
+            return PersonResult.failed(
+                person_name,
+                f"{error.relative}: {error.detail}; the Original was kept",
+            )
+        except (
+            ClipUnreadable,
+            RepairUnavailable,
+            LadderExhausted,
+            PictureRescueFailed,
+        ) as error:
+            self._note_attempts(person_name, pending)
+            return PersonResult.failed(person_name, str(error))
+
+        if not isinstance(outcome, PromotedDay):
+            return outcome
+        old_relative = self._relative(day_file)
+        if self._note is not None and exact_path_key(
+            outcome.day_file
+        ) != exact_path_key(day_file):
+            self._note.remove_finished_day(old_relative)
+        new_name = os.path.basename(outcome.day_file)
+        old_basename = os.path.basename(day_file)
+        logger.info(
+            f"{person_name}: the recorded day file \"{old_basename}\" and "
+            f"{len(pending)} leftover "
+            f"{'Clip' if len(pending) == 1 else 'Clips'} became one new day "
+            f"file \"{new_name}\" in filename timestamp order."
+        )
+        return self._dispose_person_folder(outcome)
+
     def _finish_leftover_originals(
         self, person_name: str, day_file: str, pending: Sequence[str]
     ) -> PersonResult:
@@ -13769,16 +13973,6 @@ class DayCleanup:
                 )
                 logger.warning(
                     f"'{relative}' was left in place because {reason}."
-                )
-                continue
-            reservation = self._folder_recording_hold(folder)
-            if reservation is not None:
-                results[key] = "retained:" + reservation
-                self._folder_outcomes.append(
-                    f"{relative} - folder left in place because {reservation}"
-                )
-                logger.info(
-                    f"'{relative}' was left in place because {reservation}."
                 )
                 continue
             try:
@@ -18984,7 +19178,11 @@ class DayCleanup:
     # ------------------------------------------------------------------
 
     def _finish_several_units(
-        self, person_name: str, healed: HealedPerson
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        *,
+        final_path_override: Optional[str] = None,
     ) -> Union[PromotedDay, PersonResult]:
         """Turn two or more units into exactly one Merged Clip for the day.
 
@@ -19035,7 +19233,7 @@ class DayCleanup:
 
         first = units[0]
         folder = os.path.dirname(first.path)
-        final_path = os.path.join(
+        final_path = final_path_override or os.path.join(
             self._day_folder, day_file_name(person_name, first.name)
         )
         temporary_path = self._day_temporary_path(folder, final_path)

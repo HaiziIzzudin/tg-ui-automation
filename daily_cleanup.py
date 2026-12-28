@@ -28,6 +28,19 @@ Require every new video encode to use one proved physical GPU encoder:
 
     python daily_cleanup.py --hardware-only "D:\\Recordings\\Clips-20260105"
 
+Manually merge leftover Clips beside an already finished person's day file:
+
+    python daily_cleanup.py --merge-leftovers "D:\\Recordings\\Clips-20260105"
+
+This is an explicit one-invocation recovery switch with no saved setting. For
+each person whose recorded day file is already at the top of the Day Folder and
+who still has pending Clips in her folder, the leftover Clips are processed
+normally and then joined with the recorded day file into one new day file in
+filename timestamp order. The old day file stays untouched until the new file
+passes its final proof, then it is recycled with the leftover Originals. Without
+the switch, leftovers stay untouched as before. It works together with
+``--hardware-only`` and ``--encoder``.
+
 The hardware-only flag is manual, lasts for one invocation, takes no saved
 setting and has no environment default; automatic cleanup never adds it. Remove
 the flag to return to normal behavior. It never falls back to a software video
@@ -82,6 +95,7 @@ CHECK_SWITCH = "--check-cleanup"
 CHECK_SWITCH_SHORT = "--check"
 ENCODER_SWITCH = "--encoder"
 HARDWARE_SWITCH = "--hardware-only"
+MERGE_LEFTOVERS_SWITCH = "--merge-leftovers"
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +266,21 @@ if PROFILE == platform_entry.WINDOWS:
                 "normal behavior. With --check, report hardware readiness only"
             ),
         )
+        parser.add_argument(
+            MERGE_LEFTOVERS_SWITCH,
+            dest="merge_leftovers",
+            action="store_true",
+            help=(
+                "manual recovery for one invocation only: when a person's "
+                "recorded day file is already at the top of the Day Folder and "
+                "leftover Clips remain in her folder, process those Clips and "
+                "merge them with the recorded day file into one new day file in "
+                "filename timestamp order. The old day file stays untouched "
+                "until the new file passes its final proof. No saved setting and "
+                "no environment default; without this flag leftovers are left "
+                "in place as before"
+            ),
+        )
         return parser
 
     def encoder_name_problem(name: Optional[str]) -> Optional[str]:
@@ -334,6 +363,7 @@ if PROFILE == platform_entry.WINDOWS:
         encoder: Optional[str] = None,
         *,
         hardware_only: bool = False,
+        merge_leftovers: bool = False,
     ) -> int:
         """Clean one Day Folder and return the exit code the run earns.
 
@@ -383,7 +413,10 @@ if PROFILE == platform_entry.WINDOWS:
                         logger.warning(message)
                     return EXIT_STOPPED
                 return _run_hand_run_under_lease(
-                    day_folder, encoder, hardware_only=hardware_only
+                    day_folder,
+                    encoder,
+                    hardware_only=hardware_only,
+                    merge_leftovers=merge_leftovers,
                 )
         except folder_lease.FolderLeaseBusy:
             _refusal(folder_lease.ALREADY_RUNNING_MESSAGE)
@@ -411,6 +444,7 @@ if PROFILE == platform_entry.WINDOWS:
         encoder: Optional[str] = None,
         *,
         hardware_only: bool = False,
+        merge_leftovers: bool = False,
     ) -> int:
         settings = config.Config()
         rule = disk_rule_from_settings()
@@ -474,6 +508,7 @@ if PROFILE == platform_entry.WINDOWS:
             thin_days=settings.thin_days,
             stray_day_file=settings.stray_day_file,
             leftover_originals=settings.leftover_originals,
+            merge_leftovers=merge_leftovers,
             gate=gate,
             stop_requested=stop_for_handoff,
             mutation_guard=boundary.mutation_guard,
@@ -617,6 +652,11 @@ if PROFILE == platform_entry.WINDOWS:
                 f"cleaned."
             )
             return EXIT_BAD_INPUT
+        if arguments.merge_leftovers:
+            _outcome(
+                "Mode: merge-leftovers. Recorded day files stay untouched while "
+                "leftover Clips are processed and merged with them."
+            )
         if arguments.hardware_only:
             _outcome(
                 "Mode: hardware-only. Every new video encode must use one proved "
@@ -624,7 +664,16 @@ if PROFILE == platform_entry.WINDOWS:
                 "No proved target means nothing is changed."
             )
             return run_hand_run(
-                day_folder, arguments.encoder, hardware_only=True
+                day_folder,
+                arguments.encoder,
+                hardware_only=True,
+                merge_leftovers=arguments.merge_leftovers,
+            )
+        if arguments.merge_leftovers:
+            return run_hand_run(
+                day_folder,
+                arguments.encoder,
+                merge_leftovers=True,
             )
 
         return run_hand_run(day_folder, arguments.encoder)

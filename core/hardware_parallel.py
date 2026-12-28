@@ -480,10 +480,16 @@ class HardwareCoordinator:
         engine._gate_person_started(person)
         engine._active_group_folders = folders
         engine._active_group_paths = tuple(clip_paths)
+        results_before = set(engine._recorded_results_for_group(person))
         try:
-            finished = engine._finish_leftover_originals(
-                person, recorded_result, pending
-            )
+            if engine.merge_leftovers:
+                finished = engine._merge_leftovers_into_day(
+                    person, recorded_result, pending
+                )
+            else:
+                finished = engine._finish_leftover_originals(
+                    person, recorded_result, pending
+                )
         finally:
             engine._gate_person_ended(person)
             engine._active_group_folders = ()
@@ -491,6 +497,11 @@ class HardwareCoordinator:
         if not finished.handled:
             self.left.append(finished)
             engine._record_group_outcome(person, "unfinished", finished.reason)
+        elif engine.merge_leftovers:
+            kind, detail = engine._group_result_kind(
+                person, finished, results_before
+            )
+            engine._record_group_outcome(person, kind, detail)
         else:
             detail = os.path.basename(recorded_result)
             still = [path for path in pending if os.path.exists(path)]
