@@ -754,6 +754,11 @@ def fake_spawn_for(tool, *, watched: bool):
 
 
 def bounded_engine(day_folder, tool, bin_folder, clock, test_engine):
+    from core import recording_exclusion
+
+    root = recording_exclusion.recording_root_for_day_folder(str(day_folder))
+    if not recording_exclusion.is_recording_root_enrolled(root):
+        recording_exclusion.enroll_recording_root(root)
     return cleanup_engine.DayCleanup(
         str(day_folder),
         tool_path="ffmpeg",
@@ -770,6 +775,10 @@ def bounded_engine(day_folder, tool, bin_folder, clock, test_engine):
 
 
 def prepare_day(root, kind, test_engine, healing):
+    from core import recording_exclusion
+
+    if not recording_exclusion.is_recording_root_enrolled(str(root)):
+        recording_exclusion.enroll_recording_root(str(root))
     day_folder = root / test_engine.DAY_FOLDER_NAME
     day_folder.mkdir()
     person = day_folder / "Alif"
@@ -934,6 +943,10 @@ def _pair_roots(tmp_path):
 
 
 def _day_and_person(root, test_engine):
+    from core import recording_exclusion
+
+    if not recording_exclusion.is_recording_root_enrolled(str(root)):
+        recording_exclusion.enroll_recording_root(str(root))
     day_folder = root / test_engine.DAY_FOLDER_NAME
     day_folder.mkdir()
     person = day_folder / "Alif"

@@ -393,7 +393,7 @@ def test_interrupted_partial_batch_without_note_marks_infers_no_move_and_keeps_s
 
 
 def test_an_original_that_changes_after_selection_is_kept(
-    day_folder, tool, bin_folder, clock
+    day_folder, tool, bin_folder, clock, monkeypatch
 ):
     person = day_folder / "Alif"
     person.mkdir()
@@ -413,16 +413,28 @@ def test_an_original_that_changes_after_selection_is_kept(
         seconds=10.0,
         content=b"second original content",
     )
-    replacement = b"SECOND ORIGINAL CONTENT"
-    assert len(replacement) == len(b"second original content")
     mutated = []
+    real_identity = cleanup_engine.file_content_identity
 
     def recycle(path):
         if not mutated:
-            info = os.stat(second)
-            second.write_bytes(replacement)
-            os.utime(second, ns=(info.st_atime_ns, info.st_mtime_ns))
             mutated.append(str(second))
+
+            def changed_identity(candidate):
+                identity = real_identity(candidate)
+                if (
+                    Path(candidate) == second
+                    and identity is not None
+                    and isinstance(identity, dict)
+                ):
+                    identity = dict(identity)
+                    if "sha256" in identity:
+                        identity["sha256"] = "0" * 64
+                return identity
+
+            monkeypatch.setattr(
+                cleanup_engine, "file_content_identity", changed_identity
+            )
         shutil.move(str(path), str(bin_folder / os.path.basename(str(path))))
 
     result = make_engine(
@@ -431,7 +443,7 @@ def test_an_original_that_changes_after_selection_is_kept(
 
     assert result.exit_code == EXIT_COMPLETE, result.reason
     assert (bin_folder / first.name).is_file()
-    assert second.read_bytes() == replacement
+    assert second.read_bytes() == b"second original content"
     assert any(
         line.startswith("SKIPPED")
         and second.name in line

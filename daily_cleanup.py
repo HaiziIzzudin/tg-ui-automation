@@ -28,6 +28,19 @@ Require every new video encode to use one proved physical GPU encoder:
 
     python daily_cleanup.py --hardware-only "D:\\Recordings\\Clips-20260105"
 
+Manually merge leftover Clips beside an already finished person's day file:
+
+    python daily_cleanup.py --merge-leftovers "D:\\Recordings\\Clips-20260105"
+
+This is an explicit one-invocation recovery switch with no saved setting. For
+each person whose recorded day file is already at the top of the Day Folder and
+who still has pending Clips in her folder, the leftover Clips are processed
+normally and then joined with the recorded day file into one new day file in
+filename timestamp order. The old day file stays untouched until the new file
+passes its final proof, then it is recycled with the leftover Originals. Without
+the switch, leftovers stay untouched as before. It works together with
+``--hardware-only`` and ``--encoder``.
+
 The hardware-only flag is manual, lasts for one invocation, takes no saved
 setting and has no environment default; automatic cleanup never adds it. Remove
 the flag to return to normal behavior. It never falls back to a software video
@@ -82,6 +95,7 @@ CHECK_SWITCH = "--check-cleanup"
 CHECK_SWITCH_SHORT = "--check"
 ENCODER_SWITCH = "--encoder"
 HARDWARE_SWITCH = "--hardware-only"
+MERGE_LEFTOVERS_SWITCH = "--merge-leftovers"
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +113,7 @@ if PROFILE == platform_entry.WINDOWS:
     from core import logging_setup
     from core import streams_config
     from core import terminal_color
+    from core import ultra_parallel
     from core.tool_supervisor import ToolSupervisor
 
     terminal_color.prepare_console()
@@ -207,6 +222,16 @@ if PROFILE == platform_entry.WINDOWS:
                 "adds this flag.\n"
                 "Unverified: Intel QSV hardware and identical-model physical GPU "
                 "pairs (not covered by live two-device tests).\n"
+                "\n"
+                "Ultra-parallel capacity commands (manual, Windows, one run only):\n"
+                "  python daily_cleanup.py --ultra-parallel\n"
+                "  python daily_cleanup.py --ultra-parallel --measure-capacity\n"
+                "  python daily_cleanup.py --ultra-parallel --review-capacity\n"
+                "  python daily_cleanup.py --ultra-parallel --approve-capacity REVIEW_ID\n"
+                "  python daily_cleanup.py --ultra-parallel --process DAY_FOLDER\n"
+                "Bare --ultra-parallel lists identified hardware targets only; it "
+                "measures nothing, checks no Day Folder and writes no log or "
+                "profile. Ask for help with --ultra-parallel --help.\n"
             ),
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
@@ -250,6 +275,21 @@ if PROFILE == platform_entry.WINDOWS:
                 "One proved device per group. Failed or unfinished groups keep "
                 "all Originals and end with code 1. Remove the flag to return to "
                 "normal behavior. With --check, report hardware readiness only"
+            ),
+        )
+        parser.add_argument(
+            MERGE_LEFTOVERS_SWITCH,
+            dest="merge_leftovers",
+            action="store_true",
+            help=(
+                "manual recovery for one invocation only: when a person's "
+                "recorded day file is already at the top of the Day Folder and "
+                "leftover Clips remain in her folder, process those Clips and "
+                "merge them with the recorded day file into one new day file in "
+                "filename timestamp order. The old day file stays untouched "
+                "until the new file passes its final proof. No saved setting and "
+                "no environment default; without this flag leftovers are left "
+                "in place as before"
             ),
         )
         return parser
@@ -334,6 +374,7 @@ if PROFILE == platform_entry.WINDOWS:
         encoder: Optional[str] = None,
         *,
         hardware_only: bool = False,
+        merge_leftovers: bool = False,
     ) -> int:
         """Clean one Day Folder and return the exit code the run earns.
 
@@ -383,7 +424,10 @@ if PROFILE == platform_entry.WINDOWS:
                         logger.warning(message)
                     return EXIT_STOPPED
                 return _run_hand_run_under_lease(
-                    day_folder, encoder, hardware_only=hardware_only
+                    day_folder,
+                    encoder,
+                    hardware_only=hardware_only,
+                    merge_leftovers=merge_leftovers,
                 )
         except folder_lease.FolderLeaseBusy:
             _refusal(folder_lease.ALREADY_RUNNING_MESSAGE)
@@ -411,6 +455,7 @@ if PROFILE == platform_entry.WINDOWS:
         encoder: Optional[str] = None,
         *,
         hardware_only: bool = False,
+        merge_leftovers: bool = False,
     ) -> int:
         settings = config.Config()
         rule = disk_rule_from_settings()
@@ -474,6 +519,7 @@ if PROFILE == platform_entry.WINDOWS:
             thin_days=settings.thin_days,
             stray_day_file=settings.stray_day_file,
             leftover_originals=settings.leftover_originals,
+            merge_leftovers=merge_leftovers,
             gate=gate,
             stop_requested=stop_for_handoff,
             mutation_guard=boundary.mutation_guard,
@@ -524,6 +570,10 @@ if PROFILE == platform_entry.WINDOWS:
             tool_path=tool_path, supervisor=supervisor
         )
 
+    def ultra_discover_inventory():
+        """Return raw Windows hardware inventory for the read-only listing."""
+        return hardware_encoding.discover_inventory()
+
     def _probe_with_supervisor(tool_path: str, supervisor):
         """Build the probe through injectable seam, keeping owners' probing safe."""
         try:
@@ -550,10 +600,28 @@ if PROFILE == platform_entry.WINDOWS:
 
         ``argv`` is passed in by tests; ``None`` means the real command line.
         """
+        raw_arguments = list(sys.argv[1:]) if argv is None else list(argv)
+        # Route the new ultra-parallel mode before logging setup, settings
+        # refresh, Day Folder checks or the legacy parser.  Help and argument
+        # errors never probe hardware or touch a Day Folder.
+        if ultra_parallel.command_requested(raw_arguments):
+            if any(token in ("-h", "--help") for token in raw_arguments):
+                print(ultra_parallel.help_text())
+                return EXIT_COMPLETE
+            try:
+                ultra_request = ultra_parallel.parse_ultra_command(raw_arguments)
+            except ultra_parallel.UltraCommandError as error:
+                print(f"Ultra-parallel: {error}", file=sys.stderr)
+                return EXIT_BAD_INPUT
+            if ultra_request.help_requested:
+                print(ultra_parallel.help_text())
+                return EXIT_COMPLETE
+            return ultra_parallel.run_action(
+                ultra_request,
+                discover=ultra_discover_inventory,
+            )
         clip_normalizer.refresh_video_settings()
-        arguments = build_parser().parse_args(
-            list(sys.argv[1:]) if argv is None else list(argv)
-        )
+        arguments = build_parser().parse_args(raw_arguments)
         configure_logging()
         if arguments.hardware_only:
             encoder_problem = hardware_encoding.hardware_encoder_problem(
@@ -617,6 +685,11 @@ if PROFILE == platform_entry.WINDOWS:
                 f"cleaned."
             )
             return EXIT_BAD_INPUT
+        if arguments.merge_leftovers:
+            _outcome(
+                "Mode: merge-leftovers. Recorded day files stay untouched while "
+                "leftover Clips are processed and merged with them."
+            )
         if arguments.hardware_only:
             _outcome(
                 "Mode: hardware-only. Every new video encode must use one proved "
@@ -624,7 +697,16 @@ if PROFILE == platform_entry.WINDOWS:
                 "No proved target means nothing is changed."
             )
             return run_hand_run(
-                day_folder, arguments.encoder, hardware_only=True
+                day_folder,
+                arguments.encoder,
+                hardware_only=True,
+                merge_leftovers=arguments.merge_leftovers,
+            )
+        if arguments.merge_leftovers:
+            return run_hand_run(
+                day_folder,
+                arguments.encoder,
+                merge_leftovers=True,
             )
 
         return run_hand_run(day_folder, arguments.encoder)

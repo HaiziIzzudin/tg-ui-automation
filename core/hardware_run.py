@@ -27,6 +27,14 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import promotion_record
+from . import recording_exclusion
+from .publish_common import (
+    apply_day_look as _apply_day_look,
+    apply_messages as _apply_messages,
+    apply_records as _apply_records,
+    record_still_in_ledger as _record_still_in_ledger,
+    recording_hold_reason as _recording_hold_reason,
+)
 from .cleanup_engine import (
     NOTE_COMPLETE,
     NOTE_SKIPPED,
@@ -57,7 +65,7 @@ class FrozenGroupOriginals:
     folders: Tuple[str, ...]
 
     def by_relative(self) -> Dict[str, promotion_record.OriginalBinding]:
-        return {item.relative_path.casefold(): item for item in self.bindings}
+        return {item.relative_path: item for item in self.bindings}
 
 
 @dataclass
@@ -115,13 +123,13 @@ def freeze_group_originals(
     ]:
         if not folder:
             continue
-        key = os.path.normcase(os.path.abspath(str(folder)))
+        key = os.path.abspath(str(folder))
         if key in seen:
             continue
         seen.add(key)
         resolved_folders.append(os.path.abspath(str(folder)))
     known = list(existing)
-    known_keys = {os.path.normcase(os.path.abspath(path)) for path in existing}
+    known_keys = {os.path.abspath(path) for path in existing}
     for folder in resolved_folders:
         if not os.path.isdir(folder):
             continue
@@ -132,7 +140,7 @@ def freeze_group_originals(
                 path = os.path.abspath(os.path.join(root, name))
                 if not os.path.isfile(path):
                     continue
-                key = os.path.normcase(path)
+                key = os.path.abspath(path)
                 if key in known_keys:
                     continue
                 known_keys.add(key)
@@ -247,28 +255,6 @@ def run_group_attempt(attempt: GroupAttempt) -> GroupAttemptOutcome:
     )
 
 
-def _apply_records(engine: DayCleanup, records: Sequence[NoteRecord]) -> None:
-    if engine._note is None:
-        return
-    for record in records:
-        if record.kind in (NOTE_SUMMARY, NOTE_COMPLETE):
-            continue
-        engine._note.append_once(
-            NoteRecord(kind=record.kind, path=record.path, detail=record.detail)
-        )
-
-
-def _apply_messages(engine: DayCleanup, messages: Sequence[str]) -> None:
-    for message in messages:
-        if message not in engine._run_messages:
-            engine._run_messages.append(message)
-
-
-def _apply_day_look(engine: DayCleanup, person: str, look) -> None:
-    if look is not None and person not in engine._day_looks:
-        engine._day_looks[person] = look
-
-
 def _frozen_problem(
     freeze: FrozenGroupOriginals, staged_path: str
 ) -> str:
@@ -287,7 +273,6 @@ def _frozen_problem(
                 f"the frozen Original '{relative}' changed after staging, so "
                 "nothing was published and every Original stays where it lies"
             )
-    frozen_keys = {relative.casefold() for relative in frozen}
     for folder in freeze.folders:
         if not os.path.isdir(folder):
             continue
@@ -299,7 +284,9 @@ def _frozen_problem(
                 relative = os.path.relpath(path, freeze.day_folder).replace(
                     os.sep, "/"
                 )
-                if relative.casefold() in frozen_keys:
+                if promotion_record.match_frozen_binding(
+                    freeze.bindings, freeze.day_folder, relative, path
+                ) is not None:
                     continue
                 return (
                     f"a late Original '{relative}' appeared after staging, so "
@@ -310,16 +297,40 @@ def _frozen_problem(
     return ""
 
 
-def _record_still_in_ledger(day_folder: str, token: Optional[str]) -> bool:
-    if not token:
-        return False
-    records, problem = promotion_record.read_promotion_ledger(day_folder)
-    if records is None:
-        return True
-    return any(record.token == token for record in records)
-
-
 def _publish_staged(
+    engine: DayCleanup,
+    attempt: GroupAttempt,
+    staged: StagedDay,
+    outcome: GroupAttemptOutcome,
+) -> PersonResult:
+    person = attempt.person
+    try:
+        scope = recording_exclusion.acquire_finish_scope(
+            engine._day_folder,
+            person,
+            attempt.freeze.bindings,
+            extra_folders=attempt.freeze.folders,
+        )
+    except recording_exclusion.RecordingExclusionUnavailable as error:
+        return _refuse(
+            engine,
+            person,
+            staged,
+            _recording_hold_reason(error),
+            outcome,
+        )
+    previous_scope = getattr(engine, "_active_recording_exclusion", None)
+    engine._active_recording_exclusion = scope
+    try:
+        return _publish_staged_under_exclusion(
+            engine, attempt, staged, outcome
+        )
+    finally:
+        engine._active_recording_exclusion = previous_scope
+        scope.release()
+
+
+def _publish_staged_under_exclusion(
     engine: DayCleanup,
     attempt: GroupAttempt,
     staged: StagedDay,
@@ -337,8 +348,12 @@ def _publish_staged(
         relative = os.path.relpath(
             os.path.abspath(path), os.path.abspath(engine._day_folder)
         ).replace(os.sep, "/")
-        key = relative.casefold()
-        binding = frozen.get(key)
+        binding = promotion_record.match_frozen_binding(
+            attempt.freeze.bindings,
+            engine._day_folder,
+            relative,
+            os.path.abspath(path),
+        )
         if binding is None:
             return _refuse(
                 engine,
@@ -348,6 +363,7 @@ def _publish_staged(
                 "the frozen group set, so nothing was published",
                 outcome,
             )
+        key = binding.relative_path
         if key in seen:
             continue
         seen.add(key)
@@ -396,11 +412,19 @@ def _publish_staged(
     publisher = promotion_record.PromotionPublisher(
         engine._day_folder,
         guard=engine._guard_mutation,
+        scope=getattr(engine, "_active_recording_exclusion", None),
         prove_final=prove_final,
         record_outcome=record_outcome,
         recycle=recycle,
         dispose_folder=dispose_folder,
         check_guards=engine._promotion_guard_problem,
+    )
+    source_folders = tuple(attempt.freeze.folders or ())
+    closeout_folders = tuple(
+        dict.fromkeys(
+            list(attempt.freeze.folders or ())
+            + [staged.folder, os.path.dirname(staged.final_path)]
+        )
     )
     publication = publisher.publish(
         person=person,
@@ -411,10 +435,34 @@ def _publish_staged(
         record_kind=staged.record_kind,
         record_detail=staged.record_detail,
         auxiliary_records=staged.auxiliary_records,
+        group_name=person,
+        source_folders=source_folders,
+        closeout_folders=closeout_folders,
+        proof=staged.proof,
     )
     if publication.status == "published":
         _apply_messages(engine, outcome.messages)
         _apply_day_look(engine, person, outcome.day_look)
+        if publication.disposal_pending:
+            detail = publication.reason or (
+                "an authorized Original was not recycled"
+            )
+            message = (
+                f"{person}: the day file is published; disposal pending "
+                f"({detail})"
+            )
+            logger.warning(message)
+            engine._run_messages.append(message)
+            if engine._note is not None:
+                engine._note.append_once(
+                    NoteRecord(
+                        NOTE_SKIPPED,
+                        path=publication.record.destination
+                        if publication.record is not None
+                        else os.path.basename(staged.final_path),
+                        detail=f"published; disposal pending: {detail}",
+                    )
+                )
         return PersonResult(person=person, handled=True)
 
     reason = publication.reason or (

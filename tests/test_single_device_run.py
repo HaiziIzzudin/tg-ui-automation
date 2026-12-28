@@ -69,6 +69,12 @@ DAY_FILE_NAME = "Alif_20260105_231500.mp4"
 
 @pytest.fixture(autouse=True)
 def quiet_logging(tmp_path, monkeypatch):
+    from core import recording_exclusion
+
+    if tmp_path.is_dir() and not recording_exclusion.is_recording_root_enrolled(
+        str(tmp_path)
+    ):
+        recording_exclusion.enroll_recording_root(str(tmp_path))
     log_path = tmp_path / "logs" / "cleanup.log"
     monkeypatch.setattr(daily_cleanup, "log_file_path", lambda: str(log_path))
     monkeypatch.setenv("CLEANUP_GATE", "off")
@@ -186,10 +192,13 @@ class PublicRun:
 
 
 def make_day(tmp_path):
+    from test_cleanup_engine import enroll_recording_root_for
+
     folder = tmp_path / DAY_FOLDER_NAME
     folder.mkdir()
     person = folder / "Alif"
     person.mkdir()
+    enroll_recording_root_for(folder)
     return folder, person
 
 

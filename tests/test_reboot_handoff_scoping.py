@@ -313,6 +313,12 @@ class TestGuardAndBoundary:
             stop_requested=lambda: state["stop"],
             mutation_guard=guarded,
         )
+        from core import recording_exclusion
+
+        scope = recording_exclusion.acquire_finish_scope(
+            str(day_folder), "Alice", [], include_person_folder=False
+        )
+        engine._active_recording_exclusion = scope
         wrote = []
         state["stop"] = True
         with pytest.raises(HandoffStopRequested):
@@ -330,6 +336,7 @@ class TestGuardAndBoundary:
         with engine._guard_mutation("writing the day note"):
             wrote.append("stop summary")
         assert wrote == ["already entered", "stop summary"]
+        scope.release()
 
     def test_stop_during_gate_hold_returns_without_work(self, tmp_path):
         day_folder = tmp_path / "Clips-20260105"

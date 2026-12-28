@@ -434,6 +434,68 @@ The durable record the phone cleanup writes for one person before publishing tha
 
 _Avoid_: recovery record (keep the operator-supplied Windows recovery record separate), receipt log
 
+## Ultra-parallel cleanup
+
+**Capacity Profile**:
+The named managed collection under `%LOCALAPPDATA%\TelegramAutomator\CleanupCapacity` holding one measured evidence document, an editable requested policy, and an optional approval receipt. Measurement writes evidence and a proposed policy; review is read-only; approval records a receipt binding one exact review ID, evidence digest and policy digest; processing consumes only a fresh, approved snapshot. Nothing in a profile inspects a Day Folder.
+
+_Avoid_: Settings file, hardware config
+
+**Approved Snapshot**:
+The immutable, freshly revalidated answer handed to ultra-parallel processing: this exact profile, review, evidence and policy digests, the approved slot limits, applicable contention domains, and one proved capacity target per enabled target key. It is built before the Day Folder is read and cannot be widened later; a changed adapter, tool, driver, recipe digest or absent approval holds before any Day Folder work.
+
+_Avoid_: Cached policy, saved limits
+
+**Proved Capacity Target**:
+One approved Target inside an Approved Snapshot, rebound to the current machine by a fresh serial readiness proof: physical adapter key, encoder, backend, selector, Day Box and the canonical production recipe digest. Naming the same Day Box or encoder alone does not cover another physical binding or recipe.
+
+_Avoid_: Hardware slot, approved GPU
+
+**Production Recipe**:
+The canonical versioned picture-writing contract for one Proved Capacity Target: Day Box and fitting mode, picture filter chain, pixel format, frame rate and clock, encoder arguments, explicit binding arguments, audio chain/codec/bitrate/sample-rate/channels, and mux metadata flags. Every hardware picture-writing step must match this exact template; a repair, rescue, alternate sound/encode branch or materially different argument template is not covered by naming the same Box.
+
+_Avoid_: Encoder preset, video profile
+
+**Slot**:
+One counted concurrent child permission granted by the reviewed capacity limits. A video slot covers one hardware picture-writing child on a proved target; the fixed non-video slots cover CPU-side tool children such as probes and copies. A slot is released only after the child exit is confirmed; an unconfirmed exit keeps the permit held.
+
+_Avoid_: Thread, worker count, core
+
+**Admission**:
+The bounded decision that lets one Cleanup Group enter the day-wide ultra-parallel window: it must fit the approved total/adapter/target slots, not overlap another admitted group's frozen Originals, source folders, physical file identities or destination slot, fit the space reserve, and respect stop/gate closure. A group is admitted once and released only when its attempt settles; at most one whole-group replacement may run after a qualifying hardware failure.
+
+_Avoid_: Queue entry, job start
+
+**Contention Domain**:
+A named shared resource ceiling (for example an encoder backend or physical adapter grouping) that spans one or more target keys. Requested slots inside a domain are checked against the measured ceiling, and a runtime busy or adapter-loss outcome parks that domain so competing groups wait or use an allowed replacement target instead of oversubscribing it.
+
+_Avoid_: GPU pool, device group
+
+**Disposal Pending**:
+The recorded state after a day file has been published under its final name and its authorized Original Clips are still waiting to reach the recycle bin because one was open, changed or the bin refused it. The durable promotion ledger keeps the exact authorized identities; a later run retries only that disposal and never republishes, rewrites the note or recycles a late or replaced Original. While pending, the old result is held in place and reported.
+
+_Avoid_: Partial publish, cleanup retry
+
+**Recording Claim**:
+The durable record tying an exact username and Clean Name to one Recording Day and Person Folder by physical identity, plus the first-Clip name reservation. It answers ownership across restarts and prevents later adoption of another person's folder; it is not proof that a writer is active now.
+
+_Avoid_: Active lock, folder lease
+
+**Active Recording Protection**:
+The kernel-backed exclusion scope held while a recorder child can still write: shared day authority plus exclusive exact group and physical folder holds inherited by the child, and retained read-only input protection during a controlled finish. It answers "is a writer active now?" and keeps its holds after an unconfirmed stop. It is separate from a Recording Claim, and a cleanup must take its required scope before mutating protected paths.
+
+_Avoid_: Claim check, file lock
+
+**Managed Recording Root Enrollment**:
+The positive, versioned machine-wide enrollment of one verified local exclusive recording root, stored outside the recording tree and bound to the root's physical identity, the control store's identity and the current writer protocol. An unenrolled, copied, remote, share-exposed or unverifiable root allows inspection only; writer admission requires a valid enrollment, held scopes recheck it, and invalidation drains cooperative operations before the enrollment is removed.
+
+_Avoid_: Root marker, trusted folder
+
+**Staged Group**:
+One Cleanup Group built in private owned scratch by independent Clip and Unit work, with immutable proof of its sealed order, actual ordered copy partition (including nested joins), measurements and day-file checks. Publication binds that proof into a durable Proof Envelope before moving the day file to its final name; an unprovable or unmappable partition holds the staged artifact and every Original instead of guessing.
+
+_Avoid_: Temp result, partial output
+
 ## Legacy sorting
 
 **Held Appearance**:

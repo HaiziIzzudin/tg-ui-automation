@@ -61,6 +61,7 @@ from core.schedule import (
     recording_day,
 )
 from core import handoff
+from core import recording_exclusion
 from core import terminal_color
 from core.recording_claims import RecordingClaimBook
 from core.recording_policy import (
@@ -119,6 +120,7 @@ def build_engine_settings(
     telegram_user_id: Optional[str] = None,
     recording_identity_enabled: bool = True,
     launch_admission=None,
+    exclusion_admission=None,
 ) -> RecorderSettings:
     """Return the engine settings for one Listed Person.
 
@@ -150,6 +152,7 @@ def build_engine_settings(
         telegram_user_id=telegram_user_id,
         recording_identity_enabled=recording_identity_enabled,
         launch_admission=launch_admission,
+        exclusion_admission=exclusion_admission,
     )
 
 
@@ -829,6 +832,7 @@ class ListRecorderFarm:
             self._note_policy_hold(entry.username, entry.username, reason)
             return
         self._note_policy_hold(entry.username, entry.username, None)
+        exclusion_admission = None
         try:
             lookup = self._claim_book.lookup(recording_day, entry.username)
             if getattr(lookup, "status", None) == "incomplete":
@@ -844,9 +848,55 @@ class ListRecorderFarm:
                 taken = set(self._taken_names)
                 taken.update(self._claim_book.claimed_clean_names(recording_day))
                 person_name = clean_name(entry.username, taken)
-            prepared = self._claim_book.prepare(
-                recording_day, entry.username, person_name
-            )
+            if isinstance(self._claim_book, RecordingClaimBook):
+                admission = recording_exclusion.acquire_writer_scope(
+                    self._settings.output_dir,
+                    self._settings.folder_prefix,
+                    recording_day,
+                    person_name,
+                )
+                try:
+                    folder_path = os.path.join(
+                        admission.day_folder, person_name
+                    )
+                    if os.path.isdir(folder_path):
+                        admission.add_folder(folder_path)
+                        prepared = self._claim_book.prepare(
+                            recording_day, entry.username, person_name
+                        )
+                    else:
+                        with admission.topology():
+                            prepared = self._claim_book.prepare(
+                                recording_day, entry.username, person_name
+                            )
+                        if prepared.ok and prepared.claim is not None:
+                            admission.add_folder(prepared.claim.folder_path)
+                    if prepared.ok and prepared.claim is not None:
+                        actual_name = prepared.claim.clean_name
+                        if actual_name != person_name:
+                            admission.release()
+                            admission = recording_exclusion.acquire_writer_scope(
+                                self._settings.output_dir,
+                                self._settings.folder_prefix,
+                                recording_day,
+                                actual_name,
+                            )
+                            admission.add_folder(prepared.claim.folder_path)
+                        problem = admission.verify()
+                        if problem:
+                            raise recording_exclusion.RecordingExclusionBusy(
+                                problem
+                            )
+                        exclusion_admission = admission
+                    else:
+                        admission.release()
+                except BaseException:
+                    admission.release()
+                    raise
+            else:
+                prepared = self._claim_book.prepare(
+                    recording_day, entry.username, person_name
+                )
             if not prepared.ok or prepared.claim is None:
                 self._hold_person(
                     entry.username,
@@ -855,7 +905,16 @@ class ListRecorderFarm:
                 )
                 return
             person_name = prepared.claim.clean_name
+        except recording_exclusion.RecordingExclusionUnavailable as error:
+            self._hold_person(
+                entry.username,
+                f"The recording for {person_name!r} is waiting for a safe "
+                f"recording finish: {error}",
+            )
+            return
         except Exception as error:
+            if exclusion_admission is not None:
+                exclusion_admission.release()
             self._hold_person(
                 entry.username,
                 f"Could not check recording claims for {entry.username!r}: {error}",
@@ -866,9 +925,16 @@ class ListRecorderFarm:
             recording_day, entry.username, telegram_user_id
         )
         if identity_problem is not None:
+            if exclusion_admission is not None:
+                exclusion_admission.release()
             self._hold_person(entry.username, identity_problem)
             return
 
+        if exclusion_admission is not None and self._recorder_factory is not Recorder:
+            # A test or alternate engine cannot own kernel handles; the farm
+            # still held the admission through its own early preparation.
+            exclusion_admission.release()
+            exclusion_admission = None
         self._held.pop(entry.username, None)
         person = _Person(
             entry.username,
@@ -878,15 +944,29 @@ class ListRecorderFarm:
             telegram_user_id,
         )
         person.membership_confirmed = True
-        person.recorder = self._make_recorder(
-            person, entry.stream, telegram_user_id
-        )
+        try:
+            person.recorder = self._make_recorder(
+                person,
+                entry.stream,
+                telegram_user_id,
+                exclusion_admission=exclusion_admission,
+            )
+        except BaseException:
+            if exclusion_admission is not None:
+                exclusion_admission.release()
+            raise
+        exclusion_admission = None
         self._taken_names.add(person_name)
         self._people[key] = person
         self._start_person(person, moment)
 
     def _make_recorder(
-        self, person: _Person, stream_url: str, telegram_user_id: Optional[str]
+        self,
+        person: _Person,
+        stream_url: str,
+        telegram_user_id: Optional[str],
+        *,
+        exclusion_admission=None,
     ):
         return self._recorder_factory(
             build_engine_settings(
@@ -898,6 +978,7 @@ class ListRecorderFarm:
                 telegram_user_id,
                 True,
                 self._launch_admission_for(person),
+                exclusion_admission=exclusion_admission,
             )
         )
 

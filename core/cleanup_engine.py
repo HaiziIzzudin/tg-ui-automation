@@ -193,6 +193,13 @@ from .file_safety import (
 
 logger = logging.getLogger(__name__)
 
+
+def _recording_exclusion():
+    """Load the Windows-only recording guard only when a mutation needs it."""
+    from . import recording_exclusion
+
+    return recording_exclusion
+
 # The note that makes a re-run cheap. It sits at the Day Folder's top level, so
 # every Person Folder stays clean enough to be the signal "this person's day is
 # finished".
@@ -5989,6 +5996,28 @@ class DayNote:
             self._rewrite(updated)
         return changed
 
+    def remove_finished_day(self, old_path: str) -> bool:
+        """Drop the done mark of a finished day that was merged and replaced.
+
+        The manual merge-leftovers run builds one new day file from the recorded
+        day file and the leftover Originals, then records the new file. The old
+        finished record must not keep counting as a second day file for the same
+        person, so only its FIXED or MERGED line is removed.
+        """
+        wanted = self._path_key(old_path)
+        kept = [
+            record
+            for record in self._records
+            if not (
+                record.kind in (NOTE_FIXED, NOTE_MERGED)
+                and self._path_key(record.path) == wanted
+            )
+        ]
+        changed = len(kept) != len(self._records)
+        if changed:
+            self._rewrite(kept)
+        return changed
+
     def set_summary(self, records: Sequence[NoteRecord]) -> None:
         """Replace the note's summary block with *records*.
 
@@ -6525,6 +6554,7 @@ class StagedDay:
     auxiliary_records: Tuple[Tuple[str, str, str], ...] = ()
     authorized_originals: Tuple[str, ...] = ()
     folder: str = ""
+    proof: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -7264,6 +7294,23 @@ _STOP_BLOCKED_MUTATION_PREFIXES = (
 )
 
 
+def _record_still_in_ledger(day_folder: str, token: Optional[str]) -> bool:
+    """Return True when *token* still has a durable promotion record.
+
+    A failed publication that kept its promotion record owns the staged file
+    and must not remove it; a missing token or an unreadable ledger is held
+    conservatively.  This is the same check the hardware publisher uses.
+    """
+    if not token:
+        return False
+    from . import promotion_record
+
+    records, problem = promotion_record.read_promotion_ledger(day_folder)
+    if records is None:
+        return True
+    return any(record.token == token for record in records)
+
+
 def _guarded_mutation(detail: str):
     """Wrap one mutation method in the cleanup's shared unsafe-mutation guard."""
 
@@ -7327,6 +7374,7 @@ class DayCleanup:
         thin_days: str = THIN_DAYS_KEEP,
         stray_day_file: str = STRAY_DAY_FILE_ADOPT,
         leftover_originals: str = LEFTOVER_ORIGINALS_FINISH,
+        merge_leftovers: bool = False,
         gate=None,
         stop_requested=None,
         media=None,
@@ -7348,8 +7396,14 @@ class DayCleanup:
         hardware_reprobe=None,
         stage_only: bool = False,
         scratch_token: Optional[str] = None,
+        resource_ledger=None,
+        resource_target_key: Optional[str] = None,
+        ultra_processor=None,
     ) -> None:
         self._gate = gate
+        self._resource_ledger = resource_ledger
+        self._resource_target_key = resource_target_key
+        self._ultra_processor = ultra_processor
         self._hardware_check = hardware_check
         self._hardware_only = bool(hardware_only)
         self._hardware_target = hardware_target
@@ -7367,6 +7421,10 @@ class DayCleanup:
         # leave both unset and keep their existing behaviour.
         self._cancel_requested = None
         self._repair_reserve_hook = None
+        # Optional immutable-proof observation hook used only by the independent
+        # Clip/Unit staging path. Ordinary, Android and hardware-only runs leave
+        # it unset and keep their behaviour byte for byte.
+        self._staging_proof_hook = None
         self._boundary_kwargs = {
             "tool_path": tool_path,
             "untrunc_path": untrunc_path,
@@ -7397,10 +7455,13 @@ class DayCleanup:
             "thin_days": thin_days,
             "stray_day_file": stray_day_file,
             "leftover_originals": leftover_originals,
+            "merge_leftovers": merge_leftovers,
             "gate": gate,
             "stop_requested": stop_requested,
             "mutation_guard": mutation_guard,
             "process_supervisor": process_supervisor,
+            "resource_ledger": resource_ledger,
+            "resource_target_key": resource_target_key,
         }
         self._promotion_holds: set = set()
         self._promotion_hold_reasons: Dict[str, str] = {}
@@ -7414,6 +7475,7 @@ class DayCleanup:
         self._repair = repair
         self._file_ops = file_ops
         self._strict_prior_results = bool(strict_prior_results)
+        self.merge_leftovers = bool(merge_leftovers)
         self._staging_root = staging_root
         self._scratch_ledger = scratch_ledger
         self._scratch_sweeper = scratch_sweeper
@@ -7429,6 +7491,9 @@ class DayCleanup:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._mutation_callback = mutation_guard
         self._mutation_depth = 0
+        # Set only while the controlled promotion caller holds its verified
+        # recording-exclusion scope for one authoritative finish.
+        self._active_recording_exclusion = None
         self._initial_safe_hook = None
         if self._mutation_callback is None and os.environ.get(
             "TGUI_HANDOFF_STATE_DIR"
@@ -7513,6 +7578,46 @@ class DayCleanup:
         else:
             base_shape = clip_normalizer.read_picture_shape
         self._read_shape = self._stop_guarded_shape(base_shape)
+        if self._resource_ledger is not None:
+            ledger = self._resource_ledger
+
+            def _ledger_target_key():
+                return getattr(self, "_resource_target_key", None)
+
+            def _ledger_group():
+                return getattr(self, "_attempt_person", "") or ""
+
+            def _ledger_meta():
+                return getattr(self, "_ultra_grant_meta", None)
+
+            self._run = ledger.wrap_tool_runner(
+                self._run,
+                target_key_getter=_ledger_target_key,
+                group_getter=_ledger_group,
+                meta_getter=_ledger_meta,
+                task="tool",
+            )
+            if not (watch_runner is None and runner is not None):
+                self._watch_run = ledger.wrap_tool_runner(
+                    self._watch_run,
+                    target_key_getter=_ledger_target_key,
+                    group_getter=_ledger_group,
+                    meta_getter=_ledger_meta,
+                    task="tool",
+                )
+            self._rebuild_run = ledger.wrap_tool_runner(
+                self._rebuild_run,
+                target_key_getter=_ledger_target_key,
+                group_getter=_ledger_group,
+                meta_getter=_ledger_meta,
+                task="rebuild",
+            )
+            self._read_shape = ledger.wrap_plain_runner(
+                self._read_shape,
+                group_getter=_ledger_group,
+                meta_getter=_ledger_meta,
+                task="shape",
+            )
         self._sound_reader = sound_reader
         self._encoder_chooser = encoder_chooser
         self._requested_encoder = requested_encoder
@@ -7731,7 +7836,23 @@ class DayCleanup:
             return self._media.single_clip_command(
                 source, output, moment, sound=sound, shape=shape, box=box
             )
-        hardware_target = self._hardware_target_for_box(box)
+        copied = (
+            shape is not None
+            and box is not None
+            and getattr(shape, "matches", None) is not None
+            and shape.matches(box)
+        )
+        if copied and self._hardware_only and self._resource_ledger is not None:
+            hardware_target = self._hardware_target
+            if hardware_target is not None:
+                recipe = getattr(hardware_target, "recipe", None)
+                if recipe is not None and (
+                    int(getattr(recipe, "box_width", -1)) != int(box.width)
+                    or int(getattr(recipe, "box_height", -1)) != int(box.height)
+                ):
+                    hardware_target = None
+        else:
+            hardware_target = self._hardware_target_for_box(box)
         return clip_normalizer.build_single_clip_command(
             source,
             output,
@@ -7934,6 +8055,266 @@ class DayCleanup:
         }
         return kept | self._intentionally_kept
 
+    def _recording_scope_bindings(
+        self, paths: Sequence[str]
+    ) -> List[object]:
+        """Build binding-like objects for existing inputs inside this day."""
+        day = os.path.abspath(self._day_folder)
+        bindings: List[object] = []
+        seen = set()
+        for raw in paths or ():
+            if not raw:
+                continue
+            path = os.path.abspath(str(raw))
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                relative = os.path.relpath(path, day).replace(os.sep, "/")
+            except ValueError:
+                continue
+            if relative == ".." or relative.startswith("../"):
+                continue
+            bindings.append(type("InputBinding", (), {"relative_path": relative})())
+        return bindings
+
+    def _group_input_paths(
+        self,
+        person_name: str,
+        paths: Sequence[str],
+        extra_folders: Sequence[str] = (),
+    ) -> List[str]:
+        """Collect the exact existing inputs and group-folder files relied on."""
+        found: List[str] = []
+        seen = set()
+
+        def add(path: str) -> None:
+            if not path:
+                return
+            absolute = os.path.abspath(str(path))
+            if absolute in seen:
+                return
+            seen.add(absolute)
+            found.append(absolute)
+
+        for path in paths or ():
+            add(str(path))
+        for path in getattr(self, "_active_group_paths", ()) or ():
+            add(str(path))
+        folders = list(extra_folders or ()) + list(
+            getattr(self, "_active_group_folders", ()) or ()
+        )
+        canonical = day_folders.person_folder_path(self._day_folder, person_name)
+        if os.path.isdir(canonical):
+            folders.append(canonical)
+        for folder in folders:
+            if not folder or not os.path.isdir(folder):
+                continue
+            for root, _dirs, names in os.walk(folder):
+                for name in names:
+                    if name.startswith(TEMP_PREFIX):
+                        continue
+                    add(os.path.join(root, name))
+        for getter in (
+            getattr(self, "_named_day_file_for", None),
+            getattr(self, "_unrecorded_day_file_for", None),
+        ):
+            if getter is None:
+                continue
+            try:
+                path = getter(person_name)
+            except Exception:
+                path = None
+            if path:
+                add(path)
+        return found
+
+    @contextmanager
+    def _group_recording_guard(
+        self,
+        person_name: str,
+        paths: Sequence[str] = (),
+        *,
+        extra_folders: Sequence[str] = (),
+        include_person_folder: bool = True,
+        group_name: Optional[str] = None,
+        input_paths: Optional[Sequence[str]] = None,
+    ):
+        """Hold one exact group's scoped finish guard, reusing an active one."""
+        if self._android_policy() or self._stage_only:
+            yield getattr(self, "_active_recording_exclusion", None)
+            return
+        active = getattr(self, "_active_recording_exclusion", None)
+        if active is not None:
+            problem = active.verify()
+            if problem:
+                raise _recording_exclusion().RecordingExclusionUnavailable(problem)
+            yield active
+            return
+        pooled = list(paths or ())
+        if input_paths is not None:
+            pooled.extend(input_paths)
+        pooled.extend(
+            self._group_input_paths(person_name, (), tuple(extra_folders or ()))
+        )
+        bindings = self._recording_scope_bindings(pooled)
+        scope = _recording_exclusion().acquire_finish_scope(
+            self._day_folder,
+            group_name or person_name,
+            bindings,
+            extra_folders=tuple(extra_folders or ()),
+            include_person_folder=include_person_folder,
+        )
+        previous = getattr(self, "_active_recording_exclusion", None)
+        self._active_recording_exclusion = scope
+        try:
+            late = self._discovery_late_problem(scope)
+            if late:
+                raise _recording_exclusion().RecordingExclusionBusy(late)
+            yield scope
+        finally:
+            self._active_recording_exclusion = previous
+            scope.release()
+
+    @contextmanager
+    def _day_namespace_recording_guard(self):
+        """Protect the Day Folder's top-level screen/unnamed Clip namespace."""
+        if self._android_policy() or self._stage_only:
+            yield getattr(self, "_active_recording_exclusion", None)
+            return
+        active = getattr(self, "_active_recording_exclusion", None)
+        if active is not None:
+            problem = active.verify()
+            if problem:
+                raise _recording_exclusion().RecordingExclusionUnavailable(problem)
+            yield active
+            return
+        scope = _recording_exclusion().acquire_day_scope(
+            self._day_folder, screen_namespace=True
+        )
+        previous = getattr(self, "_active_recording_exclusion", None)
+        self._active_recording_exclusion = scope
+        try:
+            yield scope
+        finally:
+            self._active_recording_exclusion = previous
+            scope.release()
+
+    def _recording_hold_result(
+        self,
+        person_name: str,
+        action: str,
+        error: Exception,
+        note_path: str = "",
+    ) -> PersonResult:
+        """Return one authoritative per-group hold with a distinct reason."""
+        if isinstance(error, _recording_exclusion().RecordingRootNotEnrolled):
+            reason = (
+                f"{action} was deferred because recording safety could not be "
+                f"verified ({error})"
+            )
+        elif isinstance(error, _recording_exclusion().RecordingInputBusy):
+            reason = (
+                f"{action} was deferred because an input Clip is still open for "
+                "writing or cannot be protected against a writer"
+            )
+        elif isinstance(error, _recording_exclusion().RecordingExclusionBusy):
+            reason = (
+                f"{action} was deferred because a recorder is starting or still "
+                "writing a protected folder"
+            )
+        else:
+            reason = (
+                f"{action} was deferred because recording safety could not be "
+                f"verified ({error})"
+            )
+        logger.warning(f"{person_name}: {reason}")
+        if (
+            self._note is not None
+            and not isinstance(
+                error, _recording_exclusion().RecordingRootNotEnrolled
+            )
+        ):
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_SKIPPED,
+                    path=note_path or person_name,
+                    detail=reason,
+                )
+            )
+        return PersonResult.failed(person_name, reason, machine_fault=True)
+
+    @contextmanager
+    def _recording_mutation_precondition(self, detail: str):
+        """Fail closed unless the Windows mutation has a valid scoped guard."""
+        if self._android_policy() or self._stage_only:
+            yield
+            return
+        active = getattr(self, "_active_recording_exclusion", None)
+        if detail in ("writing the day note", "appending to the day note"):
+            if active is not None:
+                problem = active.verify()
+                if problem:
+                    raise MutationGuardDenied(problem)
+                yield
+                return
+            try:
+                with _recording_exclusion().acquire_day_scope(self._day_folder):
+                    yield
+            except _recording_exclusion().RecordingExclusionUnavailable as error:
+                raise MutationGuardDenied(
+                    "recording safety could not be verified: " + str(error)
+                ) from error
+            return
+        if detail in (
+            "reconciling cleanup recovery records",
+            "closing out affected folders",
+        ):
+            try:
+                with _recording_exclusion().acquire_day_scope(self._day_folder):
+                    yield
+            except _recording_exclusion().RecordingExclusionUnavailable as error:
+                raise MutationGuardDenied(
+                    "recording safety could not be verified: " + str(error)
+                ) from error
+            return
+        if active is None:
+            raise MutationGuardDenied(
+                "recording safety could not be verified because no scoped "
+                f"finish guard is held for {detail}"
+            )
+        problem = active.verify()
+        if problem:
+            raise MutationGuardDenied(problem)
+        yield
+
+    def _scope_topology_context(self):
+        active = getattr(self, "_active_recording_exclusion", None)
+        topology = getattr(active, "topology", None)
+        if topology is not None:
+            return topology()
+        return nullcontext()
+
+    def _scope_safety_problem(self, action: str) -> str:
+        active = getattr(self, "_active_recording_exclusion", None)
+        if active is None:
+            if self._android_policy() or self._stage_only:
+                return ""
+            return (
+                f"{action} was deferred because recording safety could not be "
+                "verified: no scoped finish guard is held"
+            )
+        problem = active.verify()
+        if problem:
+            return (
+                f"{action} was deferred because recording safety could not be "
+                f"verified: {problem}"
+            )
+        late = getattr(active, "late_source_problem", lambda: "")()
+        if late:
+            return f"{action} was deferred because {late}"
+        return ""
+
     @contextmanager
     def _guard_mutation(self, detail: str):
         """Mark a publication/disposal/note-write step as an unsafe mutation.
@@ -7946,12 +8327,14 @@ class DayCleanup:
         """
         callback = self._mutation_callback
         if callback is None:
-            yield
+            with self._recording_mutation_precondition(detail):
+                yield
             return
         if self._mutation_depth > 0:
             self._mutation_depth += 1
             try:
-                yield
+                with self._recording_mutation_precondition(detail):
+                    yield
             finally:
                 self._mutation_depth -= 1
             return
@@ -7966,7 +8349,8 @@ class DayCleanup:
             with callback(detail) as permitted:
                 if permitted is False:
                     raise MutationGuardDenied(detail)
-                yield
+                with self._recording_mutation_precondition(detail):
+                    yield
         finally:
             self._mutation_depth = 0
 
@@ -8660,6 +9044,14 @@ class DayCleanup:
         folder owned by another Windows account can refuse renaming even when
         writing works, which is why the same message names the folder.
         """
+        if not self._android_policy():
+            try:
+                _recording_exclusion().validate_recording_root_for_day_folder(folder)
+            except _recording_exclusion().RecordingExclusionUnavailable as error:
+                return (
+                    f"'{folder}' cannot be changed safely because recording "
+                    f"safety could not be verified: {error}"
+                )
         probe = os.path.join(folder, WRITE_PROBE_NAME)
         try:
             with open(probe, "wb") as handle:
@@ -8744,6 +9136,7 @@ class DayCleanup:
         # A run starts with no opinion about the drive; only this run's own
         # findings put the reminder in its report.
         self._space_was_tight = False
+        self._discovery_file_snapshot = None
         self._run_messages = []
         self._guard_waited = False
         self._recovery_failed = {}
@@ -8811,6 +9204,38 @@ class DayCleanup:
                     "the planned Windows reboot handoff"
                 ),
             )
+
+        if not self._android_policy():
+            try:
+                _recording_exclusion().validate_recording_root_for_day_folder(
+                    self._day_folder
+                )
+            except _recording_exclusion().RecordingExclusionUnavailable as error:
+                reason = (
+                    "this Day Folder is inspection-only for cleanup because "
+                    "recording safety could not be verified: " + str(error)
+                )
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    messages=(reason,),
+                    reason=reason,
+                )
+
+        if self._ultra_processor is not None:
+            low_disk = self._disk_below_floor_problem(
+                "before the ultra-parallel run started"
+            )
+            if low_disk is not None:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    messages=(low_disk,),
+                    reason=(
+                        "the disk is below the recording floor, so the "
+                        "ultra-parallel run did not start"
+                    ),
+                )
 
         readiness = self.check_readiness()
         if not readiness.ready:
@@ -8887,6 +9312,7 @@ class DayCleanup:
         if note.complete and self._recovery_failed:
             note.reopen()
             self._note_start_count = note.record_count
+        self._discovery_file_snapshot = self._snapshot_day_files()
 
         # Android sweeps only the scratch this folder's private ledger proves is
         # owned by an older run, and only after recovery has had its chance to
@@ -9139,9 +9565,14 @@ class DayCleanup:
                     return self._stopped_at_gate(layout, left)
                 self._gate_person_started(person)
                 try:
-                    finished = self._finish_leftover_originals(
-                        person, promoted, pending_paths
-                    )
+                    if self.merge_leftovers:
+                        finished = self._merge_leftovers_into_day(
+                            person, promoted, pending_paths
+                        )
+                    else:
+                        finished = self._finish_leftover_originals(
+                            person, promoted, pending_paths
+                        )
                 finally:
                     self._gate_person_ended(person)
                 if not finished.handled:
@@ -9683,6 +10114,8 @@ class DayCleanup:
     ) -> DayResult:
         """Clean one Windows day through exact Clip-name groups."""
         note = self._note
+        if getattr(self, "_ultra_processor", None) is not None:
+            return self._ultra_processor.run_day(self, layout, left)
         if self._hardware_only:
             from . import hardware_parallel
 
@@ -9868,10 +10301,16 @@ class DayCleanup:
                 self._gate_person_started(person)
                 self._active_group_folders = folders
                 self._active_group_paths = tuple(clip_paths)
+                results_before = set(self._recorded_results_for_group(person))
                 try:
-                    finished = self._finish_leftover_originals(
-                        person, recorded_result, pending
-                    )
+                    if self.merge_leftovers:
+                        finished = self._merge_leftovers_into_day(
+                            person, recorded_result, pending
+                        )
+                    else:
+                        finished = self._finish_leftover_originals(
+                            person, recorded_result, pending
+                        )
                 finally:
                     self._gate_person_ended(person)
                     self._active_group_folders = ()
@@ -9881,6 +10320,11 @@ class DayCleanup:
                     self._record_group_outcome(
                         person, "unfinished", finished.reason
                     )
+                elif self.merge_leftovers:
+                    kind, detail = self._group_result_kind(
+                        person, finished, results_before
+                    )
+                    self._record_group_outcome(person, kind, detail)
                 else:
                     detail = os.path.basename(recorded_result)
                     still = [
@@ -10515,6 +10959,8 @@ class DayCleanup:
             recycle=self._recycle_promoted_original,
             dispose_folder=self._dispose_recovered_folder,
             check_guards=self._promotion_guard_problem,
+            acquire_scope=self._acquire_promotion_record_scope,
+            retire_prior_note=self._retire_prior_promotion_note,
         )
         for path, reason in result.holds_by_path:
             self._promotion_holds.add(path)
@@ -10554,8 +11000,124 @@ class DayCleanup:
         self, final_path: str, record: "promotion_record.PromotionRecord"
     ) -> Optional[str]:
         """Repeat the exact final-name proof freshly for a recorded promotion."""
-        from . import cleanup_checks
+        from . import cleanup_checks, clip_normalizer, promotion_record
 
+        envelope = record.proof
+        if envelope is not None:
+            if envelope.rule_version != promotion_record.PROOF_RULE_VERSION:
+                return (
+                    "the promotion proof rule version is not supported, so the "
+                    "final file was not proved"
+                )
+            if envelope.route != record.record_kind:
+                return (
+                    "the promotion proof route is not the recorded result route, "
+                    "so the final file was not proved"
+                )
+            if record.record_version < promotion_record.PROMOTION_RECORD_VERSION:
+                return (
+                    "a legacy promotion record cannot carry a guarded proof "
+                    "envelope"
+                )
+            flattened = tuple(
+                index
+                for group in envelope.join_partition
+                for index in group
+            )
+            if flattened != tuple(range(len(envelope.pieces))):
+                return (
+                    "the durable ordered join partition does not cover the sealed "
+                    "units, so the final file was not proved"
+                )
+            if envelope.groups_joined != len(envelope.join_partition):
+                return (
+                    "the durable join group count disagrees with its ordered "
+                    "partition, so the final file was not proved"
+                )
+            if os.path.basename(final_path) != record.destination:
+                return (
+                    f'its name is not the recorded destination '
+                    f'"{record.destination}"'
+                )
+            pieces = [
+                cleanup_checks.PieceVerdict(
+                    pictures=int(item.get("pictures", 0)),
+                    passed=bool(item.get("passed", True)),
+                )
+                for item in envelope.pieces
+            ]
+            if not pieces:
+                return "the promotion proof holds no sealed piece facts"
+            admitted = None
+            if envelope.route == "FIXED":
+                basis = envelope.admitted_coverage
+                admitted = cleanup_checks.AdmittedExactBasis(
+                    native_count=basis.get("native_count"),
+                    converted_count=basis.get("converted_count"),
+                    converted_count_proved=bool(
+                        basis.get("converted_count_proved", False)
+                    ),
+                    coverage_seconds=basis.get("coverage_seconds"),
+                )
+            accounting = envelope.accounting
+            try:
+                slack = Fraction(
+                    str(accounting.get("rounding_slack_seconds", "0"))
+                )
+            except (TypeError, ValueError, ZeroDivisionError):
+                return "the promotion proof rounding slack is malformed"
+            day_box = None
+            if envelope.day_box is not None:
+                day_box = clip_normalizer.PictureShape(
+                    int(envelope.day_box[0]), int(envelope.day_box[1])
+                )
+            exact_checks = envelope.exact_checks
+            exact_route = str(exact_checks.get("route", "") or "") or None
+            try:
+                proof = cleanup_checks.prove_day_file(
+                    self._tool_path,
+                    final_path,
+                    pieces,
+                    self._watch,
+                    expected_name=record.destination,
+                    merged=record.record_kind == NOTE_MERGED,
+                    groups_joined=envelope.groups_joined,
+                    require_exact=bool(exact_checks.get("required", False)),
+                    exact_route=exact_route,
+                    admitted=admitted,
+                    day_box=day_box,
+                    recorded_seconds=float(
+                        accounting.get("recorded_seconds", 0.0)
+                    ),
+                    kept_seconds=float(accounting.get("kept_seconds", 0.0)),
+                    missing_seconds=float(
+                        accounting.get("missing_seconds", 0.0)
+                    ),
+                    dead_tail_seconds=float(
+                        accounting.get("dead_tail_seconds", 0.0)
+                    ),
+                    sound_only_seconds=float(
+                        accounting.get("sound_only_seconds", 0.0)
+                    ),
+                    source_time_problem=str(
+                        accounting.get("source_time_problem", "")
+                    ),
+                    rounding_slack_seconds=slack,
+                    shape_reader=self._read_shape,
+                    sound_reader=self._sound_reader,
+                    coverage_floor=self._coverage_floor(),
+                )
+            except Exception as error:
+                return _one_line(str(error))
+            if not proof.passed:
+                return proof.reason
+            return None
+
+        if record.record_version >= promotion_record.PROMOTION_RECORD_VERSION:
+            return (
+                "the guarded promotion record has no immutable proof facts, so "
+                "the final file was not proved"
+            )
         clip_paths = []
         for binding in record.originals:
             candidate = self._path_of(binding.relative_path)
@@ -10616,6 +11178,61 @@ class DayCleanup:
             finally:
                 os.close(descriptor)
 
+    @contextmanager
+    def _acquire_promotion_record_scope(
+        self, record: "promotion_record.PromotionRecord"
+    ):
+        folder = os.path.abspath(self._day_folder)
+        extra_folders = []
+        expected = {}
+        for scope in tuple(record.source_folders) + tuple(record.closeout_folders):
+            path = os.path.join(folder, *scope.relative_path.split("/"))
+            if path not in extra_folders:
+                extra_folders.append(path)
+            expected[path] = scope.identity_key
+        if record.staged_relative:
+            staged_parent = os.path.dirname(
+                os.path.join(folder, *record.staged_relative.split("/"))
+            )
+            if os.path.isdir(staged_parent) and staged_parent not in extra_folders:
+                extra_folders.append(staged_parent)
+        from . import promotion_record
+
+        bindings = list(record.originals) + list(record.preserved_originals)
+        prior = record.merge_roles.get("prior_result")
+        if isinstance(prior, dict):
+            try:
+                bindings.append(promotion_record.OriginalBinding.from_dict(prior))
+            except Exception as error:
+                raise _recording_exclusion().RecordingExclusionUnavailable(
+                    f"the prior recorded result role is malformed: {error}"
+                ) from error
+        scope = _recording_exclusion().acquire_finish_scope(
+            folder,
+            record.group_name or record.person,
+            bindings,
+            extra_folders=extra_folders,
+            include_person_folder=True,
+            expected_folders=expected,
+        )
+        previous = getattr(self, "_active_recording_exclusion", None)
+        self._active_recording_exclusion = scope
+        try:
+            yield scope
+        finally:
+            self._active_recording_exclusion = previous
+            scope.release()
+
+    def _retire_prior_promotion_note(
+        self, record: "promotion_record.PromotionRecord"
+    ) -> None:
+        prior_note = record.merge_roles.get("prior_note")
+        if self._note is None or not isinstance(prior_note, dict):
+            return
+        path = prior_note.get("path")
+        if isinstance(path, str) and path:
+            self._note.remove_finished_day(path)
+
     def _recycle_promoted_original(self, path: str) -> None:
         self._capture_disposition_identity(path)
         self._recycle_and_record((path,))
@@ -10646,12 +11263,21 @@ class DayCleanup:
             problem = self._guard_recheck("commit")
             if problem is not None:
                 return problem
-        folder = day_folders.person_folder_path(self._day_folder, record.person)
-        recording_hold = self._folder_recording_hold(folder)
-        if recording_hold:
+        active_scope = getattr(self, "_active_recording_exclusion", None)
+        if active_scope is None:
             return (
-                f"{action} was refused because the Person Folder {recording_hold}"
+                f"{action} was deferred because recording safety could not be "
+                "verified: no scoped finish guard is held"
             )
+        problem = active_scope.verify()
+        if problem:
+            return (
+                f"{action} was deferred because recording safety could not "
+                f"be verified: {problem}"
+            )
+        late = getattr(active_scope, "late_source_problem", lambda: "")()
+        if late:
+            return f"{action} was deferred because {late}"
         return None
 
     def _before_recovery_change(self, action: str) -> Optional[str]:
@@ -10848,6 +11474,10 @@ class DayCleanup:
         )
 
     def finish_person(self, person_name: str, clip_paths: Sequence[str]) -> PersonResult:
+        """Wait for stability, then finish under its exact scoped guard."""
+        return self._finish_person_locked(person_name, clip_paths)
+
+    def _finish_person_locked(self, person_name: str, clip_paths: Sequence[str]) -> PersonResult:
         """Finish one person's day: heal their Clips and build the day from them.
 
         This is where the whole ladder lives for one person. Its order is fixed
@@ -10942,6 +11572,20 @@ class DayCleanup:
                     machine_fault=True,
                 )
 
+        if self._android_policy() or self._stage_only:
+            return self._finish_person_stable(person_name, pending)
+        try:
+            with self._group_recording_guard(person_name, pending):
+                return self._finish_person_stable(person_name, pending)
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            return self._recording_hold_result(
+                person_name, "finishing the day", error
+            )
+
+    def _finish_person_stable(
+        self, person_name: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Run the survey, build, promotion and disposition under the guard."""
         scratch: List[str] = []
         promoted: Optional[PromotedDay] = None
         healed: Optional[HealedPerson] = None
@@ -11427,8 +12071,275 @@ class DayCleanup:
     # D6: Originals left after the record, proved and finished off
     # ------------------------------------------------------------------
 
+    def _merge_leftovers_into_day(
+        self, person_name: str, day_file: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Merge leftover Clips under the guard for old result and pending inputs."""
+        if self._android_policy():
+            return self._merge_leftovers_into_day_locked(
+                person_name, day_file, pending
+            )
+        paths = list(pending or ()) + [day_file]
+        try:
+            with self._group_recording_guard(
+                person_name,
+                paths,
+                extra_folders=self._active_folders(),
+            ):
+                return self._merge_leftovers_into_day_locked(
+                    person_name, day_file, pending
+                )
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            return self._recording_hold_result(
+                person_name,
+                "merging leftover Clips",
+                error,
+                note_path=self._relative(day_file),
+            )
+
     @_guarded_mutation("disposing leftover Originals")
+    def _merge_leftovers_into_day_locked(
+        self, person_name: str, day_file: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Manual recovery: heal the leftover Clips and merge them with the day.
+
+        This is the explicit ``--merge-leftovers`` path. It lets one already
+        finished person have her remaining Clips processed, then joins those
+        units with her recorded day file in filename timestamp order into one
+        new day file. The old day file is kept untouched until the new file
+        passes its final proof, then it is recycled with the leftover Originals
+        and its old done mark is removed from the note.
+        """
+        if not pending:
+            return PersonResult(person=person_name)
+        try:
+            old_name = parse_clip_name(os.path.basename(day_file))
+            if old_name is None:
+                return PersonResult.failed(
+                    person_name,
+                    f"the recorded day file \"{os.path.basename(day_file)}\" "
+                    "does not have a Clip-shaped name, so it cannot be merged",
+                )
+            measured_old = self._measured_unit(day_file)
+            if (
+                measured_old is None
+                or getattr(measured_old, "damaged", False)
+                or measured_old.pictures <= 0
+            ):
+                return PersonResult.failed(
+                    person_name,
+                    f"the recorded day file \"{os.path.basename(day_file)}\" "
+                    "could not be read whole, so it was left as it is",
+                )
+            from . import promotion_record
+
+            try:
+                prior_binding = promotion_record.freeze_originals(
+                    self._day_folder, [day_file]
+                )[0]
+            except promotion_record.PromotionRecordError as error:
+                return PersonResult.failed(
+                    person_name,
+                    "the recorded day file could not be bound as the prior "
+                    f"result, so nothing was merged: {error}",
+                )
+            prior_relative = self._relative(day_file).replace("\\", "/")
+            prior_note = None
+            if self._note is not None:
+                for record in self._note.all_records():
+                    if (
+                        record.kind in (NOTE_FIXED, NOTE_MERGED)
+                        and record.path
+                        and record.path.replace("\\", "/") == prior_relative
+                    ):
+                        prior_note = {
+                            "kind": record.kind,
+                            "path": prior_relative,
+                            "detail": record.detail,
+                        }
+                        break
+            merge_roles = {
+                "prior_result": prior_binding.to_dict(),
+                "prior_note": prior_note,
+            }
+            old_shape = (
+                getattr(measured_old, "frame", None)
+                or self._surveyed_shape(day_file)
+            )
+            survey = self._heal_units(person_name, pending)
+            room_problem = self._repair_room_problem(person_name, survey)
+            if room_problem is not None:
+                return PersonResult.failed(
+                    person_name,
+                    room_problem,
+                    refuses_run=True,
+                    machine_fault=True,
+                )
+            shapes = list(self._counted_shapes(survey))
+            if old_shape is not None:
+                shapes.append(old_shape)
+            box = clip_normalizer.pick_day_box(shapes)
+            stretched = box.width != box.height and any(
+                shape is not None
+                and shape.width * box.height != shape.height * box.width
+                for shape in shapes
+            )
+            logger.info(
+                f"{person_name}: the merged day is written in its "
+                f"{_box_word(box)} box ({box.width}x{box.height})."
+            )
+            scratch: List[str] = []
+            try:
+                healed = self._from_survey(
+                    person_name,
+                    survey,
+                    scratch,
+                    box=box,
+                    stretched=stretched,
+                )
+                if not healed.units:
+                    # Nothing from the leftovers can enter a day file. The day
+                    # itself stays as recorded; settle any Empty verdicts.
+                    self._recycle_stale_handled_originals(person_name)
+                    return PersonResult(person=person_name)
+                old_unit = PreparedClip(
+                    path=day_file,
+                    name=old_name,
+                    facts=self._facts_from_measurement(
+                        day_file, measured_old, shape=old_shape
+                    ),
+                )
+                old_clip = HealedClip(
+                    relative=self._relative(day_file), units=(old_unit,)
+                )
+                units = sorted(
+                    list(healed.units) + [old_unit],
+                    key=lambda unit: clip_moment(unit.name),
+                )
+                combined = HealedPerson(
+                    units=tuple(units),
+                    clips=tuple(list(healed.clips) + [old_clip]),
+                    box=box,
+                    stretched=stretched,
+                )
+                coverage = self._coverage_problem(person_name, combined)
+                if coverage is not None:
+                    logger.error(f"{person_name}: {coverage}.")
+                    return PersonResult.failed(person_name, coverage)
+                final_path = None
+                for unit in units:
+                    candidate = os.path.join(
+                        self._day_folder,
+                        day_file_name(person_name, unit.name),
+                    )
+                    if exact_path_key(candidate) == exact_path_key(day_file):
+                        continue
+                    final_path = candidate
+                    break
+                if final_path is None:
+                    return PersonResult.failed(
+                        person_name,
+                        "the recorded day file and every leftover Clip carry the "
+                        "same start time, so no distinct merged day file name "
+                        "could be chosen",
+                    )
+                if self._android_policy():
+                    outcome = self._finish_several_units(
+                        person_name,
+                        combined,
+                        final_path_override=final_path,
+                    )
+                else:
+                    person_folder = day_folders.person_folder_path(
+                        self._day_folder, person_name
+                    )
+                    if not os.path.isdir(person_folder):
+                        person_folder = (
+                            os.path.dirname(os.path.abspath(pending[0]))
+                            if pending
+                            else os.path.dirname(os.path.abspath(day_file))
+                        )
+                    outcome = self._finish_several_units(
+                        person_name,
+                        combined,
+                        final_path_override=final_path,
+                        folder_override=person_folder,
+                        merge_roles=merge_roles,
+                    )
+            finally:
+                self._remove_scratch(scratch)
+        except (MutationGuardDenied, HandoffStopRequested):
+            raise
+        except IndexRebuildToolGone:
+            return PersonResult.stopped_by_index_tool(person_name)
+        except tool_watchdog.ToolWentSilent:
+            return PersonResult.stopped_by_silent_tool(person_name)
+        except CorruptSoundClip as error:
+            self._note.append_once(
+                NoteRecord(
+                    NOTE_UNREADABLE,
+                    path=error.relative,
+                    detail=error.detail,
+                )
+            )
+            return PersonResult.failed(
+                person_name,
+                f"{error.relative}: {error.detail}; the Original was kept",
+            )
+        except (
+            ClipUnreadable,
+            RepairUnavailable,
+            LadderExhausted,
+            PictureRescueFailed,
+        ) as error:
+            self._note_attempts(person_name, pending)
+            return PersonResult.failed(person_name, str(error))
+
+        if not isinstance(outcome, PromotedDay):
+            return outcome
+        if self._android_policy():
+            old_relative = self._relative(day_file)
+            if self._note is not None and exact_path_key(
+                outcome.day_file
+            ) != exact_path_key(day_file):
+                self._note.remove_finished_day(old_relative)
+        new_name = os.path.basename(outcome.day_file)
+        old_basename = os.path.basename(day_file)
+        logger.info(
+            f"{person_name}: the recorded day file \"{old_basename}\" and "
+            f"{len(pending)} leftover "
+            f"{'Clip' if len(pending) == 1 else 'Clips'} became one new day "
+            f"file \"{new_name}\" in filename timestamp order."
+        )
+        return self._dispose_person_folder(outcome)
+
     def _finish_leftover_originals(
+        self, person_name: str, day_file: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Finish leftover Originals under the exact group's recording guard."""
+        if self._android_policy():
+            return self._finish_leftover_originals_locked(
+                person_name, day_file, pending
+            )
+        paths = list(pending or ()) + [day_file]
+        try:
+            with self._group_recording_guard(
+                person_name,
+                paths,
+                extra_folders=self._active_folders(),
+            ):
+                return self._finish_leftover_originals_locked(
+                    person_name, day_file, pending
+                )
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            return self._recording_hold_result(
+                person_name,
+                "finishing leftover Originals",
+                error,
+                note_path=self._relative(day_file),
+            )
+
+    def _finish_leftover_originals_locked(
         self, person_name: str, day_file: str, pending: Sequence[str]
     ) -> PersonResult:
         """Prove the Clips a crash left behind against the recorded day file.
@@ -11791,8 +12702,30 @@ class DayCleanup:
             found.append(path)
         return found
 
-    @_guarded_mutation("recovering a legacy day file")
     def _recover_legacy_day_file(
+        self, person_name: str, legacy: Tuple[NoteRecord, str]
+    ) -> PersonResult:
+        """Move a legacy in-folder result under scoped recording protection."""
+        if self._android_policy():
+            return self._recover_legacy_day_file_locked(person_name, legacy)
+        _record, source_path = legacy
+        try:
+            with self._group_recording_guard(
+                person_name,
+                [source_path],
+                extra_folders=self._active_folders(os.path.dirname(source_path)),
+            ):
+                return self._recover_legacy_day_file_locked(person_name, legacy)
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            return self._recording_hold_result(
+                person_name,
+                "recovering a legacy day file",
+                error,
+                note_path=self._relative(source_path),
+            )
+
+    @_guarded_mutation("recovering a legacy day file")
+    def _recover_legacy_day_file_locked(
         self, person_name: str, legacy: Tuple[NoteRecord, str]
     ) -> PersonResult:
         """Move an older in-folder finished day file to the top and dispose.
@@ -12225,8 +13158,33 @@ class DayCleanup:
             if self._defer_folder_closeout:
                 self._note_affected_folder(os.path.dirname(path))
 
-    @_guarded_mutation("finishing handled Originals")
     def _finish_stale_handled_originals(
+        self, person_name: str, day_file: str
+    ) -> PersonResult:
+        """Clear stale handled Originals under the exact group's guard."""
+        if self._android_policy():
+            return self._finish_stale_handled_originals_locked(
+                person_name, day_file
+            )
+        try:
+            with self._group_recording_guard(
+                person_name,
+                [day_file],
+                extra_folders=self._active_folders(),
+            ):
+                return self._finish_stale_handled_originals_locked(
+                    person_name, day_file
+                )
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            return self._recording_hold_result(
+                person_name,
+                "finishing handled Originals",
+                error,
+                note_path=self._relative(day_file),
+            )
+
+    @_guarded_mutation("finishing handled Originals")
+    def _finish_stale_handled_originals_locked(
         self, person_name: str, day_file: str
     ) -> PersonResult:
         """Clear a finished person's stale leftovers and dispose of the folder."""
@@ -12268,8 +13226,33 @@ class DayCleanup:
     # D5: a day file at the top the note does not name, proved and adopted
     # ------------------------------------------------------------------
 
-    @_guarded_mutation("adopting an unrecorded day file")
     def _adopt_stray_day_file(
+        self, person_name: str, stray: str, pending: Sequence[str]
+    ) -> PersonResult:
+        """Adopt an unrecorded day file only under scoped writer protection."""
+        if self._android_policy():
+            return self._adopt_stray_day_file_locked(
+                person_name, stray, pending
+            )
+        try:
+            with self._group_recording_guard(
+                person_name,
+                list(pending or ()) + [stray],
+                extra_folders=self._active_folders(),
+            ):
+                return self._adopt_stray_day_file_locked(
+                    person_name, stray, pending
+                )
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            return self._recording_hold_result(
+                person_name,
+                "adopting an unrecorded day file",
+                error,
+                note_path=self._relative(stray),
+            )
+
+    @_guarded_mutation("adopting an unrecorded day file")
+    def _adopt_stray_day_file_locked(
         self, person_name: str, stray: str, pending: Sequence[str]
     ) -> PersonResult:
         """Prove the file at the top, and adopt it only when every step agrees.
@@ -12612,6 +13595,25 @@ class DayCleanup:
         )
 
     def _park_stray_day_file(self, person_name: str, stray: str) -> bool:
+        """Move an unrecorded file aside only under its scoped guard."""
+        if self._android_policy():
+            return self._park_stray_day_file_locked(person_name, stray)
+        try:
+            with self._group_recording_guard(
+                person_name,
+                [stray],
+                extra_folders=self._active_folders(os.path.dirname(stray)),
+            ):
+                return self._park_stray_day_file_locked(person_name, stray)
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            reason = self._recording_hold_result(
+                person_name, "parking an unrecorded day file", error
+            ).reason
+            logger.error(f"{person_name}: {reason}")
+            return False
+
+    @_guarded_mutation("parking an unrecorded day file")
+    def _park_stray_day_file_locked(self, person_name: str, stray: str) -> bool:
         """Move the unrecorded file aside as scratch, so the day can be rebuilt.
 
         The other answer of the setting. The file is renamed under the cleanup's
@@ -12749,6 +13751,15 @@ class DayCleanup:
         self._register_owned_scratch(temporary)
         return temporary
 
+    def _owned_scratch_file(self, folder: str, name: str) -> str:
+        """Place one named scratch artifact beside its logical folder.
+
+        Ordinary, Android and hardware-only runs keep the historical location
+        byte for byte. Independent Clip/Unit staging overrides this seam so its
+        corrections also land inside the attempt's private neutral scratch.
+        """
+        return os.path.join(folder, name)
+
     @_guarded_mutation("publishing a day file or disposing Originals")
     def _promote_day_file(
         self,
@@ -12761,6 +13772,7 @@ class DayCleanup:
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
         built_pictures: bool = True,
+        proof: Optional[dict] = None,
     ) -> Union[PromotedDay, PersonResult]:
         """Publish a finished day file; hardware-only output binds a record first."""
         if self._stage_only:
@@ -12774,6 +13786,7 @@ class DayCleanup:
                 prove,
                 silenced,
                 built_pictures,
+                proof=proof,
             )
         if not self._hardware_only:
             return self._promote_day_file_ordinary(
@@ -12797,6 +13810,7 @@ class DayCleanup:
             prove,
             silenced,
             built_pictures,
+            proof=proof,
         )
 
     def _stage_day(
@@ -12810,6 +13824,7 @@ class DayCleanup:
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
         built_pictures: bool = True,
+        proof: Optional[dict] = None,
     ) -> StagedDay:
         """Keep a proved day file staged; the coordinator owns publication."""
         authorized: List[str] = []
@@ -12850,6 +13865,460 @@ class DayCleanup:
             auxiliary_records=tuple(auxiliary),
             authorized_originals=tuple(authorized),
             folder=os.path.dirname(temporary_path),
+            proof=proof,
+        )
+
+    @staticmethod
+    def _proof_accounting_dict(accounting) -> dict:
+        if accounting is None:
+            return {
+                "recorded_seconds": 0.0,
+                "kept_seconds": 0.0,
+                "missing_seconds": 0.0,
+                "dead_tail_seconds": 0.0,
+                "sound_only_seconds": 0.0,
+                "source_time_problem": "",
+                "rounding_slack_seconds": "0",
+            }
+        return {
+            "recorded_seconds": float(getattr(accounting, "recorded_seconds", 0.0)),
+            "kept_seconds": float(getattr(accounting, "kept_seconds", 0.0)),
+            "missing_seconds": float(getattr(accounting, "missing_seconds", 0.0)),
+            "dead_tail_seconds": float(
+                getattr(accounting, "dead_tail_seconds", 0.0)
+            ),
+            "sound_only_seconds": float(
+                getattr(accounting, "sound_only_seconds", 0.0)
+            ),
+            "source_time_problem": str(
+                getattr(accounting, "source_time_problem", "")
+            ),
+            "rounding_slack_seconds": str(
+                getattr(accounting, "rounding_slack_seconds", 0)
+            ),
+        }
+
+    @staticmethod
+    def _proof_box_facts(day_box) -> Optional[List[int]]:
+        if day_box is None:
+            return None
+        return [int(day_box.width), int(day_box.height)]
+
+    def _single_proof_facts(
+        self,
+        healed: HealedPerson,
+        unit: PreparedClip,
+        day_box,
+        facts,
+        accounting,
+        *,
+        exact_required: bool,
+        exact_route: str,
+        silenced: Sequence[str],
+        copied_picture: bool,
+    ) -> dict:
+        from . import promotion_record
+
+        original_relative = self._relative(unit.original)
+        sound_state = (
+            "broken"
+            if facts.sound_decode_failed
+            else ("kept" if facts.has_usable_sound else "absent")
+        )
+        return {
+            "rule_version": promotion_record.PROOF_RULE_VERSION,
+            "route": "FIXED",
+            "clip_order": [original_relative],
+            "unit_order": [
+                {
+                    "index": 0,
+                    "original": original_relative,
+                    "kind": "piece" if unit.piece else "clip",
+                    "pictures": int(facts.picture_count),
+                    "native_pictures": int(facts.frame_count),
+                    "timing_seconds": float(facts.seconds),
+                    "converted_count_proved": bool(facts.converted_count_proved),
+                    "sound": sound_state,
+                }
+            ],
+            "pieces": [
+                {"pictures": int(facts.picture_count), "passed": True}
+            ],
+            "observed_sources": [
+                {
+                    "relative_path": original_relative,
+                    "pictures": int(facts.picture_count),
+                    "native_pictures": int(facts.frame_count),
+                    "converted_count_proved": bool(
+                        facts.converted_count_proved
+                    ),
+                    "timing_seconds": float(facts.seconds),
+                    "presented_seconds": (
+                        float(facts.presented_seconds)
+                        if facts.presented_seconds is not None
+                        else None
+                    ),
+                    "sound": sound_state,
+                }
+            ],
+            "admitted_coverage": {
+                "native_count": int(facts.frame_count),
+                "converted_count": (
+                    int(facts.converted_frames)
+                    if facts.converted_frames is not None
+                    else None
+                ),
+                "converted_count_proved": bool(facts.converted_count_proved),
+                "coverage_seconds": float(facts.seconds),
+            },
+            "picture_timing": {
+                "copied": bool(copied_picture),
+                "day_box": self._proof_box_facts(day_box),
+            },
+            "sound_end_facts": {
+                "silenced": [self._relative(path) for path in silenced],
+                "has_usable_sound": bool(facts.has_usable_sound),
+                "sound": sound_state,
+            },
+            "exact_checks": {
+                "required": bool(exact_required),
+                "route": str(exact_route or ""),
+            },
+            "day_box": self._proof_box_facts(day_box),
+            "join_partition": [[0]],
+            "groups_joined": 1,
+            "accounting": self._proof_accounting_dict(accounting),
+        }
+
+    def _merge_proof_facts(
+        self,
+        healed: HealedPerson,
+        batch: "CopyBatch",
+        groups: Sequence[Sequence[str]],
+        day_box,
+        accounting,
+        *,
+        exact_required: bool,
+        exact_route: str,
+        silenced: Sequence[str],
+    ) -> dict:
+        from . import promotion_record
+
+        copy_index = {
+            os.path.abspath(path): index
+            for index, path in enumerate(batch.copies)
+        }
+        partition: List[List[int]] = []
+        for group in groups:
+            indexes = []
+            for path in group:
+                index = copy_index.get(os.path.abspath(path))
+                if index is None:
+                    raise promotion_record.PromotionRecordError(
+                        "the recorded join group names a copy that is not one "
+                        "of the sealed Units"
+                    )
+                indexes.append(int(index))
+            partition.append(indexes)
+        # Never guess a replacement partition: a group that cannot be mapped
+        # to the sealed copies exactly holds publication and every Original.
+        if (
+            len(partition) != len(groups)
+            or any(not group for group in partition)
+            or [value for group in partition for value in group]
+            != list(range(len(batch.measurements)))
+        ):
+            raise promotion_record.PromotionRecordError(
+                "the recorded join partition does not cover the sealed Units "
+                "in order"
+            )
+        unit_order = []
+        observed = []
+        for index, (measure, unit) in enumerate(
+            zip(batch.measurements, batch.survivors)
+        ):
+            original_relative = self._relative(unit.original)
+            copy = getattr(measure, "copy", None)
+            unit_order.append(
+                {
+                    "index": index,
+                    "original": original_relative,
+                    "kind": "piece" if unit.piece else "clip",
+                    "pictures": int(measure.pictures),
+                    "native_pictures": int(
+                        unit.facts.frame_count
+                    ),
+                    "timing_seconds": float(getattr(copy, "recording_seconds", 0.0)),
+                    "sound": str(getattr(copy, "sound", "kept")),
+                }
+            )
+            observed.append(
+                {
+                    "relative_path": original_relative,
+                    "pictures": int(measure.pictures),
+                    "source_pictures": int(unit.facts.picture_count),
+                    "source_native_pictures": int(unit.facts.frame_count),
+                    "timing_seconds": float(getattr(copy, "recording_seconds", 0.0)),
+                    "sound": str(getattr(copy, "sound", "kept")),
+                }
+            )
+        clip_order = [
+            self._relative(unit.original) for unit in healed.units
+        ] or [item["relative_path"] for item in observed]
+        return {
+            "rule_version": promotion_record.PROOF_RULE_VERSION,
+            "route": "MERGED",
+            "clip_order": clip_order,
+            "unit_order": unit_order,
+            "pieces": [
+                {"pictures": int(measure.pictures), "passed": True}
+                for measure in batch.measurements
+            ],
+            "observed_sources": observed,
+            "admitted_coverage": {
+                "units": [
+                    {
+                        "relative_path": item["relative_path"],
+                        "native_count": item["source_native_pictures"],
+                        "converted_count": item["source_pictures"],
+                        "coverage_seconds": item["timing_seconds"],
+                    }
+                    for item in observed
+                ],
+                "accounting": self._proof_accounting_dict(accounting),
+            },
+            "picture_timing": {
+                "day_box": self._proof_box_facts(day_box),
+                "units": [
+                    {
+                        "pictures": item["pictures"],
+                        "timing_seconds": item["timing_seconds"],
+                    }
+                    for item in unit_order
+                ],
+            },
+            "sound_end_facts": {
+                "silenced": [self._relative(path) for path in silenced],
+                "sounds": [
+                    str(getattr(getattr(measure, "copy", None), "sound", "kept"))
+                    for measure in batch.measurements
+                ],
+            },
+            "exact_checks": {
+                "required": bool(exact_required),
+                "route": str(exact_route or ""),
+            },
+            "day_box": self._proof_box_facts(day_box),
+            "join_partition": partition,
+            "groups_joined": len(partition),
+            "accounting": self._proof_accounting_dict(accounting),
+        }
+
+    def _publish_merged_day(
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        temporary_path: str,
+        final_path: str,
+        folder: str,
+        record_detail: str,
+        prove_final: Callable[[str], Optional[str]],
+        silenced: Sequence[str],
+        proof: dict,
+        merge_roles: Mapping[str, object],
+    ) -> Union[PromotedDay, PersonResult]:
+        """Publish a merge replacement under exact old/new role protection."""
+        from . import promotion_record
+
+        prior_raw = merge_roles.get("prior_result")
+        old_binding = promotion_record.OriginalBinding.from_dict(prior_raw)
+        old_path = os.path.join(
+            self._day_folder, *old_binding.relative_path.split("/")
+        )
+        old_key = exact_path_key(old_path)
+        candidates: List[str] = []
+        seen = set()
+
+        def add_candidate(path: str) -> None:
+            if not path or not os.path.isfile(path):
+                return
+            key = exact_path_key(path)
+            if key == old_key or key in seen:
+                return
+            seen.add(key)
+            candidates.append(path)
+
+        for path in (
+            list(healed.originals)
+            + list(self._empty_originals_for(person_name))
+            + list(self._verified_stub_paths(person_name))
+            + list(self._verified_pictureless_paths(person_name))
+        ):
+            add_candidate(path)
+        try:
+            authorized = promotion_record.freeze_originals(
+                self._day_folder, candidates
+            )
+        except promotion_record.PromotionRecordError as error:
+            return self._promotion_failed(
+                person_name,
+                f"the merge Originals could not be bound durably: {error}",
+                self._relative(temporary_path),
+            )
+
+        source_folders = tuple(
+            dict.fromkeys(list(self._active_folders(folder)) + [folder])
+        )
+        preserved_paths: List[str] = []
+        preserved_seen = {exact_path_key(path) for path in candidates}
+        for source in source_folders:
+            if not os.path.isdir(source):
+                continue
+            for root, _dirs, names in os.walk(source):
+                for name in names:
+                    if name.startswith(TEMP_PREFIX):
+                        continue
+                    path = os.path.join(root, name)
+                    key = exact_path_key(path)
+                    if key == old_key or key in preserved_seen:
+                        continue
+                    preserved_seen.add(key)
+                    preserved_paths.append(path)
+        preserved = ()
+        if preserved_paths:
+            try:
+                preserved = promotion_record.freeze_originals(
+                    self._day_folder, preserved_paths
+                )
+            except promotion_record.PromotionRecordError as error:
+                return self._promotion_failed(
+                    person_name,
+                    f"the preserved files could not be bound durably: {error}",
+                    self._relative(temporary_path),
+                )
+
+        def record_outcome(record) -> None:
+            self._note_healing(healed)
+            self._note.append(
+                NoteRecord(
+                    record.record_kind,
+                    path=record.destination,
+                    detail=record.record_detail,
+                )
+            )
+            self._forget_owned_scratch(temporary_path)
+            for original in silenced:
+                self._note_silence_fill(original)
+            for clip in healed.clips:
+                if clip.picture_built:
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_BLACK,
+                            path=clip.relative,
+                            detail=BLACK_PICTURE_NOTE,
+                        )
+                    )
+            self._say_the_day_is_written(person_name, healed)
+
+        def recycle(path: str) -> None:
+            safety = self._scope_safety_problem(
+                "disposing authorized Originals"
+            )
+            if safety:
+                raise _recording_exclusion().RecordingExclusionUnavailable(safety)
+            self._capture_disposition_identity(path)
+            problem = self._disposition_problem(path)
+            if problem:
+                raise OSError(problem)
+            self._recycle(path)
+            relative = self._relative(path).replace("\\", "/")
+            if self._note is not None:
+                self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
+            folder_of_path = os.path.abspath(os.path.dirname(path))
+            if (
+                self._defer_folder_closeout
+                and folder_of_path != os.path.abspath(self._day_folder)
+            ):
+                self._note_affected_folder(folder_of_path)
+
+        def dispose_folder(_person: str, folder_path: str) -> None:
+            promoted = PromotedDay(
+                person=person_name,
+                person_folder=folder,
+                day_file=final_path,
+                missing_seconds=healed.missing_seconds,
+                folders=source_folders or (folder,),
+            )
+            self._dispose_person_folder(promoted)
+
+        publisher = promotion_record.PromotionPublisher(
+            self._day_folder,
+            guard=self._guard_mutation,
+            scope=getattr(self, "_active_recording_exclusion", None),
+            prove_final=lambda path, record: prove_final(path),
+            record_outcome=record_outcome,
+            recycle=recycle,
+            dispose_folder=dispose_folder,
+            retire_prior_note=self._retire_prior_promotion_note,
+            check_guards=self._promotion_guard_problem,
+        )
+        publication = publisher.publish(
+            person=person_name,
+            staged_path=temporary_path,
+            final_path=final_path,
+            originals=authorized,
+            preserved_originals=preserved,
+            record_kind=NOTE_MERGED,
+            record_detail=record_detail,
+            token=None,
+            group_name=person_name,
+            source_folders=source_folders,
+            closeout_folders=source_folders,
+            proof=proof,
+            merge_roles=merge_roles,
+        )
+        if publication.status == "published":
+            if publication.disposal_pending:
+                detail = publication.reason or (
+                    "an authorized Original was not recycled"
+                )
+                message = (
+                    f"{person_name}: the day file is published; disposal pending "
+                    f"({detail})"
+                )
+                logger.warning(message)
+                self._run_messages.append(message)
+                if self._note is not None:
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_SKIPPED,
+                            path=publication.record.destination
+                            if publication.record is not None
+                            else os.path.basename(final_path),
+                            detail=f"published; disposal pending: {detail}",
+                        )
+                    )
+            return PromotedDay(
+                person=person_name,
+                person_folder=folder,
+                day_file=final_path,
+                missing_seconds=healed.missing_seconds,
+                folders=source_folders or (folder,),
+            )
+        reason = publication.reason or (
+            "the merged day file was not published, so every Original and the "
+            "prior result stay where they lie"
+        )
+        retained = _record_still_in_ledger(
+            self._day_folder,
+            publication.record.token
+            if publication.record is not None
+            else None,
+        )
+        if not retained and os.path.isfile(temporary_path):
+            self._remove_quietly(temporary_path)
+        return self._promotion_failed(
+            person_name, reason, self._relative(final_path)
         )
 
     def _promote_day_file_with_record(
@@ -12863,6 +14332,7 @@ class DayCleanup:
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
         built_pictures: bool = True,
+        proof: Optional[dict] = None,
     ) -> Union[PromotedDay, PersonResult]:
         """Bind the narrow promotion record before the ordinary move."""
         from . import promotion_record
@@ -12894,6 +14364,8 @@ class DayCleanup:
                 originals=bindings,
                 record_kind=record_kind,
                 record_detail=record_detail,
+                group_name=person_name if proof is not None else None,
+                proof=proof,
             )
             promotion_record.append_promotion_record(self._day_folder, record)
         except promotion_record.PromotionRecordError as error:
@@ -13069,9 +14541,21 @@ class DayCleanup:
                     person_name, prepare_problem, machine_fault=True
                 )
 
+        safety_problem = self._scope_safety_problem(
+            "publishing a day file"
+        )
+        if safety_problem:
+            return self._promotion_failed(
+                person_name,
+                safety_problem
+                + "; the built day file was not moved and every Original stays "
+                "where it lies",
+                self._relative(temporary_path),
+            )
         if self._file_ops is not None:
             try:
-                self._move_no_replace(temporary_path, final_path)
+                with self._scope_topology_context():
+                    self._move_no_replace(temporary_path, final_path)
                 if self._input_guard is not None:
                     self._input_guard.commit_move(temporary_path, final_path)
             except FileExistsError:
@@ -13097,9 +14581,10 @@ class DayCleanup:
                     )
                 raise
         else:
-            problem = move_into_place(
-                temporary_path, final_path, sleep=self._sleep
-            )
+            with self._scope_topology_context():
+                problem = move_into_place(
+                    temporary_path, final_path, sleep=self._sleep
+                )
             if isinstance(problem, FileExistsError):
                 return self._promotion_failed(
                     person_name,
@@ -13153,6 +14638,26 @@ class DayCleanup:
                     "moved, so it was not recorded and every Original stays "
                     "where it lies",
                     self._relative(final_path),
+                )
+
+            safety_problem = self._scope_safety_problem(
+                "recording a finished day file"
+            )
+            if safety_problem:
+                rollback = self._rollback_publication(
+                    final_path, temporary_path, identity_before, folder=folder
+                )
+                note_path = (
+                    self._relative(final_path)
+                    if rollback is not None and self._file_ops is not None
+                    else self._relative(temporary_path)
+                )
+                return self._promotion_failed(
+                    person_name,
+                    safety_problem
+                    + "; the result was not recorded and every Original stays "
+                    "where it lies",
+                    note_path,
                 )
 
             try:
@@ -13289,9 +14794,10 @@ class DayCleanup:
                     "left where it is."
                 )
                 return "the temporary name was occupied"
-            problem = move_into_place(
-                final_path, temporary_path, sleep=self._sleep
-            )
+            with self._scope_topology_context():
+                problem = move_into_place(
+                    final_path, temporary_path, sleep=self._sleep
+                )
             if problem is None:
                 return None
             logger.error(
@@ -13633,8 +15139,60 @@ class DayCleanup:
             pass
         return None
 
-    @_guarded_mutation("disposing a Person Folder")
     def _dispose_person_folder(self, promoted: PromotedDay) -> PersonResult:
+        """Dispose one Person Folder under its guard when not deferred."""
+        if self._defer_folder_closeout or self._android_policy():
+            if self._defer_folder_closeout:
+                self._pending_closeouts[promoted.person] = promoted
+                for folder in promoted.folders or (promoted.person_folder,):
+                    self._note_affected_folder(folder)
+                return PersonResult(person=promoted.person)
+            return self._dispose_person_folder_locked(promoted)
+        paths = []
+        if os.path.isdir(promoted.person_folder):
+            paths.extend(self._files_inside(promoted.person_folder))
+        try:
+            with self._group_recording_guard(
+                promoted.person,
+                paths,
+                extra_folders=promoted.folders or (promoted.person_folder,),
+            ) as scope:
+                if scope is not None:
+                    late = scope.late_source_problem()
+                    if late:
+                        sentence = TOP_OF_DAY_FOLDER_LEFT_SAID.format(
+                            person=promoted.person,
+                            count=len(paths) or 1,
+                            files=file_word(len(paths) or 1),
+                        )
+                        logger.warning(f"{promoted.person}: {late}")
+                        self._note.append_once(
+                            NoteRecord(
+                                NOTE_PROMOTED,
+                                path=self._relative(promoted.day_file),
+                                detail=late,
+                            )
+                        )
+                        return PersonResult(person=promoted.person)
+                    with scope.topology():
+                        return self._dispose_person_folder_locked(promoted)
+                return self._dispose_person_folder_locked(promoted)
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            result = self._recording_hold_result(
+                promoted.person,
+                "disposing a Person Folder",
+                error,
+                note_path=self._relative(promoted.day_file),
+            )
+            return PersonResult(
+                person=promoted.person,
+                handled=False,
+                reason=result.reason,
+                machine_fault=True,
+            )
+
+    @_guarded_mutation("disposing a Person Folder")
+    def _dispose_person_folder_locked(self, promoted: PromotedDay) -> PersonResult:
         """P6: send the folder to the bin, and only when it holds nothing.
 
         The file is already at the top and recorded, so this step can lose
@@ -13649,11 +15207,6 @@ class DayCleanup:
         closeout. Android and other callers keep the immediate single-folder
         behaviour unchanged.
         """
-        if self._defer_folder_closeout:
-            self._pending_closeouts[promoted.person] = promoted
-            for folder in promoted.folders or (promoted.person_folder,):
-                self._note_affected_folder(folder)
-            return PersonResult(person=promoted.person)
         left_inside = self._files_inside(promoted.person_folder)
         if left_inside:
             # The folder still holds something before its own trip to the bin.
@@ -13714,55 +15267,127 @@ class DayCleanup:
             key = exact_path_key(folder)
             promoted_here = pending_by_folder.get(key, [])
             person = promoted_here[0].person if promoted_here else ""
-            if person:
-                exact_folder = day_folders.person_folder_path(
-                    self._day_folder, person
-                )
-                if exact_path_key(exact_folder) == key:
-                    self._recycle_legacy_day_files(person)
             relative = self._relative(folder).replace("\\", "/")
             if not os.path.exists(folder):
                 results[key] = "gone"
                 continue
             try:
-                with os.scandir(folder) as entries:
-                    remaining = list(entries)
-            except OSError as error:
-                reason = f"could not be read ({_one_line(str(error))})"
-                results[key] = "retained:" + reason
-                self._folder_outcomes.append(
-                    f"{relative} - folder left in place because it {reason}"
+                paths = (
+                    self._files_inside(folder) if os.path.isdir(folder) else []
                 )
-                logger.warning(
-                    f"'{relative}' was left in place because it {reason}."
-                )
-                continue
-            if remaining:
-                count = len(remaining)
-                results[key] = f"left:{count}"
-                self._folder_outcomes.append(
-                    f"{relative} - folder left because it still holds {count} "
-                    f"{'entry' if count == 1 else 'entries'}"
-                )
-                continue
-            record = self._folder_records.get(key)
-            try:
-                current = os.lstat(folder)
-            except OSError as error:
-                reason = f"could not be read ({_one_line(str(error))})"
-                results[key] = "retained:" + reason
-                self._folder_outcomes.append(
-                    f"{relative} - folder left in place because it {reason}"
-                )
-                continue
-            if (
-                not stat_module.S_ISDIR(current.st_mode)
-                or is_reparse_point(current)
-                or record is None
-                or int(current.st_dev) != record.device
-                or int(current.st_ino) != record.inode
-            ):
-                reason = "it is not the same safe folder seen when the run began"
+                if person:
+                    paths.extend(self._legacy_day_files_in_folder(person))
+                with self._group_recording_guard(
+                    person or os.path.basename(folder),
+                    paths,
+                    extra_folders=[folder],
+                    include_person_folder=bool(person),
+                ) as scope:
+                    if person:
+                        exact_folder = day_folders.person_folder_path(
+                            self._day_folder, person
+                        )
+                        if exact_path_key(exact_folder) == key:
+                            self._recycle_legacy_day_files(person)
+                    if scope is not None:
+                        late = scope.late_source_problem()
+                        if late:
+                            results[key] = "retained:" + late
+                            self._folder_outcomes.append(
+                                f"{relative} - folder left in place because {late}"
+                            )
+                            logger.warning(
+                                f"'{relative}' was left in place because {late}."
+                            )
+                            continue
+                    topology = (
+                        scope.topology()
+                        if scope is not None
+                        and hasattr(scope, "topology")
+                        else nullcontext()
+                    )
+                    with topology:
+                        if not os.path.exists(folder):
+                            results[key] = "gone"
+                            continue
+                        try:
+                            with os.scandir(folder) as entries:
+                                remaining = list(entries)
+                        except OSError as error:
+                            reason = f"could not be read ({_one_line(str(error))})"
+                            results[key] = "retained:" + reason
+                            self._folder_outcomes.append(
+                                f"{relative} - folder left in place because it {reason}"
+                            )
+                            logger.warning(
+                                f"'{relative}' was left in place because it {reason}."
+                            )
+                            continue
+                        if remaining:
+                            count = len(remaining)
+                            results[key] = f"left:{count}"
+                            self._folder_outcomes.append(
+                                f"{relative} - folder left because it still holds {count} "
+                                f"{'entry' if count == 1 else 'entries'}"
+                            )
+                            continue
+                        record = self._folder_records.get(key)
+                        try:
+                            current = os.lstat(folder)
+                        except OSError as error:
+                            reason = f"could not be read ({_one_line(str(error))})"
+                            results[key] = "retained:" + reason
+                            self._folder_outcomes.append(
+                                f"{relative} - folder left in place because it {reason}"
+                            )
+                            continue
+                        if (
+                            not stat_module.S_ISDIR(current.st_mode)
+                            or is_reparse_point(current)
+                            or record is None
+                            or int(current.st_dev) != record.device
+                            or int(current.st_ino) != record.inode
+                        ):
+                            reason = "it is not the same safe folder seen when the run began"
+                            results[key] = "retained:" + reason
+                            self._folder_outcomes.append(
+                                f"{relative} - folder left in place because {reason}"
+                            )
+                            logger.warning(
+                                f"'{relative}' was left in place because {reason}."
+                            )
+                            continue
+                        try:
+                            self._recycle(folder)
+                        except Exception as error:
+                            reason = _one_line(str(error))
+                            results[key] = "stuck:" + reason
+                            self._folder_outcomes.append(
+                                f"{relative} - folder could not be moved to the recycle "
+                                f"bin ({reason})"
+                            )
+                            continue
+                        results[key] = "recycled"
+                        self._folder_outcomes.append(f"{relative} - folder recycled")
+            except _recording_exclusion().RecordingExclusionUnavailable as error:
+                if isinstance(error, _recording_exclusion().RecordingRootNotEnrolled):
+                    reason = (
+                        "recording safety could not be verified: " + str(error)
+                    )
+                elif isinstance(error, _recording_exclusion().RecordingInputBusy):
+                    reason = (
+                        "an input Clip is still open for writing or cannot be "
+                        "protected against a writer"
+                    )
+                elif isinstance(error, _recording_exclusion().RecordingExclusionBusy):
+                    reason = (
+                        "a recorder is starting or still writing a protected "
+                        "folder"
+                    )
+                else:
+                    reason = (
+                        "recording safety could not be verified: " + str(error)
+                    )
                 results[key] = "retained:" + reason
                 self._folder_outcomes.append(
                     f"{relative} - folder left in place because {reason}"
@@ -13771,28 +15396,16 @@ class DayCleanup:
                     f"'{relative}' was left in place because {reason}."
                 )
                 continue
-            reservation = self._folder_recording_hold(folder)
-            if reservation is not None:
-                results[key] = "retained:" + reservation
-                self._folder_outcomes.append(
-                    f"{relative} - folder left in place because {reservation}"
-                )
-                logger.info(
-                    f"'{relative}' was left in place because {reservation}."
-                )
-                continue
-            try:
-                self._recycle(folder)
             except Exception as error:
                 reason = _one_line(str(error))
-                results[key] = "stuck:" + reason
+                results[key] = "retained:" + reason
                 self._folder_outcomes.append(
-                    f"{relative} - folder could not be moved to the recycle "
-                    f"bin ({reason})"
+                    f"{relative} - folder left in place because {reason}"
+                )
+                logger.warning(
+                    f"'{relative}' was left in place because {reason}."
                 )
                 continue
-            results[key] = "recycled"
-            self._folder_outcomes.append(f"{relative} - folder recycled")
 
         # Write one PROMOTED sentence per finished day, in the wording existing
         # notes already use for a single folder.
@@ -14357,8 +15970,28 @@ class DayCleanup:
         ]
         return self._recyclable_pictureless_subset(candidates, person_name)
 
-    @_guarded_mutation("recycling settled stub Originals")
     def _recycle_settled_stubs(
+        self, person_name: str, pending: Sequence[str]
+    ) -> None:
+        """Recycle settled stubs under the exact group's scoped guard."""
+        if self._android_policy():
+            self._recycle_settled_stubs_locked(person_name, pending)
+            return
+        try:
+            with self._group_recording_guard(
+                person_name,
+                pending,
+                extra_folders=self._active_folders(),
+            ):
+                self._recycle_settled_stubs_locked(person_name, pending)
+        except _recording_exclusion().RecordingExclusionUnavailable as error:
+            result = self._recording_hold_result(
+                person_name, "recycling settled stub Originals", error
+            )
+            logger.warning(f"{person_name}: {result.reason}")
+
+    @_guarded_mutation("recycling settled stub Originals")
+    def _recycle_settled_stubs_locked(
         self, person_name: str, pending: Sequence[str]
     ) -> None:
         """Recycle proved stubs and audio-only broken Clips after a settled day."""
@@ -17001,7 +18634,7 @@ class DayCleanup:
             ) = self._sound_correction_inputs(
                 review, cleanup_checks, facts=facts, include_day=True
             )
-            candidate_path = os.path.join(
+            candidate_path = self._owned_scratch_file(
                 folder,
                 f"{TEMP_PREFIX}{self._run_token}-sound-"
                 f"{os.path.basename(final_path)}",
@@ -17405,6 +19038,42 @@ class DayCleanup:
                 require_exact=exact_required,
             )
 
+        silenced_originals = (
+            [unit.original] if facts.sound_needs_fill and not unit.piece else []
+        )
+        exact_route = ""
+        if exact_required:
+            exact_route = str(getattr(exact_review, "route", "") or "")
+            if not exact_route:
+                exact_route = "native" if copied_picture else "retimed"
+        proof_facts = self._single_proof_facts(
+            healed,
+            unit,
+            day_box,
+            facts,
+            accounting,
+            exact_required=exact_required,
+            exact_route=exact_route,
+            silenced=silenced_originals,
+            copied_picture=copied_picture,
+        )
+        if self._staging_proof_hook is not None:
+            self._staging_proof_hook(
+                {
+                    "unit": unit,
+                    "facts": facts,
+                    "day_box": day_box,
+                    "accounting": accounting,
+                    "copied_picture": copied_picture,
+                    "picture_seconds": picture_seconds,
+                    "repaired": repaired,
+                    "exact_required": exact_required,
+                    "proof_only": proof_only,
+                    "correction_expectation": dict(correction_expectation_holder),
+                    "exact_review": exact_review,
+                    "proof": proof_facts,
+                }
+            )
         outcome = self._promote_day_file(
             person_name,
             healed,
@@ -17416,11 +19085,8 @@ class DayCleanup:
             # finished file's, which may carry one extra sound frame.
             day_detail,
             prove_final_single,
-            silenced=(
-                [unit.original]
-                if facts.sound_needs_fill and not unit.piece
-                else []
-            ),
+            silenced=silenced_originals,
+            proof=proof_facts,
         )
         if isinstance(outcome, (PromotedDay, StagedDay)):
             self._remember_day_look(
@@ -18984,7 +20650,13 @@ class DayCleanup:
     # ------------------------------------------------------------------
 
     def _finish_several_units(
-        self, person_name: str, healed: HealedPerson
+        self,
+        person_name: str,
+        healed: HealedPerson,
+        *,
+        final_path_override: Optional[str] = None,
+        folder_override: Optional[str] = None,
+        merge_roles: Optional[Mapping[str, object]] = None,
     ) -> Union[PromotedDay, PersonResult]:
         """Turn two or more units into exactly one Merged Clip for the day.
 
@@ -19021,6 +20693,9 @@ class DayCleanup:
         A give-up removes only the half-written output, the groups and the copies
         this step wrote, and leaves every Original exactly where it lies.
         """
+        from . import cleanup_checks
+        from . import promotion_record
+
         units = list(healed.units)
         originals = list(healed.originals)
         if len(units) < 2:
@@ -19034,8 +20709,12 @@ class DayCleanup:
             )
 
         first = units[0]
-        folder = os.path.dirname(first.path)
-        final_path = os.path.join(
+        folder = (
+            os.path.abspath(folder_override)
+            if folder_override
+            else os.path.dirname(first.path)
+        )
+        final_path = final_path_override or os.path.join(
             self._day_folder, day_file_name(person_name, first.name)
         )
         temporary_path = self._day_temporary_path(folder, final_path)
@@ -19134,8 +20813,13 @@ class DayCleanup:
                             require_exact=batch.exact_required,
                             capture=capture,
                         )
-                    if problem is None and capture.get("exact_required"):
-                        join_proof_state["exact_required"] = True
+                    if problem is None:
+                        if capture.get("exact_required"):
+                            join_proof_state["exact_required"] = True
+                        if capture.get("accounting") is not None:
+                            join_proof_state["accounting"] = capture.get(
+                                "accounting"
+                            )
                 except BaseException:
                     self._remove_quietly(temporary_path)
                     self._drop_scratch(scratch, before)
@@ -19207,24 +20891,78 @@ class DayCleanup:
                 return None
             return say_plainly(failure.plain, failure.detail)
 
-        outcome = self._promote_day_file(
-            person_name,
-            healed,
-            temporary_path,
-            final_path,
-            NOTE_MERGED,
-            record_detail,
-            prove_final,
-            # A whole Clip with no usable sound is declared by the promotion, as
-            # the one-Clip path declares it. A piece's rescue was declared by the
-            # ladder against the Clip it came from, so a scratch path never
-            # reaches the note.
-            silenced=[
-                clip.original
-                for clip in batch.survivors
-                if clip.facts.sound_needs_fill and not clip.piece
-            ],
-        )
+        silenced_originals = [
+            clip.original
+            for clip in batch.survivors
+            if clip.facts.sound_needs_fill and not clip.piece
+        ]
+        merge_accounting = join_proof_state.get("accounting")
+        if merge_accounting is None:
+            merge_accounting = self._day_accounting(
+                healed,
+                kept_seconds=sum(
+                    (Fraction(measure.pictures, int(cleanup_checks.FRAME_RATE))
+                     for measure in batch.measurements),
+                    Fraction(0),
+                ),
+            )
+        try:
+            proof_facts = self._merge_proof_facts(
+                healed,
+                batch,
+                groups,
+                day_box,
+                merge_accounting,
+                exact_required=bool(join_proof_state.get("exact_required")),
+                exact_route=(
+                    "joined" if join_proof_state.get("exact_required") else ""
+                ),
+                silenced=silenced_originals,
+            )
+        except promotion_record.PromotionRecordError as error:
+            self._remove_quietly(temporary_path)
+            return self._fail_merge(
+                person_name,
+                len(originals),
+                final_path,
+                Failure(
+                    plain=(
+                        "the recorded join partition could not be bound to "
+                        "the sealed copies"
+                    ),
+                    detail=_one_line(str(error)),
+                ),
+                expected_pictures,
+            )
+        if merge_roles is not None:
+            outcome = self._publish_merged_day(
+                person_name,
+                healed,
+                temporary_path,
+                final_path,
+                folder,
+                record_detail,
+                prove_final,
+                silenced_originals,
+                proof_facts,
+                merge_roles,
+            )
+        else:
+            outcome = self._promote_day_file(
+                person_name,
+                healed,
+                temporary_path,
+                final_path,
+                NOTE_MERGED,
+                record_detail,
+                prove_final,
+                # A whole Clip with no usable sound is declared by the promotion, as
+                # the one-Clip path declares it. A piece's rescue was declared by the
+                # ladder against the Clip it came from, so a scratch path never
+                # reaches the note.
+                silenced=silenced_originals,
+                proof=proof_facts,
+            )
         if isinstance(outcome, (PromotedDay, StagedDay)):
             self._remember_day_look(
                 person_name,
@@ -20204,6 +21942,7 @@ class DayCleanup:
                 exact=exact,
                 ordinary_verdict=ordinary_verdict,
                 verdict=verdict,
+                accounting=accounting,
             )
         if verdict.passed:
             self._note_accepted_band(verdict, output_path)
@@ -20410,6 +22149,23 @@ class DayCleanup:
 
     @_guarded_mutation("recycling Originals")
     def _recycle_and_record(self, originals: Sequence[str]) -> None:
+        safety_problem = self._scope_safety_problem(
+            "disposing authorized Originals"
+        )
+        if safety_problem:
+            logger.warning(safety_problem)
+            if self._note is not None:
+                for original in originals or ():
+                    relative = self._relative(original)
+                    self._note.append_once(
+                        NoteRecord(
+                            NOTE_SKIPPED,
+                            path=relative,
+                            detail="published; disposal pending because "
+                            + safety_problem,
+                        )
+                    )
+            return
         """Recycle every Original, and write the note's own lines for what happened.
 
         One owner for the three steps that finish a day's disposal, because the
@@ -20431,6 +22187,17 @@ class DayCleanup:
             unique.append(original)
         for original in unique:
             relative = self._relative(original)
+            safety = self._scope_safety_problem(
+                "disposing authorized Originals"
+            )
+            if safety:
+                detail = "published; disposal pending because " + safety
+                logger.warning(f"'{relative}': {detail}.")
+                if self._note is not None:
+                    self._note.append_once(
+                        NoteRecord(NOTE_SKIPPED, path=relative, detail=detail)
+                    )
+                continue
             problem = self._disposition_problem(original)
             if problem is not None:
                 logger.warning(
@@ -20462,7 +22229,11 @@ class DayCleanup:
             # the moves that really happened, and absence is never a move mark.
             if self._note is not None:
                 self._note.append(NoteRecord(NOTE_RECYCLED, path=relative))
-            if self._defer_folder_closeout:
+            if (
+                self._defer_folder_closeout
+                and os.path.abspath(os.path.dirname(original))
+                != os.path.abspath(self._day_folder)
+            ):
                 self._note_affected_folder(os.path.dirname(original))
     def _fail_merge(
         self,
@@ -20925,13 +22696,25 @@ class DayCleanup:
         Only files older than an hour are removed: a younger one may belong to a
         second cleanup run that is working right now, and deleting a file
         another process is writing would be the one mistake this program exists
-        to avoid. Returns True when at least one file was removed.
+        to avoid. Each removal holds the matching physical folder/group guard
+        (or the screen namespace guard for a top-level temporary file).
+        Returns True when at least one file was removed.
         """
         now = self._wall_clock().timestamp()
         removed = False
+        from . import promotion_record
+
+        ledger_owned = {
+            item.replace("\\", "/").casefold()
+            for item in promotion_record.ledger_owned_paths(self._day_folder)
+        }
+        day_absolute = os.path.abspath(self._day_folder)
         for path in self._all_files():
             name = os.path.basename(path)
             if not name.startswith(TEMP_PREFIX):
+                continue
+            relative = self._relative(path).replace("\\", "/")
+            if relative.casefold() in ledger_owned:
                 continue
             try:
                 age = now - os.path.getmtime(path)
@@ -20939,9 +22722,45 @@ class DayCleanup:
                 continue
             if age < STALE_TEMP_SECONDS:
                 continue
-            self._remove_quietly(path)
+            folder = os.path.dirname(os.path.abspath(path))
+            try:
+                if os.path.normcase(folder) == os.path.normcase(day_absolute):
+                    with self._day_namespace_recording_guard() as scope:
+                        if scope is not None:
+                            with scope.topology():
+                                self._remove_quietly(path)
+                        else:
+                            self._remove_quietly(path)
+                else:
+                    top = os.path.relpath(folder, day_absolute).split(os.sep)[0]
+                    with self._group_recording_guard(
+                        top,
+                        [path],
+                        extra_folders=[folder],
+                        include_person_folder=False,
+                        group_name=top,
+                    ) as scope:
+                        if scope is not None:
+                            late = scope.late_source_problem()
+                            if late:
+                                raise _recording_exclusion().RecordingExclusionUnavailable(
+                                    late
+                                )
+                            with scope.topology():
+                                self._remove_quietly(path)
+                        else:
+                            self._remove_quietly(path)
+            except _recording_exclusion().RecordingExclusionUnavailable as error:
+                message = (
+                    f"The leftover temporary file '{relative}' was left in "
+                    "place because recording safety could not be verified: "
+                    f"{error}"
+                )
+                logger.warning(message)
+                self._run_messages.append(message)
+                continue
             removed = True
-            logger.info(f"Removed the leftover temporary file '{self._relative(path)}'.")
+            logger.info(f"Removed the leftover temporary file '{relative}'.")
         return removed
 
     def _all_files(self) -> List[str]:
@@ -20951,6 +22770,43 @@ class DayCleanup:
             for name in names:
                 files.append(os.path.join(root, name))
         return files
+
+    @staticmethod
+    def _discovery_path_key(path: str) -> str:
+        absolute = os.path.abspath(path)
+        folder = os.path.dirname(absolute)
+        if directory_is_case_sensitive(folder):
+            return absolute
+        return os.path.normcase(absolute)
+
+    def _snapshot_day_files(self) -> set:
+        """Remember non-temporary files seen before authoritative work."""
+        return {
+            self._discovery_path_key(path)
+            for path in self._all_files()
+            if not os.path.basename(path).startswith(TEMP_PREFIX)
+        }
+
+    def _discovery_late_problem(self, scope) -> str:
+        """Return a hold when a new file appeared since discovery."""
+        known = getattr(self, "_discovery_file_snapshot", None)
+        if known is None or scope is None:
+            return ""
+        for folder in getattr(scope, "source_folders", ()) or ():
+            if not folder or not os.path.isdir(folder):
+                continue
+            for root, _dirs, names in os.walk(folder):
+                for name in sorted(names):
+                    if name.startswith(TEMP_PREFIX):
+                        continue
+                    path = os.path.join(root, name)
+                    if self._discovery_path_key(path) not in known:
+                        return (
+                            "a late or changed input appeared in a protected "
+                            f"source folder ('{name}'), so nothing further was "
+                            "changed"
+                        )
+        return ""
 
     @staticmethod
     def _is_bookkeeping(path: str) -> bool:
