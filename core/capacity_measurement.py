@@ -39,8 +39,8 @@ EXIT_MALFORMED = 2
 PLAN_DEFAULT = "default-focus-pair-mixed"
 PLAN_EXPLICIT = "explicit-cumulative"
 
-GENERATOR_ID = "ffmpeg-lavfi-disposable-v1"
-GENERATOR_VERSION = 1
+GENERATOR_ID = "ffmpeg-lavfi-gradients-testsrc2-v2"
+GENERATOR_VERSION = 2
 FIXTURE_SEED = 20261228
 FIXTURE_PICTURE_COUNT = 6000
 FIXTURE_PICTURE_RATE = 30
@@ -697,6 +697,21 @@ def _windows_driver_fields(instance_id: str) -> Tuple[str, str]:
                 driver_version = str(winreg.QueryValueEx(key, "DriverVersion")[0])
             except OSError:
                 driver_version = ""
+        # The device instance's DriverVersion value is often absent; the
+        # installed version lives under the class key named by Driver.
+        if driver_id and not driver_version:
+            class_path = (
+                rf"SYSTEM\CurrentControlSet\Control\Class\{driver_id}"
+            )
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE, class_path
+                ) as key:
+                    driver_version = str(
+                        winreg.QueryValueEx(key, "DriverVersion")[0]
+                    )
+            except OSError:
+                driver_version = ""
         return driver_id, driver_version
     except Exception:
         return "", ""
@@ -868,9 +883,20 @@ class BenchmarkBackend:
 
 def build_fixture_command(tool_path: str, variant: dict, output_path: str) -> List[str]:
     duration = FIXTURE_SECONDS
+    # FFmpeg 9.0 testsrc2 has no seed option and gradients only becomes
+    # reproducible when its colours are explicit.  Compose a moving seeded
+    # gradient (changes in brightness/colour) with testsrc2's moving fine
+    # detail, using fixed bitexact encoding options so every run generates
+    # the same fixture.
     video_source = (
-        f"testsrc2=size={variant['width']}x{variant['height']}:rate={variant['picture_rate']}"
-        f":duration={duration}:seed={FIXTURE_SEED}"
+        f"gradients=size={variant['width']}x{variant['height']}"
+        f":rate={variant['picture_rate']}:duration={duration}"
+        f":seed={FIXTURE_SEED}:speed=0.05"
+        ":c0=0x112233:c1=0xcc8844:c2=0x44aaee:c3=0xaa2288"
+        ":nb_colors=4[bg];"
+        f"testsrc2=size={variant['width']}x{variant['height']}"
+        f":rate={variant['picture_rate']}:duration={duration}[fg];"
+        "[bg][fg]blend=all_mode=overlay:all_opacity=0.5"
     )
     audio_source = (
         f"sine=frequency=440:sample_rate={variant['sound_sample_rate']}"
@@ -1064,7 +1090,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
             processes[job.target_key + "|" + output_path] = process
             buffer = diagnostics[job.target_key + "|" + output_path]
 
-            def drain(stream, key):
+            def drain(stream, key, buffer):
                 try:
                     while True:
                         chunk = stream.readline()
@@ -1093,7 +1119,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
 
             reader = threading.Thread(
                 target=drain,
-                args=(process.stdout, job.target_key + "|" + output_path),
+                args=(process.stdout, job.target_key + "|" + output_path, buffer),
                 daemon=True,
             )
             reader.start()
