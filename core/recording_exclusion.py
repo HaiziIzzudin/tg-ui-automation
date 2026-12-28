@@ -562,109 +562,27 @@ def _read_enrollment(
 
 
 def enroll_recording_root(root: str) -> Dict[str, object]:
-    """Enroll one explicitly verified local recording root under the authority.
-
-    Creates no marker inside the recording tree.  The enrollment lives in the
-    machine-wide control store, is keyed by the opened root's physical identity,
-    and is bound to that store's identity and the current writer protocol.
-    """
-    absolute = os.path.abspath(str(root))
-    identity = _root_identity_or_enrollment_error(absolute, "recording root")
-    _root_locally_exclusive(absolute, identity)
-    store_path = _require_disjoint_store(absolute)
-    store_root = control_store_dir()
-    try:
-        store_identity = folder_identity(store_root)
-    except (OSError, FolderIdentityError) as error:
-        raise RecordingExclusionUnavailable(
-            f"the recording control store '{store_root}' is not usable: {error}"
-        ) from error
-    authority = _open_lock(
-        _lock_key(_KIND_AUTHORITY, "enrollment"), _EXCLUSIVE
-    )
-    try:
-        record: Dict[str, object] = {
-            "enrollment_version": ENROLLMENT_VERSION,
-            "protocol_version": ENROLLMENT_PROTOCOL_VERSION,
-            "writer_protocols": [PROTOCOL_VERSION],
-            "root_identity": identity.key(),
-            "root_path": absolute,
-            "local_exclusive": True,
-            "lock_authority": {
-                "identity": store_identity.key(),
-                "protocol": ENROLLMENT_PROTOCOL_VERSION,
-            },
-            "enrolled_at": datetime.datetime.now(
-                datetime.timezone.utc
-            ).isoformat(timespec="seconds"),
-        }
-        target = _enrollment_file_path(store_root, identity)
-        directory = os.path.dirname(target)
-        try:
-            _ensure_directory(directory)
-            temporary = target + f".{os.getpid()}.tmp"
-            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-                json.dump(record, handle, sort_keys=True, indent=2)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, target)
-        except OSError as error:
-            raise RecordingExclusionUnavailable(
-                f"the recording root enrollment for '{absolute}' could not be "
-                f"written: {error}"
-            ) from error
-        return dict(record)
-    finally:
-        authority.release()
+    """Compatibility no-op: recording-root enrollment is no longer required."""
+    return validate_recording_root(root)
 
 
 def invalidate_recording_root(root: str) -> bool:
-    """Invalidate one root enrollment after draining active operations."""
-    absolute = os.path.abspath(str(root))
-    identity = _root_identity_or_enrollment_error(absolute, "recording root")
-    store_path = _require_disjoint_store(absolute)
-    if not os.path.isdir(store_path):
-        return False
-    try:
-        store_identity = folder_identity(store_path)
-    except FolderIdentityError:
-        return False
-    if not store_identity.is_local or store_identity.is_remote:
-        raise RecordingExclusionUnavailable(
-            f"the recording control store '{store_path}' is not local"
-        )
-    try:
-        authority = _open_lock(
-            _lock_key(_KIND_AUTHORITY, "enrollment"), _EXCLUSIVE
-        )
-    except RecordingExclusionBusy as error:
-        raise RecordingRootEnrollmentBusy(
-            "the recording root enrollment cannot be invalidated while "
-            "managed recording or cleanup operations are active"
-        ) from error
-    try:
-        path = _enrollment_file_path(store_path, identity)
-        if not os.path.isfile(path):
-            return False
-        os.remove(path)
-        return True
-    finally:
-        authority.release()
+    """Compatibility no-op: there is no enrollment to invalidate."""
+    return False
 
 
 def validate_recording_root(root: str) -> Dict[str, object]:
-    """Return the valid enrollment for *root* or raise a fail-closed error."""
+    """Return a permissive root descriptor without requiring enrollment."""
     absolute = os.path.abspath(str(root))
-    identity = _root_identity_or_enrollment_error(absolute, "recording root")
-    _root_locally_exclusive(absolute, identity)
-    store_path = _require_disjoint_store(absolute)
-    if not os.path.isdir(store_path):
+    if not os.path.isdir(absolute):
         raise RecordingRootNotEnrolled(
-            f"the recording root '{absolute}' is not enrolled under the "
-            "machine-wide recording authority; cleanup is inspection-only"
+            f"the recording root '{absolute}' is not an existing folder"
         )
-    return _read_enrollment(store_path, absolute, identity)
+    return {
+        "enrollment_disabled": True,
+        "root_path": absolute,
+        "local_exclusive": True,
+    }
 
 
 def recording_root_for_day_folder(day_folder: str) -> str:

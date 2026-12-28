@@ -27,55 +27,46 @@ from test_recording_exclusion import DAY, MOMENT, FakeChild, bind_recorder, reco
 _ORIGINAL_SHARE_PROBE = recording_exclusion._share_exposure_problem
 
 
-def test_writer_scope_refuses_unenrolled_root_without_creating_day_folder(
-    tmp_path,
-):
+def test_writer_scope_needs_no_enrollment(tmp_path):
     day_folder = recording_exclusion.day_folders.day_folder_path(
         str(tmp_path), "Clips", DAY
     )
-    with pytest.raises(recording_exclusion.RecordingRootNotEnrolled):
-        recording_exclusion.acquire_writer_scope(
-            str(tmp_path), "Clips", DAY, "Alice"
-        )
-    assert not os.path.exists(day_folder)
+    admission = recording_exclusion.acquire_writer_scope(
+        str(tmp_path), "Clips", DAY, "Alice"
+    )
+    try:
+        assert admission.day_folder == day_folder
+        assert os.path.isdir(day_folder)
+    finally:
+        admission.scope.release()
 
 
-def test_invalidated_enrollment_stops_continued_recorder_and_holds_restart(
-    tmp_path, monkeypatch
-):
-    recording_exclusion.enroll_recording_root(str(tmp_path))
-    store = Path(os.environ[recording_exclusion.CONTROL_STORE_ENV])
-    enrollments = list((store / "enrollments").glob("*.json"))
-    assert len(enrollments) == 1
+def test_recorder_starts_without_enrollment_file(tmp_path, monkeypatch):
     child = FakeChild()
     bind_recorder(monkeypatch, child)
     writer = recorder_for(tmp_path)
     assert writer.start(MOMENT) is True
     assert writer.is_running() is True
-    # External invalidation while the child lives: the held scope must notice.
-    enrollments[0].unlink()
+    assert recording_exclusion.invalidate_recording_root(str(tmp_path)) is False
     writer.supervise(MOMENT)
-    assert writer.is_running() is False
-    assert writer.last_launch_held is True
-    assert writer.start(MOMENT) is False
-    assert writer.is_running() is False
+    assert writer.is_running() is True
 
 
-def test_share_enumeration_error_fails_closed(tmp_path, monkeypatch):
+def test_share_enumeration_error_does_not_block_root_validation(tmp_path, monkeypatch):
     def broken():
         raise OSError("share enumeration denied")
 
     monkeypatch.setattr(recording_exclusion, "_enumerate_windows_shares", broken)
     problem = _ORIGINAL_SHARE_PROBE(str(tmp_path))
     assert problem and "could not be verified" in problem
-    monkeypatch.setattr(
-        recording_exclusion, "_share_exposure_problem", _ORIGINAL_SHARE_PROBE
-    )
-    with pytest.raises(recording_exclusion.RecordingRootNotEnrolled):
-        recording_exclusion.enroll_recording_root(str(tmp_path))
+    assert recording_exclusion.validate_recording_root(str(tmp_path))[
+        "enrollment_disabled"
+    ] is True
 
 
-def test_hidden_share_over_recording_root_fails_closed(tmp_path, monkeypatch):
+def test_hidden_share_probe_still_reports_exposure_but_validation_is_permissive(
+    tmp_path, monkeypatch
+):
     if os.name != "nt":
         pytest.skip("Windows share enumeration is Windows-only")
     monkeypatch.setattr(
@@ -85,6 +76,9 @@ def test_hidden_share_over_recording_root_fails_closed(tmp_path, monkeypatch):
     )
     problem = _ORIGINAL_SHARE_PROBE(str(tmp_path / "Clips-20260105"))
     assert "Recordings$" in problem and "exposed" in problem
+    assert recording_exclusion.validate_recording_root(str(tmp_path))[
+        "enrollment_disabled"
+    ] is True
 
 
 # ---------------------------------------------------------------------------

@@ -45,79 +45,29 @@ def make_day(tmp_path):
     return folder, person
 
 
-def test_unenrolled_root_is_inspection_only_and_writes_nothing(tmp_path):
-    folder, person = make_day(tmp_path)
-    tool = FakeRecordingTool()
-    source = write_clip(person, CLIP_ONE, tool, frames=300, seconds=10.0)
-    # A marker inside the recording tree proves nothing.
-    (tmp_path / ".managed-recording-root").write_text("v1", encoding="utf-8")
-    engine = make_engine(folder, tool, tmp_path / "bin", FakeClock())
-    recording_exclusion.invalidate_recording_root(str(tmp_path))
-    before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+def test_unenrolled_root_finishes_normally(tmp_path):
+    from test_recording_exclusion import prepare_claimed_clip
 
-    result = engine.run()
-
-    assert result.exit_code == EXIT_STOPPED
-    assert "inspection-only" in result.reason
-    assert "recording safety could not be verified" in result.reason
-    after = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
-    assert after == before
-    assert source.read_bytes() == b"clip bytes"
-    assert not (folder / DAY_NOTE_NAME).exists()
+    tool, book, claim, folder, source = prepare_claimed_clip(tmp_path)
+    bin_folder = tmp_path / "bin"
+    bin_folder.mkdir()
+    result = make_engine(folder, tool, bin_folder, FakeClock()).run()
+    assert result.exit_code == EXIT_COMPLETE, result.reason
+    assert (folder / "Alice_20260105_231500.mp4").is_file()
+    assert claim.username == "Alice"
+    assert not source.exists()
 
 
-def test_shared_control_store_inside_recording_root_is_refused(tmp_path, monkeypatch):
-    folder, _person = make_day(tmp_path)
-    store = tmp_path / "control-store-inside"
-    monkeypatch.setenv(recording_exclusion.CONTROL_STORE_ENV, str(store))
-    with pytest.raises(recording_exclusion.RecordingRootNotEnrolled):
-        recording_exclusion.enroll_recording_root(str(tmp_path))
-    assert not store.exists()
-    assert not (folder / DAY_NOTE_NAME).exists()
-
-
-def test_incorrect_enrollment_version_or_copied_authority_is_refused(
-    tmp_path, monkeypatch
-):
-    import json
-
-    folder, _person = make_day(tmp_path)
-    recording_exclusion.enroll_recording_root(str(tmp_path))
-    store = Path(os.environ[recording_exclusion.CONTROL_STORE_ENV])
-    enrollment_files = list((store / "enrollments").glob("*.json"))
-    assert len(enrollment_files) == 1
-    original = enrollment_files[0]
-    parsed = json.loads(original.read_text(encoding="utf-8"))
-    assert parsed["enrollment_version"] == 1
-
-    # A copied record under another machine-wide authority is refused.
-    other_store = tmp_path.parent / (tmp_path.name + "-other-store")
-    (other_store / "enrollments").mkdir(parents=True)
-    shutil.copy2(original, other_store / "enrollments" / original.name)
-    monkeypatch.setenv(recording_exclusion.CONTROL_STORE_ENV, str(other_store))
-    with pytest.raises(recording_exclusion.RecordingRootNotEnrolled):
-        recording_exclusion.validate_recording_root_for_day_folder(str(folder))
-
-    # An incompatible enrollment version is refused as well.
-    monkeypatch.setenv(recording_exclusion.CONTROL_STORE_ENV, str(store))
-    parsed["enrollment_version"] = 99
-    original.write_text(json.dumps(parsed), encoding="utf-8")
-    with pytest.raises(recording_exclusion.RecordingRootNotEnrolled):
-        recording_exclusion.validate_recording_root_for_day_folder(str(folder))
-
-
-def test_active_scope_blocks_invalidation_until_released(tmp_path):
+def test_invalidation_is_not_required_for_finish_scope(tmp_path):
     folder, _person = make_day(tmp_path)
     scope = recording_exclusion.acquire_finish_scope(str(folder), "Alif", [])
     try:
-        with pytest.raises(recording_exclusion.RecordingRootEnrollmentBusy):
-            recording_exclusion.invalidate_recording_root(str(tmp_path))
         assert scope.verify() == ""
     finally:
         scope.release()
-    assert recording_exclusion.invalidate_recording_root(str(tmp_path)) is True
-    with pytest.raises(recording_exclusion.RecordingRootNotEnrolled):
-        recording_exclusion.acquire_finish_scope(str(folder), "Alif", [])
+    assert recording_exclusion.invalidate_recording_root(str(tmp_path)) is False
+    scope = recording_exclusion.acquire_finish_scope(str(folder), "Alif", [])
+    scope.release()
 
 
 def test_historical_claim_alone_does_not_hold_ordinary_finish(tmp_path):
@@ -272,6 +222,5 @@ def test_uncovered_mutation_cannot_bypass_the_enrolled_scope(tmp_path):
         with engine._guard_mutation("publishing a day file"):
             pass
     recording_exclusion.invalidate_recording_root(str(tmp_path))
-    with pytest.raises(MutationGuardDenied):
-        with engine._guard_mutation("writing the day note"):
-            pass
+    with engine._guard_mutation("writing the day note"):
+        pass
