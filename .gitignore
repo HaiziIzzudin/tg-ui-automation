@@ -28,3 +28,6 @@ PROMPT.md
 # tests
 
 venv
+
+# Ultra-parallel capacity profiles (local measurements)
+cleanup-capacity/

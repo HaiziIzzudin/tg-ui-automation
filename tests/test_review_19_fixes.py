@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from core import (
+    capacity_profile as cp,
     cleanup_engine,
     clip_normalizer,
     hardware_encoding as hw,
@@ -385,3 +386,112 @@ def test_case_sensitive_sibling_stays_distinct_and_is_late(tmp_path):
         )
         is None
     )
+
+
+# ---------------------------------------------------------------------------
+# Human-readable capacity policy and project-folder location
+# ---------------------------------------------------------------------------
+
+def test_default_capacity_root_is_in_project_folder(monkeypatch):
+    monkeypatch.delenv("CLEANUP_CAPACITY_ROOT", raising=False)
+    root = Path(cp.default_capacity_root())
+    assert root.name == "cleanup-capacity"
+    assert root.parent.name == "tg-ui-automation"
+
+
+def test_human_policy_derives_total_and_adapter_and_accepts_any_output_ratio(
+    monkeypatch,
+):
+    import json
+
+    monkeypatch.setenv("LONGEST_SIDE", "1000")
+    monkeypatch.setenv("SHORTEST_SIDE", "700")
+    clip_normalizer.refresh_resolution()
+    assert cp.box_dimensions_text("wide") == "1000x700"
+    assert cp.box_dimensions_text("portrait") == "700x1000"
+    assert cp.box_dimensions_text("square") == "1000x1000"
+    adapter = "pci-" + "a" * 64
+    other = "pci-" + "b" * 64
+    key = f"{adapter}/hevc_nvenc/wide"
+    evidence = {
+        "measurement_id": "12345678-1234-4123-8123-123456789abc",
+        "environment": {
+            "adapters": {
+                adapter: {"display_name": "NVIDIA Friendly Name"},
+                other: {"display_name": "AMD Friendly Name"},
+            }
+        },
+        "targets": {key: {}},
+    }
+    policy = {
+        "schema_version": 2,
+        "measurement_id": evidence["measurement_id"],
+        "evidence_digest": "b" * 64,
+        "requested": {
+            "limits": [
+                {
+                    "adapter": "NVIDIA Friendly Name",
+                    "adapter_id": adapter,
+                    "encoder": "hevc_nvenc",
+                    "picture": "1000x700",
+                    "slots": 2,
+                }
+            ]
+        },
+    }
+    internal = cp.validate_policy(policy, evidence, "b" * 64)
+    assert internal["requested"]["total_slots"] == 2
+    assert internal["requested"]["adapter_slots"] == {adapter: 2}
+    assert internal["requested"]["target_slots"] == {key: 2}
+    rendered = cp.policy_file_bytes(internal, evidence, "b" * 64)
+    text = rendered.decode("utf-8")
+    assert "\n  " in text and text.endswith("\n")
+    parsed = json.loads(text)
+    assert parsed["schema_version"] == 2
+    assert "total_slots" not in text
+    assert "adapter_slots" not in text
+    assert "target_slots" not in text
+    assert parsed["requested"]["limits"] == [
+        {
+            "adapter": "NVIDIA Friendly Name",
+            "adapter_id": adapter,
+            "encoder": "hevc_nvenc",
+            "picture": "1000x700",
+            "slots": 2,
+        }
+    ]
+
+
+def test_policy_rejects_unknown_output_ratio_and_duplicate_rows():
+    import json
+
+    adapter = "pci-" + "a" * 64
+    evidence = {
+        "measurement_id": "12345678-1234-4123-8123-123456789abc",
+        "environment": {"adapters": {adapter: {}}},
+        "targets": {f"{adapter}/hevc_nvenc/wide": {}},
+    }
+    base = {
+        "schema_version": 2,
+        "measurement_id": evidence["measurement_id"],
+        "evidence_digest": "b" * 64,
+        "requested": {
+            "limits": [
+                {
+                    "adapter": "NVIDIA",
+                    "adapter_id": adapter,
+                    "encoder": "hevc_nvenc",
+                    "picture": cp.box_dimensions_text("wide"),
+                    "slots": 1,
+                }
+            ]
+        },
+    }
+    bad = json.loads(json.dumps(base))
+    bad["requested"]["limits"][0]["picture"] = "1234x567"
+    with pytest.raises(cp.CapacityFormatError):
+        cp.validate_policy(bad, evidence, "b" * 64)
+    dup = json.loads(json.dumps(base))
+    dup["requested"]["limits"].append(dict(dup["requested"]["limits"][0]))
+    with pytest.raises(cp.CapacityFormatError):
+        cp.validate_policy(dup, evidence, "b" * 64)

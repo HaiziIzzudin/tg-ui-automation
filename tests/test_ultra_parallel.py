@@ -137,7 +137,7 @@ def no_side_effects(tmp_path, monkeypatch):
             AssertionError("ultra-parallel acquired a Day Folder lease")
         ),
     )
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("CLEANUP_CAPACITY_ROOT", str(tmp_path / "capacity-profile"))
     monkeypatch.setenv("CLEANUP_GATE", "off")
     root = logging.getLogger()
     saved_handlers = list(root.handlers)
@@ -392,7 +392,7 @@ class TestBareInventory:
         assert daily_cleanup.main(["--ultra-parallel"]) == EXIT_COMPLETE
 
         assert not log_path.exists()
-        assert not (tmp_path / "local-app-data").exists()
+        assert not (tmp_path / "capacity-profile").exists()
         capsys.readouterr()
 
 
@@ -457,7 +457,7 @@ class TestUltraArguments:
         assert calls == []
         captured = capsys.readouterr()
         assert (captured.out + captured.err).strip()
-        assert not (Path(os.environ["LOCALAPPDATA"])).exists()
+        assert not (Path(os.environ["CLEANUP_CAPACITY_ROOT"])).exists()
 
     def test_inventory_refuses_existing_day_folder_without_touching_it(
         self, monkeypatch, tmp_path, capsys
@@ -494,7 +494,7 @@ class TestUltraArguments:
         assert "daily_cleanup.py --ultra-parallel" in ultra_help
         assert calls == []
         assert not log_path.exists()
-        assert not (tmp_path / "local-app-data").exists()
+        assert not (tmp_path / "capacity-profile").exists()
 
     def test_process_without_approval_does_not_touch_day_or_probe(
         self, monkeypatch, tmp_path, capsys

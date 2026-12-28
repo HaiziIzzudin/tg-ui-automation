@@ -44,7 +44,7 @@ def quiet_logging(monkeypatch, tmp_path):
     log_path = tmp_path / "cleanup.log"
     monkeypatch.setattr(daily_cleanup, "log_file_path", lambda: str(log_path))
     monkeypatch.setenv("CLEANUP_GATE", "off")
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("CLEANUP_CAPACITY_ROOT", str(tmp_path / "capacity-profile"))
     root = logging.getLogger()
     saved = list(root.handlers)
     saved_level = root.level
@@ -303,9 +303,10 @@ class TestUltraParallelOperatorGuide:
             "--capacity-profile",
             "--trial",
             "policy.json",
-            "total_slots",
-            "adapter_slots",
-            "target_slots",
+            "slots",
+            "adapter_id",
+            "picture",
+            "calculated automatically",
             "identification gate",
             "Processing Gate",
             "does not disable the Processing Gate",

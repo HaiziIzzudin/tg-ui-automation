@@ -6,7 +6,7 @@ It owns:
 * stable physical adapter and target keys;
 * strict versioned evidence, policy and approval validation;
 * canonical policy and review digests;
-* atomic writes into ``%LOCALAPPDATA%\\TelegramAutomator\\CleanupCapacity``;
+* atomic writes into ``cleanup-capacity`` inside this project folder;
 * the per-profile write lock and the machine-wide nonblocking run token.
 
 Nothing here inspects a Recording Day, touches a log file or probes hardware.
@@ -27,7 +27,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-POLICY_SCHEMA_VERSION = 1
+from . import paths as project_paths
+
+POLICY_SCHEMA_VERSION = 2
+INTERNAL_POLICY_SCHEMA_VERSION = 1
 EVIDENCE_SCHEMA_VERSION = 1
 RECEIPT_SCHEMA_VERSION = 1
 PROTOCOL_VERSION = 1
@@ -58,6 +61,7 @@ UTC_PATTERN = re.compile(
 )
 REVIEW_DOMAIN = "tgui-cleanup-capacity-review-v1"
 RUN_TOKEN_NAME = "Global\\TelegramAutomator-CleanupCapacity-Run"
+CAPACITY_ROOT_ENV = "CLEANUP_CAPACITY_ROOT"
 
 
 class CapacityProfileError(Exception):
@@ -151,13 +155,10 @@ class ProfilePaths:
 
 
 def default_capacity_root() -> str:
-    local = (os.environ.get("LOCALAPPDATA") or "").strip()
-    if not local:
-        raise CapacityPathError(
-            "LOCALAPPDATA is not set, so the capacity profile location "
-            "cannot be determined safely."
-        )
-    return os.path.join(local, "TelegramAutomator", "CleanupCapacity")
+    override = (os.environ.get(CAPACITY_ROOT_ENV) or "").strip()
+    if override:
+        return os.path.abspath(override)
+    return os.path.join(project_paths.PROJECT_ROOT, "cleanup-capacity")
 
 
 def _is_link_or_reparse(path: str) -> bool:
@@ -229,14 +230,9 @@ def profile_paths(name: Optional[str] = None, *, root: Optional[str] = None) -> 
         )
     base_root = root or default_capacity_root()
     base_root = os.path.abspath(base_root)
-    local_base = (os.environ.get("LOCALAPPDATA") or "").strip()
-    if local_base and not root:
-        _check_private_local_path(os.path.abspath(local_base), base_root)
+    _check_private_local_path(base_root, base_root)
     directory = os.path.join(base_root, profile)
-    if local_base and not root:
-        _check_private_local_path(os.path.abspath(local_base), directory)
-    else:
-        _check_private_local_path(base_root, directory)
+    _check_private_local_path(base_root, directory)
     return ProfilePaths(
         name=profile,
         root=base_root,
@@ -247,9 +243,7 @@ def profile_paths(name: Optional[str] = None, *, root: Optional[str] = None) -> 
 
 
 def ensure_profile_directory(paths: ProfilePaths) -> None:
-    _check_private_local_path(
-        (os.environ.get("LOCALAPPDATA") or paths.root), paths.directory
-    )
+    _check_private_local_path(paths.root, paths.directory)
     os.makedirs(paths.directory, exist_ok=True)
     if _is_link_or_reparse(paths.directory):
         raise CapacityPathError(
@@ -673,11 +667,40 @@ def _require_adapter_map(value: Any, what: str) -> Dict[str, int]:
 # Policy
 # ---------------------------------------------------------------------------
 
+def _current_box_shapes() -> Dict[str, Any]:
+    from . import clip_normalizer
+
+    return {
+        "wide": clip_normalizer.LANDSCAPE,
+        "portrait": clip_normalizer.PORTRAIT,
+        "square": clip_normalizer.SQUARE,
+    }
+
+
+def box_dimensions_text(box_name: str) -> str:
+    """Return the current output picture size for *box_name* as WIDTHxHEIGHT."""
+    shape = _current_box_shapes().get(box_name)
+    if shape is None:
+        raise CapacityFormatError(f"unknown Day Box '{box_name}'")
+    return f"{shape.width}x{shape.height}"
+
+
+def box_name_for_picture(text: str) -> Optional[str]:
+    """Map an output WIDTHxHEIGHT string to its current Day Box name."""
+    if not isinstance(text, str):
+        return None
+    wanted = text.strip().lower()
+    for box_name, shape in _current_box_shapes().items():
+        if wanted == f"{shape.width}x{shape.height}".lower():
+            return box_name
+    return None
+
+
 def normalize_policy(policy: dict) -> dict:
-    """Return the canonical policy shape with zero map entries removed."""
+    """Return the canonical internal policy shape with zero rows removed."""
     requested = policy["requested"]
     return {
-        "schema_version": POLICY_SCHEMA_VERSION,
+        "schema_version": INTERNAL_POLICY_SCHEMA_VERSION,
         "measurement_id": policy["measurement_id"],
         "evidence_digest": policy["evidence_digest"],
         "requested": {
@@ -716,29 +739,60 @@ def compute_review_id(profile: str, evidence_digest: str, policy_digest: str) ->
     return hashlib.sha256(payload).hexdigest()
 
 
-def validate_policy(
-    data: Any,
+def _adapter_display_names(
+    evidence: dict, supplied: Optional[Dict[str, str]] = None
+) -> Dict[str, str]:
+    names: Dict[str, str] = {}
+    adapters = (evidence.get("environment") or {}).get("adapters", {})
+    for key, entry in adapters.items():
+        name = entry.get("display_name") if isinstance(entry, dict) else ""
+        if isinstance(name, str) and name.strip():
+            names[key] = name.strip()
+    for key, name in (supplied or {}).items():
+        if isinstance(name, str) and name.strip():
+            names[key] = name.strip()
+    return names
+
+
+def policy_file_bytes(
+    policy: dict,
     evidence: dict,
     evidence_digest: str,
     *,
-    what: str = "capacity policy",
-) -> dict:
-    """Validate policy syntax/caps against *evidence* and return normalized."""
-    obj = _require_exact_keys(
-        data,
-        ("schema_version", "measurement_id", "evidence_digest", "requested"),
-        what,
+    adapter_names: Optional[Dict[str, str]] = None,
+) -> bytes:
+    """Render the human-readable editable policy file (schema v2)."""
+    internal = normalize_policy(policy)
+    names = _adapter_display_names(evidence, adapter_names)
+    rows = []
+    for key, slots in sorted(internal["requested"]["target_slots"].items()):
+        adapter, encoder, box = split_target_key(key)
+        rows.append(
+            {
+                "adapter": names.get(adapter, adapter),
+                "adapter_id": adapter,
+                "encoder": encoder,
+                "picture": box_dimensions_text(box),
+                "slots": int(slots),
+            }
+        )
+    external = {
+        "schema_version": POLICY_SCHEMA_VERSION,
+        "measurement_id": internal["measurement_id"],
+        "evidence_digest": evidence_digest,
+        "requested": {"limits": rows},
+    }
+    return (json.dumps(external, ensure_ascii=False, indent=2) + "\n").encode(
+        "utf-8"
     )
-    _require_int(obj["schema_version"], f"{what}.schema_version", 1, 1)
-    _require_uuid(obj["measurement_id"], f"{what}.measurement_id")
-    if _require_hex_digest(obj["evidence_digest"], f"{what}.evidence_digest") != evidence_digest:
-        raise CapacityFormatError(
-            f"{what}.evidence_digest does not match the saved evidence file"
-        )
-    if obj["measurement_id"] != evidence.get("measurement_id"):
-        raise CapacityFormatError(
-            f"{what}.measurement_id does not match the saved evidence"
-        )
+
+
+def _validate_policy_v1(
+    obj: dict,
+    evidence: dict,
+    evidence_digest: str,
+    what: str,
+) -> dict:
     requested = _require_exact_keys(
         obj["requested"],
         ("total_slots", "adapter_slots", "target_slots"),
@@ -773,7 +827,6 @@ def validate_policy(
                 "in the current evidence"
             )
 
-    # Cap relationships, with exact field names in each refusal.
     target_sum_by_adapter: Dict[str, int] = {}
     for key, cap in targets.items():
         adapter = key.split("/", 1)[0]
@@ -820,6 +873,113 @@ def validate_policy(
             f"adapter_slots ({adapter_sum})"
         )
     return normalize_policy(obj)
+
+
+def _validate_policy_v2(
+    obj: dict,
+    evidence: dict,
+    evidence_digest: str,
+    what: str,
+) -> dict:
+    requested = _require_exact_keys(obj["requested"], ("limits",), f"{what}.requested")
+    limits = requested["limits"]
+    if not isinstance(limits, list):
+        raise CapacityFormatError(f"{what}.requested.limits must be an array of limit rows")
+    known_targets = set(evidence.get("targets", {}))
+    known_adapters = set(evidence.get("environment", {}).get("adapters", {}))
+    targets: Dict[str, int] = {}
+    for index, row in enumerate(limits):
+        row_what = f"{what}.requested.limits[{index}]"
+        item = _require_exact_keys(
+            row,
+            ("adapter", "adapter_id", "encoder", "picture", "slots"),
+            row_what,
+        )
+        _require_str(item["adapter"], f"{row_what}.adapter", nonempty=True)
+        adapter = _require_str(
+            item["adapter_id"], f"{row_what}.adapter_id", nonempty=True
+        )
+        if not ADAPTER_KEY_PATTERN.fullmatch(adapter):
+            raise CapacityFormatError(
+                f"{row_what}.adapter_id has a noncanonical adapter key '{adapter}'"
+            )
+        encoder = _require_str(
+            item["encoder"], f"{row_what}.encoder", nonempty=True
+        )
+        if encoder not in ALLOWED_ENCODERS:
+            raise CapacityFormatError(
+                f"{row_what}.encoder '{encoder}' is not a hardware encoder"
+            )
+        picture = _require_str(
+            item["picture"], f"{row_what}.picture", nonempty=True
+        )
+        box = box_name_for_picture(picture)
+        if box is None:
+            raise CapacityFormatError(
+                f"{row_what}.picture '{picture}' is not a current output size "
+                f"({', '.join(box_dimensions_text(name) for name in BOX_NAMES)})"
+            )
+        slots = _require_int(item["slots"], f"{row_what}.slots", 0, 16)
+        key = target_key(adapter, encoder, box)
+        if key in targets:
+            raise CapacityFormatError(f"{what} lists the same target {key} more than once")
+        if key not in known_targets:
+            raise CapacityFormatError(
+                f"{what} row {index} target {key} does not occur in the current evidence"
+            )
+        if adapter not in known_adapters:
+            raise CapacityFormatError(
+                f"{what} row {index} adapter {adapter} does not occur in the current evidence"
+            )
+        targets[key] = slots
+    total = sum(targets.values())
+    if total > 16:
+        raise CapacityFormatError(
+            f"{what}.requested.limits asks for {total} slots, above the maximum 16"
+        )
+    adapter_slots: Dict[str, int] = {}
+    for key, slots in targets.items():
+        adapter = key.split("/", 1)[0]
+        adapter_slots[adapter] = adapter_slots.get(adapter, 0) + int(slots)
+    internal = {
+        "schema_version": INTERNAL_POLICY_SCHEMA_VERSION,
+        "measurement_id": obj["measurement_id"],
+        "evidence_digest": evidence_digest,
+        "requested": {
+            "total_slots": total,
+            "adapter_slots": adapter_slots,
+            "target_slots": targets,
+        },
+    }
+    return normalize_policy(internal)
+
+
+def validate_policy(
+    data: Any,
+    evidence: dict,
+    evidence_digest: str,
+    *,
+    what: str = "capacity policy",
+) -> dict:
+    """Validate policy syntax/caps against *evidence* and return normalized."""
+    obj = _require_exact_keys(
+        data,
+        ("schema_version", "measurement_id", "evidence_digest", "requested"),
+        what,
+    )
+    version = _require_int(obj["schema_version"], f"{what}.schema_version", 1, 2)
+    _require_uuid(obj["measurement_id"], f"{what}.measurement_id")
+    if _require_hex_digest(obj["evidence_digest"], f"{what}.evidence_digest") != evidence_digest:
+        raise CapacityFormatError(
+            f"{what}.evidence_digest does not match the saved evidence file"
+        )
+    if obj["measurement_id"] != evidence.get("measurement_id"):
+        raise CapacityFormatError(
+            f"{what}.measurement_id does not match the saved evidence"
+        )
+    if version == 1:
+        return _validate_policy_v1(obj, evidence, evidence_digest, what)
+    return _validate_policy_v2(obj, evidence, evidence_digest, what)
 
 
 def policy_grant_problems(policy: dict, evidence: dict) -> List[str]:
@@ -932,20 +1092,35 @@ def _validate_environment(environment: Any) -> dict:
             raise CapacityFormatError(
                 f"evidence.environment.adapters has a noncanonical key '{key}'"
             )
-        entry = _require_exact_keys(
-            item,
-            (
-                "pnp_id",
-                "vendor_id",
-                "device_id",
-                "driver_id",
-                "driver_version",
-                "luid",
-                "dxgi_selector",
-                "cuda_selector",
-            ),
-            f"evidence.environment.adapters.{key}",
-        )
+        if not isinstance(item, dict):
+            raise CapacityFormatError(
+                f"evidence.environment.adapters.{key} must be an object"
+            )
+        required_adapter_keys = {
+            "pnp_id",
+            "vendor_id",
+            "device_id",
+            "driver_id",
+            "driver_version",
+            "luid",
+            "dxgi_selector",
+            "cuda_selector",
+        }
+        allowed_adapter_keys = required_adapter_keys | {"display_name"}
+        missing = sorted(required_adapter_keys - set(item))
+        extra = sorted(set(item) - allowed_adapter_keys)
+        if missing or extra:
+            raise CapacityFormatError(
+                f"evidence.environment.adapters.{key} keys mismatch; "
+                f"missing={missing}, extra={extra}"
+            )
+        entry = item
+        if "display_name" in entry:
+            _require_str(
+                entry["display_name"],
+                f"evidence.environment.adapters.{key}.display_name",
+                nonempty=True,
+            )
         pnp_id = _require_str(
             entry["pnp_id"], f"evidence.environment.adapters.{key}.pnp_id", nonempty=True
         )
@@ -1681,7 +1856,7 @@ def load_validated_policy(paths: ProfilePaths) -> Optional[LoadedPolicy]:
         policy_raw, evidence, actual_digest, what="capacity policy"
     )
     return LoadedPolicy(
-        raw=policy_raw,
+        raw=normalized,
         normalized=normalized,
         digest=canonical_policy_digest(normalized),
         evidence=evidence,

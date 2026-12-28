@@ -746,6 +746,7 @@ def collect_environment(
                     cuda_selector = int(candidate.binding.cuda_ordinal)
                     break
         adapters[key] = {
+            "display_name": adapter.description,
             "pnp_id": cp.canonical_pnp_identity(adapter.identity),
             "vendor_id": int(adapter.vendor_id),
             "device_id": int(adapter.device_id),
@@ -2089,16 +2090,25 @@ def build_performance_report(
         lines.append(f"  {rec['reason']}")
     lines.append("")
     requested = policy["requested"]
-    lines.append("Requested (operator-editable policy.json; kept separate from evidence):")
-    lines.append(f"  total_slots={requested['total_slots']}")
-    adapter_text = ", ".join(
-        f"{key}={value}" for key, value in sorted(requested.get("adapter_slots", {}).items())
-    ) or "none"
-    target_text = ", ".join(
-        f"{key}={value}" for key, value in sorted(requested.get("target_slots", {}).items())
-    ) or "none"
-    lines.append(f"  adapter_slots: {adapter_text}")
-    lines.append(f"  target_slots: {target_text}")
+    names = cp._adapter_display_names(evidence)
+    lines.append(
+        "Requested (operator-editable policy.json; total and per-adapter limits "
+        "are calculated automatically):"
+    )
+    lines.append(
+        f"  total slots: {requested['total_slots']} (calculated from the rows below)"
+    )
+    target_rows = requested.get("target_slots", {})
+    if target_rows:
+        for key, value in sorted(target_rows.items()):
+            adapter, encoder, box = cp.split_target_key(key)
+            label = names.get(adapter, adapter)
+            lines.append(
+                f"  {label} [{adapter}] / {encoder} / "
+                f"{cp.box_dimensions_text(box)} output: {value} slot(s)"
+            )
+    else:
+        lines.append("  none (all zero; this is a hold, not a processing grant)")
     problems = cp.policy_grant_problems(policy, evidence)
     if problems:
         lines.append("  Requested limits are not currently a valid positive grant:")
@@ -2744,7 +2754,7 @@ def run_capacity_measurement(
                 },
             }
         policy_raw = {
-            "schema_version": cp.POLICY_SCHEMA_VERSION,
+            "schema_version": cp.INTERNAL_POLICY_SCHEMA_VERSION,
             "measurement_id": evidence["measurement_id"],
             "evidence_digest": evidence_digest,
             "requested": requested,
@@ -2771,9 +2781,19 @@ def run_capacity_measurement(
             ):
                 emit(line)
             return EXIT_HOLD
+        adapter_names = {
+            cp.adapter_key(adapter.identity): adapter.description
+            for adapter in hardware_plan.adapters
+        }
         try:
             cp.atomic_write_bytes(
-                paths.policy, cp.canonical_json_bytes(policy_raw)
+                paths.policy,
+                cp.policy_file_bytes(
+                    policy_checked,
+                    evidence,
+                    evidence_digest,
+                    adapter_names=adapter_names,
+                ),
             )
         except Exception as error:
             try:

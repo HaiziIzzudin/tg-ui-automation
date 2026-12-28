@@ -43,6 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core import capacity_profile as cp  # noqa: E402
 from core import recording_exclusion  # noqa: E402
 
 TEMP_ROOT = Path(
@@ -135,7 +136,7 @@ def ffmpeg_info(ffmpeg: str) -> dict:
 
 def _python_env(scratch: Path) -> dict:
     env = dict(os.environ)
-    env["LOCALAPPDATA"] = str(scratch / "local")
+    env["CLEANUP_CAPACITY_ROOT"] = str(scratch / "capacity")
     env["TGUI_RECORDING_EXCLUSION_ROOT"] = str(scratch / "control-store")
     env["CLEANUP_GATE"] = "off"
     env["CLEANUP_GATE_SETTLE_SECONDS"] = "0"
@@ -160,7 +161,7 @@ def deterministic_command_validation(scratch: Path, env: dict) -> dict:
     cases = {}
 
     def check(name, arguments, expected_code, *, expect_text=(), absent_text=()):
-        before_local = (scratch / "local").exists()
+        before_local = (scratch / "capacity").exists()
         result = _public(env, *arguments, timeout=60)
         out = result["stdout"] + "\n" + result["stderr"]
         problems = []
@@ -1292,24 +1293,44 @@ def _review_approve(env: dict, profile: str) -> dict:
     return result
 
 
+def _internal_requested(policy: dict) -> dict:
+    targets = {}
+    for row in policy["requested"]["limits"]:
+        box = cp.box_name_for_picture(row["picture"])
+        key = f"{row['adapter_id']}/{row['encoder']}/{box}"
+        targets[key] = int(row["slots"])
+    adapters = {}
+    for key, slots in targets.items():
+        adapter = key.split("/", 1)[0]
+        adapters[adapter] = adapters.get(adapter, 0) + slots
+    return {
+        "total_slots": sum(targets.values()),
+        "adapter_slots": adapters,
+        "target_slots": targets,
+    }
+
+
 def _scripted_profile_edit(profile_dir: Path, expected_vector: dict) -> dict:
     policy_path = profile_dir / "policy.json"
     before = _load_json(str(policy_path))
     requested = dict(before["requested"])
-    total = sum(int(count) for count in expected_vector.values())
-    adapter_slots = {}
+    labels = {row["adapter_id"]: row["adapter"] for row in requested["limits"]}
+    limits = []
     for key, count in expected_vector.items():
-        adapter = key.split("/", 1)[0]
-        adapter_slots[adapter] = adapter_slots.get(adapter, 0) + int(count)
-    edited_requested = {
-        "total_slots": total,
-        "adapter_slots": adapter_slots,
-        "target_slots": {key: int(value) for key, value in expected_vector.items()},
-    }
+        adapter, encoder, box = key.split("/")
+        limits.append(
+            {
+                "adapter": labels.get(adapter, adapter),
+                "adapter_id": adapter,
+                "encoder": encoder,
+                "picture": cp.box_dimensions_text(box),
+                "slots": int(count),
+            }
+        )
+    edited_requested = {"limits": limits}
     after = dict(before)
     after["requested"] = edited_requested
-    # Keep the file readable for a human editor; canonical digest ignores spacing.
-    policy_path.write_text(json.dumps(after, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    policy_path.write_text(json.dumps(after, indent=2) + "\n", encoding="utf-8")
     return {
         "policy_path": str(policy_path),
         "requested_before_edit": requested,
@@ -1319,7 +1340,7 @@ def _scripted_profile_edit(profile_dir: Path, expected_vector: dict) -> dict:
 
 def _approval_limits_for(profile_dir: Path) -> dict:
     policy = _load_json(str(profile_dir / "policy.json"))
-    return policy["requested"]
+    return _internal_requested(policy)
 
 
 def _process_flow(
@@ -1526,7 +1547,7 @@ def _run_measurement_case(
         "measurement_stdout_tail": "\n".join(measurement["stdout"].splitlines()[-35:]),
         "measurement_stderr_tail": measurement["stderr"][-500:],
     }
-    profile_dir = scratch / "local" / "TelegramAutomator" / "CleanupCapacity" / profile
+    profile_dir = scratch / "capacity" / profile
     policy_path = profile_dir / "policy.json"
     result["profile_dir"] = str(profile_dir)
     if measurement["exit_code"] != 0 or not policy_path.is_file():
@@ -1634,13 +1655,13 @@ def main(argv=None) -> int:
             "ffmpeg": ffmpeg_info(ffmpeg),
             "disposable_scratch": str(scratch),
             "disposable_root_base": str(args.root_base),
-            "localappdata_override": env["LOCALAPPDATA"],
+            "capacity_root_override": env["CLEANUP_CAPACITY_ROOT"],
             "gate_override": {
                 "CLEANUP_GATE": env["CLEANUP_GATE"],
                 "CLEANUP_GATE_SETTLE_SECONDS": env["CLEANUP_GATE_SETTLE_SECONDS"],
             },
             "note": (
-                "LOCALAPPDATA, TEMP and the recording-exclusion control store "
+                "CLEANUP_CAPACITY_ROOT, TEMP and the recording-exclusion control store "
                 "were redirected to the disposable scratch folder. No production "
                 "profile or recording root was used."
             ),

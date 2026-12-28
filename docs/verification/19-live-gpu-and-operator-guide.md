@@ -32,7 +32,7 @@ Run these from the checkout in PowerShell:
 .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --process --capacity-profile my-gpu "D:\Videos\Recordings-20261201\Clips-20260105"
 ```
 
-`--capacity-profile` is optional and defaults to `default`. The profile is stored at `%LOCALAPPDATA%\TelegramAutomator\CleanupCapacity\NAME\`. The only editable file is `policy.json`; `evidence-<measurement-id>.json` and `approval.json` are program-written.
+`--capacity-profile` is optional and defaults to `default`. The profile is stored in `cleanup-capacity\NAME\` inside this project folder. The only editable file is `policy.json`; `evidence-<measurement-id>.json` and `approval.json` are program-written.
 
 ### What each status means
 
@@ -44,34 +44,41 @@ Run these from the checkout in PowerShell:
 
 ### Realistic `policy.json` edit
 
-The numbers below are an example for the two-adapter machine in this record, not a startup default. Keys must come from the inventory and evidence for that machine; never edit `measurement_id` or `evidence_digest`. Only change the `requested` numbers:
+The numbers below are an example for the two-adapter machine in this record, not a startup default. Keys and adapter names must come from the inventory and evidence for that machine; never edit `measurement_id` or `evidence_digest`. Only change the `requested` rows:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "measurement_id": "<canonical UUID from the evidence>",
   "evidence_digest": "<64 lowercase hex characters from the evidence>",
   "requested": {
-    "total_slots": 2,
-    "adapter_slots": {
-      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1,
-      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": 1
-    },
-    "target_slots": {
-      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
-      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
-    }
+    "limits": [
+      {
+        "adapter": "AMD Radeon(TM) 660M",
+        "adapter_id": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+        "encoder": "hevc_amf",
+        "picture": "1280x720",
+        "slots": 1
+      },
+      {
+        "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "adapter_id": "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd",
+        "encoder": "hevc_nvenc",
+        "picture": "1280x720",
+        "slots": 1
+      }
+    ]
   }
 }
 ```
 
 Rules that matter while editing:
 
-- `total_slots`, `adapter_slots` and `target_slots` are the three requested caps. `0` disables a row. An all-zero request is a valid hold and never authorizes processing.
-- Lowering a total or adapter cap below a dependent cap is refused with the exact field conflict. Lower the dependent caps too.
+- Each row is one adapter, encoder and output picture size. `slots` is that row's maximum simultaneous encodes; `0` disables a row. The total limit and each adapter's limit are calculated automatically from the rows.
+- Source videos can have any aspect ratio. The cleanup normalizes each day into its selected output box; the `picture` value shows that box's `WIDTHxHEIGHT` (from `LONGEST_SIDE` and `SHORTEST_SIDE`), not an assumption about source proportions.
 - Requesting more than a jointly measured passing vector is refused with a reason, never silently clamped. Measure a different vector (or increase with a new `--trial` measurement) if you need more.
-- Formatting changes and explicit zero entries do not invalidate approval. Changing an effective limit, or refreshing the measurement, invalidates the old approval.
-- A target covers exactly one physical adapter, encoder, Day Box recipe and binding. A different Day Box (portrait or square) or a special repair recipe without its own measured coverage is unsupported and holds that group instead of substituting a recipe or software.
+- Formatting changes and explicit zero entries do not invalidate approval. Changing an effective slot count, or refreshing the measurement, invalidates the old approval.
+- A row covers exactly one physical adapter, encoder, output picture recipe and binding. An uncovered picture size or special repair recipe holds that group instead of substituting a recipe or software.
 
 ### Refresh an out-of-date plan
 

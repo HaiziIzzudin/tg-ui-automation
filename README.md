@@ -534,7 +534,7 @@ Follow these steps to clean one day safely and understand what stays.
    .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel
    ```
 
-4. Measure disposable samples. This runs a bounded benchmark on generated sample media only, writes a proposed capacity profile and prints the comparison, requested limits and a review ID. It never measures or processes your recordings. The profile is stored under `%LOCALAPPDATA%\TelegramAutomator\CleanupCapacity\NAME\`; `default` is used when `--capacity-profile` is omitted. Repeat the command to refresh an old or changed measurement; refresh never keeps an old approval:
+4. Measure disposable samples. This runs a bounded benchmark on generated sample media only, writes a proposed capacity profile and prints the comparison, requested limits and a review ID. It never measures or processes your recordings. The profile is stored in `cleanup-capacity\NAME\` inside this project folder (`default` is used when `--capacity-profile` is omitted). Repeat the command to refresh an old or changed measurement; refresh never keeps an old approval:
 
    ```powershell
    .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --measure-capacity --capacity-profile my-gpu
@@ -542,19 +542,26 @@ Follow these steps to clean one day safely and understand what stays.
 
    To measure a specific tested vector (for example two encodes of the same target, or two adapters together), add one or more `--trial TARGET=COUNT` arguments using the target keys from identification. A measured pass at two means "at least two under these tested conditions", never a machine maximum or a promise of a speedup.
 
-5. Optionally edit `policy.json` and run the read-only review. `policy.json` is the only editable file; never edit the evidence file, `measurement_id` or `evidence_digest`. The three caps are `total_slots`, `adapter_slots` and `target_slots`; zero disables a row, an all-zero plan is a hold and never authorizes processing. Lowering a total or adapter cap requires lowering its dependent caps too. A realistic edit of the requested section is:
+5. Optionally edit `policy.json` and run the read-only review. `policy.json` is the only editable file; never edit the evidence file, `measurement_id` or `evidence_digest`. The request is a short human-readable list of limit rows, one per adapter/encoder/output-picture combination. Each row has a friendly adapter name, the stable `adapter_id`, encoder, output picture size (`WIDTHxHEIGHT`) and `slots`. The total limit and each adapter limit are calculated automatically from those rows. Source recordings can have any aspect ratio; they are normalized into the day's selected output box, whose size comes from `LONGEST_SIDE` and `SHORTEST_SIDE`. Zero disables a row; an all-zero plan is a hold and never authorizes processing. A realistic edit of the requested section is:
 
    ```json
    "requested": {
-     "total_slots": 2,
-     "adapter_slots": {
-       "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1,
-       "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": 1
-     },
-     "target_slots": {
-       "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
-       "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
-     }
+     "limits": [
+       {
+         "adapter": "AMD Radeon(TM) 660M",
+         "adapter_id": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+         "encoder": "hevc_amf",
+         "picture": "1280x720",
+         "slots": 1
+       },
+       {
+         "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+         "adapter_id": "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd",
+         "encoder": "hevc_nvenc",
+         "picture": "1280x720",
+         "slots": 1
+       }
+     ]
    }
    ```
 
@@ -564,7 +571,7 @@ Follow these steps to clean one day safely and understand what stays.
    .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --review-capacity --capacity-profile my-gpu
    ```
 
-   Editing a real limit or refreshing the measurement invalidates the old approval. Formatting and explicit zero entries do not. An unsupported request is refused with the exact field conflict; it is never silently clamped.
+   Editing a real slot count or refreshing the measurement invalidates the old approval. Formatting and explicit zero entries do not. An unsupported request is refused with a clear reason; it is never silently clamped.
 
 6. Approve that exact review ID once. Approval records your review of those exact limits and evidence, writes a receipt, touches no Day Folder and starts nothing:
 

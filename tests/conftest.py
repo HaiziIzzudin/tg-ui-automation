@@ -10,6 +10,13 @@ import os
 
 import pytest
 
+# Keep test runs independent of a developer's local .env picture/bitrate
+# settings: python-dotenv leaves existing environment variables alone.
+os.environ.setdefault("LONGEST_SIDE", "1280")
+os.environ.setdefault("SHORTEST_SIDE", "720")
+os.environ.setdefault("VIDEO_BITRATE", "")
+os.environ.setdefault("VIDEO_MAXRATE", "")
+
 from core import clip_normalizer, recording_exclusion
 
 # Existing suites that mutate disposable roots and predate the enrollment gate.
@@ -22,7 +29,10 @@ _LEGACY_ENROLLED_SUITES = frozenset(
 def isolated_machine_control_store(tmp_path, tmp_path_factory, request, monkeypatch):
     store = tmp_path_factory.mktemp("recording-control-store")
     previous_env = os.environ.get(recording_exclusion.CONTROL_STORE_ENV)
+    previous_capacity_root = os.environ.get("CLEANUP_CAPACITY_ROOT")
     previous_share_probe = recording_exclusion._share_exposure_problem
+    capacity_root = tmp_path_factory.mktemp("capacity-profile-root")
+    os.environ["CLEANUP_CAPACITY_ROOT"] = str(capacity_root)
     resolution_names = (
         "LONGEST_SIDE",
         "SHORTEST_SIDE",
@@ -96,6 +106,10 @@ def isolated_machine_control_store(tmp_path, tmp_path_factory, request, monkeypa
         for name, value in previous_resolution.items():
             setattr(clip_normalizer, name, value)
         recording_exclusion._share_exposure_problem = previous_share_probe
+        if previous_capacity_root is None:
+            os.environ.pop("CLEANUP_CAPACITY_ROOT", None)
+        else:
+            os.environ["CLEANUP_CAPACITY_ROOT"] = previous_capacity_root
         if previous_env is None:
             os.environ.pop(recording_exclusion.CONTROL_STORE_ENV, None)
         else:

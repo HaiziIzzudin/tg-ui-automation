@@ -221,7 +221,7 @@ def no_side_effects(tmp_path, monkeypatch):
             AssertionError("ultra-parallel acquired a Day Folder lease")
         ),
     )
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("CLEANUP_CAPACITY_ROOT", str(tmp_path / "capacity-profile"))
     monkeypatch.setenv("CLEANUP_GATE", "off")
     monkeypatch.setattr(cm, "free_space_bytes", lambda path: 20 * 1024 ** 3)
     monkeypatch.setattr(cm.tempfile, "gettempdir", lambda: str(tmp_path))
@@ -318,12 +318,7 @@ def measure(monkeypatch, capsys, machine):
     assert code == EXIT_COMPLETE
     match = re.search(r"Review ID: ([0-9a-f]{64})", out)
     assert match, out
-    profile_dir = (
-        Path(os.environ["LOCALAPPDATA"])
-        / "TelegramAutomator"
-        / "CleanupCapacity"
-        / "default"
-    )
+    profile_dir = Path(os.environ["CLEANUP_CAPACITY_ROOT"]) / "default"
     return profile_dir, match.group(1)
 
 
@@ -336,6 +331,17 @@ def edit_policy(profile_dir, mutate):
 
 def read_receipt(profile_dir):
     return json.loads((profile_dir / "approval.json").read_text("utf-8"))
+
+
+def limit_row(key, slots, label="NVIDIA GeForce RTX 3050 Laptop GPU"):
+    adapter, encoder, box = key.split("/")
+    return {
+        "adapter": label,
+        "adapter_id": adapter,
+        "encoder": encoder,
+        "picture": cp.box_dimensions_text(box),
+        "slots": slots,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -403,11 +409,10 @@ class TestReviewAndApprove:
         assert receipt["profile"] == "default"
         assert receipt["review_id"] == review_id
         policy = json.loads((profile_dir / "policy.json").read_text("utf-8"))
+        loaded = cp.load_validated_policy(cp.profile_paths("default"))
         assert receipt["measurement_id"] == policy["measurement_id"]
         assert receipt["evidence_digest"] == policy["evidence_digest"]
-        assert receipt["policy_digest"] == cp.canonical_policy_digest(
-            cp.normalize_policy(policy)
-        )
+        assert receipt["policy_digest"] == loaded.digest
 
         calls_before = len(machine.probe_calls)
         assert daily_cleanup.main(["--ultra-parallel", "--review-capacity"]) == EXIT_COMPLETE
@@ -504,11 +509,7 @@ class TestReviewAndApprove:
         adapter = key.split("/")[0]
 
         def zero(policy):
-            policy["requested"] = {
-                "total_slots": 0,
-                "adapter_slots": {adapter: 0},
-                "target_slots": {key: 0},
-            }
+            policy["requested"]["limits"] = [limit_row(key, 0)]
 
         edit_policy(profile_dir, zero)
         code = daily_cleanup.main(["--ultra-parallel", "--review-capacity"])
@@ -519,11 +520,7 @@ class TestReviewAndApprove:
         assert "No Day Folder was checked" in out
 
         def above_envelope(policy):
-            policy["requested"] = {
-                "total_slots": 3,
-                "adapter_slots": {adapter: 3},
-                "target_slots": {key: 3},
-            }
+            policy["requested"]["limits"] = [limit_row(key, 3)]
 
         edit_policy(profile_dir, above_envelope)
         code = daily_cleanup.main(["--ultra-parallel", "--review-capacity"])
@@ -531,7 +528,7 @@ class TestReviewAndApprove:
         assert code == EXIT_STOPPED
         assert "jointly covered" in out
         assert "Review ID:" not in out
-        assert "total_slots=3" in out
+        assert "total slots: 3" in out
         assert daily_cleanup.main(
             ["--ultra-parallel", "--approve-capacity", "a" * 64]
         ) == EXIT_STOPPED
@@ -546,17 +543,14 @@ class TestReviewAndApprove:
         key = target_key_for(nvidia_inventory())
         adapter = key.split("/")[0]
 
-        def conflict(policy):
-            policy["requested"]["total_slots"] = 1
-            policy["requested"]["adapter_slots"] = {adapter: 1}
-            policy["requested"]["target_slots"] = {key: 2}
+        def bad_picture(policy):
+            policy["requested"]["limits"][0]["picture"] = "999x999"
 
-        edit_policy(profile_dir, conflict)
+        edit_policy(profile_dir, bad_picture)
         assert daily_cleanup.main(["--ultra-parallel", "--review-capacity"]) == EXIT_BAD_INPUT
         out = capsys.readouterr().out
         assert "malformed managed profile" in out
-        assert "target_slots." in out
-        assert "adapter_slots." in out
+        assert "picture" in out
         assert not (profile_dir / "approval.json").exists()
 
     def test_edit_invalidates_approval_and_cosmetic_edit_does_not(
@@ -574,12 +568,9 @@ class TestReviewAndApprove:
         # Explicitly request two wide slots and zero square slots (square is known evidence).
         edit_policy(
             profile_dir,
-            lambda policy: policy["requested"].update(
-                {
-                    "total_slots": 2,
-                    "adapter_slots": {adapter: 2},
-                    "target_slots": {key: 2, square_key: 0},
-                }
+            lambda policy: policy["requested"].__setitem__(
+                "limits",
+                [limit_row(key, 2), limit_row(square_key, 0)],
             ),
         )
         assert daily_cleanup.main(["--ultra-parallel", "--review-capacity"]) == EXIT_STOPPED
@@ -593,18 +584,17 @@ class TestReviewAndApprove:
         # Cosmetic formatting and explicit zero entries keep the same canonical request.
         policy_path = profile_dir / "policy.json"
         policy = json.loads(policy_path.read_text("utf-8"))
-        policy["requested"]["target_slots"][square_key] = 0
+        policy["requested"]["limits"] = [limit_row(key, 2), limit_row(square_key, 0)]
         policy_path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
         assert daily_cleanup.main(["--ultra-parallel", "--review-capacity"]) == EXIT_COMPLETE
         capsys.readouterr()
 
         # Effective edit: lower every cap to 1. The old approval must be invalid.
         def lower(policy):
-            policy["requested"] = {
-                "total_slots": 1,
-                "adapter_slots": {adapter: 1},
-                "target_slots": {key: 1, square_key: 0},
-            }
+            policy["requested"]["limits"] = [
+                limit_row(key, 1),
+                limit_row(square_key, 0),
+            ]
 
         edit_policy(profile_dir, lower)
         assert daily_cleanup.main(["--ultra-parallel", "--review-capacity"]) == EXIT_STOPPED
@@ -764,21 +754,12 @@ class TestReviewAndApprove:
         out = capsys.readouterr().out
         assert code == EXIT_COMPLETE
         # Recommendation is only the single baseline; editing to 2 must refuse.
-        profile_dir = (
-            Path(os.environ["LOCALAPPDATA"])
-            / "TelegramAutomator"
-            / "CleanupCapacity"
-            / "default"
-        )
+        profile_dir = Path(os.environ["CLEANUP_CAPACITY_ROOT"]) / "default"
         adapter = key.split("/")[0]
         edit_policy(
             profile_dir,
-            lambda policy: policy["requested"].update(
-                {
-                    "total_slots": 2,
-                    "adapter_slots": {adapter: 2},
-                    "target_slots": {key: 2},
-                }
+            lambda policy: policy["requested"].__setitem__(
+                "limits", [limit_row(key, 2)]
             ),
         )
         assert daily_cleanup.main(["--ultra-parallel", "--review-capacity"]) == EXIT_STOPPED
@@ -923,12 +904,8 @@ class TestApprovedSnapshot:
         adapter = key.split("/")[0]
         edit_policy(
             profile_dir,
-            lambda policy: policy["requested"].update(
-                {
-                    "total_slots": 1,
-                    "adapter_slots": {adapter: 1},
-                    "target_slots": {key: 1},
-                }
+            lambda policy: policy["requested"].__setitem__(
+                "limits", [limit_row(key, 1)]
             ),
         )
         calls_before = list(machine.probe_calls)

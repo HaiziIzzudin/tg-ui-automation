@@ -299,7 +299,7 @@ def no_side_effects(tmp_path, monkeypatch):
             AssertionError("capacity measurement acquired a Day Folder lease")
         ),
     )
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("CLEANUP_CAPACITY_ROOT", str(tmp_path / "capacity-profile"))
     monkeypatch.setenv("CLEANUP_GATE", "off")
     monkeypatch.setattr(cm, "free_space_bytes", lambda path: 20 * 1024 ** 3)
     monkeypatch.setattr(cm.tempfile, "gettempdir", lambda: str(tmp_path))
@@ -504,7 +504,7 @@ class TestMeasureCommand:
         assert "libx264" not in out
         assert not log_path.exists()
 
-        profile_dir = tmp_path / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = tmp_path / "capacity-profile" / "default"
         policy_path = profile_dir / "policy.json"
         assert policy_path.is_file()
         evidence_files = list(profile_dir.glob("evidence-*.json"))
@@ -519,12 +519,21 @@ class TestMeasureCommand:
         assert evidence["trial_ceiling"] == {target: 2}
         assert evidence["recommendation"]["vector"] == {target: 2}
         assert evidence["recommendation"]["normalized_score"] == pytest.approx(2.0)
-        assert policy["requested"]["total_slots"] == 2
-        assert policy["requested"]["adapter_slots"] == {
-            target.split("/")[0]: 2
-        }
-        assert policy["requested"]["target_slots"] == {target: 2}
-        assert cp.policy_grant_problems(cp.normalize_policy(policy), evidence) == []
+        assert policy["schema_version"] == cp.POLICY_SCHEMA_VERSION
+        assert policy["requested"]["limits"] == [
+            {
+                "adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+                "adapter_id": target.split("/")[0],
+                "encoder": "hevc_nvenc",
+                "picture": cp.box_dimensions_text("wide"),
+                "slots": 2,
+            }
+        ]
+        internal = cp.validate_policy(policy, evidence, digest)
+        assert internal["requested"]["total_slots"] == 2
+        assert internal["requested"]["adapter_slots"] == {target.split("/")[0]: 2}
+        assert internal["requested"]["target_slots"] == {target: 2}
+        assert cp.policy_grant_problems(internal, evidence) == []
         # Default plan tried the solo baseline then the same-recipe pair.
         first_vector = backend.vectors_seen[0][0]
         assert first_vector == ((target, 1),)
@@ -579,7 +588,7 @@ class TestMeasureCommand:
         code = daily_cleanup.main(["--ultra-parallel", "--measure-capacity"])
         assert code == EXIT_COMPLETE
         out = capsys.readouterr().out
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         evidence, _digest = cp.validate_evidence_bytes(
             next(profile_dir.glob("evidence-*.json")).read_bytes()
         )
@@ -653,7 +662,7 @@ class TestMeasureCommand:
         )
         assert code == EXIT_COMPLETE
         capsys.readouterr()
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         evidence, _digest = cp.validate_evidence_bytes(
             next(profile_dir.glob("evidence-*.json")).read_bytes()
         )
@@ -688,7 +697,7 @@ class TestMeasureCommand:
         out = capsys.readouterr().out
         assert "run token" in out.lower()
         assert "No Day Folder was checked" in out
-        assert not (no_side_effects[1] / "local-app-data").exists()
+        assert not (no_side_effects[1] / "capacity-profile").exists()
 
     def test_no_passing_row_leaves_previous_profile_intact(
         self, monkeypatch, capsys, no_side_effects
@@ -699,7 +708,7 @@ class TestMeasureCommand:
         )
         assert daily_cleanup.main(["--ultra-parallel", "--measure-capacity"]) == EXIT_COMPLETE
         capsys.readouterr()
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         old_policy = (profile_dir / "policy.json").read_bytes()
         old_evidence_name = next(profile_dir.glob("evidence-*.json")).name
         old_evidence = (profile_dir / old_evidence_name).read_bytes()
@@ -746,16 +755,12 @@ class TestMeasureCommand:
             ["--ultra-parallel", "--measure-capacity", "--trial", f"{key}=2"]
         ) == EXIT_COMPLETE
         capsys.readouterr()
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         policy_path = profile_dir / "policy.json"
         policy = json.loads(policy_path.read_text("utf-8"))
         first_id = policy["measurement_id"]
         # Operator edits the request down and an approval exists.
-        policy["requested"] = {
-            "total_slots": 1,
-            "adapter_slots": {key.split("/")[0]: 1},
-            "target_slots": {key: 1},
-        }
+        policy["requested"]["limits"][0]["slots"] = 1
         policy_path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
         (profile_dir / "approval.json").write_text('{"old": "approval"}', encoding="utf-8")
         backend.vectors_seen.clear()
@@ -794,15 +799,10 @@ class TestMeasureCommand:
             ["--ultra-parallel", "--measure-capacity", "--trial", f"{key}=2"]
         ) == EXIT_COMPLETE
         capsys.readouterr()
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         policy_path = profile_dir / "policy.json"
         policy = json.loads(policy_path.read_text("utf-8"))
-        requested = {
-            "total_slots": 2,
-            "adapter_slots": {key.split("/")[0]: 2},
-            "target_slots": {key: 2},
-        }
-        policy["requested"] = requested
+        requested = policy["requested"]
         policy_path.write_text(json.dumps(policy), encoding="utf-8")
 
         def busy_pair(vector_key, repeat_index, jobs):
@@ -837,9 +837,10 @@ class TestMeasureCommand:
             (profile_dir / f"evidence-{refreshed['measurement_id']}.json").read_bytes()
         )
         assert evidence["recommendation"]["vector"] == {key: 1}
-        assert cp.policy_grant_problems(
-            cp.normalize_policy(refreshed), evidence
+        refreshed_internal = cp.validate_policy(
+            refreshed, evidence, refreshed["evidence_digest"]
         )
+        assert cp.policy_grant_problems(refreshed_internal, evidence)
 
     def test_failed_policy_write_removes_new_evidence_and_preserves_old_profile(
         self, monkeypatch, capsys, no_side_effects
@@ -850,7 +851,7 @@ class TestMeasureCommand:
         )
         assert daily_cleanup.main(["--ultra-parallel", "--measure-capacity"]) == EXIT_COMPLETE
         capsys.readouterr()
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         old_policy = (profile_dir / "policy.json").read_bytes()
         old_evidence_files = sorted(profile_dir.glob("evidence-*.json"))
         old_evidence = [(p.name, p.read_bytes()) for p in old_evidence_files]
@@ -878,7 +879,7 @@ class TestMeasureCommand:
         )
         assert daily_cleanup.main(["--ultra-parallel", "--measure-capacity"]) == EXIT_COMPLETE
         capsys.readouterr()
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         policy_path = profile_dir / "policy.json"
         broken = b'{"schema_version":1,"schema_version":1}'
         policy_path.write_bytes(broken)
@@ -911,7 +912,7 @@ class TestMeasureCommand:
         assert released == []
         out = capsys.readouterr().out
         assert "could not be confirmed" in out.lower()
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         assert not (profile_dir / "policy.json").exists()
 
     def test_scratch_headroom_refusal_prevents_allocation_or_profile_write(
@@ -926,7 +927,7 @@ class TestMeasureCommand:
         assert code == EXIT_STOPPED
         out = capsys.readouterr().out
         assert "4 GiB headroom" in out
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         assert not (profile_dir / "policy.json").exists()
         assert not list(no_side_effects[1].glob("tgui-capacity-*"))
 
@@ -944,7 +945,7 @@ class TestMeasureCommand:
         assert code == EXIT_BAD_INPUT
         out = capsys.readouterr().out
         assert "Unknown or wrong-vendor" in out
-        profile_dir = no_side_effects[1] / "local-app-data" / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
         assert not (profile_dir / "policy.json").exists()
 
 
@@ -1016,8 +1017,7 @@ class TestPlanAndEvidenceContract:
                 tool_path="ffmpeg",
             )
             assert code == EXIT_COMPLETE
-        # The profile was written under the real LOCALAPPDATA fixture; find it.
-        profile_dir = Path(os.environ["LOCALAPPDATA"]) / "TelegramAutomator" / "CleanupCapacity" / "default"
+        profile_dir = Path(os.environ["CLEANUP_CAPACITY_ROOT"]) / "default"
         evidence, _digest = cp.validate_evidence_bytes(
             (profile_dir / "evidence-12345678-1234-4123-8123-123456789abc.json").read_bytes()
         )
