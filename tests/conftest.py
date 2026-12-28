@@ -10,7 +10,7 @@ import os
 
 import pytest
 
-from core import recording_exclusion
+from core import clip_normalizer, recording_exclusion
 
 # Existing suites that mutate disposable roots and predate the enrollment gate.
 _LEGACY_ENROLLED_SUITES = frozenset(
@@ -23,6 +23,26 @@ def isolated_machine_control_store(tmp_path, tmp_path_factory, request, monkeypa
     store = tmp_path_factory.mktemp("recording-control-store")
     previous_env = os.environ.get(recording_exclusion.CONTROL_STORE_ENV)
     previous_share_probe = recording_exclusion._share_exposure_problem
+    resolution_names = (
+        "LONGEST_SIDE",
+        "SHORTEST_SIDE",
+        "TARGET_WIDTH",
+        "TARGET_HEIGHT",
+        "LANDSCAPE",
+        "PORTRAIT",
+        "SQUARE",
+        "PICTURE_NORMALIZER",
+    )
+    previous_resolution = {
+        name: getattr(clip_normalizer, name) for name in resolution_names
+    }
+    side_env_names = ("LONGEST_SIDE", "SHORTEST_SIDE")
+    previous_sides = {name: os.environ.get(name) for name in side_env_names}
+    # Tests must not inherit a developer's local .env picture size through a
+    # module imported during collection.  Start each test from the defaults.
+    for name in side_env_names:
+        os.environ.pop(name, None)
+    clip_normalizer.refresh_resolution()
     os.environ[recording_exclusion.CONTROL_STORE_ENV] = str(store)
     recording_exclusion._share_exposure_problem = lambda _path: ""
     try:
@@ -68,6 +88,13 @@ def isolated_machine_control_store(tmp_path, tmp_path_factory, request, monkeypa
             )
         yield store
     finally:
+        for name, value in previous_sides.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        for name, value in previous_resolution.items():
+            setattr(clip_normalizer, name, value)
         recording_exclusion._share_exposure_problem = previous_share_probe
         if previous_env is None:
             os.environ.pop(recording_exclusion.CONTROL_STORE_ENV, None)

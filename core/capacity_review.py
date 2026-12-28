@@ -43,11 +43,13 @@ _ENCODER_BACKEND = {
     "hevc_qsv": hw.BACKEND_QSV,
     "h264_qsv": hw.BACKEND_QSV,
 }
-_BOX_SHAPE = {
-    "wide": clip_normalizer.LANDSCAPE,
-    "portrait": clip_normalizer.PORTRAIT,
-    "square": clip_normalizer.SQUARE,
-}
+def _box_shape(name: str):
+    """Return the current Day Box shape, after any resolution refresh."""
+    return {
+        "wide": clip_normalizer.LANDSCAPE,
+        "portrait": clip_normalizer.PORTRAIT,
+        "square": clip_normalizer.SQUARE,
+    }.get(name)
 
 
 _utc_text = cp.utc_text
@@ -250,7 +252,7 @@ def _check_identity_and_bindings(
                     "physical adapter/backend/encoder no longer resolves positively"
                 )
                 continue
-            shape = _BOX_SHAPE.get(box)
+            shape = _box_shape(box)
             if shape is None:
                 problems.append(f"requested target {key} has an unknown Day Box")
                 continue
@@ -863,7 +865,7 @@ def build_approved_snapshot(
             cp.adapter_key(fresh.adapter.identity) != adapter
             or fresh.encoder.name != encoder
             or fresh.backend != entry.get("backend")
-            or not hw.target_box_matches(fresh, _BOX_SHAPE[box])
+            or not hw.target_box_matches(fresh, _box_shape(box))
             or not fresh.binding.selector
         ):
             raise cp.CapacityHoldError(
