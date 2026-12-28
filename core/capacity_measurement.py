@@ -209,7 +209,7 @@ class MeasurementPlan:
     coverage_notes: Tuple[str, ...] = ()
 
 
-def _target_detail_from_target(key: str, target: hw.HardwareTarget, *, readiness: str = "ready", reason: str = "serial one-job readiness passed") -> TargetDetail:
+def _target_detail_from_target(key: str, target: hw.HardwareTarget, *, readiness: str = "ready", reason: str = "serial one-encode readiness passed") -> TargetDetail:
     adapter, encoder, box = cp.split_target_key(key)
     return TargetDetail(
         adapter_key=adapter,
@@ -510,7 +510,7 @@ def build_explicit_plan(
         else:
             pseudo = _pseudo_target_for_candidate(candidate, box)
             reason = resolution.reasons.get(
-                key, "serial one-job readiness did not pass"
+                key, "serial one-encode readiness did not pass"
             )
             details[key] = _target_detail_from_target(
                 key, pseudo, readiness="failed", reason=reason
@@ -721,11 +721,7 @@ def default_now_utc() -> _dt.datetime:
     return _dt.datetime.now(_dt.timezone.utc)
 
 
-def _utc_text(moment: _dt.datetime) -> str:
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=_dt.timezone.utc)
-    moment = moment.astimezone(_dt.timezone.utc)
-    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+_utc_text = cp.utc_text
 
 
 def collect_environment(
@@ -781,7 +777,7 @@ def collect_environment(
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class EncodeJob:
+class TrialEncode:
     target_key: str
     target: hw.HardwareTarget
     box: str
@@ -849,7 +845,7 @@ class BenchmarkBackend:
 
     def run_repeat(
         self,
-        jobs: Sequence[EncodeJob],
+        encodes: Sequence[TrialEncode],
         repeat_index: int,
         work_dir: str,
         limits: BenchmarkLimits,
@@ -860,7 +856,7 @@ class BenchmarkBackend:
 
     def validate_worker(
         self,
-        job: EncodeJob,
+        encode: TrialEncode,
         output_path: str,
         limits: BenchmarkLimits,
         deadline: float,
@@ -932,17 +928,17 @@ def build_fixture_command(tool_path: str, variant: dict, output_path: str) -> Li
 
 def build_measurement_encode_command(
     tool_path: str,
-    job: EncodeJob,
+    encode: TrialEncode,
     limits: BenchmarkLimits,
 ) -> List[str]:
     """Instantiate the proved production normalize template for one trial."""
-    box_shape = _box_shape(job.box)
+    box_shape = _box_shape(encode.box)
     command = clip_normalizer.build_normalize_command(
-        job.source_path,
-        job.output_path,
+        encode.source_path,
+        encode.output_path,
         clip_normalizer.CAPABILITY_CREATION_TIME,
         tool_path=tool_path,
-        hardware_target=job.target,
+        hardware_target=encode.target,
         box=box_shape,
     )
     # Keep the exact production recipe while adding measurement diagnostics
@@ -1048,7 +1044,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
 
     def run_repeat(
         self,
-        jobs: Sequence[EncodeJob],
+        encodes: Sequence[TrialEncode],
         repeat_index: int,
         work_dir: str,
         limits: BenchmarkLimits,
@@ -1068,15 +1064,15 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
         lock = threading.Lock()
         release_monotonic = time.monotonic()
 
-        for job in jobs:
-            output_path = job.output_path
+        for encode in encodes:
+            output_path = encode.output_path
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
             with self._lock:
                 self._owned[output_path] = output_path
-            command = build_measurement_encode_command(self.tool_path, job, limits)
-            latest_frames[job.target_key + "|" + output_path] = 0
-            progress[job.target_key + "|" + output_path] = []
-            diagnostics[job.target_key + "|" + output_path] = bytearray()
+            command = build_measurement_encode_command(self.tool_path, encode, limits)
+            latest_frames[encode.target_key + "|" + output_path] = 0
+            progress[encode.target_key + "|" + output_path] = []
+            diagnostics[encode.target_key + "|" + output_path] = bytearray()
             try:
                 process = self._supervisor.spawn(
                     command,
@@ -1085,10 +1081,10 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
                     stderr=subprocess.STDOUT,
                 )
             except OSError as error:
-                start_error[job.target_key + "|" + output_path] = str(error)
+                start_error[encode.target_key + "|" + output_path] = str(error)
                 continue
-            processes[job.target_key + "|" + output_path] = process
-            buffer = diagnostics[job.target_key + "|" + output_path]
+            processes[encode.target_key + "|" + output_path] = process
+            buffer = diagnostics[encode.target_key + "|" + output_path]
 
             def drain(stream, key, buffer):
                 try:
@@ -1119,11 +1115,11 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
 
             reader = threading.Thread(
                 target=drain,
-                args=(process.stdout, job.target_key + "|" + output_path, buffer),
+                args=(process.stdout, encode.target_key + "|" + output_path, buffer),
                 daemon=True,
             )
             reader.start()
-            readers[job.target_key + "|" + output_path] = reader
+            readers[encode.target_key + "|" + output_path] = reader
 
         release_monotonic = time.monotonic()
         with lock:
@@ -1183,24 +1179,24 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
             reader.join(timeout=2.0)
         timed_out_repeat = time.monotonic() >= release_deadline
         workers: List[WorkerRun] = []
-        for job in jobs:
-            key = job.target_key + "|" + job.output_path
+        for encode in encodes:
+            key = encode.target_key + "|" + encode.output_path
             diagnostic = bytes(diagnostics.get(key, b"")).decode("utf-8", "replace")
             process = processes.get(key)
             pid = getattr(process, "pid", None)
             if key in start_error:
                 workers.append(
                     WorkerRun(
-                        target_key=job.target_key,
+                        target_key=encode.target_key,
                         pid=None,
-                        selector=job.target.binding.selector,
+                        selector=encode.target.binding.selector,
                         binding_passed=False,
                         diagnostic=diagnostic,
                         progress_samples=tuple(progress.get(key, [])),
                         finish_ms=None,
                         outcome="start_error",
                         reason=start_error[key],
-                        output_path=job.output_path,
+                        output_path=encode.output_path,
                     )
                 )
                 continue
@@ -1212,10 +1208,10 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
                     return_code = None
             diagnostic_busy = hw.busy_diagnosis(diagnostic)
             candidate = hw.HardwareCandidate(
-                adapter=job.target.adapter,
-                encoder=job.target.encoder,
-                backend=job.target.backend,
-                binding=job.target.binding,
+                adapter=encode.target.adapter,
+                encoder=encode.target.encoder,
+                backend=encode.target.backend,
+                binding=encode.target.binding,
             )
             binding_ok = (
                 hw.binding_problem(candidate, diagnostic) is None
@@ -1233,7 +1229,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
             elif return_code != 0:
                 if diagnostic_busy:
                     outcome = "busy"
-                    reason = "encoder reported a busy/contended device"
+                    reason = "encoder reported a busy/contended adapter"
                 else:
                     outcome = "failed"
                     reason = f"encode failed with status {return_code}"
@@ -1245,7 +1241,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
                 reason = "explicit adapter binding was not proved"
             else:
                 try:
-                    size = os.path.getsize(job.output_path)
+                    size = os.path.getsize(encode.output_path)
                 except OSError:
                     size = 0
                 if size <= 0 or size >= self.limits.per_artifact_bytes:
@@ -1253,16 +1249,16 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
                     reason = "output was missing, empty or reached the output cap"
             workers.append(
                 WorkerRun(
-                    target_key=job.target_key,
+                    target_key=encode.target_key,
                     pid=pid,
-                    selector=job.target.binding.selector,
+                    selector=encode.target.binding.selector,
                     binding_passed=binding_ok,
                     diagnostic=diagnostic,
                     progress_samples=tuple(progress.get(key, [])),
                     finish_ms=finished_ms.get(key) if outcome == "completed" else None,
                     outcome=outcome,
                     reason=reason,
-                    output_path=job.output_path,
+                    output_path=encode.output_path,
                 )
             )
         host = self._host_observations()
@@ -1303,7 +1299,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
 
     def validate_worker(
         self,
-        job: EncodeJob,
+        encode: TrialEncode,
         output_path: str,
         limits: BenchmarkLimits,
         deadline: float,
@@ -1356,9 +1352,9 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
             (item for item in streams if item.get("codec_type") == "audio"), None
         )
         expected_video_codec = (
-            "hevc" if job.target.encoder.family == clip_normalizer.FAMILY_H265 else "h264"
+            "hevc" if encode.target.encoder.family == clip_normalizer.FAMILY_H265 else "h264"
         )
-        expected_box = _box_shape(job.box)
+        expected_box = _box_shape(encode.box)
         if (
             video_stream is None
             or video_stream.get("codec_name") != expected_video_codec
@@ -1600,8 +1596,8 @@ def _execute_repeat(
     deadline: float,
     stop_event: Optional[threading.Event],
 ) -> Tuple[str, str, Optional[dict]]:
-    jobs: List[EncodeJob] = []
-    job_index = 0
+    encodes: List[TrialEncode] = []
+    encode_index = 0
     for key, count in row.vector:
         target = plan.ready_targets[key]
         box = cp.split_target_key(key)[2]
@@ -1609,11 +1605,11 @@ def _execute_repeat(
             raise MeasurementHold(f"fixture variant '{box}' was not generated")
         for _ in range(count):
             output_path = os.path.join(
-                work_dir, f"row{row_index}-repeat{repeat_index}-job{job_index}.mp4"
+                work_dir, f"row{row_index}-repeat{repeat_index}-encode{encode_index}.mp4"
             )
-            job_index += 1
-            jobs.append(
-                EncodeJob(
+            encode_index += 1
+            encodes.append(
+                TrialEncode(
                     target_key=key,
                     target=target,
                     box=box,
@@ -1621,15 +1617,15 @@ def _execute_repeat(
                     output_path=output_path,
                 )
             )
-    if len(jobs) > limits.max_children:
+    if len(encodes) > limits.max_children:
         return (
             "failed",
-            f"row requests {len(jobs)} children, above the 16-child ceiling",
+            f"row requests {len(encodes)} children, above the 16-child ceiling",
             None,
         )
     try:
         repeat_run = backend.run_repeat(
-            jobs, repeat_index, work_dir, limits, deadline, stop_event
+            encodes, repeat_index, work_dir, limits, deadline, stop_event
         )
     except Exception as error:
         return "failed", f"benchmark child execution failed: {error}", None
@@ -1661,7 +1657,7 @@ def _execute_repeat(
     elif any(not worker.binding_passed for worker in repeat_run.workers):
         verdict = "failed"
         reasons.append("explicit adapter binding was not proved for every child")
-    elif len(repeat_run.workers) != len(jobs):
+    elif len(repeat_run.workers) != len(encodes):
         verdict = "failed"
         reasons.append("not every requested child ran")
 
@@ -1684,17 +1680,17 @@ def _execute_repeat(
                 verdict = "aborted"
                 reasons.append("benchmark stopped")
                 break
-            job = next(
-                (item for item in jobs if item.output_path == worker.output_path),
+            encode = next(
+                (item for item in encodes if item.output_path == worker.output_path),
                 None,
             )
-            if job is None:
+            if encode is None:
                 verdict = "failed"
                 reasons.append("a child output was not in the owned manifest")
                 break
             try:
                 validation = backend.validate_worker(
-                    job, worker.output_path, limits, deadline, stop_event
+                    encode, worker.output_path, limits, deadline, stop_event
                 )
             except Exception as error:
                 validation = ValidationOutcome(False, False, None, f"validation failed: {error}")
@@ -1763,7 +1759,7 @@ def _execute_repeat(
         encoder_telemetry=encoder_telemetry,
     )
     try:
-        backend.release_files([job.output_path for job in jobs])
+        backend.release_files([encode.output_path for encode in encodes])
     except Exception:
         pass
     return verdict, reason, record
@@ -2003,7 +1999,7 @@ def build_performance_report(
     if not environment["adapters"]:
         lines.append("  none")
     lines.append("")
-    lines.append("Proved in a one-job readiness check (serial, not simultaneous capacity):")
+    lines.append("Proved in a one-encode readiness check (serial, not simultaneous capacity):")
     for key, target in sorted(evidence["targets"].items()):
         line = f"  {key}: readiness={target['readiness']}"
         if target["reason"]:
@@ -2454,7 +2450,7 @@ def run_capacity_measurement(
                     detail = plan.target_details.get(row.vector[0][0])
                     verdict = "failed"
                     reason = (
-                        "serial one-job readiness failed for this target: "
+                        "serial one-encode readiness failed for this target: "
                         + (detail.reason if detail and detail.reason else "not ready")
                     )
                 else:

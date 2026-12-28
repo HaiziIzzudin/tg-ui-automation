@@ -2,9 +2,9 @@
 
 This module owns the explicit ``--ultra-parallel --process`` entry, the shared
 resource ledger, the bounded per-Clip work of one Cleanup Group and the guarded
-handoff to the existing promotion publisher.  Day-wide group ordering and
-runtime GPU contention policy remain in later tickets; they build on the
-:class:`UltraRunBoundary` interface exposed here:
+handoff to the existing promotion publisher.  Day-wide group admission and
+as-ready ordering, runtime contention handling and the bounded per-Clip work
+of one Cleanup Group build on the :class:`UltraRunBoundary` interface:
 
 * :meth:`UltraRunBoundary.try_grant` / :meth:`UltraRunBoundary.grant` obtain
   counted tool permissions for one actual child process (video encode, probe
@@ -52,6 +52,13 @@ from . import hardware_encoding as hw
 from . import hardware_parallel
 from . import promotion_record
 from . import recording_exclusion
+from .publish_common import (
+    apply_day_look as _apply_day_look,
+    apply_messages as _apply_messages,
+    apply_records as _apply_records,
+    record_still_in_ledger as _record_still_in_ledger,
+    recording_hold_reason as _recording_hold_reason,
+)
 from . import ultra_contention
 from . import ultra_staging
 from .cleanup_engine import (
@@ -75,9 +82,12 @@ EXIT_MALFORMED = 2
 
 NON_VIDEO_SLOTS = 2
 
+# Run tokens kept alive for this process after unconfirmed child cleanup.
+_HELD_TOKENS: List[Any] = []
+
 # Failure kinds that can earn the single whole-group replacement on another
-# already approved target (ticket 11 owns applying it).  Every proof, join,
-# identity, recipe and publication failure is deliberately absent.
+# already approved target.  Every proof, join, identity, recipe and publication
+# failure is deliberately absent.
 _REPLACEABLE_FAILURES = {
     "hardware_busy",
     "busy",
@@ -384,6 +394,7 @@ class UltraRunBoundary:
                 "box_name": box_name,
                 "target": target,
                 "recipe": getattr(target, "recipe", None),
+                "recipe_digest": str(getattr(proved, "recipe_digest", "") or ""),
             }
         self._shared_domains: List[dict] = []
         for domain in snapshot.shared_domains or ():
@@ -1769,28 +1780,18 @@ class UltraRunBoundary:
             )
         target = meta["target"]
         parts = [str(part) for part in command]
-        joined = " ".join(parts)
-        for token in tuple(getattr(target, "init_arguments", lambda: ())()):
-            if str(token) not in parts:
-                raise UltraRecipeRefused(
-                    "the video command is missing the approved physical binding "
-                    f"argument '{token}'"
-                )
-        for token in tuple(getattr(target, "output_arguments", lambda: ())()):
-            if str(token) not in parts:
-                raise UltraRecipeRefused(
-                    "the video command is missing the approved output binding "
-                    f"argument '{token}'"
-                )
-        recipe = getattr(target, "recipe", None)
-        chain = str(getattr(recipe, "picture_chain", "") or "")
-        if chain:
-            scale = f"scale={int(getattr(recipe, 'box_width', 0))}:{int(getattr(recipe, 'box_height', 0))}"
-            if scale not in joined:
-                raise UltraRecipeRefused(
-                    "the video command uses a picture recipe or Day Box the "
-                    "reviewed target did not cover"
-                )
+        approved_digest = str(meta.get("recipe_digest", "") or "")
+        if (
+            not approved_digest
+            or hw.production_recipe_digest(target) != approved_digest
+        ):
+            raise UltraRecipeRefused(
+                "the approved target's canonical production recipe identity "
+                "does not match the reviewed snapshot"
+            )
+        problem = hw.production_command_problem(target, parts)
+        if problem:
+            raise UltraRecipeRefused(problem)
 
     def wrap_tool_runner(
         self,
@@ -2683,56 +2684,6 @@ def run_planned_ultra_group(
 # Guarded publisher handoff
 # ---------------------------------------------------------------------------
 
-def _apply_records(engine: DayCleanup, records: Sequence[NoteRecord]) -> None:
-    if engine._note is None:
-        return
-    for record in records:
-        if record.kind in (NOTE_SUMMARY, NOTE_COMPLETE):
-            continue
-        engine._note.append_once(
-            NoteRecord(kind=record.kind, path=record.path, detail=record.detail)
-        )
-
-
-def _apply_messages(engine: DayCleanup, messages: Sequence[str]) -> None:
-    for message in messages:
-        if message not in engine._run_messages:
-            engine._run_messages.append(message)
-
-
-def _apply_day_look(engine: DayCleanup, person: str, look) -> None:
-    if look is not None and person not in engine._day_looks:
-        engine._day_looks[person] = look
-
-
-def _recording_hold_reason(error: Exception) -> str:
-    if isinstance(error, recording_exclusion.RecordingInputBusy):
-        return (
-            "publishing a day file was deferred because an input Clip is still "
-            "open for writing or cannot be protected against a writer; every "
-            "Original stays where it lies"
-        )
-    if isinstance(error, recording_exclusion.RecordingExclusionBusy):
-        return (
-            "publishing a day file was deferred because a recorder is starting "
-            "or still writing a protected folder; every Original stays where "
-            "it lies"
-        )
-    return (
-        "publishing a day file was deferred because recording safety could not "
-        f"be verified ({error}); every Original stays where it lies"
-    )
-
-
-def _record_still_in_ledger(day_folder: str, token: Optional[str]) -> bool:
-    if not token:
-        return False
-    records, _problem = promotion_record.read_promotion_ledger(day_folder)
-    if records is None:
-        return True
-    return any(record.token == token for record in records)
-
-
 def _refuse(
     engine: DayCleanup,
     attempt: ultra_staging.StageAttempt,
@@ -2905,14 +2856,19 @@ def _proof_envelope_for_staged(
         measurements = tuple(multi.measurements)
         artifact_index = {}
         for index, result in enumerate(staged.unit_results):
-            key = os.path.normcase(os.path.abspath(str(result.artifact_path)))
+            key = os.path.abspath(str(result.artifact_path))
             artifact_index[key] = index
         raw_partition = []
         for group in multi.partition.leaf_groups:
             indexes = []
             for path in group:
-                key = os.path.normcase(os.path.abspath(str(path)))
-                indexes.append(artifact_index.get(key, len(indexes)))
+                key = os.path.abspath(str(path))
+                if key not in artifact_index:
+                    raise promotion_record.PromotionRecordError(
+                        "the staged join partition names a copy that is not "
+                        "one of the sealed Units, so nothing was published"
+                    )
+                indexes.append(artifact_index[key])
             raw_partition.append(indexes)
         flattened = [value for group in raw_partition for value in group]
         if (
@@ -2920,7 +2876,20 @@ def _proof_envelope_for_staged(
             or any(not group for group in raw_partition)
             or flattened != list(range(len(measurements)))
         ):
-            raw_partition = [[index] for index in range(len(measurements))]
+            raise promotion_record.PromotionRecordError(
+                "the staged join partition does not cover the sealed Units in "
+                "order, so nothing was published"
+            )
+        if multi.partition.nested and (
+            not multi.partition.group_files
+            or len(multi.partition.group_files) != len(raw_partition)
+            or tuple(multi.partition.final_inputs)
+            != tuple(multi.partition.group_files)
+        ):
+            raise promotion_record.PromotionRecordError(
+                "the nested staged join history does not match its ordered "
+                "copy partition, so nothing was published"
+            )
         unit_order = []
         observed = []
         for index, (measure, unit) in enumerate(zip(measurements, units)):
@@ -3050,8 +3019,12 @@ def _publish_under_exclusion(
         relative = os.path.relpath(
             os.path.abspath(path), os.path.abspath(engine._day_folder)
         ).replace(os.sep, "/")
-        key = relative.casefold()
-        binding = frozen.get(key)
+        binding = promotion_record.match_frozen_binding(
+            attempt.freeze.bindings,
+            engine._day_folder,
+            relative,
+            os.path.abspath(path),
+        )
         if binding is None:
             return _refuse(
                 engine,
@@ -3061,6 +3034,7 @@ def _publish_under_exclusion(
                 "the frozen group set, so nothing was published",
                 outcome,
             )
+        key = binding.relative_path
         if key in seen:
             continue
         seen.add(key)
@@ -3120,6 +3094,18 @@ def _publish_under_exclusion(
             + [staged.folder, os.path.dirname(staged.final_path)]
         )
     )
+    try:
+        proof_envelope = _proof_envelope_for_staged(engine, staged)
+    except promotion_record.PromotionRecordError as error:
+        return _refuse(
+            engine,
+            attempt,
+            staged,
+            f"the staged join history could not be bound as durable proof "
+            f"({error}), so nothing was published and every Original stays "
+            "where it lies",
+            outcome,
+        )
     publication = publisher.publish(
         person=person,
         staged_path=staged.staged_path,
@@ -3132,7 +3118,7 @@ def _publish_under_exclusion(
         group_name=person,
         source_folders=source_folders,
         closeout_folders=closeout_folders,
-        proof=_proof_envelope_for_staged(engine, staged),
+        proof=proof_envelope,
     )
     if publication.status == "published":
         _apply_messages(engine, outcome.messages)
@@ -4461,6 +4447,22 @@ def _exit_code_for_result(result: DayResult) -> int:
     return EXIT_HOLD
 
 
+def _shutdown_bundle(bundle) -> Tuple[bool, str]:
+    """Ask one engine bundle to confirm its owned children stopped."""
+    shutdown = getattr(bundle, "shutdown", None)
+    if shutdown is None:
+        return True, ""
+    try:
+        outcome = shutdown()
+    except Exception as error:
+        return False, f"shutdown raised {error}"
+    if isinstance(outcome, tuple) and len(outcome) >= 2:
+        return bool(outcome[0]), str(outcome[1] or "")
+    if isinstance(outcome, bool):
+        return outcome, "" if outcome else "shutdown returned no confirmation"
+    return False, "shutdown returned no confirmation"
+
+
 def run_process(
     request,
     *,
@@ -4486,6 +4488,7 @@ def run_process(
 
     token = env.acquire_token()
     acquired = False
+    children_confirmed = True
     try:
         try:
             token.acquire()
@@ -4561,31 +4564,35 @@ def run_process(
                         "the operator stopped ultra-parallel processing",
                         kind="hard",
                     )
-                    if bundle.shutdown is not None:
-                        try:
-                            bundle.shutdown()
-                        except Exception:
-                            pass
+                    tools_ok, tools_reason = _shutdown_bundle(bundle)
+                    children_confirmed = tools_ok
+                    if not tools_ok:
+                        logger.warning(
+                            "Owned cleanup tools could not be confirmed stopped "
+                            f"({tools_reason}); the run token stays held."
+                        )
                     emit(
                         "Ultra-parallel processing stopped by the operator; "
                         "committed results were kept and no new work was started."
                     )
                     return EXIT_HOLD
                 except BaseException:
-                    if bundle.shutdown is not None:
-                        try:
-                            bundle.shutdown()
-                        except Exception:
-                            pass
-                    raise
-                tools_ok = True
-                if bundle.shutdown is not None:
-                    tools_ok, tools_reason = bundle.shutdown()
+                    tools_ok, tools_reason = _shutdown_bundle(bundle)
+                    children_confirmed = tools_ok
                     if not tools_ok:
                         logger.warning(
                             "Owned cleanup tools could not be confirmed stopped "
-                            f"({tools_reason}); no safe stop is acknowledged."
+                            f"({tools_reason}); the run token stays held."
                         )
+                    raise
+                tools_ok, tools_reason = _shutdown_bundle(bundle)
+                children_confirmed = tools_ok
+                if not tools_ok:
+                    logger.warning(
+                        "Owned cleanup tools could not be confirmed stopped "
+                        f"({tools_reason}); no safe stop is acknowledged and "
+                        "the run token stays held."
+                    )
                 _emit_result(emit, result)
                 if not tools_ok:
                     return EXIT_HOLD
@@ -4595,7 +4602,12 @@ def run_process(
             return EXIT_HOLD
     finally:
         if acquired:
-            try:
-                token.release()
-            except Exception:
-                pass
+            if children_confirmed:
+                try:
+                    token.release()
+                except Exception:
+                    pass
+            else:
+                # Keep the machine-wide token held (until this process exits)
+                # when owned children could not be confirmed gone.
+                _HELD_TOKENS.append(token)

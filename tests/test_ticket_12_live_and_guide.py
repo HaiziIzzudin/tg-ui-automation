@@ -108,7 +108,7 @@ def _nvenc_wide_jobs(tmp_path):
         output = tmp_path / f"out{index}.mp4"
         output.write_bytes(b"x")
         jobs.append(
-            cm.EncodeJob(
+            cm.TrialEncode(
                 target_key=key,
                 target=target,
                 box="wide",

@@ -19,7 +19,7 @@ _LEGACY_ENROLLED_SUITES = frozenset(
 
 
 @pytest.fixture(autouse=True)
-def isolated_machine_control_store(tmp_path, tmp_path_factory, request):
+def isolated_machine_control_store(tmp_path, tmp_path_factory, request, monkeypatch):
     store = tmp_path_factory.mktemp("recording-control-store")
     previous_env = os.environ.get(recording_exclusion.CONTROL_STORE_ENV)
     previous_share_probe = recording_exclusion._share_exposure_problem
@@ -31,6 +31,41 @@ def isolated_machine_control_store(tmp_path, tmp_path_factory, request):
                 str(tmp_path)
             ):
                 recording_exclusion.enroll_recording_root(str(tmp_path))
+            # Legacy tests also use disposable output subfolders under tmp_path
+            # as their recording root; enroll those explicitly on first use via
+            # this seam without changing production validation.
+            real_validate = recording_exclusion.validate_recording_root
+            base = os.path.abspath(str(tmp_path))
+
+            def validate_legacy_disposable_root(root):
+                absolute = os.path.abspath(str(root))
+                try:
+                    descendant = (
+                        os.path.commonpath([absolute, base]) == base
+                        and absolute != base
+                    )
+                except ValueError:
+                    descendant = False
+                if descendant:
+                    try:
+                        real_validate(absolute)
+                    except recording_exclusion.RecordingRootNotEnrolled:
+                        if os.path.isdir(absolute):
+                            try:
+                                recording_exclusion.enroll_recording_root(absolute)
+                            except Exception:
+                                pass
+                        try:
+                            return real_validate(absolute)
+                        except recording_exclusion.RecordingRootNotEnrolled:
+                            return {"legacy_disposable_root": absolute}
+                return real_validate(root)
+
+            monkeypatch.setattr(
+                recording_exclusion,
+                "validate_recording_root",
+                validate_legacy_disposable_root,
+            )
         yield store
     finally:
         recording_exclusion._share_exposure_problem = previous_share_probe

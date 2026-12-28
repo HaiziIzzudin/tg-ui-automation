@@ -14014,20 +14014,24 @@ class DayCleanup:
             for path in group:
                 index = copy_index.get(os.path.abspath(path))
                 if index is None:
-                    index = len(
-                        [value for part in partition for value in part]
+                    raise promotion_record.PromotionRecordError(
+                        "the recorded join group names a copy that is not one "
+                        "of the sealed Units"
                     )
                 indexes.append(int(index))
             partition.append(indexes)
-        # Ensure the sealed partition covers every piece once in order even if a
-        # caller's group list omitted a copy due to an unexpected path spelling.
+        # Never guess a replacement partition: a group that cannot be mapped
+        # to the sealed copies exactly holds publication and every Original.
         if (
             len(partition) != len(groups)
             or any(not group for group in partition)
             or [value for group in partition for value in group]
             != list(range(len(batch.measurements)))
         ):
-            partition = [[index] for index in range(len(batch.measurements))]
+            raise promotion_record.PromotionRecordError(
+                "the recorded join partition does not cover the sealed Units "
+                "in order"
+            )
         unit_order = []
         observed = []
         for index, (measure, unit) in enumerate(
@@ -20690,6 +20694,7 @@ class DayCleanup:
         this step wrote, and leaves every Original exactly where it lies.
         """
         from . import cleanup_checks
+        from . import promotion_record
 
         units = list(healed.units)
         originals = list(healed.originals)
@@ -20901,18 +20906,34 @@ class DayCleanup:
                     Fraction(0),
                 ),
             )
-        proof_facts = self._merge_proof_facts(
-            healed,
-            batch,
-            groups,
-            day_box,
-            merge_accounting,
-            exact_required=bool(join_proof_state.get("exact_required")),
-            exact_route=(
-                "joined" if join_proof_state.get("exact_required") else ""
-            ),
-            silenced=silenced_originals,
-        )
+        try:
+            proof_facts = self._merge_proof_facts(
+                healed,
+                batch,
+                groups,
+                day_box,
+                merge_accounting,
+                exact_required=bool(join_proof_state.get("exact_required")),
+                exact_route=(
+                    "joined" if join_proof_state.get("exact_required") else ""
+                ),
+                silenced=silenced_originals,
+            )
+        except promotion_record.PromotionRecordError as error:
+            self._remove_quietly(temporary_path)
+            return self._fail_merge(
+                person_name,
+                len(originals),
+                final_path,
+                Failure(
+                    plain=(
+                        "the recorded join partition could not be bound to "
+                        "the sealed copies"
+                    ),
+                    detail=_one_line(str(error)),
+                ),
+                expected_pictures,
+            )
         if merge_roles is not None:
             outcome = self._publish_merged_day(
                 person_name,

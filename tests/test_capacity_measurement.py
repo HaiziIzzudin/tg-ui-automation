@@ -493,7 +493,7 @@ class TestMeasureCommand:
         assert code == EXIT_COMPLETE
         out = capsys.readouterr().out
         assert "Advertised / identified" in out
-        assert "Proved in a one-job readiness check" in out
+        assert "Proved in a one-encode readiness check" in out
         assert "Measured together" in out
         assert "Recommended (suggestion only" in out
         assert "Requested (operator-editable" in out

@@ -1,6 +1,7 @@
 """Ticket 19-08: reviewed-capacity ultra-parallel processing and its boundary."""
 
 import contextlib
+import datetime
 import json
 import os
 import sys
@@ -522,16 +523,15 @@ class TestResourceBoundary:
             group_getter=lambda: "Alif",
             task="encode",
         )
-        command = [
-            "ffmpeg",
-            "-filter_complex",
-            "[0:v]scale=1280:720,setsar=1,fps=30,setpts=PTS-STARTPTS[v]",
-            "-c:v",
-            "hevc_nvenc",
-            "-gpu",
-            "0",
+        command = clip_normalizer.build_copy_command(
+            "in.mp4",
             "out.mp4",
-        ]
+            datetime.datetime(2026, 1, 5, 21, 0, 0),
+            clip_normalizer.LANDSCAPE,
+            tool_path="ffmpeg",
+            hardware_target=target,
+        )
+        assert "-gpu" in command
         assert wrapped(command) == "ok"
         assert seen[-1]["active_video"] == 1
         assert boundary.active_video == 0

@@ -445,7 +445,7 @@ class FrozenGroup:
     folders: Tuple[str, ...]
 
     def by_relative(self) -> Dict[str, promotion_record.OriginalBinding]:
-        return {item.relative_path.casefold(): item for item in self.bindings}
+        return {item.relative_path: item for item in self.bindings}
 
 
 def freeze_group_for_staging(
@@ -527,7 +527,6 @@ def staged_membership_problem(
                 f"the frozen Original '{relative}' changed after staging, so "
                 "nothing was published and every Original stays where it lies"
             )
-    frozen_keys = {relative.casefold() for relative in frozen}
     for folder in freeze.folders:
         if not os.path.isdir(folder):
             continue
@@ -539,7 +538,9 @@ def staged_membership_problem(
                 relative = os.path.relpath(path, freeze.day_folder).replace(
                     os.sep, "/"
                 )
-                if relative.casefold() in frozen_keys:
+                if promotion_record.match_frozen_binding(
+                    freeze.bindings, freeze.day_folder, relative, path
+                ) is not None:
                     continue
                 return (
                     f"a late Original '{relative}' appeared after staging, so "
@@ -907,7 +908,7 @@ class StageAttempt:
 
 
 def _grant_meta_for_role(role: str) -> dict:
-    """Dispatch metadata for the shared resource boundary (ticket 10)."""
+    """Dispatch metadata for the shared resource boundary."""
     text = str(role or "")
     if text.startswith("clip-"):
         try:

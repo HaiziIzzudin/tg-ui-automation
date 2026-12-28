@@ -749,6 +749,182 @@ def production_recipe_digest(target: HardwareTarget) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _contiguous_refusal(parts: Sequence[str], block: Tuple[str, ...]) -> bool:
+    if not block:
+        return True
+    width = len(block)
+    for index in range(0, len(parts) - width + 1):
+        if tuple(parts[index : index + width]) == block:
+            return True
+    return False
+
+
+def _ordinary_audio_filter(text: str) -> bool:
+    """True only for the canonical normalizer or the ordinary sound-length chain."""
+    if text == clip_normalizer.AUDIO_NORMALIZER:
+        return True
+    number = r"[0-9]+(?:\.[0-9]+)?"
+    pattern = (
+        re.escape(clip_normalizer.AUDIO_NORMALIZER)
+        + ","
+        + re.escape(clip_normalizer.SOUND_GAP_FILL)
+        + rf",apad=whole_dur=({number}),atrim=end=\1,"
+        + r"asetpts=STARTPTS\+N/SR/TB"
+    )
+    return re.fullmatch(pattern, text) is not None
+
+
+def _option_values(parts: Sequence[str], name: str) -> List[str]:
+    found: List[str] = []
+    for index, token in enumerate(parts):
+        if token == name and index + 1 < len(parts):
+            found.append(parts[index + 1])
+    return found
+
+
+def production_command_problem(target: HardwareTarget, command: Sequence[str]) -> str:
+    """Return why *command* is not the exact canonical production recipe.
+
+    The v1 target proves one ordinary Cleanup picture-writing template: one
+    input, the canonical picture chain for its Day Box, the ordinary sound
+    chain, the exact encoder arguments and explicit binding, the contract
+    audio/pixel/mux settings, and no repair or alternate sound/encode branch.
+    Naming the same Box or encoder is not enough.
+    """
+    recipe = getattr(target, "recipe", None)
+    if recipe is None:
+        return "the approved target carries no production recipe"
+    box = clip_normalizer.PictureShape(recipe.box_width, recipe.box_height)
+    expected_recipe = recipe_for(target.encoder, box)
+    if recipe.digest != expected_recipe.digest:
+        return (
+            "the approved target's recipe does not match the canonical "
+            "production recipe for its encoder and Day Box"
+        )
+    contract = production_recipe_contract(target)
+    if contract.get("revision") != PRODUCTION_RECIPE_REVISION:
+        return "the production recipe contract revision is not current"
+    if recipe.encoder_name != target.encoder.name:
+        return "the approved target's recipe names another encoder"
+    parts = [str(part) for part in command]
+    if not parts:
+        return "the video command is empty"
+
+    # Only the ordinary one-input builder template is covered. A synthetic
+    # black-picture or silent-sound input is a different route.
+    if any(token in ("lavfi", "anullsrc", "color=c=black") for token in parts):
+        return "the video command uses a synthetic input or repair route the approved target does not cover"
+    if parts.count("-i") != 1:
+        return "the video command does not take exactly one ordinary source input"
+
+    initial = tuple(str(part) for part in target.init_arguments())
+    first_input = parts.index("-i")
+    if initial and not _contiguous_refusal(parts[:first_input], initial):
+        return "the video command is missing the approved physical binding arguments before its input"
+    video_arguments = tuple(str(part) for part in target.video_arguments())
+    if not video_arguments:
+        return "the approved target carries no video encoder arguments"
+    if not _contiguous_refusal(parts[first_input + 1 :], video_arguments):
+        return "the video command does not carry the exact approved encoder and binding argument template"
+
+    encoders: List[str] = []
+    for index, token in enumerate(parts):
+        if token == "-c:v" or token.startswith("-c:v:"):
+            if index + 1 >= len(parts):
+                return "the video command has no encoder value"
+            encoders.append(parts[index + 1])
+    if encoders != [recipe.encoder_name]:
+        return (
+            f"the command's encoder '{encoders[0] if encoders else ''}' is not "
+            f"the latched approved encoder '{recipe.encoder_name}'"
+        )
+
+    # Reject option names outside the ordinary production template.
+    allowed_keys = {
+        "-hide_banner", "-nostdin", "-v", "-y", "-i", "-filter_complex",
+        "-map", "-af", "-pix_fmt", "-fps_mode", "-c:v", "-c:v:0",
+        "-c:a", "-b:a", "-movflags", "-metadata", "-map_metadata",
+        "-reinit_filter:v:0",
+    }
+    for part in video_arguments + initial:
+        if part.startswith("-") and len(part) > 1:
+            allowed_keys.add(part)
+    for part in parts[1:]:
+        if part.startswith("-") and part not in allowed_keys:
+            # Negative numeric values do not occur in ordinary args; anything
+            # else is an unapproved flag.
+            try:
+                float(part)
+            except ValueError:
+                return f"the video command carries an unapproved argument '{part}'"
+
+    if _option_values(parts, "-pix_fmt") != [str(contract["picture"]["pixel_format"])]:
+        return "the video command's pixel format is not the approved production pixel format"
+    if _option_values(parts, "-c:a") != [str(contract["audio"]["codec"])]:
+        return "the video command's sound codec is not the approved production sound setting"
+    if _option_values(parts, "-b:a") != [str(contract["audio"]["bitrate"])]:
+        return "the video command's sound bitrate is not the approved production sound setting"
+    allowed_flags = {
+        str(contract["mux"]["metadata_flags"]),
+        clip_normalizer.FINISHED_METADATA_FLAGS,
+    }
+    movflags = _option_values(parts, "-movflags")
+    if len(movflags) != 1 or movflags[0] not in allowed_flags:
+        return "the video command's container flags are not the approved production mux template"
+    metadata = _option_values(parts, "-metadata")
+    if len(metadata) != 1 or not metadata[0].startswith("creation_time="):
+        return "the video command does not stamp the approved creation time metadata"
+    if _option_values(parts, "-map_metadata") not in ([], ["0"]):
+        return "the video command carries an unapproved metadata copy option"
+
+    graphs = _option_values(parts, "-filter_complex")
+    if len(graphs) != 1:
+        return "the video command does not carry one canonical picture filter graph"
+    graph = graphs[0]
+    chain = str(contract["picture"]["chain"])
+    retimed_chain = clip_normalizer.retimed_picture_chain(box)
+    single = re.fullmatch(
+        r"\[0:v\]"
+        + re.escape(chain)
+        + r"\[v\];\[([01]):a\](?P<audio>.+)\[a\]",
+        graph,
+    )
+    copy = re.fullmatch(
+        r"\[0:v\]"
+        + re.escape(chain)
+        + r"\[v0\];\[([01]):a\](?P<audio>.+)\[a0\];"
+        + r"\[v0\]concat=n=1:v=1:a=0\[v\];"
+        + r"\[a0\]concat=n=1:v=0:a=1\[a\]",
+        graph,
+    )
+    retimed = graph == f"[0:v]{retimed_chain}[v]"
+    if retimed:
+        if _option_values(parts, "-fps_mode") != ["passthrough"]:
+            return "the re-timed video command does not carry the approved frame-rate passthrough template"
+        if _option_values(parts, "-reinit_filter:v:0") != ["0"]:
+            return "the re-timed video command is missing the approved filter reinit option"
+        af = _option_values(parts, "-af")
+        if len(af) != 1 or not _ordinary_audio_filter(af[0]):
+            return "the re-timed video command uses a sound or encode branch the approved target did not cover"
+        maps = _option_values(parts, "-map")
+        if sorted(maps) != ["0:a:0", "[v]"]:
+            return "the re-timed video command's stream mapping is not the approved production template"
+        return ""
+    match = single or copy
+    if match is None:
+        return "the picture filter graph is not the approved production template for this Day Box"
+    if match.group(1) != "0":
+        return "the video command uses an alternate sound input branch the approved target did not cover"
+    if not _ordinary_audio_filter(match.group("audio")):
+        return "the video command uses a sound or repair filter branch the approved target did not cover"
+    maps = _option_values(parts, "-map")
+    if sorted(maps) != ["[a]", "[v]"]:
+        return "the video command's stream mapping is not the approved production template"
+    if _option_values(parts, "-af"):
+        return "the video command carries an unapproved separate sound filter branch"
+    return ""
+
+
 def target_box_matches(
     target: HardwareTarget, box: Optional[clip_normalizer.PictureShape]
 ) -> bool:

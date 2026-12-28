@@ -848,6 +848,18 @@ class Recorder:
         except Exception:
             pass
 
+    def _exclusion_admission_problem(self) -> str:
+        """Recheck the held writer scope against enrollment and identities."""
+        admission = self._exclusion_admission
+        if admission is None:
+            return ""
+        try:
+            checker = getattr(admission, "enrollment_problem", None)
+            value = checker() if checker is not None else admission.verify()
+            return str(value or "")
+        except Exception as error:
+            return f"recording safety could not be verified: {error}"
+
     def _prepare_under_admission(self, admission, recording_day):
         requested = self._settings.person_name or ""
         if requested:
@@ -1441,6 +1453,14 @@ class Recorder:
                 "Could not start recording: recording exclusion is not held."
             )
             return _LAUNCH_FAILED
+        problem = admission.verify()
+        if problem:
+            logger.error(
+                f"Could not start recording: recording safety is no longer "
+                f"valid ({problem})."
+            )
+            self._note_launch_held(problem)
+            return _LAUNCH_HELD
         try:
             with admission.child_spawn_options() as spawn_options:
                 child = subprocess.Popen(
@@ -1713,6 +1733,15 @@ class Recorder:
         This is also the call the monitor cycle makes every cycle while
         recording, so the Current Clip is announced from here.
         """
+        admission_problem = self._exclusion_admission_problem()
+        if admission_problem and self.is_running():
+            logger.error(
+                f"Recording stopped because recording safety is no longer "
+                f"valid: {admission_problem}."
+            )
+            self._note_launch_held(admission_problem)
+            self.stop()
+            return
         self._confirm_identity_output()
         if not self.is_running():
             self._finish_identity_attempt()
