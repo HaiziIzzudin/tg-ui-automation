@@ -1963,8 +1963,10 @@ def build_performance_report(
     evidence_digest: str,
     review_id: Optional[str],
     successful: bool,
+    heading: str = "Ultra-parallel capacity measurement",
+    include_measurement_footer: bool = True,
 ) -> List[str]:
-    lines: List[str] = ["Ultra-parallel capacity measurement", ""]
+    lines: List[str] = [heading, ""]
     environment = evidence["environment"]
     lines.append("Advertised / identified (inventory identity, not measured capacity):")
     for adapter_key, adapter in sorted(environment["adapters"].items()):
@@ -2129,10 +2131,11 @@ def build_performance_report(
     lines.append(f"Evidence file: {evidence_path}")
     if review_id:
         lines.append(f"Review ID: {review_id}")
-    lines.append(
-        "Measurement only: it does not approve the plan, inspect a Day Folder "
-        "or process any recording. No Day Folder was checked. No cleanup started."
-    )
+    if include_measurement_footer:
+        lines.append(
+            "Measurement only: it does not approve the plan, inspect a Day Folder "
+            "or process any recording. No Day Folder was checked. No cleanup started."
+        )
     lines.append(
         "Measured labels above are separate from requested limits and from "
         "advertised/readiness information; no software video encoder was substituted."
