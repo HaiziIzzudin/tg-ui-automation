@@ -7390,6 +7390,10 @@ class DayCleanup:
         # leave both unset and keep their existing behaviour.
         self._cancel_requested = None
         self._repair_reserve_hook = None
+        # Optional immutable-proof observation hook used only by the independent
+        # Clip/Unit staging path. Ordinary, Android and hardware-only runs leave
+        # it unset and keep their behaviour byte for byte.
+        self._staging_proof_hook = None
         self._boundary_kwargs = {
             "tool_path": tool_path,
             "untrunc_path": untrunc_path,
@@ -7454,6 +7458,9 @@ class DayCleanup:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._mutation_callback = mutation_guard
         self._mutation_depth = 0
+        # Set only while the controlled promotion caller holds its verified
+        # recording-exclusion scope for one authoritative finish.
+        self._active_recording_exclusion = None
         self._initial_safe_hook = None
         if self._mutation_callback is None and os.environ.get(
             "TGUI_HANDOFF_STATE_DIR"
@@ -10687,6 +10694,17 @@ class DayCleanup:
             problem = self._guard_recheck("commit")
             if problem is not None:
                 return problem
+        active_scope = getattr(self, "_active_recording_exclusion", None)
+        if active_scope is not None:
+            problem = active_scope.verify()
+            if problem:
+                return (
+                    f"{action} was deferred because recording safety could not "
+                    f"be verified: {problem}"
+                )
+            return None
+        # Uncovered callers keep the conservative durable-claim hold until
+        # their own complete recording-exclusion transaction is wired.
         folder = day_folders.person_folder_path(self._day_folder, record.person)
         recording_hold = self._folder_recording_hold(folder)
         if recording_hold:
@@ -12952,6 +12970,15 @@ class DayCleanup:
         )
         self._register_owned_scratch(temporary)
         return temporary
+
+    def _owned_scratch_file(self, folder: str, name: str) -> str:
+        """Place one named scratch artifact beside its logical folder.
+
+        Ordinary, Android and hardware-only runs keep the historical location
+        byte for byte. Independent Clip/Unit staging overrides this seam so its
+        corrections also land inside the attempt's private neutral scratch.
+        """
+        return os.path.join(folder, name)
 
     @_guarded_mutation("publishing a day file or disposing Originals")
     def _promote_day_file(
@@ -17195,7 +17222,7 @@ class DayCleanup:
             ) = self._sound_correction_inputs(
                 review, cleanup_checks, facts=facts, include_day=True
             )
-            candidate_path = os.path.join(
+            candidate_path = self._owned_scratch_file(
                 folder,
                 f"{TEMP_PREFIX}{self._run_token}-sound-"
                 f"{os.path.basename(final_path)}",
@@ -17597,6 +17624,23 @@ class DayCleanup:
                 accounting,
                 box=day_box,
                 require_exact=exact_required,
+            )
+
+        if self._staging_proof_hook is not None:
+            self._staging_proof_hook(
+                {
+                    "unit": unit,
+                    "facts": facts,
+                    "day_box": day_box,
+                    "accounting": accounting,
+                    "copied_picture": copied_picture,
+                    "picture_seconds": picture_seconds,
+                    "repaired": repaired,
+                    "exact_required": exact_required,
+                    "proof_only": proof_only,
+                    "correction_expectation": dict(correction_expectation_holder),
+                    "exact_review": exact_review,
+                }
             )
 
         outcome = self._promote_day_file(
