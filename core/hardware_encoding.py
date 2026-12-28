@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import logging
 import os
 import re
@@ -649,6 +650,103 @@ class HardwareTarget:
             f"{self.adapter.description} via {self.backend} "
             f"({self.encoder.name}, {self.binding.selector})"
         )
+
+
+BINDING_REVISION = "physical-pnp-luid-v1"
+PRODUCTION_RECIPE_REVISION = "cleanup-normalize-recipe-v1"
+
+
+def production_recipe_contract(target: HardwareTarget) -> dict:
+    """Return the canonical, versioned production recipe contract for *target*.
+
+    Paths, scratch names, the benchmark fixture's source bytes and the source
+    clip's creation time are typed placeholders or allowed source-dependent
+    values.  Only invariant output geometry/fit, timing, filters, codec, audio,
+    mux and explicit binding rules enter the identity.
+    """
+    recipe = target.recipe
+    box = clip_normalizer.PictureShape(recipe.box_width, recipe.box_height)
+    if target.backend == BACKEND_NVENC:
+        binding_template = {
+            "backend": target.backend,
+            "selector_kind": "cuda_ordinal",
+            "init_arguments": [],
+            "output_arguments": ["-gpu", "<cuda_ordinal>"],
+        }
+    elif target.backend == BACKEND_AMF:
+        binding_template = {
+            "backend": target.backend,
+            "selector_kind": "dxgi_adapter",
+            "init_arguments": [
+                "-init_hw_device",
+                "d3d11va=dx:<dxgi_adapter>",
+            ],
+            "output_arguments": [],
+        }
+    else:
+        binding_template = {
+            "backend": target.backend,
+            "selector_kind": "qsv_child_device",
+            "init_arguments": [
+                "-init_hw_device",
+                "qsv=qs:hw,child_device=<dxgi_adapter>,"
+                "child_device_type=d3d11va",
+            ],
+            "output_arguments": ["-dual_gfx", "0"],
+        }
+    return {
+        "revision": PRODUCTION_RECIPE_REVISION,
+        "route": "normalize_single_clip",
+        "box": {
+            "width": recipe.box_width,
+            "height": recipe.box_height,
+            "fitting": clip_normalizer.fitting_mode(box),
+        },
+        "picture": {
+            "chain": recipe.picture_chain,
+            "pixel_format": recipe.pixel_format,
+            "frame_rate": recipe.frame_rate,
+            "clock": "fps_30_setpts_zero",
+        },
+        "video": {
+            "encoder": recipe.encoder_name,
+            "arguments": list(recipe.video_arguments),
+            "family": recipe.family,
+        },
+        "binding": binding_template,
+        "audio": {
+            "chain": recipe.audio_chain,
+            "codec": recipe.audio_codec,
+            "bitrate": recipe.audio_bitrate,
+            "sample_rate": clip_normalizer.TARGET_AUDIO_SAMPLE_RATE,
+            "channels": clip_normalizer.TARGET_AUDIO_CHANNELS,
+        },
+        "mux": {
+            "container": clip_normalizer.TARGET_CONTAINER,
+            "metadata_flags": recipe.metadata_flags,
+        },
+        "paths": {
+            "input": "<input_clip>",
+            "output": "<output_path>",
+            "creation_time": "<creation_time>",
+        },
+        "allowed_source_values": [
+            "input_clip",
+            "output_path",
+            "creation_time",
+        ],
+    }
+
+
+def production_recipe_digest(target: HardwareTarget) -> str:
+    """Return the lowercase SHA-256 digest of the canonical recipe contract."""
+    payload = json.dumps(
+        production_recipe_contract(target),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def target_box_matches(
