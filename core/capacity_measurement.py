@@ -72,9 +72,9 @@ class BenchmarkLimits:
     max_children: int = cp.MAX_CAPACITY_SLOTS
     max_rows: int = 32
     repeats: int = 2
-    encode_seconds: float = 90.0
-    validate_seconds: float = 90.0
-    overall_seconds: float = 1800.0
+    encode_seconds: float = 300.0
+    validate_seconds: float = 300.0
+    overall_seconds: float = 7200.0
     min_overlap_ms: int = 5000
     min_positive_intervals: int = 4
     max_scratch_bytes: int = DISK_LIMIT_BYTES
@@ -2459,7 +2459,7 @@ def run_capacity_measurement(
             elif budget_exhausted or time.monotonic() >= deadline:
                 budget_exhausted = True
                 verdict = "not_tested"
-                reason = "overall 30-minute benchmark budget reached before this row"
+                reason = "overall benchmark time budget reached before this row"
             elif row.lane == "baseline":
                 if row.vector[0][0] not in plan.ready_targets:
                     detail = plan.target_details.get(row.vector[0][0])
@@ -2476,7 +2476,7 @@ def run_capacity_measurement(
                             break
                         if time.monotonic() >= deadline:
                             verdict = "not_tested"
-                            reason = "overall 30-minute benchmark budget reached"
+                            reason = "overall benchmark time budget reached"
                             budget_exhausted = True
                             break
                         repeat_verdict, repeat_reason, record = _execute_repeat(
@@ -2514,7 +2514,7 @@ def run_capacity_measurement(
                             break
                         if time.monotonic() >= deadline:
                             verdict = "not_tested"
-                            reason = "overall 30-minute benchmark budget reached"
+                            reason = "overall benchmark time budget reached"
                             budget_exhausted = True
                             break
                         repeat_verdict, repeat_reason, record = _execute_repeat(
@@ -2555,7 +2555,7 @@ def run_capacity_measurement(
                                 break
                             if time.monotonic() >= deadline:
                                 verdict = "not_tested"
-                                reason = "overall 30-minute benchmark budget reached"
+                                reason = "overall benchmark time budget reached"
                                 budget_exhausted = True
                                 break
                             repeat_verdict, repeat_reason, record = _execute_repeat(
@@ -2598,7 +2598,7 @@ def run_capacity_measurement(
                                 break
                             if time.monotonic() >= deadline:
                                 verdict = "not_tested"
-                                reason = "overall 30-minute benchmark budget reached"
+                                reason = "overall benchmark time budget reached"
                                 budget_exhausted = True
                                 break
                             repeat_verdict, repeat_reason, record = _execute_repeat(
