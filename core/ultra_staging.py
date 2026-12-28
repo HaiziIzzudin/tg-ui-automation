@@ -937,6 +937,13 @@ def _new_worker(
             "recycle_probe": lambda: None,
         }
     )
+    ledger = getattr(engine, "_resource_ledger", None)
+    if ledger is not None:
+        getter = getattr(ledger, "target_key_for_hardware_target", None)
+        options["resource_ledger"] = ledger
+        options["resource_target_key"] = (
+            getter(attempt.target) if getter is not None else None
+        )
     worker = StagingWorker(
         os.path.dirname(attempt.scratch.root),
         scratch=attempt.scratch,
@@ -2189,6 +2196,12 @@ def _fresh_verifier(
                 "recycle_probe": lambda: None,
             }
         )
+        ledger = options.get("resource_ledger")
+        if ledger is not None:
+            getter = getattr(ledger, "target_key_for_hardware_target", None)
+            options["resource_target_key"] = (
+                getter(proof.target) if getter is not None else None
+            )
         worker = DayCleanup(base_engine._day_folder, **options)
         worker._mutation_callback = None
         worker._initial_safe_hook = None

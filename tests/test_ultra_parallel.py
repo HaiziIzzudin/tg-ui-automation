@@ -496,7 +496,7 @@ class TestUltraArguments:
         assert not log_path.exists()
         assert not (tmp_path / "local-app-data").exists()
 
-    def test_later_actions_are_parsed_but_do_not_touch_day_or_probe(
+    def test_process_without_approval_does_not_touch_day_or_probe(
         self, monkeypatch, tmp_path, capsys
     ):
         day = tmp_path / "Clips-20260105"
@@ -508,7 +508,8 @@ class TestUltraArguments:
             == EXIT_STOPPED
         )
         out = capsys.readouterr().out
-        assert "not available" in out.lower() or "not yet" in out.lower()
+        assert "capacity" in out.lower()
+        assert "no day folder was checked" in out.lower()
         assert "no cleanup started" in out.lower()
         assert calls == []
         assert list(day.iterdir()) == []

@@ -1,0 +1,2654 @@
+"""Reviewed-capacity ultra-parallel processing for one Day Folder.
+
+This module owns the explicit ``--ultra-parallel --process`` entry, the shared
+resource ledger, the bounded per-Clip work of one Cleanup Group and the guarded
+handoff to the existing promotion publisher.  Day-wide group ordering and
+runtime GPU contention policy remain in later tickets; they build on the
+:class:`UltraRunBoundary` interface exposed here:
+
+* :meth:`UltraRunBoundary.try_grant` / :meth:`UltraRunBoundary.grant` obtain
+  counted tool permissions for one actual child process (video encode, probe
+  or repair encode; or one of the two non-video tool slots);
+* :meth:`UltraRunBoundary.complete` releases a grant only for a confirmed child
+  exit (or leaves it held via ``child_exited=False`` until confirmed);
+* :meth:`UltraRunBoundary.retry_eligibility` answers the one-replacement rule
+  for typed hardware outcomes without retrying proof/join/identity/publication
+  failures;
+* :meth:`UltraRunBoundary.request_stop`, :meth:`close_admission` and the stop
+  properties expose hard stop and soft gate admission closure, and wake every
+  waiting grant;
+* :meth:`UltraRunBoundary.admit_group` / :meth:`release_group` enforce the
+  bounded admitted-group window ``W = max(2, V + C)`` with space/conflict
+  refusal hooks.
+
+The processing command holds the machine-wide run token and the physical Day
+Folder lease, validates the approved snapshot before reading the Day Folder,
+and hands the coordinator to the existing cleanup engine so the Processing Gate
+settling, recovery reconciliation, scratch sweep, note and final verdict keep
+one shared order.  Each Cleanup Group is staged in neutral owned scratch,
+with same-target Clips allowed to overlap within the reviewed limits; staged
+output joins in source order, is proved afresh at its final name under the
+scoped recording guard, and only then is the day note written and authorized
+Originals recycled.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from . import capacity_profile as cp
+from . import capacity_review as cr
+from . import cleanup_engine
+from . import clip_normalizer
+from . import folder_lease
+from . import hardware_encoding as hw
+from . import hardware_parallel
+from . import promotion_record
+from . import recording_exclusion
+from . import ultra_staging
+from .cleanup_engine import (
+    NOTE_COMPLETE,
+    NOTE_SKIPPED,
+    NOTE_SUMMARY,
+    DayCleanup,
+    DayResult,
+    HandoffStopRequested,
+    NoteRecord,
+    PersonResult,
+    PromotedDay,
+    StagedDay,
+)
+
+logger = logging.getLogger(__name__)
+
+EXIT_READY = 0
+EXIT_HOLD = 1
+EXIT_MALFORMED = 2
+
+NON_VIDEO_SLOTS = 2
+
+# Failure kinds that can earn the single whole-group replacement on another
+# already approved target (ticket 11 owns applying it).  Every proof, join,
+# identity, recipe and publication failure is deliberately absent.
+_REPLACEABLE_FAILURES = {
+    "hardware_busy",
+    "busy",
+    "hardware_failure",
+    "hardware",
+    "codec_failure",
+    "device_lost",
+    "binding_lost",
+}
+_NOT_REPLACEABLE_FAILURES = {
+    "proof",
+    "proof_failed",
+    "media",
+    "media_failure",
+    "join",
+    "join_failed",
+    "identity",
+    "identity_changed",
+    "late_original",
+    "publication",
+    "publish_failed",
+    "stopped",
+    "stop",
+    "disk",
+    "disk_full",
+    "unsupported_recipe",
+    "recipe",
+    "no_recipe",
+    "recording_guard",
+    "permission",
+}
+
+
+class UltraRecipeRefused(Exception):
+    """A picture-writing command was not covered by the approved target."""
+
+
+class ProcessStopRequested(HandoffStopRequested):
+    """Raised by a resource wait or new tool launch once a hard stop is set."""
+
+
+# ---------------------------------------------------------------------------
+# Stop state
+# ---------------------------------------------------------------------------
+
+class StopControl:
+    """One thread-safe hard-stop state shared by dispatch and tool permits."""
+
+    def __init__(self, *, external_check: Optional[Callable[[], bool]] = None) -> None:
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._external_check = external_check
+        self._hard = False
+        self._admission_closed = False
+        self._reason = ""
+        self._kind = ""
+        self._admission_reason = ""
+        self._stop_at: Optional[float] = None
+
+    def _sync_external_locked(self) -> None:
+        if self._hard or self._external_check is None:
+            return
+        try:
+            requested = bool(self._external_check())
+        except Exception as error:
+            requested = True
+            reason = f"the stop state could not be read ({error})"
+        else:
+            reason = "the cleanup stopped safely for the planned Windows reboot handoff"
+        if requested:
+            self._hard = True
+            self._admission_closed = True
+            self._reason = reason
+            self._kind = "handoff"
+            self._admission_reason = reason
+            self._stop_at = time.monotonic()
+            self._cond.notify_all()
+
+    def request_stop(self, reason: str = "", *, kind: str = "hard") -> None:
+        with self._cond:
+            if not self._hard:
+                self._hard = True
+                self._reason = reason or "the cleanup stopped"
+                self._kind = kind or "hard"
+                self._stop_at = time.monotonic()
+            self._admission_closed = True
+            if not self._admission_reason:
+                self._admission_reason = self._reason
+            self._cond.notify_all()
+
+    def close_admission(self, reason: str = "") -> None:
+        with self._cond:
+            self._admission_closed = True
+            if not self._admission_reason:
+                self._admission_reason = reason or "new group admission is closed"
+            self._cond.notify_all()
+
+    def stop_requested(self) -> bool:
+        with self._cond:
+            self._sync_external_locked()
+            return self._hard
+
+    def hard_stop_requested(self) -> bool:
+        return self.stop_requested()
+
+    def admission_closed(self) -> bool:
+        with self._cond:
+            self._sync_external_locked()
+            return self._hard or self._admission_closed
+
+    def reason(self) -> str:
+        with self._cond:
+            self._sync_external_locked()
+            return self._reason
+
+    def kind(self) -> str:
+        with self._cond:
+            self._sync_external_locked()
+            return self._kind
+
+    def admission_reason(self) -> str:
+        with self._cond:
+            self._sync_external_locked()
+            return self._reason if self._hard else self._admission_reason
+
+    def snapshot(self) -> dict:
+        with self._cond:
+            self._sync_external_locked()
+            return {
+                "stopped": self._hard,
+                "kind": self._kind,
+                "reason": self._reason,
+                "admission_closed": self._hard or self._admission_closed,
+                "admission_reason": (
+                    self._reason if self._hard else self._admission_reason
+                ),
+                "at": self._stop_at,
+            }
+
+    def wait(self, timeout: float = 0.05) -> bool:
+        with self._cond:
+            self._sync_external_locked()
+            if not self._hard:
+                self._cond.wait(timeout)
+                self._sync_external_locked()
+            return self._hard
+
+    def notify(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+
+# ---------------------------------------------------------------------------
+# Grants, completion and retry answers
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DispatchGrant:
+    """One active or completed permission for one tool process."""
+
+    grant_id: int
+    kind: str  # "video" or "non_video"
+    group: str
+    task: str
+    target_key: Optional[str]
+    adapter_key: Optional[str]
+    encoder_name: str
+    started_at: float
+    started_seq: int
+    active: bool = True
+    ended_at: Optional[float] = None
+    ended_seq: Optional[int] = None
+    child_exit_confirmed: bool = False
+    outcome: Optional[object] = None
+
+
+@dataclass(frozen=True)
+class Completion:
+    grant_id: int
+    released: bool
+    reason: str
+    active_video: int
+    active_nonvideo: int
+    active_children: int
+
+
+@dataclass(frozen=True)
+class RetryEligibility:
+    eligible: bool
+    reason: str
+    alternate_target_key: Optional[str] = None
+    classification: str = ""
+
+
+@dataclass(frozen=True)
+class GroupAdmission:
+    admitted: bool
+    reason: str
+    active_groups: Tuple[str, ...]
+    limit: int
+
+
+# ---------------------------------------------------------------------------
+# Command classification and resource ledger / boundary
+# ---------------------------------------------------------------------------
+
+def _video_encoder_of_command(command: Sequence[str]) -> str:
+    """Return the video encoder name for a picture-writing command, else ``""``."""
+    parts = [str(part) for part in command]
+    encoder = ""
+    for index, token in enumerate(parts):
+        if token == "-c:v" or token.startswith("-c:v:"):
+            if index + 1 < len(parts):
+                value = parts[index + 1]
+                if value and value != "copy":
+                    encoder = value
+    if encoder:
+        # The null sink encoder trial writes no output file; it is still a
+        # probe encode and must count against the reviewed budget.
+        return encoder
+    return ""
+
+
+def is_video_write_command(command: Sequence[str]) -> bool:
+    return bool(_video_encoder_of_command(command))
+
+
+class UltraRunBoundary:
+    """Shared resource ledger and scheduling boundary for ultra-parallel work.
+
+    The boundary is deliberately usable without the processing coordinator so
+    tickets 10 and 11 can drive dispatch, completion, retry eligibility,
+    admission and stop independently.
+    """
+
+    def __init__(
+        self,
+        snapshot: "cr.ApprovedSnapshot",
+        *,
+        stop: Optional[StopControl] = None,
+        external_stop: Optional[Callable[[], bool]] = None,
+        clock: Optional[Callable[[], float]] = None,
+        stop_join_seconds: float = 10.0,
+    ) -> None:
+        if not isinstance(snapshot, cr.ApprovedSnapshot):
+            raise TypeError("UltraRunBoundary needs an ApprovedSnapshot")
+        self.snapshot = snapshot
+        self.stop = stop or StopControl(external_check=external_stop)
+        self._clock = clock or time.monotonic
+        self.stop_join_seconds = float(stop_join_seconds)
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._next_grant_id = 1
+        self._seq = 0
+        self._grants: List[DispatchGrant] = []
+        self._active: List[DispatchGrant] = []
+        self._last_refusal = ""
+        self._peak_video = 0
+        self._peak_nonvideo = 0
+        self._peak_children = 0
+        self._admitted_groups: List[str] = []
+        self._admission_events: List[Tuple[str, str]] = []
+        self._approved_total_video = int(snapshot.total_slots)
+        self._total_video_limit = int(snapshot.total_slots)
+        self._adapter_limits: Dict[str, int] = {
+            str(key): int(value)
+            for key, value in snapshot.adapter_slots.items()
+            if int(value) > 0
+        }
+        self._target_limits: Dict[str, int] = {
+            str(key): int(value)
+            for key, value in snapshot.target_slots.items()
+            if int(value) > 0
+        }
+        self._target_meta: Dict[str, Dict[str, object]] = {}
+        for key, proved in snapshot.targets.items():
+            target = proved.target
+            adapter_key = cp.adapter_key(target.adapter.identity)
+            box_name = str(getattr(proved, "box", "") or "")
+            self._target_meta[str(key)] = {
+                "target_key": str(key),
+                "adapter_key": adapter_key,
+                "encoder": target.encoder.name,
+                "box_name": box_name,
+                "target": target,
+                "recipe": getattr(target, "recipe", None),
+            }
+        self._shared_domains: List[dict] = []
+        for domain in snapshot.shared_domains or ():
+            ceiling = domain.get("ceiling")
+            if ceiling is None:
+                continue
+            self._shared_domains.append(
+                {
+                    "name": str(domain.get("name", "")),
+                    "ceiling": int(ceiling),
+                    "target_keys": tuple(str(item) for item in domain.get("target_keys", ())),
+                }
+            )
+        self.max_production_children = self._approved_total_video + NON_VIDEO_SLOTS
+        self.non_video_slots = NON_VIDEO_SLOTS
+        self.max_admitted_groups = max(
+            2, self._approved_total_video + self.max_production_children
+        )
+
+    # -- limits -----------------------------------------------------------
+    @property
+    def total_video_cap(self) -> int:
+        with self._lock:
+            return self._total_video_limit
+
+    @property
+    def approved_total_video_cap(self) -> int:
+        return self._approved_total_video
+
+    def target_limit(self, target_key: str) -> int:
+        with self._lock:
+            return int(self._target_limits.get(str(target_key), 0))
+
+    def adapter_limit(self, adapter_key: str) -> int:
+        with self._lock:
+            return int(self._adapter_limits.get(str(adapter_key), 0))
+
+    def shared_domain_limits(self) -> Tuple[dict, ...]:
+        with self._lock:
+            return tuple(
+                {
+                    "name": domain["name"],
+                    "ceiling": int(domain["ceiling"]),
+                    "target_keys": tuple(domain["target_keys"]),
+                }
+                for domain in self._shared_domains
+            )
+
+    def target_key_for(self, target: object) -> Optional[str]:
+        meta = self.target_key_for_hardware_target(target)
+        return meta
+
+    def target_key_for_hardware_target(self, target: object) -> Optional[str]:
+        if target is None:
+            return None
+        adapter = getattr(target, "adapter", None)
+        encoder = getattr(target, "encoder", None)
+        recipe = getattr(target, "recipe", None)
+        if adapter is None or encoder is None:
+            return None
+        try:
+            wanted_adapter = cp.adapter_key(adapter.identity)
+        except Exception:
+            return None
+        for key, meta in self._target_meta.items():
+            if meta["adapter_key"] != wanted_adapter:
+                continue
+            if meta["encoder"] != getattr(encoder, "name", ""):
+                continue
+            if recipe is not None and meta["recipe"] is not None:
+                if (
+                    int(getattr(meta["recipe"], "box_width", -1))
+                    != int(getattr(recipe, "box_width", -2))
+                    or int(getattr(meta["recipe"], "box_height", -1))
+                    != int(getattr(recipe, "box_height", -2))
+                ):
+                    continue
+            return key
+        return None
+
+    def target_for_key(self, target_key: str) -> object:
+        meta = self._target_meta.get(str(target_key))
+        return meta["target"] if meta is not None else None
+
+    def target_keys(self) -> Tuple[str, ...]:
+        return tuple(sorted(self._target_limits))
+
+    def targets_for_box(self, box) -> Tuple[str, ...]:
+        found = []
+        for key in sorted(self._target_limits):
+            target = self.target_for_key(key)
+            if target is not None and hw.target_box_matches(target, box):
+                found.append(key)
+        return tuple(found)
+
+    def video_headroom(self, target_key: str) -> int:
+        with self._lock:
+            meta = self._target_meta.get(str(target_key))
+            if meta is None:
+                return 0
+            limits = [max(0, self._total_video_limit - self._active_video_locked())]
+            limits.append(
+                max(
+                    0,
+                    int(self._target_limits.get(str(target_key), 0))
+                    - self._active_target_locked(str(target_key)),
+                )
+            )
+            adapter = str(meta["adapter_key"])
+            limits.append(
+                max(
+                    0,
+                    int(self._adapter_limits.get(adapter, 0))
+                    - self._active_adapter_locked(adapter),
+                )
+            )
+            for domain in self._shared_domains:
+                if str(target_key) not in domain["target_keys"]:
+                    continue
+                limits.append(
+                    max(
+                        0,
+                        int(domain["ceiling"])
+                        - self._active_domain_locked(domain["target_keys"]),
+                    )
+                )
+            return min(limits) if limits else 0
+
+    def _lower_limit(
+        self,
+        table: Dict[str, int],
+        keys: Iterable[str],
+        new_ceiling: int,
+        what: str,
+    ) -> None:
+        value = int(new_ceiling)
+        if value < 0:
+            raise ValueError("a ceiling cannot be negative")
+        with self._cond:
+            for key in keys:
+                current = int(table.get(str(key), 0))
+                if value > current:
+                    raise ValueError(
+                        f"cannot raise {what} '{key}' from {current} to {value}; "
+                        "a runtime restriction may only lower an approved limit"
+                    )
+                table[str(key)] = value
+            self._cond.notify_all()
+
+    def lower_total_video_ceiling(self, new_ceiling: int) -> None:
+        value = int(new_ceiling)
+        if value < 0:
+            raise ValueError("a ceiling cannot be negative")
+        with self._cond:
+            if value > self._total_video_limit:
+                raise ValueError(
+                    "cannot raise the approved total video ceiling; a runtime "
+                    "restriction may only lower it"
+                )
+            self._total_video_limit = value
+            self._cond.notify_all()
+
+    def lower_target_ceiling(self, target_key: str, new_ceiling: int) -> None:
+        if str(target_key) not in self._target_limits:
+            raise ValueError(f"unknown approved target '{target_key}'")
+        self._lower_limit(
+            self._target_limits, (str(target_key),), new_ceiling, "target ceiling"
+        )
+
+    def lower_adapter_ceiling(self, adapter_key: str, new_ceiling: int) -> None:
+        if str(adapter_key) not in self._adapter_limits:
+            raise ValueError(f"unknown approved adapter '{adapter_key}'")
+        self._lower_limit(
+            self._adapter_limits, (str(adapter_key),), new_ceiling, "adapter ceiling"
+        )
+
+    def lower_shared_domain_ceiling(self, name: str, new_ceiling: int) -> None:
+        value = int(new_ceiling)
+        if value < 0:
+            raise ValueError("a ceiling cannot be negative")
+        with self._cond:
+            match = None
+            for domain in self._shared_domains:
+                if domain["name"] == str(name):
+                    match = domain
+                    break
+            if match is None:
+                raise ValueError(f"unknown shared domain '{name}'")
+            if value > int(match["ceiling"]):
+                raise ValueError(
+                    "cannot raise a shared-domain ceiling; a runtime restriction "
+                    "may only lower it"
+                )
+            match["ceiling"] = value
+            self._cond.notify_all()
+
+    # -- active counts ----------------------------------------------------
+    def _active_video_locked(self) -> int:
+        return sum(1 for grant in self._active if grant.kind == "video")
+
+    def _active_nonvideo_locked(self) -> int:
+        return sum(1 for grant in self._active if grant.kind == "non_video")
+
+    def _active_target_locked(self, target_key: str) -> int:
+        return sum(
+            1
+            for grant in self._active
+            if grant.kind == "video" and grant.target_key == str(target_key)
+        )
+
+    def _active_adapter_locked(self, adapter_key: str) -> int:
+        return sum(
+            1
+            for grant in self._active
+            if grant.kind == "video" and grant.adapter_key == str(adapter_key)
+        )
+
+    def _active_domain_locked(self, keys: Sequence[str]) -> int:
+        wanted = set(keys)
+        return sum(
+            1
+            for grant in self._active
+            if grant.kind == "video" and grant.target_key in wanted
+        )
+
+    @property
+    def active_video(self) -> int:
+        with self._lock:
+            return self._active_video_locked()
+
+    @property
+    def active_nonvideo(self) -> int:
+        with self._lock:
+            return self._active_nonvideo_locked()
+
+    @property
+    def active_children(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    @property
+    def peak_video(self) -> int:
+        with self._lock:
+            return self._peak_video
+
+    @property
+    def peak_nonvideo(self) -> int:
+        with self._lock:
+            return self._peak_nonvideo
+
+    @property
+    def peak_children(self) -> int:
+        with self._lock:
+            return self._peak_children
+
+    @property
+    def grants(self) -> Tuple[DispatchGrant, ...]:
+        with self._lock:
+            return tuple(self._grants)
+
+    @property
+    def active_grants(self) -> Tuple[DispatchGrant, ...]:
+        with self._lock:
+            return tuple(self._active)
+
+    @property
+    def last_refusal(self) -> str:
+        with self._lock:
+            return self._last_refusal
+
+    @property
+    def admitted_groups(self) -> Tuple[str, ...]:
+        with self._lock:
+            return tuple(self._admitted_groups)
+
+    # -- grant checks -----------------------------------------------------
+    def _video_refusal_locked(self, target_key: str, encoder_name: str) -> str:
+        key = str(target_key)
+        meta = self._target_meta.get(key)
+        if meta is None:
+            return f"target '{key}' is not one of the approved targets"
+        if encoder_name and str(meta["encoder"]) != str(encoder_name):
+            return (
+                f"the requested encoder '{encoder_name}' does not match approved "
+                f"target '{key}' ({meta['encoder']})"
+            )
+        if len(self._active) >= self.max_production_children:
+            return (
+                f"all {self.max_production_children} production child slots are "
+                "in use"
+            )
+        if self._active_video_locked() >= self._total_video_limit:
+            return (
+                f"the total video ceiling {self._total_video_limit} is in use"
+            )
+        target_limit = int(self._target_limits.get(key, 0))
+        if self._active_target_locked(key) >= target_limit:
+            return f"the target ceiling {target_limit} for '{key}' is in use"
+        adapter = str(meta["adapter_key"])
+        adapter_limit = int(self._adapter_limits.get(adapter, 0))
+        if self._active_adapter_locked(adapter) >= adapter_limit:
+            return (
+                f"the physical adapter ceiling {adapter_limit} for '{adapter}' "
+                "is in use"
+            )
+        for domain in self._shared_domains:
+            if key not in domain["target_keys"]:
+                continue
+            active = self._active_domain_locked(domain["target_keys"])
+            if active >= int(domain["ceiling"]):
+                return (
+                    f"the shared-domain ceiling {domain['ceiling']} for "
+                    f"'{domain['name']}' is in use"
+                )
+        return ""
+
+    def _nonvideo_refusal_locked(self) -> str:
+        if len(self._active) >= self.max_production_children:
+            return (
+                f"all {self.max_production_children} production child slots are "
+                "in use"
+            )
+        if self._active_nonvideo_locked() >= self.non_video_slots:
+            return (
+                f"all {self.non_video_slots} non-video tool slots are in use"
+            )
+        return ""
+
+    def _grant_locked(
+        self,
+        kind: str,
+        *,
+        target_key: Optional[str],
+        group: str,
+        task: str,
+    ) -> Tuple[Optional[DispatchGrant], str]:
+        if kind == "video":
+            meta = self._target_meta.get(str(target_key)) if target_key else None
+            refusal = self._video_refusal_locked(
+                str(target_key or ""), str(meta["encoder"]) if meta else ""
+            )
+            if refusal:
+                return None, refusal
+        elif kind == "non_video":
+            refusal = self._nonvideo_refusal_locked()
+            if refusal:
+                return None, refusal
+        else:
+            return None, f"unknown grant kind '{kind}'"
+        self._seq += 1
+        meta = self._target_meta.get(str(target_key)) if target_key else None
+        grant = DispatchGrant(
+            grant_id=self._next_grant_id,
+            kind=kind,
+            group=group,
+            task=task,
+            target_key=str(target_key) if target_key else None,
+            adapter_key=str(meta["adapter_key"]) if meta else None,
+            encoder_name=str(meta["encoder"]) if meta else "",
+            started_at=float(self._clock()),
+            started_seq=self._seq,
+        )
+        self._next_grant_id += 1
+        self._grants.append(grant)
+        self._active.append(grant)
+        if kind == "video":
+            self._peak_video = max(self._peak_video, self._active_video_locked())
+        else:
+            self._peak_nonvideo = max(
+                self._peak_nonvideo, self._active_nonvideo_locked()
+            )
+        self._peak_children = max(self._peak_children, len(self._active))
+        return grant, ""
+
+    def try_grant(
+        self,
+        kind: str,
+        *,
+        target_key: Optional[str] = None,
+        group: str = "",
+        task: str = "",
+        encoder_name: str = "",
+    ) -> Optional[DispatchGrant]:
+        with self._cond:
+            self._sync_stop_locked()
+            if self.stop.snapshot()["stopped"]:
+                self._last_refusal = self.stop.reason() or "the cleanup stopped"
+                return None
+            if kind == "video" and encoder_name:
+                meta = self._target_meta.get(str(target_key or ""))
+                if meta is not None and meta["encoder"] != encoder_name:
+                    self._last_refusal = (
+                        f"the requested encoder '{encoder_name}' does not match "
+                        f"approved target '{target_key}'"
+                    )
+                    return None
+            grant, refusal = self._grant_locked(
+                kind, target_key=target_key, group=group, task=task
+            )
+            if grant is None:
+                self._last_refusal = refusal
+                return None
+            return grant
+
+    def grant(
+        self,
+        kind: str,
+        *,
+        target_key: Optional[str] = None,
+        group: str = "",
+        task: str = "",
+        encoder_name: str = "",
+    ) -> DispatchGrant:
+        with self._cond:
+            while True:
+                self._sync_stop_locked()
+                if self.stop.snapshot()["stopped"]:
+                    raise ProcessStopRequested(
+                        self.stop.reason() or "the cleanup stopped"
+                    )
+                if kind == "video" and encoder_name:
+                    meta = self._target_meta.get(str(target_key or ""))
+                    if meta is not None and meta["encoder"] != encoder_name:
+                        raise UltraRecipeRefused(
+                            f"the requested encoder '{encoder_name}' does not "
+                            f"match approved target '{target_key}'"
+                        )
+                grant, refusal = self._grant_locked(
+                    kind, target_key=target_key, group=group, task=task
+                )
+                if grant is not None:
+                    return grant
+                self._last_refusal = refusal
+                self._cond.wait(0.05)
+
+    def _sync_stop_locked(self) -> None:
+        # StopControl has its own lock; reading its snapshot is safe here and
+        # lets external reboot/stop state wake waiting grants.
+        self.stop.stop_requested()
+
+    def _release_locked(
+        self,
+        grant: DispatchGrant,
+        *,
+        outcome: object,
+        child_exit_confirmed: bool,
+    ) -> Completion:
+        if grant not in self._active:
+            return Completion(
+                grant_id=grant.grant_id,
+                released=False,
+                reason="the grant is not active (already completed)",
+                active_video=self._active_video_locked(),
+                active_nonvideo=self._active_nonvideo_locked(),
+                active_children=len(self._active),
+            )
+        if child_exit_confirmed is not True:
+            grant.child_exit_confirmed = False
+            return Completion(
+                grant_id=grant.grant_id,
+                released=False,
+                reason=(
+                    "child exit was not confirmed, so the permits stay held"
+                ),
+                active_video=self._active_video_locked(),
+                active_nonvideo=self._active_nonvideo_locked(),
+                active_children=len(self._active),
+            )
+        self._active.remove(grant)
+        grant.active = False
+        grant.child_exit_confirmed = True
+        grant.outcome = outcome
+        grant.ended_at = float(self._clock())
+        self._seq += 1
+        grant.ended_seq = self._seq
+        self._cond.notify_all()
+        return Completion(
+            grant_id=grant.grant_id,
+            released=True,
+            reason="",
+            active_video=self._active_video_locked(),
+            active_nonvideo=self._active_nonvideo_locked(),
+            active_children=len(self._active),
+        )
+
+    def complete(
+        self,
+        grant: DispatchGrant,
+        *,
+        outcome: object = None,
+        child_exited: bool = True,
+    ) -> Completion:
+        with self._cond:
+            return self._release_locked(
+                grant,
+                outcome=outcome,
+                child_exit_confirmed=child_exited is True,
+            )
+
+    def confirm_child_exit(
+        self, grant: DispatchGrant, *, outcome: object = None
+    ) -> Completion:
+        with self._cond:
+            return self._release_locked(
+                grant, outcome=outcome, child_exit_confirmed=True
+            )
+
+    # -- command wrapper --------------------------------------------------
+    def _validate_video_target(
+        self, target_key: str, encoder_name: str, command: Sequence[str]
+    ):
+        meta = self._target_meta.get(str(target_key))
+        if meta is None:
+            raise UltraRecipeRefused(
+                f"the approved target '{target_key}' is unavailable, so no "
+                "video encode may run"
+            )
+        if str(meta["encoder"]) != str(encoder_name):
+            raise UltraRecipeRefused(
+                f"the command's encoder '{encoder_name}' is not the latched "
+                f"approved encoder '{meta['encoder']}' for '{target_key}'"
+            )
+        target = meta["target"]
+        parts = [str(part) for part in command]
+        joined = " ".join(parts)
+        for token in tuple(getattr(target, "init_arguments", lambda: ())()):
+            if str(token) not in parts:
+                raise UltraRecipeRefused(
+                    "the video command is missing the approved physical binding "
+                    f"argument '{token}'"
+                )
+        for token in tuple(getattr(target, "output_arguments", lambda: ())()):
+            if str(token) not in parts:
+                raise UltraRecipeRefused(
+                    "the video command is missing the approved output binding "
+                    f"argument '{token}'"
+                )
+        recipe = getattr(target, "recipe", None)
+        chain = str(getattr(recipe, "picture_chain", "") or "")
+        if chain:
+            scale = f"scale={int(getattr(recipe, 'box_width', 0))}:{int(getattr(recipe, 'box_height', 0))}"
+            if scale not in joined:
+                raise UltraRecipeRefused(
+                    "the video command uses a picture recipe or Day Box the "
+                    "reviewed target did not cover"
+                )
+
+    def wrap_tool_runner(
+        self,
+        runner: Callable,
+        *,
+        target_key_getter: Optional[Callable[[], Optional[str]]] = None,
+        group_getter: Optional[Callable[[], str]] = None,
+        task: str = "tool",
+        exit_confirmer: Optional[Callable[[Optional[BaseException]], bool]] = None,
+    ) -> Callable:
+        """Wrap one raw tool call so its child always holds a counted grant."""
+
+        def wrapped(command, *args, **kwargs):
+            encoder = _video_encoder_of_command(command)
+            try:
+                group = str(group_getter()) if group_getter is not None else ""
+            except Exception:
+                group = ""
+            if encoder:
+                target_key = None
+                if target_key_getter is not None:
+                    try:
+                        target_key = target_key_getter()
+                    except Exception:
+                        target_key = None
+                if not target_key:
+                    raise UltraRecipeRefused(
+                        "a video-writing command has no latched approved target, "
+                        "so no software encoder or uncounted write may run"
+                    )
+                self._validate_video_target(str(target_key), encoder, command)
+                grant = self.grant(
+                    "video",
+                    target_key=str(target_key),
+                    group=group,
+                    task=task,
+                    encoder_name=encoder,
+                )
+            else:
+                grant = self.grant(
+                    "non_video", group=group, task=task
+                )
+            outcome = None
+            error: Optional[BaseException] = None
+            confirmed = True
+            try:
+                outcome = runner(command, *args, **kwargs)
+                return outcome
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                if exit_confirmer is not None:
+                    try:
+                        confirmed = bool(exit_confirmer(error))
+                    except Exception:
+                        confirmed = False
+                # The synchronous runner contract returns only after its child
+                # exited and was reaped; a spawn failure created no child.
+                self.complete(
+                    grant,
+                    outcome=outcome if error is None else error,
+                    child_exited=confirmed,
+                )
+
+        return wrapped
+
+    def wrap_plain_runner(
+        self,
+        runner: Callable,
+        *,
+        group_getter: Optional[Callable[[], str]] = None,
+        task: str = "tool",
+    ) -> Callable:
+        """Wrap a non-command helper (for example a shape read) as non-video."""
+
+        def wrapped(*args, **kwargs):
+            try:
+                group = str(group_getter()) if group_getter is not None else ""
+            except Exception:
+                group = ""
+            grant = self.grant("non_video", group=group, task=task)
+            outcome = None
+            error: Optional[BaseException] = None
+            try:
+                outcome = runner(*args, **kwargs)
+                return outcome
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                self.complete(
+                    grant,
+                    outcome=outcome if error is None else error,
+                    child_exited=True,
+                )
+
+        return wrapped
+
+    # -- group admission --------------------------------------------------
+    def admit_group(
+        self,
+        group_key: str,
+        *,
+        space_ok: bool = True,
+        conflicts: bool = False,
+    ) -> GroupAdmission:
+        key = str(group_key)
+        with self._cond:
+            self._sync_stop_locked()
+            stop_state = self.stop.snapshot()
+            if stop_state["stopped"]:
+                reason = stop_state["reason"] or "the cleanup stopped"
+                self._admission_events.append((key, f"denied stop: {reason}"))
+                return GroupAdmission(
+                    False, reason, tuple(self._admitted_groups), self.max_admitted_groups
+                )
+            if stop_state["admission_closed"]:
+                reason = (
+                    stop_state["admission_reason"]
+                    or "new group admission is closed"
+                )
+                self._admission_events.append((key, f"denied closed: {reason}"))
+                return GroupAdmission(
+                    False, reason, tuple(self._admitted_groups), self.max_admitted_groups
+                )
+            if conflicts:
+                reason = "its paths, folders or destination conflict with another admitted group"
+                self._admission_events.append((key, f"denied conflict: {reason}"))
+                return GroupAdmission(
+                    False, reason, tuple(self._admitted_groups), self.max_admitted_groups
+                )
+            if not space_ok:
+                reason = "the reserved disk space for this group is not available"
+                self._admission_events.append((key, f"denied space: {reason}"))
+                return GroupAdmission(
+                    False, reason, tuple(self._admitted_groups), self.max_admitted_groups
+                )
+            if key in self._admitted_groups:
+                return GroupAdmission(
+                    True, "", tuple(self._admitted_groups), self.max_admitted_groups
+                )
+            if len(self._admitted_groups) >= self.max_admitted_groups:
+                reason = (
+                    f"the admitted-group window {self.max_admitted_groups} is full"
+                )
+                self._admission_events.append((key, f"denied window: {reason}"))
+                return GroupAdmission(
+                    False, reason, tuple(self._admitted_groups), self.max_admitted_groups
+                )
+            self._admitted_groups.append(key)
+            self._admission_events.append((key, "admitted"))
+            return GroupAdmission(
+                True, "", tuple(self._admitted_groups), self.max_admitted_groups
+            )
+
+    def release_group(self, group_key: str) -> bool:
+        key = str(group_key)
+        with self._cond:
+            if key not in self._admitted_groups:
+                return False
+            self._admitted_groups.remove(key)
+            self._admission_events.append((key, "released"))
+            self._cond.notify_all()
+            return True
+
+    @property
+    def admission_events(self) -> Tuple[Tuple[str, str], ...]:
+        with self._lock:
+            return tuple(self._admission_events)
+
+    # -- stop -------------------------------------------------------------
+    def request_stop(self, reason: str = "", *, kind: str = "hard") -> None:
+        self.stop.request_stop(reason, kind=kind)
+        self.stop.notify()
+        with self._cond:
+            self._cond.notify_all()
+
+    def close_admission(self, reason: str = "") -> None:
+        self.stop.close_admission(reason)
+        with self._cond:
+            self._cond.notify_all()
+
+    @property
+    def stop_requested(self) -> bool:
+        return self.stop.stop_requested()
+
+    @property
+    def hard_stop_requested(self) -> bool:
+        return self.stop.hard_stop_requested()
+
+    def stop_reason(self) -> str:
+        return self.stop.reason()
+
+    def stop_kind(self) -> str:
+        return self.stop.kind()
+
+    def stop_snapshot(self) -> dict:
+        return self.stop.snapshot()
+
+    # -- retry eligibility -----------------------------------------------
+    def retry_eligibility(
+        self,
+        failure_kind: str,
+        *,
+        attempt_number: int = 1,
+        replacement_attempted: bool = False,
+        target_key: Optional[str] = None,
+        available_target_keys: Optional[Iterable[str]] = None,
+        failed_target_keys: Iterable[str] = (),
+    ) -> RetryEligibility:
+        kind = str(failure_kind or "").strip().lower().replace("-", "_")
+        if self.stop.stop_requested():
+            return RetryEligibility(
+                False, "the run is stopping, so no replacement may start", classification=kind
+            )
+        if kind in _NOT_REPLACEABLE_FAILURES:
+            return RetryEligibility(
+                False,
+                f"a {kind} failure does not qualify for a replacement attempt",
+                classification=kind,
+            )
+        if kind not in _REPLACEABLE_FAILURES:
+            return RetryEligibility(
+                False,
+                f"failure kind '{failure_kind}' is not an eligible hardware failure",
+                classification=kind,
+            )
+        if attempt_number >= 2 or replacement_attempted:
+            return RetryEligibility(
+                False,
+                "a group gets at most one whole-group replacement",
+                classification=kind,
+            )
+        if available_target_keys is None:
+            candidates = list(self._target_limits)
+        else:
+            candidates = list(available_target_keys)
+        unavailable = set(failed_target_keys or ())
+        if target_key is not None:
+            unavailable.add(str(target_key))
+        alternates = [
+            key
+            for key in sorted(set(str(item) for item in candidates))
+            if key not in unavailable
+            and self._target_limits.get(key, 0) > 0
+            and key in self._target_meta
+        ]
+        if not alternates:
+            return RetryEligibility(
+                False,
+                "no other already approved target is available for a replacement",
+                classification=kind,
+            )
+        # Prefer H.265 among approved alternates, then stable target key.
+        h265 = [
+            key
+            for key in alternates
+            if str(self._target_meta[key]["target"].codec_family)
+            == clip_normalizer.FAMILY_H265
+        ]
+        chosen = (h265 or alternates)[0]
+        return RetryEligibility(
+            True,
+            "one whole-group replacement on another already approved target is allowed",
+            alternate_target_key=chosen,
+            classification=kind,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Bounded per-Clip and per-Unit tasks
+# ---------------------------------------------------------------------------
+
+def _run_tasks_bounded(
+    tasks: Sequence[Callable[[], object]],
+    *,
+    max_workers: int,
+    boundary: UltraRunBoundary,
+    reap_children: Callable[[], None],
+    join_timeout: Optional[float] = None,
+) -> Tuple[List[object], List[Optional[BaseException]], bool]:
+    """Run *tasks* on at most *max_workers* threads; never per-task futures.
+
+    Returns (results, errors, all_threads_stopped).  When a hard stop is seen,
+    the owned children are stopped/reaped once and no further task starts.
+    """
+    results: List[object] = [None] * len(tasks)
+    errors: List[Optional[BaseException]] = [None] * len(tasks)
+    if not tasks:
+        return results, errors, True
+    lock = threading.Lock()
+    next_index = {"value": 0}
+    index_lock = threading.Lock()
+    stop_requested = boundary.stop.stop_requested
+    worker_count = max(1, min(int(max_workers), len(tasks)))
+
+    def take_next() -> Optional[int]:
+        with index_lock:
+            index = next_index["value"]
+            if index >= len(tasks):
+                return None
+            next_index["value"] += 1
+            return index
+
+    def worker() -> None:
+        while True:
+            if stop_requested():
+                return
+            index = take_next()
+            if index is None:
+                return
+            if stop_requested():
+                return
+            try:
+                results[index] = tasks[index]()
+            except BaseException as error:  # noqa: BLE001 - reported to caller
+                errors[index] = error
+
+    threads = [
+        threading.Thread(target=worker, name=f"ultra-task-{number}", daemon=True)
+        for number in range(worker_count)
+    ]
+    for thread in threads:
+        thread.start()
+    reaped = False
+    timeout = (
+        boundary.stop_join_seconds if join_timeout is None else float(join_timeout)
+    )
+    deadline: Optional[float] = None
+    while any(thread.is_alive() for thread in threads):
+        if boundary.stop.stop_requested() and not reaped:
+            reaped = True
+            try:
+                reap_children()
+            except Exception:
+                pass
+            deadline = time.monotonic() + max(0.0, timeout)
+        if deadline is not None:
+            if all(not thread.is_alive() for thread in threads):
+                break
+            if time.monotonic() >= deadline:
+                break
+        time.sleep(0.005)
+    all_stopped = all(not thread.is_alive() for thread in threads)
+    return results, errors, all_stopped
+
+
+# ---------------------------------------------------------------------------
+# Staging one group concurrently
+# ---------------------------------------------------------------------------
+
+def _unfinished_outcome(
+    attempt: ultra_staging.StageAttempt,
+    reason: str,
+    *,
+    clip_results: Sequence[ultra_staging.ClipHealResult] = (),
+    unit_results: Sequence[ultra_staging.UnitResult] = (),
+    records: Optional[Sequence[NoteRecord]] = None,
+    messages: Optional[Sequence[str]] = None,
+    hardware_failures: Sequence[object] = (),
+    encode_intervals: Sequence[object] = (),
+    machine_fault: bool = False,
+    cleanup: bool = True,
+):
+    if cleanup and attempt.cleanup_on_failure:
+        try:
+            attempt.scratch.cleanup()
+        except Exception:
+            pass
+    # Reuse the same ordering helpers as the serial staging route.
+    all_records = (
+        tuple(records)
+        if records is not None
+        else ultra_staging._all_records_for(clip_results, unit_results)
+    )
+    all_messages = (
+        tuple(messages)
+        if messages is not None
+        else ultra_staging._all_messages_for(clip_results, unit_results)
+    )
+    return ultra_staging.StageAttemptOutcome(
+        person=attempt.person,
+        attempt=attempt.attempt,
+        result=PersonResult.failed(
+            attempt.person, reason, machine_fault=machine_fault
+        ),
+        staged=None,
+        clip_results=tuple(
+            sorted(clip_results, key=lambda item: item.ordinal)
+        ),
+        unit_results=tuple(
+            sorted(unit_results, key=lambda item: item.sealed.sealed_index)
+        ),
+        records=all_records,
+        messages=all_messages,
+        day_look=None,
+        hardware_failures=tuple(hardware_failures),
+        encode_intervals=tuple(encode_intervals),
+        target=attempt.target,
+        scratch=attempt.scratch,
+        clip_paths=attempt.clip_paths,
+        folders=attempt.folders,
+    )
+
+
+def _select_target_for_box(
+    boundary: UltraRunBoundary, box
+) -> Optional[Tuple[str, object]]:
+    candidates: List[Tuple[int, int, str, object]] = []
+    for key in boundary.targets_for_box(box):
+        if boundary.target_limit(key) <= 0:
+            continue
+        target = boundary.target_for_key(key)
+        if target is None:
+            continue
+        family_rank = (
+            0
+            if target.codec_family == clip_normalizer.FAMILY_H265
+            else 1
+        )
+        headroom = boundary.video_headroom(key)
+        candidates.append((family_rank, -int(headroom), key, target))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    _rank, _headroom, key, target = candidates[0]
+    return key, target
+
+
+def _update_attempt_target(
+    attempt: ultra_staging.StageAttempt,
+    boundary: UltraRunBoundary,
+    target: object,
+) -> None:
+    attempt.target = target
+    key = boundary.target_key_for_hardware_target(target)
+    for context in attempt.contexts:
+        worker = context.worker
+        worker._hardware_target = target
+        worker._resource_target_key = key
+
+
+def _needs_picture_encode(
+    sealed: Sequence[ultra_staging.SealedUnit], box
+) -> bool:
+    if not sealed:
+        return False
+    if len(sealed) > 1:
+        # Every multi-Unit Fixed Copy re-encodes its picture into the Day Box.
+        return True
+    unit = sealed[0].unit
+    facts = unit.facts
+    shape = getattr(facts, "shape", None) if facts is not None else None
+    if shape is not None and getattr(shape, "matches", None) is not None:
+        try:
+            if shape.matches(box):
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def run_ultra_group(
+    engine: DayCleanup,
+    person: str,
+    clip_paths: Sequence[str],
+    folders: Sequence[str],
+    *,
+    boundary: UltraRunBoundary,
+    attempt_number: int = 1,
+    reap_children: Optional[Callable[[], None]] = None,
+) -> Tuple[ultra_staging.StageAttemptOutcome, ultra_staging.StageAttempt]:
+    """Stage one group with concurrent same-target Clips under the ledger."""
+    targets = sorted(boundary.snapshot.targets)
+    if not targets:
+        raise ultra_staging.StagingRefused(
+            "no approved hardware target is available for ultra-parallel staging"
+        )
+    placeholder_key = targets[0]
+    placeholder = boundary.snapshot.targets[placeholder_key].target
+
+    if reap_children is None:
+        supervisor = getattr(engine, "_process_supervisor", None)
+        shutdown = getattr(supervisor, "shutdown_and_confirm", None)
+
+        def reap_children():
+            if shutdown is not None:
+                shutdown()
+
+    attempt = ultra_staging.plan_stage_attempt(
+        engine,
+        person,
+        clip_paths,
+        folders,
+        attempt=attempt_number,
+        target=placeholder,
+        cancel_requested=boundary.stop.stop_requested,
+    )
+    # Make sure the attempt contexts use the ledger's target identity.
+    _update_attempt_target(attempt, boundary, placeholder)
+    max_workers = max(
+        1, min(len(attempt.contexts) or 1, boundary.max_production_children)
+    )
+
+    clip_results: List[ultra_staging.ClipHealResult] = []
+    unit_results: List[ultra_staging.UnitResult] = []
+    try:
+        survey_tasks = [
+            (lambda context=context: ultra_staging.survey_clip(context))
+            for context in attempt.contexts
+        ]
+        surveys, survey_errors, survey_stopped = _run_tasks_bounded(
+            survey_tasks,
+            max_workers=max_workers,
+            boundary=boundary,
+            reap_children=reap_children,
+        )
+        if boundary.stop.stop_requested():
+            cleanup = survey_stopped
+            return (
+                _unfinished_outcome(
+                    attempt,
+                    boundary.stop.reason() or "the cleanup stopped",
+                    machine_fault=True,
+                    cleanup=cleanup,
+                ),
+                attempt,
+            )
+        for error in survey_errors:
+            if error is not None:
+                raise error
+        ordered_surveys = sorted(
+            [item for item in surveys if isinstance(item, ultra_staging.ClipSurveyResult)],
+            key=lambda item: item.ordinal,
+        )
+        if len(ordered_surveys) != len(attempt.contexts):
+            raise RuntimeError("a Clip survey did not return its result")
+        choice = ultra_staging.choose_day_box(ordered_surveys)
+
+        selected = _select_target_for_box(boundary, choice.box)
+        if selected is not None:
+            _key, chosen_target = selected
+            _update_attempt_target(attempt, boundary, chosen_target)
+
+        heal_tasks = [
+            (
+                lambda context=context, survey=survey: ultra_staging.heal_clip(
+                    context, survey, ordered_surveys, choice
+                )
+            )
+            for context, survey in zip(attempt.contexts, ordered_surveys)
+        ]
+        healed_results, heal_errors, heal_stopped = _run_tasks_bounded(
+            heal_tasks,
+            max_workers=max_workers,
+            boundary=boundary,
+            reap_children=reap_children,
+        )
+        if boundary.stop.stop_requested():
+            return (
+                _unfinished_outcome(
+                    attempt,
+                    boundary.stop.reason() or "the cleanup stopped",
+                    machine_fault=True,
+                    cleanup=heal_stopped,
+                ),
+                attempt,
+            )
+        for error in heal_errors:
+            if error is not None:
+                raise error
+        clip_results = sorted(
+            [item for item in healed_results if isinstance(item, ultra_staging.ClipHealResult)],
+            key=lambda item: item.ordinal,
+        )
+        if len(clip_results) != len(attempt.contexts):
+            raise RuntimeError("a Clip healing step did not return its result")
+
+        sealed = ultra_staging.seal_units(clip_results)
+        if _needs_picture_encode(sealed, choice.box) and selected is None:
+            keyless_reason = (
+                "no approved picture-writing recipe covers the day's "
+                f"{choice.box.width}x{choice.box.height} Day Box, so the "
+                "group was held and every Original stays where it lies"
+            )
+            records = ultra_staging._all_records_for(clip_results)
+            messages = ultra_staging._all_messages_for(clip_results)
+            return (
+                _unfinished_outcome(
+                    attempt,
+                    keyless_reason,
+                    clip_results=clip_results,
+                    records=records,
+                    messages=messages,
+                    machine_fault=True,
+                ),
+                attempt,
+            )
+        if selected is not None:
+            _key, chosen_target = selected
+            _update_attempt_target(attempt, boundary, chosen_target)
+
+        if len(sealed) > 1:
+            final_path = ultra_staging.final_path_for_units(
+                attempt.scratch.day_folder, person, sealed
+            )
+            worker_count = max(
+                1,
+                min(len(sealed), boundary.max_production_children),
+            )
+            copy_tasks = [
+                (
+                    lambda unit=unit: ultra_staging.copy_unit(
+                        attempt, unit, choice, final_path=final_path
+                    )
+                )
+                for unit in sealed
+            ]
+            copied, copy_errors, copy_stopped = _run_tasks_bounded(
+                copy_tasks,
+                max_workers=worker_count,
+                boundary=boundary,
+                reap_children=reap_children,
+            )
+            if boundary.stop.stop_requested():
+                return (
+                    _unfinished_outcome(
+                        attempt,
+                        boundary.stop.reason() or "the cleanup stopped",
+                        clip_results=clip_results,
+                        machine_fault=True,
+                        cleanup=copy_stopped,
+                    ),
+                    attempt,
+                )
+            for error in copy_errors:
+                if error is not None:
+                    raise error
+            unit_results = sorted(
+                [item for item in copied if isinstance(item, ultra_staging.UnitResult)],
+                key=lambda item: item.sealed.sealed_index,
+            )
+            if len(unit_results) != len(sealed):
+                raise RuntimeError("a Unit copy did not return its result")
+            outcome = ultra_staging.assemble_staged_group(
+                attempt, clip_results, choice, unit_results
+            )
+            return outcome, attempt
+        outcome = ultra_staging.assemble_staged_group(
+            attempt, clip_results, choice, ()
+        )
+        return outcome, attempt
+    except (HandoffStopRequested,) as stop_error:
+        if boundary.stop.stop_requested():
+            cleanup = True
+        else:
+            cleanup = True
+        return (
+            _unfinished_outcome(
+                attempt,
+                str(stop_error)
+                or boundary.stop.reason()
+                or "the cleanup stopped",
+                clip_results=clip_results,
+                unit_results=unit_results,
+                machine_fault=True,
+                cleanup=cleanup,
+            ),
+            attempt,
+        )
+    except BaseException as error:
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+        records = ultra_staging._all_records_for(clip_results, unit_results)
+        records = ultra_staging._unique_records(
+            records, ultra_staging._records_from_contexts(attempt)
+        )
+        messages = ultra_staging._all_messages_for(clip_results, unit_results)
+        failures, intervals = ultra_staging._all_hardware_for(
+            clip_results, unit_results
+        )
+        reason = str(error) or type(error).__name__
+        return (
+            _unfinished_outcome(
+                attempt,
+                reason,
+                clip_results=clip_results,
+                unit_results=unit_results,
+                records=records,
+                messages=messages,
+                hardware_failures=failures,
+                encode_intervals=intervals,
+                machine_fault=isinstance(
+                    error,
+                    (
+                        cleanup_engine.ClipUnreadable,
+                        cleanup_engine.MachineToolFault,
+                        cleanup_engine.RepairUnavailable,
+                        cleanup_engine.PictureRescueFailed,
+                        cleanup_engine.IndexRebuildToolGone,
+                    ),
+                ),
+            ),
+            attempt,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Guarded publisher handoff
+# ---------------------------------------------------------------------------
+
+def _apply_records(engine: DayCleanup, records: Sequence[NoteRecord]) -> None:
+    if engine._note is None:
+        return
+    for record in records:
+        if record.kind in (NOTE_SUMMARY, NOTE_COMPLETE):
+            continue
+        engine._note.append_once(
+            NoteRecord(kind=record.kind, path=record.path, detail=record.detail)
+        )
+
+
+def _apply_messages(engine: DayCleanup, messages: Sequence[str]) -> None:
+    for message in messages:
+        if message not in engine._run_messages:
+            engine._run_messages.append(message)
+
+
+def _apply_day_look(engine: DayCleanup, person: str, look) -> None:
+    if look is not None and person not in engine._day_looks:
+        engine._day_looks[person] = look
+
+
+def _recording_hold_reason(error: Exception) -> str:
+    if isinstance(error, recording_exclusion.RecordingInputBusy):
+        return (
+            "publishing a day file was deferred because an input Clip is still "
+            "open for writing or cannot be protected against a writer; every "
+            "Original stays where it lies"
+        )
+    if isinstance(error, recording_exclusion.RecordingExclusionBusy):
+        return (
+            "publishing a day file was deferred because a recorder is starting "
+            "or still writing a protected folder; every Original stays where "
+            "it lies"
+        )
+    return (
+        "publishing a day file was deferred because recording safety could not "
+        f"be verified ({error}); every Original stays where it lies"
+    )
+
+
+def _record_still_in_ledger(day_folder: str, token: Optional[str]) -> bool:
+    if not token:
+        return False
+    records, _problem = promotion_record.read_promotion_ledger(day_folder)
+    if records is None:
+        return True
+    return any(record.token == token for record in records)
+
+
+def _refuse(
+    engine: DayCleanup,
+    attempt: ultra_staging.StageAttempt,
+    staged: ultra_staging.StagedGroup,
+    reason: str,
+    outcome: ultra_staging.StageAttemptOutcome,
+    *,
+    keep_staged: bool = False,
+) -> PersonResult:
+    person = attempt.person
+    _apply_records(engine, outcome.records)
+    _apply_messages(engine, outcome.messages)
+    if not keep_staged:
+        try:
+            attempt.scratch.cleanup()
+        except Exception:
+            pass
+    note_path = engine._relative(staged.final_path)
+    if engine._note is not None:
+        engine._note.append_once(
+            NoteRecord(NOTE_SKIPPED, path=note_path, detail=reason)
+        )
+    logger.error(f"{person}: {reason}")
+    return PersonResult.failed(person, reason, machine_fault=True)
+
+
+def publish_ultra_outcome(
+    engine: DayCleanup,
+    attempt: ultra_staging.StageAttempt,
+    outcome: ultra_staging.StageAttemptOutcome,
+) -> PersonResult:
+    """Hand one staged group to the existing guarded promotion publisher."""
+    person = attempt.person
+    staged = outcome.staged
+    if staged is None:
+        return PersonResult.failed(
+            person, "the staged group left no artifact to publish", machine_fault=True
+        )
+    try:
+        scope = recording_exclusion.acquire_finish_scope(
+            engine._day_folder,
+            person,
+            attempt.freeze.bindings,
+            extra_folders=attempt.freeze.folders,
+        )
+    except recording_exclusion.RecordingExclusionUnavailable as error:
+        return _refuse(
+            engine, attempt, staged, _recording_hold_reason(error), outcome
+        )
+    previous_scope = getattr(engine, "_active_recording_exclusion", None)
+    engine._active_recording_exclusion = scope
+    try:
+        return _publish_under_exclusion(engine, attempt, staged, outcome)
+    finally:
+        engine._active_recording_exclusion = previous_scope
+        scope.release()
+
+
+def _proof_relative(engine: DayCleanup, path: str) -> str:
+    return os.path.relpath(
+        os.path.abspath(str(path)), os.path.abspath(engine._day_folder)
+    ).replace(os.sep, "/")
+
+
+def _proof_box_facts(box):
+    if box is None:
+        return None
+    return [int(box.width), int(box.height)]
+
+
+def _proof_sound_state(facts) -> str:
+    if getattr(facts, "sound_decode_failed", False):
+        return "broken"
+    return "kept" if getattr(facts, "has_usable_sound", True) else "absent"
+
+
+def _proof_envelope_for_staged(
+    engine: DayCleanup, staged: ultra_staging.StagedGroup
+) -> dict:
+    """Build the guarded promotion's immutable proof envelope from staging."""
+    from . import promotion_record
+
+    proof = staged.proof
+    if proof.route == "single" and proof.single is not None:
+        single = proof.single
+        unit = single.sealed.unit
+        facts = single.facts
+        original = _proof_relative(engine, unit.original)
+        sound_state = _proof_sound_state(facts)
+        silenced = [
+            _proof_relative(engine, path) for path in staged.silenced
+        ]
+        route = "native" if single.copied_picture else "retimed"
+        return {
+            "rule_version": promotion_record.PROOF_RULE_VERSION,
+            "route": "FIXED",
+            "clip_order": [original],
+            "unit_order": [
+                {
+                    "index": 0,
+                    "original": original,
+                    "kind": "piece" if getattr(unit, "piece", False) else "clip",
+                    "pictures": int(getattr(facts, "picture_count", 0)),
+                    "native_pictures": int(getattr(facts, "frame_count", 0)),
+                    "timing_seconds": float(getattr(facts, "seconds", 0.0)),
+                    "converted_count_proved": bool(
+                        getattr(facts, "converted_count_proved", False)
+                    ),
+                    "sound": sound_state,
+                }
+            ],
+            "pieces": [
+                {
+                    "pictures": int(getattr(facts, "picture_count", 0)),
+                    "passed": True,
+                }
+            ],
+            "observed_sources": [
+                {
+                    "relative_path": original,
+                    "pictures": int(getattr(facts, "picture_count", 0)),
+                    "native_pictures": int(getattr(facts, "frame_count", 0)),
+                    "converted_count_proved": bool(
+                        getattr(facts, "converted_count_proved", False)
+                    ),
+                    "timing_seconds": float(getattr(facts, "seconds", 0.0)),
+                    "presented_seconds": (
+                        float(facts.presented_seconds)
+                        if getattr(facts, "presented_seconds", None) is not None
+                        else None
+                    ),
+                    "sound": sound_state,
+                }
+            ],
+            "admitted_coverage": {
+                "native_count": int(getattr(facts, "frame_count", 0)),
+                "converted_count": (
+                    int(facts.converted_frames)
+                    if getattr(facts, "converted_frames", None) is not None
+                    else None
+                ),
+                "converted_count_proved": bool(
+                    getattr(facts, "converted_count_proved", False)
+                ),
+                "coverage_seconds": float(getattr(facts, "seconds", 0.0)),
+            },
+            "picture_timing": {
+                "copied": bool(single.copied_picture),
+                "day_box": _proof_box_facts(proof.day_box),
+            },
+            "sound_end_facts": {
+                "silenced": silenced,
+                "has_usable_sound": bool(
+                    getattr(facts, "has_usable_sound", True)
+                ),
+                "sound": sound_state,
+            },
+            "exact_checks": {
+                "required": bool(single.exact_required),
+                "route": route if single.exact_required else "",
+            },
+            "day_box": _proof_box_facts(proof.day_box),
+            "join_partition": [[0]],
+            "groups_joined": 1,
+            "accounting": engine._proof_accounting_dict(single.accounting),
+        }
+    if proof.route == "joined" and proof.multi is not None:
+        multi = proof.multi
+        units = tuple(multi.healed.units)
+        measurements = tuple(multi.measurements)
+        artifact_index = {}
+        for index, result in enumerate(staged.unit_results):
+            key = os.path.normcase(os.path.abspath(str(result.artifact_path)))
+            artifact_index[key] = index
+        raw_partition = []
+        for group in multi.partition.leaf_groups:
+            indexes = []
+            for path in group:
+                key = os.path.normcase(os.path.abspath(str(path)))
+                indexes.append(artifact_index.get(key, len(indexes)))
+            raw_partition.append(indexes)
+        flattened = [value for group in raw_partition for value in group]
+        if (
+            len(raw_partition) != multi.partition.groups_joined
+            or any(not group for group in raw_partition)
+            or flattened != list(range(len(measurements)))
+        ):
+            raw_partition = [[index] for index in range(len(measurements))]
+        unit_order = []
+        observed = []
+        for index, (measure, unit) in enumerate(zip(measurements, units)):
+            original = _proof_relative(engine, unit.original)
+            copy = getattr(measure, "copy", None)
+            sound = str(getattr(copy, "sound", "kept"))
+            timing = float(getattr(copy, "recording_seconds", 0.0))
+            pictures = int(getattr(measure, "pictures", 0))
+            facts = getattr(unit, "facts", None)
+            native_pictures = int(getattr(facts, "frame_count", 0))
+            source_pictures = int(getattr(facts, "picture_count", pictures))
+            unit_order.append(
+                {
+                    "index": index,
+                    "original": original,
+                    "kind": "piece" if getattr(unit, "piece", False) else "clip",
+                    "pictures": pictures,
+                    "native_pictures": native_pictures,
+                    "timing_seconds": timing,
+                    "sound": sound,
+                }
+            )
+            observed.append(
+                {
+                    "relative_path": original,
+                    "pictures": pictures,
+                    "source_pictures": source_pictures,
+                    "source_native_pictures": native_pictures,
+                    "timing_seconds": timing,
+                    "sound": sound,
+                }
+            )
+        kept_seconds = sum(
+            float(getattr(measure, "picture_seconds", 0.0))
+            for measure in measurements
+        )
+        missing_seconds = sum(
+            float(getattr(clip, "missing_seconds", 0.0) or 0.0)
+            for clip in multi.healed.clips
+        )
+        silenced = [
+            _proof_relative(engine, path) for path in multi.silenced
+        ]
+        return {
+            "rule_version": promotion_record.PROOF_RULE_VERSION,
+            "route": "MERGED",
+            "clip_order": [item["relative_path"] for item in observed],
+            "unit_order": unit_order,
+            "pieces": [
+                {"pictures": int(getattr(measure, "pictures", 0)), "passed": True}
+                for measure in measurements
+            ],
+            "observed_sources": observed,
+            "admitted_coverage": {
+                "units": [
+                    {
+                        "relative_path": item["relative_path"],
+                        "native_count": item["source_native_pictures"],
+                        "converted_count": item["source_pictures"],
+                        "coverage_seconds": item["timing_seconds"],
+                    }
+                    for item in observed
+                ],
+                "accounting": {
+                    "recorded_seconds": kept_seconds + missing_seconds,
+                    "kept_seconds": kept_seconds,
+                    "missing_seconds": missing_seconds,
+                    "dead_tail_seconds": 0.0,
+                    "sound_only_seconds": 0.0,
+                    "source_time_problem": "",
+                    "rounding_slack_seconds": "0",
+                },
+            },
+            "picture_timing": {
+                "day_box": _proof_box_facts(proof.day_box),
+                "units": [
+                    {
+                        "pictures": item["pictures"],
+                        "timing_seconds": item["timing_seconds"],
+                    }
+                    for item in unit_order
+                ],
+            },
+            "sound_end_facts": {
+                "silenced": silenced,
+                "sounds": [item["sound"] for item in observed],
+            },
+            "exact_checks": {
+                "required": bool(multi.exact_required),
+                "route": "",
+            },
+            "day_box": _proof_box_facts(proof.day_box),
+            "join_partition": raw_partition,
+            "groups_joined": len(raw_partition),
+            "accounting": {
+                "recorded_seconds": kept_seconds + missing_seconds,
+                "kept_seconds": kept_seconds,
+                "missing_seconds": missing_seconds,
+                "dead_tail_seconds": 0.0,
+                "sound_only_seconds": 0.0,
+                "source_time_problem": "",
+                "rounding_slack_seconds": "0",
+            },
+        }
+    raise promotion_record.PromotionRecordError(
+        "the staged group proof names no usable route for a promotion envelope"
+    )
+
+
+def _publish_under_exclusion(
+    engine: DayCleanup,
+    attempt: ultra_staging.StageAttempt,
+    staged: ultra_staging.StagedGroup,
+    outcome: ultra_staging.StageAttemptOutcome,
+) -> PersonResult:
+    person = attempt.person
+    filed = ultra_staging.staged_membership_problem(
+        attempt.freeze, staged.staged_path, scratch=attempt.scratch
+    )
+    if filed:
+        return _refuse(engine, attempt, staged, filed, outcome)
+
+    frozen = attempt.freeze.by_relative()
+    authorized: List[promotion_record.OriginalBinding] = []
+    seen = set()
+    for path in staged.authorized_originals:
+        relative = os.path.relpath(
+            os.path.abspath(path), os.path.abspath(engine._day_folder)
+        ).replace(os.sep, "/")
+        key = relative.casefold()
+        binding = frozen.get(key)
+        if binding is None:
+            return _refuse(
+                engine,
+                attempt,
+                staged,
+                "an Original the worker admitted for disposal was not part of "
+                "the frozen group set, so nothing was published",
+                outcome,
+            )
+        if key in seen:
+            continue
+        seen.add(key)
+        authorized.append(binding)
+    preserved = [
+        binding for key, binding in frozen.items() if key not in seen
+    ]
+    for path in staged.authorized_originals:
+        engine._capture_disposition_identity(path)
+
+    def prove_final(final_path: str, _record) -> Optional[str]:
+        return staged.prove_final_name(final_path, engine)
+
+    def record_outcome(record) -> None:
+        _apply_records(engine, outcome.records)
+        engine._note_healing(staged.healed)
+        engine._note.append(
+            NoteRecord(
+                record.record_kind,
+                path=record.destination,
+                detail=record.record_detail,
+            )
+        )
+        for kind, path, detail in record.auxiliary_records:
+            engine._note.append_once(
+                NoteRecord(kind=kind, path=path, detail=detail)
+            )
+        engine._say_the_day_is_written(person, staged.healed)
+
+    def recycle(path: str) -> None:
+        engine._recycle_promoted_original(path)
+
+    def dispose_folder(_person: str, folder: str) -> None:
+        promoted = PromotedDay(
+            person=person,
+            person_folder=folder,
+            day_file=staged.final_path,
+            missing_seconds=staged.healed.missing_seconds,
+            folders=attempt.folders or (folder,),
+        )
+        engine._dispose_person_folder(promoted)
+
+    publisher = promotion_record.PromotionPublisher(
+        engine._day_folder,
+        guard=engine._guard_mutation,
+        scope=getattr(engine, "_active_recording_exclusion", None),
+        prove_final=prove_final,
+        record_outcome=record_outcome,
+        recycle=recycle,
+        dispose_folder=dispose_folder,
+        check_guards=engine._promotion_guard_problem,
+    )
+    source_folders = tuple(attempt.freeze.folders or ())
+    closeout_folders = tuple(
+        dict.fromkeys(
+            list(attempt.freeze.folders or ())
+            + [staged.folder, os.path.dirname(staged.final_path)]
+        )
+    )
+    publication = publisher.publish(
+        person=person,
+        staged_path=staged.staged_path,
+        final_path=staged.final_path,
+        originals=tuple(authorized),
+        preserved_originals=tuple(preserved),
+        record_kind=staged.record_kind,
+        record_detail=staged.record_detail,
+        auxiliary_records=staged.auxiliary_records,
+        group_name=person,
+        source_folders=source_folders,
+        closeout_folders=closeout_folders,
+        proof=_proof_envelope_for_staged(engine, staged),
+    )
+    if publication.status == "published":
+        _apply_messages(engine, outcome.messages)
+        _apply_day_look(engine, person, outcome.day_look)
+        if publication.disposal_pending:
+            detail = publication.reason or (
+                "an authorized Original was not recycled"
+            )
+            message = (
+                f"{person}: the day file is published; disposal pending "
+                f"({detail})"
+            )
+            logger.warning(message)
+            engine._run_messages.append(message)
+            if engine._note is not None:
+                engine._note.append_once(
+                    NoteRecord(
+                        NOTE_SKIPPED,
+                        path=publication.record.destination
+                        if publication.record is not None
+                        else os.path.basename(staged.final_path),
+                        detail=f"published; disposal pending: {detail}",
+                    )
+                )
+        try:
+            attempt.scratch.cleanup()
+        except Exception:
+            pass
+        return PersonResult(person=person, handled=True)
+
+    reason = publication.reason or (
+        "the ultra-parallel publication was refused, so the group was left "
+        "unfinished"
+    )
+    retained = _record_still_in_ledger(
+        engine._day_folder,
+        publication.record.token if publication.record is not None else None,
+    )
+    return _refuse(
+        engine,
+        attempt,
+        staged,
+        reason,
+        outcome,
+        keep_staged=retained,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Day coordinator for ticket 08 (one bounded group at a time)
+# ---------------------------------------------------------------------------
+
+class UltraDayProcessor:
+    """Process planned Cleanup Groups sequentially using the shared boundary."""
+
+    def __init__(self, boundary: UltraRunBoundary) -> None:
+        self.boundary = boundary
+
+    def run_day(
+        self,
+        engine: DayCleanup,
+        layout,
+        left: List[PersonResult],
+    ) -> DayResult:
+        return _UltraCoordinator(engine, layout, left, self.boundary).run()
+
+
+class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
+    """Reuse existing plan classification/barriers; own ultra group execution."""
+
+    def __init__(
+        self,
+        engine: DayCleanup,
+        layout,
+        left: List[PersonResult],
+        boundary: UltraRunBoundary,
+    ) -> None:
+        self.boundary = boundary
+        super().__init__(engine, layout, left)
+        targets = tuple(
+            boundary.snapshot.targets[key].target
+            for key in sorted(boundary.snapshot.targets)
+        )
+        self.targets = targets
+        self.adapter_order = {}
+        for target in targets:
+            self.adapter_order.setdefault(
+                target.adapter.identity, len(self.adapter_order)
+            )
+        self._reaped = False
+
+    def _reap_children(self) -> None:
+        if self._reaped:
+            return
+        self._reaped = True
+        supervisor = getattr(self.engine, "_process_supervisor", None)
+        shutdown = getattr(supervisor, "shutdown_and_confirm", None)
+        if shutdown is not None:
+            try:
+                shutdown()
+            except Exception:
+                pass
+        self.boundary.stop.notify()
+
+    def _stop_result(self, reason: str) -> DayResult:
+        self._reap_children()
+        engine = self.engine
+        if self.boundary.stop_kind() == "handoff":
+            return engine._stopped_for_handoff(self.layout, self.left)
+        clean_reason = reason or "the cleanup stopped"
+        try:
+            return engine._stopped(
+                self.layout,
+                reason=clean_reason,
+                messages=(clean_reason,),
+                problem=clean_reason,
+                unfinished=engine._unfinished_lines(self.left),
+                always_report=True,
+                machine_fault=True,
+            )
+        except (HandoffStopRequested, cleanup_engine.MutationGuardDenied):
+            return DayResult(
+                exit_code=cleanup_engine.EXIT_STOPPED,
+                summary=None,
+                messages=(clean_reason,),
+                reason=clean_reason,
+            )
+
+    def _check_stop(self) -> Optional[DayResult]:
+        if self.boundary.stop_requested or self.stop_requested():
+            reason = self.boundary.stop_reason() or (
+                "the cleanup stopped safely for the planned Windows reboot handoff"
+            )
+            return self._stop_result(reason)
+        return None
+
+    def _run_ultra_group(self, group) -> Optional[DayResult]:
+        engine = self.engine
+        boundary = self.boundary
+        person = group.person
+        pending = list(group.pending)
+        stopped = self._check_stop()
+        if stopped is not None:
+            return stopped
+        failed, _pre_kind = self._precheck(group.plan, pending)
+        if failed is not None:
+            self.left.append(failed)
+            engine._record_group_outcome(person, "unfinished", failed.reason)
+            return None
+        if not self._gate_try_admit():
+            return engine._stopped_at_gate(self.layout, self.left)
+        gate_problem = engine.person_disk_gate(person, pending)
+        if gate_problem is not None:
+            return engine._stopped(
+                self.layout,
+                reason=f"not enough room for {person}'s day",
+                messages=(gate_problem,),
+                problem=f"not enough disk room for {person}'s day",
+                unfinished=engine._unfinished_lines(self.left),
+                machine_fault=True,
+            )
+        admission = boundary.admit_group(person)
+        if not admission.admitted:
+            reason = admission.reason or "the group could not be admitted"
+            if boundary.stop_requested:
+                return self._stop_result(reason)
+            failed_result = PersonResult.failed(
+                person, reason, machine_fault=True
+            )
+            self.left.append(failed_result)
+            engine._record_group_outcome(person, "unfinished", reason)
+            logger.error(f"{person}: {reason}")
+            return None
+        self._gate_started(person)
+        engine._active_group_folders = group.folders
+        engine._active_group_paths = tuple(group.clip_paths)
+        results_before = set(engine._recorded_results_for_group(person))
+        outcome = None
+        attempt = None
+        try:
+            outcome, attempt = run_ultra_group(
+                engine,
+                person,
+                group.clip_paths,
+                group.folders,
+                boundary=boundary,
+                attempt_number=1,
+                reap_children=self._reap_children,
+            )
+        finally:
+            engine._active_group_folders = ()
+            engine._active_group_paths = ()
+            self._gate_ended(person)
+            boundary.release_group(person)
+
+        if boundary.stop_requested or self.stop_requested():
+            reason = boundary.stop_reason() or "the cleanup stopped"
+            if outcome is not None and outcome.result.reason:
+                reason = boundary.stop_reason() or outcome.result.reason
+            # Never enter a new publication after a hard stop.  Uncommitted
+            # scratch is discarded only when the staging threads are done.
+            if outcome is not None and outcome.staged is not None:
+                try:
+                    outcome.scratch.cleanup()
+                except Exception:
+                    pass
+            if not any(item.person == person for item in self.left):
+                self.left.append(
+                    PersonResult.failed(person, reason, machine_fault=True)
+                )
+            engine._record_group_outcome(person, "unfinished", reason)
+            return self._stop_result(reason)
+
+        if outcome is None or attempt is None:
+            reason = "the ultra-parallel group worker left no result"
+            result = PersonResult.failed(person, reason, machine_fault=True)
+            self.left.append(result)
+            engine._record_group_outcome(person, "unfinished", reason)
+            return None
+
+        group.results_before = results_before
+        if outcome.result.handled:
+            if outcome.staged is None:
+                _apply_records(engine, outcome.records)
+                _apply_messages(engine, outcome.messages)
+                _apply_day_look(engine, person, outcome.day_look)
+                result = outcome.result
+            else:
+                try:
+                    result = publish_ultra_outcome(engine, attempt, outcome)
+                except HandoffStopRequested as stop_error:
+                    reason = str(stop_error) or (
+                        boundary.stop_reason() or "the cleanup stopped"
+                    )
+                    try:
+                        outcome.scratch.cleanup()
+                    except Exception:
+                        pass
+                    if not any(item.person == person for item in self.left):
+                        self.left.append(
+                            PersonResult.failed(person, reason, machine_fault=True)
+                        )
+                    engine._record_group_outcome(person, "unfinished", reason)
+                    return self._stop_result(reason)
+            stop_result = self._apply_result(group, result)
+            if stop_result is not None:
+                return stop_result
+            return None
+
+        # Staging failed or was held (for example an uncovered recipe): keep
+        # every Original and report the group unfinished.
+        _apply_records(engine, outcome.records)
+        _apply_messages(engine, outcome.messages)
+        result = outcome.result
+        stop_result = self._apply_result(group, result)
+        if stop_result is not None:
+            return stop_result
+        return None
+
+    def run(self) -> DayResult:
+        for index, plan in enumerate(self.plans):
+            stopped = self._check_stop()
+            if stopped is not None:
+                return stopped
+            kind = self.kinds.get(index)
+            if kind == "skip":
+                continue
+            if kind in ("holdwork", "nowork", "recorded"):
+                if kind == "holdwork":
+                    outcome = self._run_holdwork(plan)
+                elif kind == "nowork":
+                    outcome = self._run_nowork(plan)
+                else:
+                    outcome = self._run_recorded(plan)
+                if outcome is not None:
+                    return self._stop_after_barrier(outcome)
+                continue
+            group = self.groups.get(index)
+            if group is None:
+                continue
+            outcome = self._run_ultra_group(group)
+            if outcome is not None:
+                return outcome
+            stopped = self._check_stop()
+            if stopped is not None:
+                return stopped
+        return self.engine._finish_exact_group_day(
+            self.layout, self.plans, self.left
+        )
+
+
+# ---------------------------------------------------------------------------
+# Command entry and default Windows environment
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EngineBundle:
+    engine: DayCleanup
+    shutdown: Optional[Callable[[], Tuple[bool, str]]] = None
+
+
+class DefaultProcessEnvironment:
+    """Real Windows command environment, resolved lazily for test seams."""
+
+    def acquire_token(self):
+        return cp.RunToken()
+
+    def build_snapshot(self, request, discover):
+        import daily_cleanup
+
+        tool_path = daily_cleanup.tool_path_from_settings()
+        return cr.build_approved_snapshot(
+            request.profile,
+            discover=discover,
+            tool_path=tool_path,
+        )
+
+    def validate_day_folder(self, path: str) -> str:
+        import daily_cleanup
+
+        if not path or not os.path.isdir(str(path)):
+            return f"'{path}' is not a folder, so nothing was processed."
+        if not daily_cleanup.is_day_folder(str(path)):
+            return (
+                f"'{os.path.basename(os.path.normpath(str(path)))}' does not end "
+                "in a Recording Day's date, so it is not a Day Folder. Nothing "
+                "was processed."
+            )
+        return ""
+
+    def reboot_blocked(self) -> bool:
+        from . import handoff
+
+        try:
+            return bool(
+                handoff.handoff_blocks_new_work("daily_cleanup")
+                or handoff.handoff_stop_requested("daily_cleanup")
+            )
+        except Exception:
+            return True
+
+    def external_stop(self) -> bool:
+        return self.reboot_blocked()
+
+    @contextlib.contextmanager
+    def day_folder_lease(self, day_folder: str):
+        import daily_cleanup
+
+        with daily_cleanup.day_folder_lease(str(day_folder), require_local=True):
+            yield
+
+    def build_engine(
+        self,
+        day_folder: str,
+        snapshot: "cr.ApprovedSnapshot",
+        boundary: UltraRunBoundary,
+    ) -> EngineBundle:
+        import daily_cleanup
+        from . import cleanup_gate, cleanup_stop, config
+        from .cleanup_engine import disk_rule_from_settings
+
+        settings = config.Config()
+        rule = disk_rule_from_settings()
+        stop_boundary = cleanup_stop.CleanupStopBoundary(
+            "daily_cleanup", str(day_folder)
+        )
+        gate = cleanup_gate.ProcessingGate(
+            mode=settings.cleanup_gate,
+            threshold=settings.cleanup_gate_count,
+            settle_seconds=settings.cleanup_gate_settle_seconds,
+            poll_seconds=settings.cleanup_gate_poll_seconds,
+            stop_requested=boundary.stop.stop_requested,
+        )
+        targets = tuple(
+            snapshot.targets[key].target for key in sorted(snapshot.targets)
+        )
+
+        def hardware_check():
+            ready = bool(targets)
+            return hw.HardwareReadiness(
+                ready=ready,
+                targets=targets,
+                eligible=(),
+                skips=(),
+                failures=(),
+                report=(
+                    "Ultra-parallel approved capacity snapshot.",
+                    "Fresh bindings were proved before the Day Folder was read.",
+                ),
+                problem="" if ready else "no approved hardware target is available",
+                recording_reason=(
+                    "approved targets ready" if ready else "no approved target"
+                ),
+                recording_ready=ready,
+            )
+
+        processor = UltraDayProcessor(boundary)
+        engine = daily_cleanup.DayCleanup(
+            str(day_folder),
+            tool_path=daily_cleanup.tool_path_from_settings(),
+            untrunc_path=daily_cleanup.untrunc_path_from_settings(),
+            disk_warn_bytes=rule.warn_bytes,
+            disk_stop_bytes=rule.stop_bytes,
+            ignore_disk_constraints=rule.ignore,
+            empty_clips=settings.empty_clips,
+            pictureless_day_file=settings.pictureless_day_file,
+            thin_days=settings.thin_days,
+            stray_day_file=settings.stray_day_file,
+            leftover_originals=settings.leftover_originals,
+            merge_leftovers=False,
+            gate=gate,
+            stop_requested=boundary.stop.stop_requested,
+            mutation_guard=stop_boundary.mutation_guard,
+            process_supervisor=stop_boundary.supervisor,
+            hardware_only=True,
+            hardware_check=hardware_check,
+            resource_ledger=boundary,
+            resource_target_key=None,
+            ultra_processor=processor,
+        )
+
+        def shutdown() -> Tuple[bool, str]:
+            tools_ok, tools_reason = stop_boundary.shutdown_tools()
+            stop_boundary.mark_durable_boundary(safe=tools_ok)
+            if boundary.stop_requested and engine._handoff_stop_requested():
+                if tools_ok:
+                    stop_boundary.acknowledge_safe_stop()
+            return tools_ok, tools_reason
+
+        return EngineBundle(engine=engine, shutdown=shutdown)
+
+
+def _emit_result(emit: Callable[[str], None], result: DayResult) -> None:
+    for message in result.messages:
+        emit(message)
+    summary = getattr(result, "summary", None)
+    if summary is not None:
+        emit("Day summary")
+        for line in summary.report_lines():
+            emit(f"  {line}")
+    ending = getattr(result, "ending_line", None)
+    if callable(ending):
+        emit(ending())
+    elif result.reason:
+        emit(result.reason)
+
+
+def _exit_code_for_result(result: DayResult) -> int:
+    code = int(getattr(result, "exit_code", EXIT_HOLD))
+    if code == 0:
+        return EXIT_READY
+    if code == 2:
+        return EXIT_MALFORMED
+    return EXIT_HOLD
+
+
+def run_process(
+    request,
+    *,
+    emit: Callable[[str], None] = print,
+    discover: Optional[Callable[[], Any]] = None,
+    environment: Optional[Any] = None,
+) -> int:
+    """Run the explicit reviewed ``--process`` command for one Day Folder."""
+    env = environment or DefaultProcessEnvironment()
+    if getattr(request, "action", "") != "process":
+        emit(
+            "Ultra-parallel processing needs the --process action; no Day Folder "
+            "was checked and no cleanup started."
+        )
+        return EXIT_MALFORMED
+    day_folder = getattr(request, "day_folder", None)
+    if not day_folder:
+        emit(
+            "Ultra-parallel --process requires exactly one Day Folder; no Day "
+            "Folder was checked and no cleanup started."
+        )
+        return EXIT_MALFORMED
+
+    token = env.acquire_token()
+    acquired = False
+    try:
+        try:
+            token.acquire()
+            acquired = True
+        except cp.CapacityTokenBusy as error:
+            emit("Ultra-parallel processing: run token held")
+            emit(
+                f"{error}. No Day Folder was checked, no capacity was used and "
+                "no cleanup started."
+            )
+            return EXIT_HOLD
+        except cp.CapacityHoldError as error:
+            emit("Ultra-parallel processing: run token unavailable")
+            emit(
+                f"{error}. No Day Folder was checked and no cleanup started."
+            )
+            return EXIT_HOLD
+
+        try:
+            snapshot = env.build_snapshot(request, discover)
+        except cp.CapacityProfileError as error:
+            emit("Ultra-parallel processing: malformed managed capacity profile")
+            emit(
+                f"{error}. No Day Folder was checked and no cleanup started."
+            )
+            return EXIT_MALFORMED
+        except cp.CapacityHoldError as error:
+            emit("Ultra-parallel processing: capacity identification did not pass")
+            emit(f"{error}")
+            emit("No Day Folder was checked and no cleanup started.")
+            return EXIT_HOLD
+
+        folder_problem = env.validate_day_folder(str(day_folder))
+        if folder_problem:
+            emit(folder_problem)
+            return EXIT_MALFORMED
+        if env.reboot_blocked():
+            emit(
+                "A planned Windows reboot handoff is in progress; refusing to "
+                "start ultra-parallel processing. No cleanup started."
+            )
+            return EXIT_HOLD
+
+        boundary = UltraRunBoundary(
+            snapshot, external_stop=env.external_stop
+        )
+        try:
+            with env.day_folder_lease(str(day_folder)):
+                if env.reboot_blocked() or boundary.stop_requested:
+                    emit(
+                        "A planned Windows reboot handoff started before the Day "
+                        "Folder lease was held; stopping before any work."
+                    )
+                    return EXIT_HOLD
+                bundle = env.build_engine(str(day_folder), snapshot, boundary)
+                engine = bundle.engine
+                try:
+                    result = engine.run()
+                except KeyboardInterrupt:
+                    boundary.request_stop(
+                        "the operator stopped ultra-parallel processing",
+                        kind="hard",
+                    )
+                    if bundle.shutdown is not None:
+                        try:
+                            bundle.shutdown()
+                        except Exception:
+                            pass
+                    emit(
+                        "Ultra-parallel processing stopped by the operator; "
+                        "committed results were kept and no new work was started."
+                    )
+                    return EXIT_HOLD
+                except BaseException:
+                    if bundle.shutdown is not None:
+                        try:
+                            bundle.shutdown()
+                        except Exception:
+                            pass
+                    raise
+                tools_ok = True
+                if bundle.shutdown is not None:
+                    tools_ok, tools_reason = bundle.shutdown()
+                    if not tools_ok:
+                        logger.warning(
+                            "Owned cleanup tools could not be confirmed stopped "
+                            f"({tools_reason}); no safe stop is acknowledged."
+                        )
+                _emit_result(emit, result)
+                if not tools_ok:
+                    return EXIT_HOLD
+                return _exit_code_for_result(result)
+        except folder_lease.FolderLeaseRefused as error:
+            emit(folder_lease.ALREADY_RUNNING_MESSAGE if isinstance(error, folder_lease.FolderLeaseBusy) else str(error))
+            return EXIT_HOLD
+    finally:
+        if acquired:
+            try:
+                token.release()
+            except Exception:
+                pass
