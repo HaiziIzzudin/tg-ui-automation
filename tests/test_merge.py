@@ -1386,6 +1386,9 @@ class TestLongDays:
         multi_root = day_folder.parent / "multi"
         multi_day = multi_root / "Clips-20260105"
         multi_day.mkdir(parents=True)
+        from core import recording_exclusion
+
+        recording_exclusion.enroll_recording_root(str(multi_root))
         multi_person = multi_day / "Alif"
         multi_person.mkdir()
         multi_tool = type(tool)()

@@ -188,6 +188,9 @@ def make_engine(
     hardware_reprobe=None,
 ):
     readiness = readiness_for(*targets)
+    from test_cleanup_engine import enroll_recording_root_for
+
+    enroll_recording_root_for(folder)
     return DayCleanup(
         str(folder),
         tool_path="ffmpeg",

@@ -42,11 +42,17 @@ GB = 1024 ** 3
 
 
 @pytest.fixture(autouse=True)
-def isolated_control_store(tmp_path, monkeypatch):
+def isolated_control_store(tmp_path_factory, tmp_path, monkeypatch):
+    store = tmp_path_factory.mktemp("recording-control-store")
     monkeypatch.setenv(
         recording_exclusion.CONTROL_STORE_ENV,
-        str(tmp_path / "control-store"),
+        str(store),
     )
+    monkeypatch.setattr(
+        recording_exclusion, "_share_exposure_problem", lambda _path: ""
+    )
+    if tmp_path.is_dir():
+        recording_exclusion.enroll_recording_root(str(tmp_path))
     log_path = tmp_path / "logs" / "cleanup.log"
     monkeypatch.setattr(daily_cleanup, "log_file_path", lambda: str(log_path))
     monkeypatch.setenv("CLEANUP_GATE", "off")

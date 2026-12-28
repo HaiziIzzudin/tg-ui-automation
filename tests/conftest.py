@@ -1,0 +1,40 @@
+"""Shared test seams for disposable folders and the machine-wide authority.
+
+Every test gets its own machine-wide control store outside its recording tree.
+Existing suites that predate root enrollment explicitly enroll their disposable
+recording root through this helper; new focused tests enroll explicitly through
+the production enrollment API when they need mutation.
+"""
+
+import os
+
+import pytest
+
+from core import recording_exclusion
+
+# Existing suites that mutate disposable roots and predate the enrollment gate.
+_LEGACY_ENROLLED_SUITES = frozenset(
+    ['test_adopt_stray_day_file.py', 'test_attempts_and_endings.py', 'test_bounded_capture.py', 'test_bounded_cleanup.py', 'test_bounded_timing_measurement.py', 'test_broadcast_cycle.py', 'test_broadcaster.py', 'test_capacity_measurement.py', 'test_changing_shape_timing.py', 'test_cleanup_checks.py', 'test_cleanup_engine.py', 'test_cleanup_trigger.py', 'test_click_scaling.py', 'test_click_sequence_refusal.py', 'test_clip_names.py', 'test_clip_normalizer.py', 'test_combined_cleanup_verification.py', 'test_complete_bounded_cleanup.py', 'test_config.py', 'test_constituent_sound_correction.py', 'test_copy_join.py', 'test_daily_cleanup.py', 'test_day_file_promotion.py', 'test_day_folders.py', 'test_empty_clips.py', 'test_encoding_settings.py', 'test_exact_clip_groups.py', 'test_exact_name_acceptance.py', 'test_exact_name_cleanup.py', 'test_exact_recovery.py', 'test_exact_sound_end_proof.py', 'test_finish_leftover_originals.py', 'test_finished_day.py', 'test_folder_lease.py', 'test_gate_facts.py', 'test_gate_settings.py', 'test_guarded_promotion_recovery.py', 'test_guide_and_integration.py', 'test_hardware_encoding.py', 'test_hardware_guide_and_live_record.py', 'test_hardware_retry.py', 'test_healed_day_report.py', 'test_healing_accounting.py', 'test_healing_ladder.py', 'test_honest_outcomes_and_safe_reruns.py', 'test_honest_report.py', 'test_identity_csv.py', 'test_index_rebuild.py', 'test_legacy_apply_and_retry.py', 'test_legacy_destination_checks.py', 'test_legacy_exact_names.py', 'test_legacy_in_folder_day_file.py', 'test_legacy_modes_and_details.py', 'test_legacy_plan.py', 'test_legacy_preview.py', 'test_legacy_resume_and_partial.py', 'test_list_recorder_lifetime.py', 'test_locked_day_file.py', 'test_merge.py', 'test_merge_leftovers.py', 'test_move_old_recordings.py', 'test_one_run_settles.py', 'test_parallel_cleanup.py', 'test_picture_first_sound.py', 'test_picture_rescue.py', 'test_pictureless_and_stubs.py', 'test_planned_reboot.py', 'test_preflight_bounded.py', 'test_primary_window.py', 'test_processing_gate.py', 'test_promotion_recovery.py', 'test_protection_and_disposition_safety.py', 'test_reboot_force_hung_workers.py', 'test_reboot_handoff_scoping.py', 'test_rebuilt_index_check.py', 'test_record_streams.py', 'test_recorder.py', 'test_recording_claims.py', 'test_recording_exclusion.py', 'test_recording_policy.py', 'test_recording_policy_engine.py', 'test_recording_policy_farm.py', 'test_recording_policy_github.py', 'test_repair_reserve.py', 'test_review_18_fixes.py', 'test_sample_layouts_without_media.py', 'test_schedule_recording_day.py', 'test_scratch_repair_owner.py', 'test_screen_fix.py', 'test_screen_fix_cycle.py', 'test_screen_fix_switch.py', 'test_screen_mode_choice.py', 'test_screen_restore.py', 'test_screen_restore_cycle.py', 'test_several_clip_sound_recovery.py', 'test_single_clip_sound_correction.py', 'test_single_clip_sound_recovery.py', 'test_single_device_run.py', 'test_source_presentation_intervals.py', 'test_source_time_accounting.py', 'test_special_dates.py', 'test_startup_lines.py', 'test_stream_list.py', 'test_streams_config.py', 'test_target_window_clamp.py', 'test_telegram_refusal.py', 'test_terminal_color.py', 'test_termux_bundle.py', 'test_termux_daily_cleanup.py', 'test_termux_day.py', 'test_termux_entry.py', 'test_termux_exact_names.py', 'test_termux_imported_and_stray.py', 'test_termux_logging.py', 'test_termux_platform.py', 'test_termux_process.py', 'test_termux_recovery.py', 'test_termux_repair.py', 'test_termux_settings.py', 'test_termux_storage.py', 'test_termux_toolchain.py', 'test_ticket_06_protected_finish.py', 'test_time_check_boundaries.py', 'test_tool_watchdog.py', 'test_ultra_parallel.py', 'test_ultra_staging.py', 'test_undecided_clips_pending.py', 'test_visible_launcher.py', 'test_window_raise.py']
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_machine_control_store(tmp_path, tmp_path_factory, request):
+    store = tmp_path_factory.mktemp("recording-control-store")
+    previous_env = os.environ.get(recording_exclusion.CONTROL_STORE_ENV)
+    previous_share_probe = recording_exclusion._share_exposure_problem
+    os.environ[recording_exclusion.CONTROL_STORE_ENV] = str(store)
+    recording_exclusion._share_exposure_problem = lambda _path: ""
+    try:
+        if request.node.fspath.basename in _LEGACY_ENROLLED_SUITES:
+            if tmp_path.is_dir() and not recording_exclusion.is_recording_root_enrolled(
+                str(tmp_path)
+            ):
+                recording_exclusion.enroll_recording_root(str(tmp_path))
+        yield store
+    finally:
+        recording_exclusion._share_exposure_problem = previous_share_probe
+        if previous_env is None:
+            os.environ.pop(recording_exclusion.CONTROL_STORE_ENV, None)
+        else:
+            os.environ[recording_exclusion.CONTROL_STORE_ENV] = previous_env
