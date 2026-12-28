@@ -32,7 +32,7 @@ import ctypes
 import hashlib
 import os
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import day_folders
 from .folder_lease import (
@@ -478,11 +478,30 @@ class RecordingExclusionScope:
         locks: Sequence[HeldRecordingLock],
         input_handles: Sequence[HeldInputHandle] = (),
         verified: Sequence[Tuple[str, FolderIdentity, str]] = (),
+        day_identity: Optional[FolderIdentity] = None,
     ):
         self._locks = list(locks)
         self._input_handles = list(input_handles)
         self._verified = list(verified)
+        self._day_identity = day_identity
         self._released = False
+
+    @contextlib.contextmanager
+    def topology(self):
+        """Hold the short Day Folder directory-entry lock for one change."""
+        if self._released:
+            raise RecordingExclusionUnavailable(
+                "the recording exclusion scope was already released"
+            )
+        if self._day_identity is None:
+            raise RecordingExclusionUnavailable(
+                "the Day Folder identity for the topology hold is unavailable"
+            )
+        lock = _open_lock(_topology_key(self._day_identity), _EXCLUSIVE)
+        try:
+            yield lock
+        finally:
+            lock.release()
 
     @property
     def released(self) -> bool:
@@ -606,6 +625,7 @@ def acquire_writer_scope(
     scope = RecordingExclusionScope(
         locks,
         verified=[(day_folder, day_identity, "Day Folder")],
+        day_identity=day_identity,
     )
     try:
         _verify_identity(day_folder, day_identity, "Day Folder")
@@ -695,6 +715,7 @@ def acquire_finish_scope(
     *,
     extra_folders: Sequence[str] = (),
     include_person_folder: bool = True,
+    expected_folders: Optional[Mapping[str, str]] = None,
 ) -> RecordingExclusionScope:
     """Acquire the full ordered protection set for one authoritative finish.
 
@@ -702,6 +723,8 @@ def acquire_finish_scope(
     ``relative_path``.  Every real source parent they live in is included, even
     a noncanonical folder.  Input write-denying handles cover every existing
     frozen input.  Any conflict releases the whole partial acquisition.
+    *expected_folders* maps an opened absolute folder path to its recorded
+    physical identity key; a changed folder is held rather than locked.
     """
     absolute_day = os.path.abspath(day_folder)
     day_identity = _require_local_identity(absolute_day, "Day Folder")
@@ -743,11 +766,22 @@ def acquire_finish_scope(
             seen_inputs.add(input_key)
             input_paths.append(path)
 
+    expected = {
+        os.path.normcase(os.path.abspath(path)): str(key)
+        for path, key in (expected_folders or {}).items()
+        if path and key
+    }
     folder_identities: List[Tuple[str, FolderIdentity]] = []
     for path in folder_paths:
         if not os.path.isdir(path):
             continue
         identity = _require_local_identity(path, "source folder")
+        expected_key = expected.get(os.path.normcase(os.path.abspath(path)))
+        if expected_key is not None and identity.key() != expected_key:
+            raise RecordingExclusionBusy(
+                f"the folder '{path}' changed physical identity since its "
+                "promotion scope was recorded"
+            )
         folder_identities.append((path, identity))
 
     unique_folder_keys = sorted(
@@ -759,7 +793,7 @@ def acquire_finish_scope(
         specs.append((_lock_key(_KIND_FOLDER, folder_key), _EXCLUSIVE))
 
     locks = _acquire_lock_set(specs)
-    scope = RecordingExclusionScope(locks)
+    scope = RecordingExclusionScope(locks, day_identity=day_identity)
     try:
         _verify_identity(absolute_day, day_identity, "Day Folder")
         for path, identity in folder_identities:

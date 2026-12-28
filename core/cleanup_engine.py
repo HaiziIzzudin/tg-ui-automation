@@ -6547,6 +6547,7 @@ class StagedDay:
     auxiliary_records: Tuple[Tuple[str, str, str], ...] = ()
     authorized_originals: Tuple[str, ...] = ()
     folder: str = ""
+    proof: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -10563,6 +10564,8 @@ class DayCleanup:
             recycle=self._recycle_promoted_original,
             dispose_folder=self._dispose_recovered_folder,
             check_guards=self._promotion_guard_problem,
+            acquire_scope=self._acquire_promotion_record_scope,
+            retire_prior_note=self._retire_prior_promotion_note,
         )
         for path, reason in result.holds_by_path:
             self._promotion_holds.add(path)
@@ -10602,8 +10605,124 @@ class DayCleanup:
         self, final_path: str, record: "promotion_record.PromotionRecord"
     ) -> Optional[str]:
         """Repeat the exact final-name proof freshly for a recorded promotion."""
-        from . import cleanup_checks
+        from . import cleanup_checks, clip_normalizer, promotion_record
 
+        envelope = record.proof
+        if envelope is not None:
+            if envelope.rule_version != promotion_record.PROOF_RULE_VERSION:
+                return (
+                    "the promotion proof rule version is not supported, so the "
+                    "final file was not proved"
+                )
+            if envelope.route != record.record_kind:
+                return (
+                    "the promotion proof route is not the recorded result route, "
+                    "so the final file was not proved"
+                )
+            if record.record_version < promotion_record.PROMOTION_RECORD_VERSION:
+                return (
+                    "a legacy promotion record cannot carry a guarded proof "
+                    "envelope"
+                )
+            flattened = tuple(
+                index
+                for group in envelope.join_partition
+                for index in group
+            )
+            if flattened != tuple(range(len(envelope.pieces))):
+                return (
+                    "the durable ordered join partition does not cover the sealed "
+                    "units, so the final file was not proved"
+                )
+            if envelope.groups_joined != len(envelope.join_partition):
+                return (
+                    "the durable join group count disagrees with its ordered "
+                    "partition, so the final file was not proved"
+                )
+            if os.path.basename(final_path) != record.destination:
+                return (
+                    f'its name is not the recorded destination '
+                    f'"{record.destination}"'
+                )
+            pieces = [
+                cleanup_checks.PieceVerdict(
+                    pictures=int(item.get("pictures", 0)),
+                    passed=bool(item.get("passed", True)),
+                )
+                for item in envelope.pieces
+            ]
+            if not pieces:
+                return "the promotion proof holds no sealed piece facts"
+            admitted = None
+            if envelope.route == "FIXED":
+                basis = envelope.admitted_coverage
+                admitted = cleanup_checks.AdmittedExactBasis(
+                    native_count=basis.get("native_count"),
+                    converted_count=basis.get("converted_count"),
+                    converted_count_proved=bool(
+                        basis.get("converted_count_proved", False)
+                    ),
+                    coverage_seconds=basis.get("coverage_seconds"),
+                )
+            accounting = envelope.accounting
+            try:
+                slack = Fraction(
+                    str(accounting.get("rounding_slack_seconds", "0"))
+                )
+            except (TypeError, ValueError, ZeroDivisionError):
+                return "the promotion proof rounding slack is malformed"
+            day_box = None
+            if envelope.day_box is not None:
+                day_box = clip_normalizer.PictureShape(
+                    int(envelope.day_box[0]), int(envelope.day_box[1])
+                )
+            exact_checks = envelope.exact_checks
+            exact_route = str(exact_checks.get("route", "") or "") or None
+            try:
+                proof = cleanup_checks.prove_day_file(
+                    self._tool_path,
+                    final_path,
+                    pieces,
+                    self._watch,
+                    expected_name=record.destination,
+                    merged=record.record_kind == NOTE_MERGED,
+                    groups_joined=envelope.groups_joined,
+                    require_exact=bool(exact_checks.get("required", False)),
+                    exact_route=exact_route,
+                    admitted=admitted,
+                    day_box=day_box,
+                    recorded_seconds=float(
+                        accounting.get("recorded_seconds", 0.0)
+                    ),
+                    kept_seconds=float(accounting.get("kept_seconds", 0.0)),
+                    missing_seconds=float(
+                        accounting.get("missing_seconds", 0.0)
+                    ),
+                    dead_tail_seconds=float(
+                        accounting.get("dead_tail_seconds", 0.0)
+                    ),
+                    sound_only_seconds=float(
+                        accounting.get("sound_only_seconds", 0.0)
+                    ),
+                    source_time_problem=str(
+                        accounting.get("source_time_problem", "")
+                    ),
+                    rounding_slack_seconds=slack,
+                    shape_reader=self._read_shape,
+                    sound_reader=self._sound_reader,
+                    coverage_floor=self._coverage_floor(),
+                )
+            except Exception as error:
+                return _one_line(str(error))
+            if not proof.passed:
+                return proof.reason
+            return None
+
+        if record.record_version >= promotion_record.PROMOTION_RECORD_VERSION:
+            return (
+                "the guarded promotion record has no immutable proof facts, so "
+                "the final file was not proved"
+            )
         clip_paths = []
         for binding in record.originals:
             candidate = self._path_of(binding.relative_path)
@@ -10663,6 +10782,45 @@ class DayCleanup:
                 pass
             finally:
                 os.close(descriptor)
+
+    def _acquire_promotion_record_scope(
+        self, record: "promotion_record.PromotionRecord"
+    ):
+        from . import recording_exclusion
+
+        folder = os.path.abspath(self._day_folder)
+        extra_folders = []
+        expected = {}
+        for scope in tuple(record.source_folders) + tuple(record.closeout_folders):
+            path = os.path.join(folder, *scope.relative_path.split("/"))
+            if path not in extra_folders:
+                extra_folders.append(path)
+            expected[path] = scope.identity_key
+        if record.staged_relative:
+            staged_parent = os.path.dirname(
+                os.path.join(folder, *record.staged_relative.split("/"))
+            )
+            if os.path.isdir(staged_parent) and staged_parent not in extra_folders:
+                extra_folders.append(staged_parent)
+        bindings = tuple(record.originals) + tuple(record.preserved_originals)
+        return recording_exclusion.acquire_finish_scope(
+            folder,
+            record.group_name or record.person,
+            bindings,
+            extra_folders=extra_folders,
+            include_person_folder=True,
+            expected_folders=expected,
+        )
+
+    def _retire_prior_promotion_note(
+        self, record: "promotion_record.PromotionRecord"
+    ) -> None:
+        prior_note = record.merge_roles.get("prior_note")
+        if self._note is None or not isinstance(prior_note, dict):
+            return
+        path = prior_note.get("path")
+        if isinstance(path, str) and path:
+            self._note.remove_finished_day(path)
 
     def _recycle_promoted_original(self, path: str) -> None:
         self._capture_disposition_identity(path)
@@ -12992,6 +13150,7 @@ class DayCleanup:
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
         built_pictures: bool = True,
+        proof: Optional[dict] = None,
     ) -> Union[PromotedDay, PersonResult]:
         """Publish a finished day file; hardware-only output binds a record first."""
         if self._stage_only:
@@ -13005,6 +13164,7 @@ class DayCleanup:
                 prove,
                 silenced,
                 built_pictures,
+                proof=proof,
             )
         if not self._hardware_only:
             return self._promote_day_file_ordinary(
@@ -13028,6 +13188,7 @@ class DayCleanup:
             prove,
             silenced,
             built_pictures,
+            proof=proof,
         )
 
     def _stage_day(
@@ -13041,6 +13202,7 @@ class DayCleanup:
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
         built_pictures: bool = True,
+        proof: Optional[dict] = None,
     ) -> StagedDay:
         """Keep a proved day file staged; the coordinator owns publication."""
         authorized: List[str] = []
@@ -13081,7 +13243,250 @@ class DayCleanup:
             auxiliary_records=tuple(auxiliary),
             authorized_originals=tuple(authorized),
             folder=os.path.dirname(temporary_path),
+            proof=proof,
         )
+
+    @staticmethod
+    def _proof_accounting_dict(accounting) -> dict:
+        if accounting is None:
+            return {
+                "recorded_seconds": 0.0,
+                "kept_seconds": 0.0,
+                "missing_seconds": 0.0,
+                "dead_tail_seconds": 0.0,
+                "sound_only_seconds": 0.0,
+                "source_time_problem": "",
+                "rounding_slack_seconds": "0",
+            }
+        return {
+            "recorded_seconds": float(getattr(accounting, "recorded_seconds", 0.0)),
+            "kept_seconds": float(getattr(accounting, "kept_seconds", 0.0)),
+            "missing_seconds": float(getattr(accounting, "missing_seconds", 0.0)),
+            "dead_tail_seconds": float(
+                getattr(accounting, "dead_tail_seconds", 0.0)
+            ),
+            "sound_only_seconds": float(
+                getattr(accounting, "sound_only_seconds", 0.0)
+            ),
+            "source_time_problem": str(
+                getattr(accounting, "source_time_problem", "")
+            ),
+            "rounding_slack_seconds": str(
+                getattr(accounting, "rounding_slack_seconds", 0)
+            ),
+        }
+
+    @staticmethod
+    def _proof_box_facts(day_box) -> Optional[List[int]]:
+        if day_box is None:
+            return None
+        return [int(day_box.width), int(day_box.height)]
+
+    def _single_proof_facts(
+        self,
+        healed: HealedPerson,
+        unit: PreparedClip,
+        day_box,
+        facts,
+        accounting,
+        *,
+        exact_required: bool,
+        exact_route: str,
+        silenced: Sequence[str],
+        copied_picture: bool,
+    ) -> dict:
+        from . import promotion_record
+
+        original_relative = self._relative(unit.original)
+        sound_state = (
+            "broken"
+            if facts.sound_decode_failed
+            else ("kept" if facts.has_usable_sound else "absent")
+        )
+        return {
+            "rule_version": promotion_record.PROOF_RULE_VERSION,
+            "route": "FIXED",
+            "clip_order": [original_relative],
+            "unit_order": [
+                {
+                    "index": 0,
+                    "original": original_relative,
+                    "kind": "piece" if unit.piece else "clip",
+                    "pictures": int(facts.picture_count),
+                    "native_pictures": int(facts.frame_count),
+                    "timing_seconds": float(facts.seconds),
+                    "converted_count_proved": bool(facts.converted_count_proved),
+                    "sound": sound_state,
+                }
+            ],
+            "pieces": [
+                {"pictures": int(facts.picture_count), "passed": True}
+            ],
+            "observed_sources": [
+                {
+                    "relative_path": original_relative,
+                    "pictures": int(facts.picture_count),
+                    "native_pictures": int(facts.frame_count),
+                    "converted_count_proved": bool(
+                        facts.converted_count_proved
+                    ),
+                    "timing_seconds": float(facts.seconds),
+                    "presented_seconds": (
+                        float(facts.presented_seconds)
+                        if facts.presented_seconds is not None
+                        else None
+                    ),
+                    "sound": sound_state,
+                }
+            ],
+            "admitted_coverage": {
+                "native_count": int(facts.frame_count),
+                "converted_count": (
+                    int(facts.converted_frames)
+                    if facts.converted_frames is not None
+                    else None
+                ),
+                "converted_count_proved": bool(facts.converted_count_proved),
+                "coverage_seconds": float(facts.seconds),
+            },
+            "picture_timing": {
+                "copied": bool(copied_picture),
+                "day_box": self._proof_box_facts(day_box),
+            },
+            "sound_end_facts": {
+                "silenced": [self._relative(path) for path in silenced],
+                "has_usable_sound": bool(facts.has_usable_sound),
+                "sound": sound_state,
+            },
+            "exact_checks": {
+                "required": bool(exact_required),
+                "route": str(exact_route or ""),
+            },
+            "day_box": self._proof_box_facts(day_box),
+            "join_partition": [[0]],
+            "groups_joined": 1,
+            "accounting": self._proof_accounting_dict(accounting),
+        }
+
+    def _merge_proof_facts(
+        self,
+        healed: HealedPerson,
+        batch: "CopyBatch",
+        groups: Sequence[Sequence[str]],
+        day_box,
+        accounting,
+        *,
+        exact_required: bool,
+        exact_route: str,
+        silenced: Sequence[str],
+    ) -> dict:
+        from . import promotion_record
+
+        copy_index = {
+            os.path.abspath(path): index
+            for index, path in enumerate(batch.copies)
+        }
+        partition: List[List[int]] = []
+        for group in groups:
+            indexes = []
+            for path in group:
+                index = copy_index.get(os.path.abspath(path))
+                if index is None:
+                    index = len(
+                        [value for part in partition for value in part]
+                    )
+                indexes.append(int(index))
+            partition.append(indexes)
+        # Ensure the sealed partition covers every piece once in order even if a
+        # caller's group list omitted a copy due to an unexpected path spelling.
+        if (
+            len(partition) != len(groups)
+            or any(not group for group in partition)
+            or [value for group in partition for value in group]
+            != list(range(len(batch.measurements)))
+        ):
+            partition = [[index] for index in range(len(batch.measurements))]
+        unit_order = []
+        observed = []
+        for index, (measure, unit) in enumerate(
+            zip(batch.measurements, batch.survivors)
+        ):
+            original_relative = self._relative(unit.original)
+            copy = getattr(measure, "copy", None)
+            unit_order.append(
+                {
+                    "index": index,
+                    "original": original_relative,
+                    "kind": "piece" if unit.piece else "clip",
+                    "pictures": int(measure.pictures),
+                    "native_pictures": int(
+                        unit.facts.frame_count
+                    ),
+                    "timing_seconds": float(getattr(copy, "recording_seconds", 0.0)),
+                    "sound": str(getattr(copy, "sound", "kept")),
+                }
+            )
+            observed.append(
+                {
+                    "relative_path": original_relative,
+                    "pictures": int(measure.pictures),
+                    "source_pictures": int(unit.facts.picture_count),
+                    "source_native_pictures": int(unit.facts.frame_count),
+                    "timing_seconds": float(getattr(copy, "recording_seconds", 0.0)),
+                    "sound": str(getattr(copy, "sound", "kept")),
+                }
+            )
+        clip_order = [
+            self._relative(unit.original) for unit in healed.units
+        ] or [item["relative_path"] for item in observed]
+        return {
+            "rule_version": promotion_record.PROOF_RULE_VERSION,
+            "route": "MERGED",
+            "clip_order": clip_order,
+            "unit_order": unit_order,
+            "pieces": [
+                {"pictures": int(measure.pictures), "passed": True}
+                for measure in batch.measurements
+            ],
+            "observed_sources": observed,
+            "admitted_coverage": {
+                "units": [
+                    {
+                        "relative_path": item["relative_path"],
+                        "native_count": item["source_native_pictures"],
+                        "converted_count": item["source_pictures"],
+                        "coverage_seconds": item["timing_seconds"],
+                    }
+                    for item in observed
+                ],
+                "accounting": self._proof_accounting_dict(accounting),
+            },
+            "picture_timing": {
+                "day_box": self._proof_box_facts(day_box),
+                "units": [
+                    {
+                        "pictures": item["pictures"],
+                        "timing_seconds": item["timing_seconds"],
+                    }
+                    for item in unit_order
+                ],
+            },
+            "sound_end_facts": {
+                "silenced": [self._relative(path) for path in silenced],
+                "sounds": [
+                    str(getattr(getattr(measure, "copy", None), "sound", "kept"))
+                    for measure in batch.measurements
+                ],
+            },
+            "exact_checks": {
+                "required": bool(exact_required),
+                "route": str(exact_route or ""),
+            },
+            "day_box": self._proof_box_facts(day_box),
+            "join_partition": partition,
+            "groups_joined": len(partition),
+            "accounting": self._proof_accounting_dict(accounting),
+        }
 
     def _promote_day_file_with_record(
         self,
@@ -13094,6 +13499,7 @@ class DayCleanup:
         prove: Callable[[str], Optional[str]],
         silenced: Sequence[str] = (),
         built_pictures: bool = True,
+        proof: Optional[dict] = None,
     ) -> Union[PromotedDay, PersonResult]:
         """Bind the narrow promotion record before the ordinary move."""
         from . import promotion_record
@@ -13125,6 +13531,8 @@ class DayCleanup:
                 originals=bindings,
                 record_kind=record_kind,
                 record_detail=record_detail,
+                group_name=person_name if proof is not None else None,
+                proof=proof,
             )
             promotion_record.append_promotion_record(self._day_folder, record)
         except promotion_record.PromotionRecordError as error:
@@ -17626,6 +18034,25 @@ class DayCleanup:
                 require_exact=exact_required,
             )
 
+        silenced_originals = (
+            [unit.original] if facts.sound_needs_fill and not unit.piece else []
+        )
+        exact_route = ""
+        if exact_required:
+            exact_route = str(getattr(exact_review, "route", "") or "")
+            if not exact_route:
+                exact_route = "native" if copied_picture else "retimed"
+        proof_facts = self._single_proof_facts(
+            healed,
+            unit,
+            day_box,
+            facts,
+            accounting,
+            exact_required=exact_required,
+            exact_route=exact_route,
+            silenced=silenced_originals,
+            copied_picture=copied_picture,
+        )
         if self._staging_proof_hook is not None:
             self._staging_proof_hook(
                 {
@@ -17640,9 +18067,9 @@ class DayCleanup:
                     "proof_only": proof_only,
                     "correction_expectation": dict(correction_expectation_holder),
                     "exact_review": exact_review,
+                    "proof": proof_facts,
                 }
             )
-
         outcome = self._promote_day_file(
             person_name,
             healed,
@@ -17654,11 +18081,8 @@ class DayCleanup:
             # finished file's, which may carry one extra sound frame.
             day_detail,
             prove_final_single,
-            silenced=(
-                [unit.original]
-                if facts.sound_needs_fill and not unit.piece
-                else []
-            ),
+            silenced=silenced_originals,
+            proof=proof_facts,
         )
         if isinstance(outcome, (PromotedDay, StagedDay)):
             self._remember_day_look(
@@ -19376,8 +19800,13 @@ class DayCleanup:
                             require_exact=batch.exact_required,
                             capture=capture,
                         )
-                    if problem is None and capture.get("exact_required"):
-                        join_proof_state["exact_required"] = True
+                    if problem is None:
+                        if capture.get("exact_required"):
+                            join_proof_state["exact_required"] = True
+                        if capture.get("accounting") is not None:
+                            join_proof_state["accounting"] = capture.get(
+                                "accounting"
+                            )
                 except BaseException:
                     self._remove_quietly(temporary_path)
                     self._drop_scratch(scratch, before)
@@ -19449,6 +19878,33 @@ class DayCleanup:
                 return None
             return say_plainly(failure.plain, failure.detail)
 
+        silenced_originals = [
+            clip.original
+            for clip in batch.survivors
+            if clip.facts.sound_needs_fill and not clip.piece
+        ]
+        merge_accounting = join_proof_state.get("accounting")
+        if merge_accounting is None:
+            merge_accounting = self._day_accounting(
+                healed,
+                kept_seconds=sum(
+                    (Fraction(measure.pictures, int(cleanup_checks.FRAME_RATE))
+                     for measure in batch.measurements),
+                    Fraction(0),
+                ),
+            )
+        proof_facts = self._merge_proof_facts(
+            healed,
+            batch,
+            groups,
+            day_box,
+            merge_accounting,
+            exact_required=bool(join_proof_state.get("exact_required")),
+            exact_route=(
+                "joined" if join_proof_state.get("exact_required") else ""
+            ),
+            silenced=silenced_originals,
+        )
         outcome = self._promote_day_file(
             person_name,
             healed,
@@ -19461,11 +19917,8 @@ class DayCleanup:
             # the one-Clip path declares it. A piece's rescue was declared by the
             # ladder against the Clip it came from, so a scratch path never
             # reaches the note.
-            silenced=[
-                clip.original
-                for clip in batch.survivors
-                if clip.facts.sound_needs_fill and not clip.piece
-            ],
+            silenced=silenced_originals,
+            proof=proof_facts,
         )
         if isinstance(outcome, (PromotedDay, StagedDay)):
             self._remember_day_look(
@@ -20446,6 +20899,7 @@ class DayCleanup:
                 exact=exact,
                 ordinary_verdict=ordinary_verdict,
                 verdict=verdict,
+                accounting=accounting,
             )
         if verdict.passed:
             self._note_accepted_band(verdict, output_path)
@@ -21171,9 +21625,18 @@ class DayCleanup:
         """
         now = self._wall_clock().timestamp()
         removed = False
+        from . import promotion_record
+
+        ledger_owned = {
+            item.replace("\\", "/").casefold()
+            for item in promotion_record.ledger_owned_paths(self._day_folder)
+        }
         for path in self._all_files():
             name = os.path.basename(path)
             if not name.startswith(TEMP_PREFIX):
+                continue
+            relative = self._relative(path).replace("\\", "/")
+            if relative.casefold() in ledger_owned:
                 continue
             try:
                 age = now - os.path.getmtime(path)
@@ -21183,7 +21646,7 @@ class DayCleanup:
                 continue
             self._remove_quietly(path)
             removed = True
-            logger.info(f"Removed the leftover temporary file '{self._relative(path)}'.")
+            logger.info(f"Removed the leftover temporary file '{relative}'.")
         return removed
 
     def _all_files(self) -> List[str]:
