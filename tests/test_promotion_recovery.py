@@ -145,6 +145,21 @@ def reconcile(day_folder, harness, *, hardware_only=False, done=(), recycled=(),
 # ---------------------------------------------------------------------------
 
 
+class FakeScope:
+    def verify(self):
+        return ""
+
+    def topology(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def empty():
+            yield self
+
+        return empty()
+
+
+
 class TestPublisherOrder:
     def test_publish_orders_record_move_proof_outcome_disposition(
         self, day_folder, staged, original
@@ -176,6 +191,7 @@ class TestPublisherOrder:
 
         result = promotion_record.PromotionPublisher(
             str(day_folder),
+            scope=FakeScope(),
             move_no_replace=move,
             prove_final=prove,
             record_outcome=outcome,
@@ -214,6 +230,7 @@ class TestPublisherOrder:
 
         result = promotion_record.PromotionPublisher(
             str(day_folder),
+            scope=FakeScope(),
             guard=denied,
             move_no_replace=lambda s, d: calls.append("move"),
             prove_final=lambda p, r: calls.append("prove"),
@@ -243,6 +260,7 @@ class TestPublisherOrder:
 
         result = promotion_record.PromotionPublisher(
             str(day_folder),
+            scope=FakeScope(),
             prove_final=lambda p, r: None,
             record_outcome=lambda r: None,
             recycle=lambda p: None,
@@ -271,6 +289,7 @@ class TestPublisherOrder:
 
         result = promotion_record.PromotionPublisher(
             str(day_folder),
+            scope=FakeScope(),
             prove_final=lambda p, r: None,
             record_outcome=lambda r: None,
             recycle=lambda p: None,
@@ -297,6 +316,7 @@ class TestPublisherOrder:
 
         result = promotion_record.PromotionPublisher(
             str(day_folder),
+            scope=FakeScope(),
             prove_final=lambda p, r: "the exact final-name proof is unavailable",
             record_outcome=lambda r: recycled.append("outcome"),
             recycle=lambda p: recycled.append("recycle"),
@@ -330,6 +350,7 @@ class TestPublisherOrder:
 
         result = promotion_record.PromotionPublisher(
             str(day_folder),
+            scope=FakeScope(),
             prove_final=prove_then_replace,
             record_outcome=lambda r: None,
             recycle=lambda p: None,

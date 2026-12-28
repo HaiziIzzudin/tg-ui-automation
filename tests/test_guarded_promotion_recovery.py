@@ -34,11 +34,17 @@ CLIP_TWO = "Alif_260105_232000.mp4"
 
 
 @pytest.fixture(autouse=True)
-def isolated_control_store(tmp_path, monkeypatch):
+def isolated_control_store(tmp_path_factory, tmp_path, monkeypatch):
+    store = tmp_path_factory.mktemp("recording-control-store")
     monkeypatch.setenv(
         recording_exclusion.CONTROL_STORE_ENV,
-        str(tmp_path / "control-store"),
+        str(store),
     )
+    monkeypatch.setattr(
+        recording_exclusion, "_share_exposure_problem", lambda _path: ""
+    )
+    if tmp_path.is_dir():
+        recording_exclusion.enroll_recording_root(str(tmp_path))
 
 
 @pytest.fixture

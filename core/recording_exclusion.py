@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import datetime
 import hashlib
+import json
 import os
+import stat as stat_module
 from dataclasses import dataclass
-from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import day_folders
 from .folder_lease import (
@@ -43,6 +46,11 @@ from .folder_lease import (
 
 PROTOCOL_VERSION = "v1"
 CONTROL_STORE_ENV = "TGUI_RECORDING_EXCLUSION_ROOT"
+ENROLLMENT_VERSION = 1
+ENROLLMENT_PROTOCOL_VERSION = "managed-local-recording-root-v1"
+ENROLLMENT_DIRNAME = "enrollments"
+
+_KIND_AUTHORITY = "authority"
 
 _KIND_DAY = "day"
 _KIND_GROUP = "group"
@@ -84,6 +92,14 @@ class RecordingInputBusy(RecordingExclusionUnavailable):
     """A relied-on input is already open for writing or cannot be protected."""
 
 
+class RecordingRootNotEnrolled(RecordingExclusionUnavailable):
+    """The recording root is not positively enrolled under the authority."""
+
+
+class RecordingRootEnrollmentBusy(RecordingExclusionUnavailable):
+    """Enrollment is changing or cannot be serialized against active work."""
+
+
 # ---------------------------------------------------------------------------
 # Windows handle primitives
 # ---------------------------------------------------------------------------
@@ -121,6 +137,19 @@ def _kernel32():
             wintypes.DWORD,
         ]
         set_handle_information.restype = wintypes.BOOL
+
+        get_final_path = kernel32.GetFinalPathNameByHandleW
+        get_final_path.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        get_final_path.restype = wintypes.DWORD
+
+        get_drive_type = kernel32.GetDriveTypeW
+        get_drive_type.argtypes = [wintypes.LPCWSTR]
+        get_drive_type.restype = wintypes.UINT
 
         kernel32._tgui_recording_exclusion_ready = True
     return kernel32
@@ -162,22 +191,26 @@ def _ensure_directory(path: str) -> None:
             raise
 
 
-def control_store_dir() -> str:
-    """Return the one machine-wide local control store, creating it if needed."""
+def _configured_control_store_root() -> str:
+    """Return the configured control store path without creating anything."""
     configured = os.environ.get(CONTROL_STORE_ENV, "").strip()
     if configured:
-        root = os.path.abspath(configured)
-    else:
-        program_data = os.environ.get("ProgramData", "").strip()
-        if not program_data:
-            raise RecordingExclusionUnavailable(
-                "the machine-wide recording control store could not be located"
-            )
-        root = os.path.join(
-            os.path.abspath(program_data),
-            "TelegramAutomator",
-            "RecordingExclusion",
+        return os.path.abspath(configured)
+    program_data = os.environ.get("ProgramData", "").strip()
+    if not program_data:
+        raise RecordingExclusionUnavailable(
+            "the machine-wide recording control store could not be located"
         )
+    return os.path.join(
+        os.path.abspath(program_data),
+        "TelegramAutomator",
+        "RecordingExclusion",
+    )
+
+
+def control_store_dir() -> str:
+    """Return the one machine-wide local control store, creating it if needed."""
+    root = _configured_control_store_root()
     try:
         _ensure_directory(root)
         identity = folder_identity(root)
@@ -191,6 +224,426 @@ def control_store_dir() -> str:
             "location, so machine-wide writer exclusion cannot be proved"
         )
     return root
+
+
+def _paths_overlap(first: str, second: str) -> bool:
+    """True when two absolute folder paths are equal or one holds the other."""
+    try:
+        left = os.path.normcase(os.path.abspath(first))
+        right = os.path.normcase(os.path.abspath(second))
+        common = os.path.commonpath([left, right])
+    except ValueError:
+        return False
+    except OSError:
+        return True
+    return common in (left, right)
+
+
+def _require_disjoint_store(recording_root: str) -> str:
+    """The control store must live outside the recordable/recyclable tree."""
+    store_path = _configured_control_store_root()
+    if _paths_overlap(recording_root, store_path):
+        raise RecordingRootNotEnrolled(
+            f"the machine-wide recording control store '{store_path}' is "
+            "inside the recording tree, so a separate authority outside it "
+            "cannot be proved"
+        )
+    return store_path
+
+
+def _enrollment_file_path(store_root: str, root_identity: FolderIdentity) -> str:
+    digest = hashlib.sha256(root_identity.key().encode("ascii")).hexdigest()
+    return os.path.join(store_root, ENROLLMENT_DIRNAME, digest + ".json")
+
+
+def _final_local_path(path: str) -> str:
+    """Return the opened directory's final path, rejecting remotes/mapped shares."""
+    if os.name != "nt":
+        raise RecordingExclusionUnavailable(
+            "managed local recording roots require Windows handle verification"
+        )
+    from ctypes import wintypes
+
+    kernel32 = _kernel32()
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateFileW(
+        os.path.abspath(path),
+        _FILE_READ_ATTRIBUTES,
+        _FILE_SHARE_RWD,
+        None,
+        _OPEN_EXISTING,
+        0x02000000,  # FILE_FLAG_BACKUP_SEMANTICS
+        None,
+    )
+    if not _handle_is_valid(handle):
+        error = ctypes.get_last_error()
+        raise RecordingExclusionUnavailable(
+            f"the recording root '{path}' could not be opened for local "
+            f"verification: {_windows_error_words(error)}"
+        )
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = kernel32.GetFinalPathNameByHandleW(
+            handle, buffer, len(buffer), 0
+        )
+        if not length or length >= len(buffer):
+            error = ctypes.get_last_error()
+            raise RecordingExclusionUnavailable(
+                f"the recording root '{path}' final local path could not be "
+                f"read: {_windows_error_words(error)}"
+            )
+        return buffer.value
+    finally:
+        _close_handle(handle)
+
+
+def _root_locally_exclusive(root: str, identity: FolderIdentity) -> None:
+    """Require a local, non-remote, non-share-exposed recording root."""
+    if not identity.is_local or identity.is_remote:
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' is not on a verified local location"
+        )
+    normalized = root
+    if normalized.startswith("\\\\?\\UNC\\"):
+        normalized = "\\\\" + normalized[8:]
+    elif normalized.startswith("\\\\?\\"):
+        normalized = normalized[4:]
+    if normalized.startswith("\\\\"):
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' is a UNC/network location, not a "
+            "managed local root"
+        )
+    try:
+        final_path = _final_local_path(root)
+    except RecordingExclusionUnavailable:
+        raise
+    final_normalized = final_path
+    if final_normalized.startswith("\\\\?\\UNC\\"):
+        final_normalized = "\\\\" + final_normalized[8:]
+    elif final_normalized.startswith("\\\\?\\"):
+        final_normalized = final_normalized[4:]
+    if final_normalized.startswith("\\\\"):
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' resolves to a UNC/network location, "
+            "not a managed local root"
+        )
+    drive, _rest = os.path.splitdrive(final_normalized)
+    if not drive:
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' has no local drive identity"
+        )
+    try:
+        drive_type = int(_kernel32().GetDriveTypeW(drive + "\\"))
+    except Exception as error:
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' drive type could not be verified: "
+            f"{error}"
+        ) from error
+    if drive_type == 4:  # DRIVE_REMOTE
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' is on a mapped/remote drive"
+        )
+    if drive_type not in (2, 3, 5, 6):
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' is not on a verified local drive"
+        )
+    exposure = _share_exposure_problem(final_normalized)
+    if exposure:
+        raise RecordingRootNotEnrolled(exposure)
+
+
+def _share_exposure_problem(final_path: str) -> str:
+    """Refuse a local folder published through an ordinary Windows share."""
+    if os.name != "nt":
+        return ""
+    try:
+        from ctypes import wintypes
+
+        class SHARE_INFO_2(ctypes.Structure):
+            _fields_ = [
+                ("shi2_netname", wintypes.LPWSTR),
+                ("shi2_type", wintypes.DWORD),
+                ("shi2_remark", wintypes.LPWSTR),
+                ("shi2_permissions", wintypes.DWORD),
+                ("shi2_max_uses", wintypes.DWORD),
+                ("shi2_current_uses", wintypes.DWORD),
+                ("shi2_path", wintypes.LPWSTR),
+                ("shi2_passwd", wintypes.LPWSTR),
+            ]
+
+        netapi32 = ctypes.WinDLL("netapi32", use_last_error=True)
+        netapi32.NetShareEnum.argtypes = [
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        netapi32.NetShareEnum.restype = wintypes.DWORD
+        netapi32.NetApiBufferFree.argtypes = [ctypes.c_void_p]
+        netapi32.NetApiBufferFree.restype = wintypes.DWORD
+        buffer = ctypes.c_void_p()
+        entries_read = wintypes.DWORD()
+        total_entries = wintypes.DWORD()
+        resume = wintypes.DWORD()
+        status = netapi32.NetShareEnum(
+            None,
+            2,
+            ctypes.byref(buffer),
+            0xFFFFFFFF,
+            ctypes.byref(entries_read),
+            ctypes.byref(total_entries),
+            ctypes.byref(resume),
+        )
+        if status not in (0, 234) or not buffer.value:
+            return ""
+        pointer = ctypes.cast(buffer, ctypes.POINTER(SHARE_INFO_2))
+        try:
+            for index in range(entries_read.value):
+                info = pointer[index]
+                name = str(info.shi2_netname or "")
+                share_path = str(info.shi2_path or "")
+                if not name or name.endswith("$") or not share_path:
+                    continue
+                if _paths_overlap(final_path, share_path):
+                    return (
+                        f"the recording root '{final_path}' is exposed by the "
+                        f"Windows share '{name}', so another host could write "
+                        "there"
+                    )
+        finally:
+            try:
+                netapi32.NetApiBufferFree(buffer)
+            except Exception:
+                pass
+    except Exception:
+        return ""
+    return ""
+
+
+def _root_identity_or_enrollment_error(path: str, what: str) -> FolderIdentity:
+    absolute = os.path.abspath(path)
+    if not os.path.isdir(absolute):
+        raise RecordingRootNotEnrolled(
+            f"the {what} '{absolute}' is not an existing local folder"
+        )
+    try:
+        info = os.lstat(absolute)
+        if not stat_module.S_ISDIR(info.st_mode):
+            raise RecordingRootNotEnrolled(
+                f"the {what} '{absolute}' is not an ordinary folder"
+            )
+    except OSError as error:
+        raise RecordingRootNotEnrolled(
+            f"the {what} '{absolute}' could not be inspected: {error}"
+        ) from error
+    try:
+        identity = folder_identity(absolute)
+    except FolderIdentityError as error:
+        raise RecordingRootNotEnrolled(
+            f"the {what} '{absolute}' physical identity could not be verified: "
+            f"{error}"
+        ) from error
+    return identity
+
+
+def _read_enrollment(
+    store_root: str,
+    root: str,
+    root_identity: FolderIdentity,
+) -> Dict[str, object]:
+    try:
+        store_identity = folder_identity(store_root)
+    except (OSError, FolderIdentityError) as error:
+        raise RecordingRootNotEnrolled(
+            f"the machine-wide recording authority '{store_root}' is not "
+            f"usable: {error}"
+        ) from error
+    if not store_identity.is_local or store_identity.is_remote:
+        raise RecordingRootNotEnrolled(
+            f"the machine-wide recording authority '{store_root}' is not local"
+        )
+    path = _enrollment_file_path(store_root, root_identity)
+    if not os.path.isfile(path):
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' is not enrolled under the "
+            "machine-wide recording authority; cleanup is inspection-only"
+        )
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' could not be read: "
+            f"{error}"
+        ) from error
+    if not isinstance(record, dict):
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' is malformed"
+        )
+    if record.get("enrollment_version") != ENROLLMENT_VERSION:
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' has an incompatible "
+            "version"
+        )
+    if record.get("protocol_version") != ENROLLMENT_PROTOCOL_VERSION:
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' uses an incompatible "
+            "writer protocol"
+        )
+    protocols = record.get("writer_protocols")
+    if not isinstance(protocols, list) or PROTOCOL_VERSION not in protocols:
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' does not cover the "
+            "current writer protocol"
+        )
+    if record.get("root_identity") != root_identity.key():
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' belongs to another "
+            "physical root"
+        )
+    authority = record.get("lock_authority")
+    if not isinstance(authority, dict) or (
+        authority.get("identity") != store_identity.key()
+        or authority.get("protocol") != ENROLLMENT_PROTOCOL_VERSION
+    ):
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' belongs to another "
+            "machine-wide lock authority"
+        )
+    if record.get("local_exclusive") is not True:
+        raise RecordingRootNotEnrolled(
+            f"the recording root enrollment for '{root}' does not assert a "
+            "verified local exclusive root"
+        )
+    return record
+
+
+def enroll_recording_root(root: str) -> Dict[str, object]:
+    """Enroll one explicitly verified local recording root under the authority.
+
+    Creates no marker inside the recording tree.  The enrollment lives in the
+    machine-wide control store, is keyed by the opened root's physical identity,
+    and is bound to that store's identity and the current writer protocol.
+    """
+    absolute = os.path.abspath(str(root))
+    identity = _root_identity_or_enrollment_error(absolute, "recording root")
+    _root_locally_exclusive(absolute, identity)
+    store_path = _require_disjoint_store(absolute)
+    store_root = control_store_dir()
+    try:
+        store_identity = folder_identity(store_root)
+    except (OSError, FolderIdentityError) as error:
+        raise RecordingExclusionUnavailable(
+            f"the recording control store '{store_root}' is not usable: {error}"
+        ) from error
+    authority = _open_lock(
+        _lock_key(_KIND_AUTHORITY, "enrollment"), _EXCLUSIVE
+    )
+    try:
+        record: Dict[str, object] = {
+            "enrollment_version": ENROLLMENT_VERSION,
+            "protocol_version": ENROLLMENT_PROTOCOL_VERSION,
+            "writer_protocols": [PROTOCOL_VERSION],
+            "root_identity": identity.key(),
+            "root_path": absolute,
+            "local_exclusive": True,
+            "lock_authority": {
+                "identity": store_identity.key(),
+                "protocol": ENROLLMENT_PROTOCOL_VERSION,
+            },
+            "enrolled_at": datetime.datetime.now(
+                datetime.timezone.utc
+            ).isoformat(timespec="seconds"),
+        }
+        target = _enrollment_file_path(store_root, identity)
+        directory = os.path.dirname(target)
+        try:
+            _ensure_directory(directory)
+            temporary = target + f".{os.getpid()}.tmp"
+            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(record, handle, sort_keys=True, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+        except OSError as error:
+            raise RecordingExclusionUnavailable(
+                f"the recording root enrollment for '{absolute}' could not be "
+                f"written: {error}"
+            ) from error
+        return dict(record)
+    finally:
+        authority.release()
+
+
+def invalidate_recording_root(root: str) -> bool:
+    """Invalidate one root enrollment after draining active operations."""
+    absolute = os.path.abspath(str(root))
+    identity = _root_identity_or_enrollment_error(absolute, "recording root")
+    store_path = _require_disjoint_store(absolute)
+    if not os.path.isdir(store_path):
+        return False
+    try:
+        store_identity = folder_identity(store_path)
+    except FolderIdentityError:
+        return False
+    if not store_identity.is_local or store_identity.is_remote:
+        raise RecordingExclusionUnavailable(
+            f"the recording control store '{store_path}' is not local"
+        )
+    try:
+        authority = _open_lock(
+            _lock_key(_KIND_AUTHORITY, "enrollment"), _EXCLUSIVE
+        )
+    except RecordingExclusionBusy as error:
+        raise RecordingRootEnrollmentBusy(
+            "the recording root enrollment cannot be invalidated while "
+            "managed recording or cleanup operations are active"
+        ) from error
+    try:
+        path = _enrollment_file_path(store_path, identity)
+        if not os.path.isfile(path):
+            return False
+        os.remove(path)
+        return True
+    finally:
+        authority.release()
+
+
+def validate_recording_root(root: str) -> Dict[str, object]:
+    """Return the valid enrollment for *root* or raise a fail-closed error."""
+    absolute = os.path.abspath(str(root))
+    identity = _root_identity_or_enrollment_error(absolute, "recording root")
+    _root_locally_exclusive(absolute, identity)
+    store_path = _require_disjoint_store(absolute)
+    if not os.path.isdir(store_path):
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{absolute}' is not enrolled under the "
+            "machine-wide recording authority; cleanup is inspection-only"
+        )
+    return _read_enrollment(store_path, absolute, identity)
+
+
+def recording_root_for_day_folder(day_folder: str) -> str:
+    """Return the managed recording root that owns one Day Folder."""
+    return os.path.dirname(os.path.abspath(str(day_folder)))
+
+
+def validate_recording_root_for_day_folder(day_folder: str) -> Dict[str, object]:
+    """Validate the enrollment that owns *day_folder*."""
+    return validate_recording_root(recording_root_for_day_folder(day_folder))
+
+
+def is_recording_root_enrolled(root: str) -> bool:
+    """Return True only when *root* currently validates under the authority."""
+    try:
+        validate_recording_root(root)
+    except RecordingExclusionUnavailable:
+        return False
+    return True
 
 
 def _lock_key(kind: str, *parts: str) -> str:
@@ -479,11 +932,18 @@ class RecordingExclusionScope:
         input_handles: Sequence[HeldInputHandle] = (),
         verified: Sequence[Tuple[str, FolderIdentity, str]] = (),
         day_identity: Optional[FolderIdentity] = None,
+        day_folder: str = "",
+        root_path: str = "",
+        source_folders: Sequence[str] = (),
     ):
         self._locks = list(locks)
         self._input_handles = list(input_handles)
         self._verified = list(verified)
         self._day_identity = day_identity
+        self._day_folder = os.path.abspath(day_folder) if day_folder else ""
+        self._root_path = os.path.abspath(root_path) if root_path else ""
+        self._source_snapshot: Dict[str, str] = {}
+        self._source_folders = tuple(source_folders)
         self._released = False
 
     @contextlib.contextmanager
@@ -515,6 +975,10 @@ class RecordingExclusionScope:
     def input_paths(self) -> Tuple[str, ...]:
         return tuple(handle.path for handle in self._input_handles)
 
+    @property
+    def source_folders(self) -> Tuple[str, ...]:
+        return tuple(self._source_folders)
+
     def add_lock(self, lock: HeldRecordingLock) -> None:
         if self._released:
             lock.release()
@@ -538,11 +1002,53 @@ class RecordingExclusionScope:
         for lock in self._locks:
             if not lock.held:
                 return "recording safety could not be verified because a lock closed"
+        if self._root_path:
+            try:
+                validate_recording_root(self._root_path)
+            except RecordingExclusionUnavailable as error:
+                return (
+                    "recording safety could not be verified because the "
+                    f"managed root authority is no longer valid: {error}"
+                )
         for path, expected, what in self._verified:
             try:
                 _verify_identity(path, expected, what)
             except RecordingExclusionUnavailable as error:
                 return str(error)
+        return ""
+
+    def snapshot_sources(self) -> None:
+        """Remember the exact non-temporary files in the protected folders."""
+        snapshot: Dict[str, str] = {}
+        for folder in self._source_folders:
+            if not folder or not os.path.isdir(folder):
+                continue
+            for root, _dirs, names in os.walk(folder):
+                for name in names:
+                    if name.startswith(".daycleanup-tmp-"):
+                        continue
+                    path = os.path.join(root, name)
+                    snapshot[path] = path
+        self._source_snapshot = snapshot
+
+    def late_source_problem(self) -> str:
+        """Return a hold reason when a new file appeared in a source folder."""
+        if not self._source_snapshot and not self._source_folders:
+            return ""
+        for folder in self._source_folders:
+            if not folder or not os.path.isdir(folder):
+                continue
+            for root, _dirs, names in os.walk(folder):
+                for name in sorted(names):
+                    path = os.path.join(root, name)
+                    if name.startswith(".daycleanup-tmp-"):
+                        continue
+                    if path not in self._source_snapshot:
+                        return (
+                            "a late or changed input appeared in a protected "
+                            f"source folder ('{os.path.basename(path)}'), so "
+                            "nothing further was changed"
+                        )
         return ""
 
     @contextlib.contextmanager
@@ -607,6 +1113,8 @@ def acquire_writer_scope(
     create_day_folder: bool = True,
 ) -> "WriterAdmission":
     """Acquire the shared day hold and, for named writers, exact group hold."""
+    root_path = os.path.abspath(str(save_folder))
+    _require_disjoint_store(root_path)
     day_folder = day_folders.day_folder_path(
         save_folder, folder_prefix, recording_day
     )
@@ -618,7 +1126,10 @@ def acquire_writer_scope(
                 f"the Day Folder '{day_folder}' could not be created: {error}"
             ) from error
     day_identity = _require_local_identity(day_folder, "Day Folder")
-    specs: List[Tuple[str, str]] = [(_day_key(day_identity), _SHARED)]
+    specs: List[Tuple[str, str]] = [
+        (_lock_key(_KIND_AUTHORITY, "enrollment"), _SHARED),
+        (_day_key(day_identity), _SHARED),
+    ]
     if group_name:
         specs.append((_group_key(day_identity, group_name), _EXCLUSIVE))
     locks = _acquire_lock_set(specs)
@@ -626,6 +1137,7 @@ def acquire_writer_scope(
         locks,
         verified=[(day_folder, day_identity, "Day Folder")],
         day_identity=day_identity,
+        day_folder=day_folder,
     )
     try:
         _verify_identity(day_folder, day_identity, "Day Folder")
@@ -725,14 +1237,21 @@ def acquire_finish_scope(
     frozen input.  Any conflict releases the whole partial acquisition.
     *expected_folders* maps an opened absolute folder path to its recorded
     physical identity key; a changed folder is held rather than locked.
+    Mutation is permitted only for a positively enrolled managed-local root.
     """
     absolute_day = os.path.abspath(day_folder)
+    root_path = recording_root_for_day_folder(absolute_day)
+    # Validate enrollment before touching the Day Folder or control locks.
+    validate_recording_root(root_path)
     day_identity = _require_local_identity(absolute_day, "Day Folder")
     if not isinstance(group_name, str) or not group_name:
         raise RecordingExclusionUnavailable(
             "the exact Cleanup Group name is missing, so recording exclusion "
             "cannot be scoped safely"
         )
+    extra_exact = {
+        os.path.abspath(str(item)) for item in (extra_folders or ()) if item
+    }
 
     folder_paths: List[str] = []
     seen_paths = set()
@@ -741,10 +1260,11 @@ def acquire_finish_scope(
         if not path:
             return
         absolute = os.path.abspath(path)
-        key = os.path.normcase(absolute)
-        if key in seen_paths:
+        # Exact absolute spelling keeps true case-sensitive siblings distinct,
+        # while physical identity deduplicates aliases for the lock set.
+        if absolute in seen_paths:
             return
-        seen_paths.add(key)
+        seen_paths.add(absolute)
         folder_paths.append(absolute)
 
     if include_person_folder:
@@ -760,14 +1280,17 @@ def acquire_finish_scope(
         path = os.path.abspath(
             os.path.join(absolute_day, *str(relative).replace("\\", "/").split("/"))
         )
-        add_folder_path(os.path.dirname(path))
-        input_key = os.path.normcase(path)
-        if input_key not in seen_inputs:
-            seen_inputs.add(input_key)
+        parent = os.path.dirname(path)
+        # A named result at the Day Folder top is protected by its exact group
+        # hold and open-input handle, not by stopping a disjoint screen writer.
+        if parent != absolute_day or parent in extra_exact:
+            add_folder_path(parent)
+        if path not in seen_inputs:
+            seen_inputs.add(path)
             input_paths.append(path)
 
     expected = {
-        os.path.normcase(os.path.abspath(path)): str(key)
+        os.path.abspath(path): str(key)
         for path, key in (expected_folders or {}).items()
         if path and key
     }
@@ -776,7 +1299,7 @@ def acquire_finish_scope(
         if not os.path.isdir(path):
             continue
         identity = _require_local_identity(path, "source folder")
-        expected_key = expected.get(os.path.normcase(os.path.abspath(path)))
+        expected_key = expected.get(os.path.abspath(path))
         if expected_key is not None and identity.key() != expected_key:
             raise RecordingExclusionBusy(
                 f"the folder '{path}' changed physical identity since its "
@@ -787,14 +1310,25 @@ def acquire_finish_scope(
     unique_folder_keys = sorted(
         {identity.key() for _path, identity in folder_identities}
     )
-    specs: List[Tuple[str, str]] = [(_day_key(day_identity), _SHARED)]
+    specs: List[Tuple[str, str]] = [
+        (_lock_key(_KIND_AUTHORITY, "enrollment"), _SHARED),
+        (_day_key(day_identity), _SHARED),
+    ]
     specs.append((_group_key(day_identity, group_name), _EXCLUSIVE))
     for folder_key in unique_folder_keys:
         specs.append((_lock_key(_KIND_FOLDER, folder_key), _EXCLUSIVE))
 
     locks = _acquire_lock_set(specs)
-    scope = RecordingExclusionScope(locks, day_identity=day_identity)
+    scope = RecordingExclusionScope(
+        locks,
+        day_identity=day_identity,
+        day_folder=absolute_day,
+        root_path=root_path,
+        source_folders=tuple(path for path, _identity in folder_identities),
+    )
     try:
+        # Revalidate under the held authority so a raced invalidation cannot pass.
+        validate_recording_root(root_path)
         _verify_identity(absolute_day, day_identity, "Day Folder")
         for path, identity in folder_identities:
             _verify_identity(path, identity, "source folder")
@@ -805,6 +1339,44 @@ def acquire_finish_scope(
             handle = _open_input_protection(path)
             if handle is not None:
                 scope.add_input_handle(handle)
+        scope.snapshot_sources()
+    except BaseException:
+        scope.release()
+        raise
+    return scope
+
+
+def acquire_day_scope(
+    day_folder: str, *, screen_namespace: bool = False
+) -> RecordingExclusionScope:
+    """Acquire shared day protection for day-level bookkeeping or screen scope.
+
+    A bookkeeping scope only needs the enrolled root and the shared day hold.
+    When *screen_namespace* is true the physical Day Folder is locked exclusively
+    because the cleanup is touching the screen/unnamed Clip namespace.
+    """
+    absolute_day = os.path.abspath(day_folder)
+    root_path = recording_root_for_day_folder(absolute_day)
+    validate_recording_root(root_path)
+    day_identity = _require_local_identity(absolute_day, "Day Folder")
+    specs: List[Tuple[str, str]] = [
+        (_lock_key(_KIND_AUTHORITY, "enrollment"), _SHARED),
+        (_day_key(day_identity), _SHARED),
+    ]
+    if screen_namespace:
+        specs.append((_folder_key(day_identity), _EXCLUSIVE))
+    locks = _acquire_lock_set(specs)
+    scope = RecordingExclusionScope(
+        locks,
+        verified=[(absolute_day, day_identity, "Day Folder")],
+        day_identity=day_identity,
+        day_folder=absolute_day,
+        root_path=root_path,
+        source_folders=(absolute_day,) if screen_namespace else (),
+    )
+    try:
+        validate_recording_root(root_path)
+        _verify_identity(absolute_day, day_identity, "Day Folder")
     except BaseException:
         scope.release()
         raise

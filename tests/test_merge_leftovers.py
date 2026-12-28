@@ -25,6 +25,14 @@ EARLY_CLIP_NAME = "Alif_260105_230000.mp4"
 LATE_CLIP_NAME = "Alif_260105_233000.mp4"
 
 
+@pytest.fixture(autouse=True)
+def enrolled_recording_root(tmp_path):
+    from test_cleanup_engine import enroll_recording_root_for
+
+    enroll_recording_root_for(tmp_path / DAY_FOLDER_NAME)
+    yield
+
+
 @pytest.fixture
 def day_folder(tmp_path):
     folder = tmp_path / DAY_FOLDER_NAME

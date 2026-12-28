@@ -116,13 +116,13 @@ def freeze_group_originals(
     ]:
         if not folder:
             continue
-        key = os.path.normcase(os.path.abspath(str(folder)))
+        key = os.path.abspath(str(folder))
         if key in seen:
             continue
         seen.add(key)
         resolved_folders.append(os.path.abspath(str(folder)))
     known = list(existing)
-    known_keys = {os.path.normcase(os.path.abspath(path)) for path in existing}
+    known_keys = {os.path.abspath(path) for path in existing}
     for folder in resolved_folders:
         if not os.path.isdir(folder):
             continue
@@ -133,7 +133,7 @@ def freeze_group_originals(
                 path = os.path.abspath(os.path.join(root, name))
                 if not os.path.isfile(path):
                     continue
-                key = os.path.normcase(path)
+                key = os.path.abspath(path)
                 if key in known_keys:
                     continue
                 known_keys.add(key)
@@ -288,7 +288,7 @@ def _frozen_problem(
                 f"the frozen Original '{relative}' changed after staging, so "
                 "nothing was published and every Original stays where it lies"
             )
-    frozen_keys = {relative.casefold() for relative in frozen}
+    frozen_keys = set(frozen)
     for folder in freeze.folders:
         if not os.path.isdir(folder):
             continue
@@ -300,7 +300,7 @@ def _frozen_problem(
                 relative = os.path.relpath(path, freeze.day_folder).replace(
                     os.sep, "/"
                 )
-                if relative.casefold() in frozen_keys:
+                if relative in frozen_keys:
                     continue
                 return (
                     f"a late Original '{relative}' appeared after staging, so "
@@ -485,8 +485,8 @@ def _publish_staged_under_exclusion(
                 "an authorized Original was not recycled"
             )
             message = (
-                f"{person}: the day file is published; disposal of authorized "
-                f"Originals is pending ({detail})"
+                f"{person}: the day file is published; disposal pending "
+                f"({detail})"
             )
             logger.warning(message)
             engine._run_messages.append(message)

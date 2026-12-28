@@ -1300,6 +1300,19 @@ def clock():
     return FakeClock()
 
 
+def enroll_recording_root_for(day_folder):
+    """Bind the disposable recording root to the test machine authority."""
+    from core import recording_exclusion
+
+    if not day_folder:
+        return
+    root = recording_exclusion.recording_root_for_day_folder(str(day_folder))
+    if os.path.isdir(root) and not recording_exclusion.is_recording_root_enrolled(
+        root
+    ):
+        recording_exclusion.enroll_recording_root(root)
+
+
 def make_engine(
     day_folder,
     tool,
@@ -1356,6 +1369,7 @@ def make_engine(
     Clips a crash left after the record: ``finish`` (live) proves them against the
     day file at the top and recycles them, and ``report-only`` touches nothing.
     """
+    enroll_recording_root_for(day_folder)
     reader = free_space if free_space is not None else (lambda folder: free_bytes)
     return DayCleanup(
         str(day_folder),
@@ -1713,7 +1727,10 @@ class TestPreflight:
             asked.append(True)
             return Settings()
 
+        enroll_recording_root_for(day_folder)
+
         engine = DayCleanup(
+
             str(day_folder),
             runner=tool,
             shape_reader=tool.shape,
@@ -2133,7 +2150,10 @@ class TestSingleClipDay:
                 tool.converted[command[-1]] = 250
             return outcome
 
+        enroll_recording_root_for(day_folder)
+
         engine = DayCleanup(
+
             str(day_folder),
             runner=lose_frames,
             shape_reader=tool.shape,
@@ -2251,7 +2271,10 @@ class TestSingleClipDay:
                 return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
+        enroll_recording_root_for(day_folder)
+
         engine = DayCleanup(
+
             str(day_folder),
             runner=failing_close,
             shape_reader=tool.shape,
@@ -2438,7 +2461,10 @@ class TestRepeatSafety:
                 return test_seam.LegacyCommandOutcome(1, "encoder failed")
             return tool(command)
 
+        enroll_recording_root_for(day_folder)
+
         failing = DayCleanup(
+
             str(day_folder),
             runner=failing_close,
             shape_reader=tool.shape,
@@ -5142,6 +5168,7 @@ def test_a_real_synthetic_clip_goes_through_the_whole_single_clip_path(tmp_path)
 
     bin_folder = tmp_path / "recycle-bin"
     bin_folder.mkdir()
+    enroll_recording_root_for(day_folder)
     engine = DayCleanup(
         str(day_folder),
         index_check=ready_index_check,

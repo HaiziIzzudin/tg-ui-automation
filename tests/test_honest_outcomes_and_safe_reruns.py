@@ -95,8 +95,13 @@ def bin_folder(tmp_path):
 
 
 def day_folder_for(tmp_path):
+    from core import recording_exclusion
+
     folder = tmp_path / DAY_FOLDER_NAME
     folder.mkdir()
+    root = recording_exclusion.recording_root_for_day_folder(str(folder))
+    if not recording_exclusion.is_recording_root_enrolled(root):
+        recording_exclusion.enroll_recording_root(root)
     return folder
 
 

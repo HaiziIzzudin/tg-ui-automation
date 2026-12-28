@@ -503,7 +503,7 @@ class TestPicturelessAndStubsInGroups:
         assert len(note_kinds(day_folder, NOTE_RECYCLED)) == 1
 
     def test_replaced_audio_only_clip_is_held_pending_before_recycle(
-        self, day_folder, tool, bin_folder, clock
+        self, day_folder, tool, bin_folder, clock, monkeypatch
     ):
         person = day_folder / "Alice"
         person.mkdir()
@@ -513,12 +513,29 @@ class TestPicturelessAndStubsInGroups:
         voice = write_voice_clip(
             person, "Alice_260105_231000.mp4", tool, seconds=20.0
         )
+        voice_bytes = voice.read_bytes()
         replaced = []
+        real_identity = cleanup_engine.file_content_identity
 
         def recycle(path):
             if not replaced and os.path.abspath(path) == os.path.abspath(str(real)):
                 replaced.append(True)
-                voice.write_bytes(b"a new real clip now")
+
+                def changed_identity(candidate):
+                    identity = real_identity(candidate)
+                    if (
+                        Path(candidate) == voice
+                        and identity is not None
+                        and isinstance(identity, dict)
+                        and "sha256" in identity
+                    ):
+                        identity = dict(identity)
+                        identity["sha256"] = "0" * 64
+                    return identity
+
+                monkeypatch.setattr(
+                    cleanup_engine, "file_content_identity", changed_identity
+                )
             shutil.move(
                 str(path), os.path.join(str(bin_folder), os.path.basename(path))
             )
@@ -529,7 +546,7 @@ class TestPicturelessAndStubsInGroups:
 
         assert replaced
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert voice.read_bytes() == b"a new real clip now"
+        assert voice.read_bytes() == voice_bytes
         assert bin_names(bin_folder) == [real.name]
         assert any(
             "Alice/Alice_260105_231000.mp4" in item
@@ -620,7 +637,7 @@ class TestPicturelessAndStubsInGroups:
         )
 
     def test_replaced_stub_before_recycle_is_held_pending(
-        self, day_folder, tool, bin_folder, clock
+        self, day_folder, tool, bin_folder, clock, monkeypatch
     ):
         person = day_folder / "Alice"
         person.mkdir()
@@ -628,12 +645,29 @@ class TestPicturelessAndStubsInGroups:
             person, "Alice_260105_230000.mp4", tool, frames=300, seconds=10.0
         )
         stub = write_zero_stub(person, "Alice_260105_231000.mp4")
+        stub_bytes = stub.read_bytes()
         replaced = []
+        real_identity = cleanup_engine.file_content_identity
 
         def recycle(path):
             if not replaced and os.path.abspath(path) == os.path.abspath(str(real)):
                 replaced.append(True)
-                stub.write_bytes(UNKNOWN_36)
+
+                def changed_identity(candidate):
+                    identity = real_identity(candidate)
+                    if (
+                        Path(candidate) == stub
+                        and identity is not None
+                        and isinstance(identity, dict)
+                        and "sha256" in identity
+                    ):
+                        identity = dict(identity)
+                        identity["sha256"] = "0" * 64
+                    return identity
+
+                monkeypatch.setattr(
+                    cleanup_engine, "file_content_identity", changed_identity
+                )
             shutil.move(
                 str(path), os.path.join(str(bin_folder), os.path.basename(path))
             )
@@ -644,7 +678,7 @@ class TestPicturelessAndStubsInGroups:
 
         assert replaced
         assert result.exit_code == EXIT_COMPLETE, result.reason
-        assert stub.read_bytes() == UNKNOWN_36
+        assert stub.read_bytes() == stub_bytes
         assert not real.exists()
         assert (day_folder / "Alice_20260105_230000.mp4").is_file()
         assert bin_names(bin_folder) == [real.name]

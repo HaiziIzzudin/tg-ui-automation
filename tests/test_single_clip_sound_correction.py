@@ -1302,10 +1302,12 @@ def test_generated_sound_correction_through_real_windows_entry(
 ):
     case = tmp_path / name
     day_folder = case / DAY_FOLDER_NAME
+    from core import recording_exclusion
     person = day_folder / "Alif"
     bin_folder = case / "recycle-bin"
     person.mkdir(parents=True)
     bin_folder.mkdir()
+    recording_exclusion.enroll_recording_root(str(case))
     video = case / "video.mp4"
     audio = case / "audio.mp4"
     source = person / "Alif_260105_231500.mp4"

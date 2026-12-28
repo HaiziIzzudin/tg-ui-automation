@@ -854,7 +854,7 @@ def freeze_originals(
     seen = set()
     for path in paths:
         relative = _relative_to_day_folder(day_folder, str(path))
-        key = relative.casefold() if os.name == "nt" else relative
+        key = relative
         if key in seen:
             continue
         seen.add(key)
@@ -1795,6 +1795,12 @@ class PromotionPublisher:
                     "the record is kept for recovery"
                 )
                 break
+            if os.path.exists(path):
+                failure = (
+                    "an authorized Original is still on disk after recycling, so "
+                    "the record is kept for recovery"
+                )
+                break
             disposed.append(path)
 
         if not failure:
@@ -1814,7 +1820,14 @@ class PromotionPublisher:
                     else:
                         try:
                             self.recycle(prior_path)
-                            disposed.append(prior_path)
+                            if os.path.exists(prior_path):
+                                failure = (
+                                    "the prior recorded result is still on disk "
+                                    "after recycling, so the record is kept for "
+                                    "recovery"
+                                )
+                            else:
+                                disposed.append(prior_path)
                         except Exception as error:
                             failure = (
                                 f"the prior recorded result could not be recycled "
@@ -1897,7 +1910,10 @@ class PromotionPublisher:
 
     def _scope_problem(self, record: PromotionRecord) -> str:
         if self.scope is None:
-            return ""
+            return (
+                "recording safety could not be verified because no scoped "
+                "finish guard is held"
+            )
         verify = getattr(self.scope, "verify", None)
         if verify is None:
             return ""
@@ -2046,7 +2062,12 @@ def _scope_context(scope_cm):
                 pass
 
 
-def _prior_roles_problem(folder: str, record: PromotionRecord) -> str:
+def _prior_roles_problem(
+    folder: str,
+    record: PromotionRecord,
+    *,
+    recycled_paths: Iterable[str] = (),
+) -> str:
     roles = record.merge_roles
     if not isinstance(roles, dict):
         return "the promotion merge roles are malformed"
@@ -2061,6 +2082,10 @@ def _prior_roles_problem(folder: str, record: PromotionRecord) -> str:
         return str(error)
     path = _exact_path(folder, binding.relative_path)
     if path is None:
+        if _normalize_relative(binding.relative_path) in {
+            _normalize_relative(item) for item in recycled_paths
+        }:
+            return ""
         return (
             "the prior recorded result is missing or not at its exact bound "
             "path, so nothing was replaced or disposed of"
@@ -2333,13 +2358,14 @@ def reconcile_promotion_records(
                             "facts, so its result and Originals were held",
                         )
                         continue
-                    prior_problem = _prior_roles_problem(folder, record)
+                    done_here = record.destination in done
+                    recycled_here = recycled if done_here else set()
+                    prior_problem = _prior_roles_problem(
+                        folder, record, recycled_paths=recycled_here
+                    )
                     if prior_problem:
                         hold_record_paths(record, prior_problem)
                         continue
-
-                    done_here = record.destination in done
-                    recycled_here = recycled if done_here else set()
                     state = check_originals(
                         record,
                         folder,
@@ -2603,6 +2629,15 @@ def reconcile_promotion_records(
                                 continue
                             try:
                                 recycle(prior_path)
+                                if os.path.exists(prior_path):
+                                    reason = (
+                                        "published; disposal pending because the "
+                                        "prior recorded result is still on disk "
+                                        "after recycling"
+                                    )
+                                    hold_record_paths(record, reason)
+                                    pending_disposal.append((record.person, reason))
+                                    continue
                                 disposed.append(prior_path)
                                 changed = True
                             except Exception as error:
