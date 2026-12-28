@@ -449,11 +449,19 @@ def _publish_staged_under_exclusion(
     publisher = promotion_record.PromotionPublisher(
         engine._day_folder,
         guard=engine._guard_mutation,
+        scope=getattr(engine, "_active_recording_exclusion", None),
         prove_final=prove_final,
         record_outcome=record_outcome,
         recycle=recycle,
         dispose_folder=dispose_folder,
         check_guards=engine._promotion_guard_problem,
+    )
+    source_folders = tuple(attempt.freeze.folders or ())
+    closeout_folders = tuple(
+        dict.fromkeys(
+            list(attempt.freeze.folders or ())
+            + [staged.folder, os.path.dirname(staged.final_path)]
+        )
     )
     publication = publisher.publish(
         person=person,
@@ -464,10 +472,34 @@ def _publish_staged_under_exclusion(
         record_kind=staged.record_kind,
         record_detail=staged.record_detail,
         auxiliary_records=staged.auxiliary_records,
+        group_name=person,
+        source_folders=source_folders,
+        closeout_folders=closeout_folders,
+        proof=staged.proof,
     )
     if publication.status == "published":
         _apply_messages(engine, outcome.messages)
         _apply_day_look(engine, person, outcome.day_look)
+        if publication.disposal_pending:
+            detail = publication.reason or (
+                "an authorized Original was not recycled"
+            )
+            message = (
+                f"{person}: the day file is published; disposal of authorized "
+                f"Originals is pending ({detail})"
+            )
+            logger.warning(message)
+            engine._run_messages.append(message)
+            if engine._note is not None:
+                engine._note.append_once(
+                    NoteRecord(
+                        NOTE_SKIPPED,
+                        path=publication.record.destination
+                        if publication.record is not None
+                        else os.path.basename(staged.final_path),
+                        detail=f"published; disposal pending: {detail}",
+                    )
+                )
         return PersonResult(person=person, handled=True)
 
     reason = publication.reason or (
