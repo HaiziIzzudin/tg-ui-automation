@@ -347,47 +347,77 @@ def _root_locally_exclusive(root: str, identity: FolderIdentity) -> None:
         raise RecordingRootNotEnrolled(
             f"the recording root '{root}' is not on a verified local drive"
         )
-    exposure = _share_exposure_problem(final_normalized)
+    try:
+        exposure = _share_exposure_problem(final_normalized)
+    except Exception as error:
+        raise RecordingRootNotEnrolled(
+            f"the recording root '{root}' share exposure could not be verified: "
+            f"{error}"
+        ) from error
     if exposure:
         raise RecordingRootNotEnrolled(exposure)
 
 
 def _share_exposure_problem(final_path: str) -> str:
-    """Refuse a local folder published through an ordinary Windows share."""
+    """Refuse a local folder published through any ordinary Windows share."""
     if os.name != "nt":
         return ""
     try:
-        from ctypes import wintypes
+        shares = _enumerate_windows_shares()
+    except Exception as error:
+        return (
+            f"the recording root '{final_path}' share exposure could not be "
+            f"verified: {error}"
+        )
+    for name, share_path, _share_type in shares:
+        if not name or not share_path:
+            continue
+        if _paths_overlap(final_path, share_path):
+            return (
+                f"the recording root '{final_path}' is exposed by the "
+                f"Windows share '{name}', so another host could write there"
+            )
+    return ""
 
-        class SHARE_INFO_2(ctypes.Structure):
-            _fields_ = [
-                ("shi2_netname", wintypes.LPWSTR),
-                ("shi2_type", wintypes.DWORD),
-                ("shi2_remark", wintypes.LPWSTR),
-                ("shi2_permissions", wintypes.DWORD),
-                ("shi2_max_uses", wintypes.DWORD),
-                ("shi2_current_uses", wintypes.DWORD),
-                ("shi2_path", wintypes.LPWSTR),
-                ("shi2_passwd", wintypes.LPWSTR),
-            ]
 
-        netapi32 = ctypes.WinDLL("netapi32", use_last_error=True)
-        netapi32.NetShareEnum.argtypes = [
-            wintypes.LPWSTR,
-            wintypes.DWORD,
-            ctypes.POINTER(ctypes.c_void_p),
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
-            ctypes.POINTER(wintypes.DWORD),
-            ctypes.POINTER(wintypes.DWORD),
+def _enumerate_windows_shares():
+    """Return every Windows share as (name, path, type), fail-closed on error."""
+    from ctypes import wintypes
+
+    class SHARE_INFO_2(ctypes.Structure):
+        _fields_ = [
+            ("shi2_netname", wintypes.LPWSTR),
+            ("shi2_type", wintypes.DWORD),
+            ("shi2_remark", wintypes.LPWSTR),
+            ("shi2_permissions", wintypes.DWORD),
+            ("shi2_max_uses", wintypes.DWORD),
+            ("shi2_current_uses", wintypes.DWORD),
+            ("shi2_path", wintypes.LPWSTR),
+            ("shi2_passwd", wintypes.LPWSTR),
         ]
-        netapi32.NetShareEnum.restype = wintypes.DWORD
-        netapi32.NetApiBufferFree.argtypes = [ctypes.c_void_p]
-        netapi32.NetApiBufferFree.restype = wintypes.DWORD
+
+    netapi32 = ctypes.WinDLL("netapi32", use_last_error=True)
+    netapi32.NetShareEnum.argtypes = [
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    netapi32.NetShareEnum.restype = wintypes.DWORD
+    netapi32.NetApiBufferFree.argtypes = [ctypes.c_void_p]
+    netapi32.NetApiBufferFree.restype = wintypes.DWORD
+
+    found = []
+    resume = 0
+    while True:
         buffer = ctypes.c_void_p()
         entries_read = wintypes.DWORD()
         total_entries = wintypes.DWORD()
-        resume = wintypes.DWORD()
+        resume_value = wintypes.DWORD(resume)
+        ctypes.set_last_error(0)
         status = netapi32.NetShareEnum(
             None,
             2,
@@ -395,32 +425,42 @@ def _share_exposure_problem(final_path: str) -> str:
             0xFFFFFFFF,
             ctypes.byref(entries_read),
             ctypes.byref(total_entries),
-            ctypes.byref(resume),
+            ctypes.byref(resume_value),
         )
-        if status not in (0, 234) or not buffer.value:
-            return ""
-        pointer = ctypes.cast(buffer, ctypes.POINTER(SHARE_INFO_2))
         try:
-            for index in range(entries_read.value):
-                info = pointer[index]
-                name = str(info.shi2_netname or "")
-                share_path = str(info.shi2_path or "")
-                if not name or name.endswith("$") or not share_path:
-                    continue
-                if _paths_overlap(final_path, share_path):
-                    return (
-                        f"the recording root '{final_path}' is exposed by the "
-                        f"Windows share '{name}', so another host could write "
-                        "there"
+            if status not in (0, 234):
+                error = ctypes.get_last_error()
+                words = f"{ctypes.FormatError(status)}" if status else "unknown"
+                raise OSError(
+                    f"Windows share enumeration returned status {status} "
+                    f"({words}; last error {error})"
+                )
+            if entries_read.value and not buffer.value:
+                raise OSError("Windows share enumeration returned no buffer")
+            if buffer.value:
+                pointer = ctypes.cast(buffer, ctypes.POINTER(SHARE_INFO_2))
+                for index in range(entries_read.value):
+                    info = pointer[index]
+                    found.append(
+                        (
+                            str(info.shi2_netname or ""),
+                            str(info.shi2_path or ""),
+                            int(info.shi2_type),
+                        )
                     )
+            if status == 0:
+                break
+            next_resume = int(resume_value.value)
+            if next_resume <= resume:
+                raise OSError("Windows share enumeration did not complete")
+            resume = next_resume
         finally:
-            try:
-                netapi32.NetApiBufferFree(buffer)
-            except Exception:
-                pass
-    except Exception:
-        return ""
-    return ""
+            if buffer.value:
+                try:
+                    netapi32.NetApiBufferFree(buffer)
+                except Exception:
+                    pass
+    return tuple(found)
 
 
 def _root_identity_or_enrollment_error(path: str, what: str) -> FolderIdentity:
@@ -995,8 +1035,8 @@ class RecordingExclusionScope:
             )
         self._input_handles.append(handle)
 
-    def verify(self) -> str:
-        """Return why the held scope is no longer valid, else empty string."""
+    def enrollment_problem(self) -> str:
+        """Return why the held scope's managed-root enrollment is invalid."""
         if self._released:
             return "recording safety could not be verified because its guard was released"
         for lock in self._locks:
@@ -1010,6 +1050,13 @@ class RecordingExclusionScope:
                     "recording safety could not be verified because the "
                     f"managed root authority is no longer valid: {error}"
                 )
+        return ""
+
+    def verify(self) -> str:
+        """Return why the held scope is no longer valid, else empty string."""
+        problem = self.enrollment_problem()
+        if problem:
+            return problem
         for path, expected, what in self._verified:
             try:
                 _verify_identity(path, expected, what)
@@ -1115,6 +1162,9 @@ def acquire_writer_scope(
     """Acquire the shared day hold and, for named writers, exact group hold."""
     root_path = os.path.abspath(str(save_folder))
     _require_disjoint_store(root_path)
+    # Writer admission requires positively enrolled managed-local storage before
+    # creating a Day Folder or taking any control lock.
+    validate_recording_root(root_path)
     day_folder = day_folders.day_folder_path(
         save_folder, folder_prefix, recording_day
     )
@@ -1138,8 +1188,11 @@ def acquire_writer_scope(
         verified=[(day_folder, day_identity, "Day Folder")],
         day_identity=day_identity,
         day_folder=day_folder,
+        root_path=root_path,
     )
     try:
+        # Revalidate under the held authority so a raced invalidation cannot pass.
+        validate_recording_root(root_path)
         _verify_identity(day_folder, day_identity, "Day Folder")
     except BaseException:
         scope.release()
@@ -1210,6 +1263,9 @@ class WriterAdmission:
 
     def verify(self) -> str:
         return self.scope.verify()
+
+    def enrollment_problem(self) -> str:
+        return self.scope.enrollment_problem()
 
     @contextlib.contextmanager
     def child_spawn_options(self):

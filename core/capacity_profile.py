@@ -104,6 +104,25 @@ def target_key(adapter: str, encoder_name: str, box_name: str) -> str:
     return f"{adapter}/{encoder_name}/{box_name}"
 
 
+def utc_text(moment: _dt.datetime) -> str:
+    """Return one canonical UTC timestamp string for managed evidence."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=_dt.timezone.utc)
+    return moment.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc(text: str) -> _dt.datetime:
+    """Parse one canonical UTC timestamp."""
+    return _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def normalize_utc(moment: _dt.datetime) -> _dt.datetime:
+    """Return *moment* as an aware UTC datetime."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=_dt.timezone.utc)
+    return moment.astimezone(_dt.timezone.utc)
+
+
 def split_target_key(key: str) -> Tuple[str, str, str]:
     """Split a canonical target key or raise CapacityFormatError."""
     if not isinstance(key, str) or not TARGET_KEY_PATTERN.fullmatch(key):

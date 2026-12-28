@@ -6,21 +6,26 @@ hardware targets only.  It does not probe FFmpeg, measure capacity, inspect a
 Day Folder, acquire a lease, write a log or touch a capacity profile.
 
 The measurement, review, approval and processing actions are routed through
-separate handlers so later tickets can fill them in without re-parsing the
-command line or changing the inventory path.
+separate handlers without re-parsing the command line or changing the inventory
+path.
 """
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import capacity_measurement
+from . import capacity_profile as cp
 from . import capacity_review
 from . import clip_normalizer
 from . import hardware_encoding
+
+# Canonical adapter/target identity lives in one place (capacity_profile).
+canonical_pnp_identity = cp.canonical_pnp_identity
+adapter_key = cp.adapter_key
+target_key = cp.target_key
 
 ULTRA_SWITCH = "--ultra-parallel"
 MEASURE_SWITCH = "--measure-capacity"
@@ -139,22 +144,6 @@ def help_text() -> str:
             "Help and argument errors never probe hardware or touch a Day Folder.",
         )
     )
-
-
-def canonical_pnp_identity(identity: str) -> str:
-    """Return the canonical Windows physical PnP instance identity."""
-    return " ".join(str(identity).strip().split()).upper()
-
-
-def adapter_key(identity: str) -> str:
-    """Return the stable physical adapter key: pci- plus SHA-256 of identity."""
-    canonical = canonical_pnp_identity(identity)
-    return "pci-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def target_key(adapter: str, encoder_name: str, box_name: str) -> str:
-    """Return one canonical target key."""
-    return f"{adapter}/{encoder_name}/{box_name}"
 
 
 def _parse_trial(text: str) -> Tuple[str, int]:
@@ -417,7 +406,7 @@ def build_inventory_report(
         lines.append("Candidate hardware targets: none")
 
     lines.append("")
-    lines.append("Skipped devices and bindings:")
+    lines.append("Skipped adapters and bindings:")
     if plan.skips:
         for skip in plan.skips:
             lines.append(f"  {skip.line()}")
@@ -459,30 +448,16 @@ def run_inventory(
         inventory = discover()
     except Exception as error:
         inventory = hardware_encoding.RawInventory(
-            problems=(f"device discovery failed: {error}",)
+            problems=(f"adapter discovery failed: {error}",)
         )
     if not isinstance(inventory, hardware_encoding.RawInventory):
         inventory = hardware_encoding.RawInventory(
-            problems=("device discovery returned an unavailable result",)
+            problems=("adapter discovery returned an unavailable result",)
         )
     lines, code = build_inventory_report(inventory)
     for line in lines:
         emit(line)
     return code
-
-
-# ---------------------------------------------------------------------------
-# Actions owned by later tickets
-# ---------------------------------------------------------------------------
-
-def _later_action(request: UltraRequest, *, emit=print) -> int:
-    action = request.action
-    emit(
-        f"Ultra-parallel '{action}' is not available in this build yet; no "
-        "Day Folder was checked, no capacity was measured or approved, and no "
-        "cleanup started."
-    )
-    return EXIT_HOLD
 
 
 def run_measure_capacity(request: UltraRequest, *, emit=print, discover=None) -> int:

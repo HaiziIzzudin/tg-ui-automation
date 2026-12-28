@@ -867,6 +867,59 @@ def freeze_originals(
     return tuple(frozen)
 
 
+def relative_names_alias(first: str, second: str) -> bool:
+    """True when each relative path segment names the same platform entry."""
+    left = str(first).replace("\\", "/").split("/")
+    right = str(second).replace("\\", "/").split("/")
+    if len(left) != len(right):
+        return False
+    for one, other in zip(left, right):
+        try:
+            if not names_alias(one, other):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def match_frozen_binding(
+    bindings: Sequence["OriginalBinding"],
+    day_folder: str,
+    relative: str,
+    absolute_path: str = "",
+) -> Optional["OriginalBinding"]:
+    """Return the frozen binding naming *relative*, or None when unproved.
+
+    Exact spelling always wins, so distinct case-sensitive siblings remain
+    distinct.  A case-only alias is accepted only in an ordinary
+    case-insensitive folder and only when the opened file's physical identity
+    matches the frozen binding; generic case folding never conflates names.
+    """
+    normalized = str(relative).replace("\\", "/")
+    for binding in bindings:
+        if binding.relative_path == normalized:
+            return binding
+    absolute = os.path.abspath(
+        absolute_path
+        or os.path.join(day_folder, *normalized.split("/"))
+    )
+    parent = os.path.dirname(absolute)
+    try:
+        if directory_is_case_sensitive(parent):
+            return None
+    except Exception:
+        return None
+    current = file_content_identity(absolute)
+    if current is None:
+        return None
+    for binding in bindings:
+        if not relative_names_alias(binding.relative_path, normalized):
+            continue
+        if identity_matches(binding.identity, current):
+            return binding
+    return None
+
+
 def bind_promotion_record(
     *,
     day_folder: str,

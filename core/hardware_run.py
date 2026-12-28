@@ -28,6 +28,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import promotion_record
 from . import recording_exclusion
+from .publish_common import (
+    apply_day_look as _apply_day_look,
+    apply_messages as _apply_messages,
+    apply_records as _apply_records,
+    record_still_in_ledger as _record_still_in_ledger,
+    recording_hold_reason as _recording_hold_reason,
+)
 from .cleanup_engine import (
     NOTE_COMPLETE,
     NOTE_SKIPPED,
@@ -58,7 +65,7 @@ class FrozenGroupOriginals:
     folders: Tuple[str, ...]
 
     def by_relative(self) -> Dict[str, promotion_record.OriginalBinding]:
-        return {item.relative_path.casefold(): item for item in self.bindings}
+        return {item.relative_path: item for item in self.bindings}
 
 
 @dataclass
@@ -248,28 +255,6 @@ def run_group_attempt(attempt: GroupAttempt) -> GroupAttemptOutcome:
     )
 
 
-def _apply_records(engine: DayCleanup, records: Sequence[NoteRecord]) -> None:
-    if engine._note is None:
-        return
-    for record in records:
-        if record.kind in (NOTE_SUMMARY, NOTE_COMPLETE):
-            continue
-        engine._note.append_once(
-            NoteRecord(kind=record.kind, path=record.path, detail=record.detail)
-        )
-
-
-def _apply_messages(engine: DayCleanup, messages: Sequence[str]) -> None:
-    for message in messages:
-        if message not in engine._run_messages:
-            engine._run_messages.append(message)
-
-
-def _apply_day_look(engine: DayCleanup, person: str, look) -> None:
-    if look is not None and person not in engine._day_looks:
-        engine._day_looks[person] = look
-
-
 def _frozen_problem(
     freeze: FrozenGroupOriginals, staged_path: str
 ) -> str:
@@ -288,7 +273,6 @@ def _frozen_problem(
                 f"the frozen Original '{relative}' changed after staging, so "
                 "nothing was published and every Original stays where it lies"
             )
-    frozen_keys = set(frozen)
     for folder in freeze.folders:
         if not os.path.isdir(folder):
             continue
@@ -300,7 +284,9 @@ def _frozen_problem(
                 relative = os.path.relpath(path, freeze.day_folder).replace(
                     os.sep, "/"
                 )
-                if relative in frozen_keys:
+                if promotion_record.match_frozen_binding(
+                    freeze.bindings, freeze.day_folder, relative, path
+                ) is not None:
                     continue
                 return (
                     f"a late Original '{relative}' appeared after staging, so "
@@ -309,34 +295,6 @@ def _frozen_problem(
     if not os.path.isfile(staged_path):
         return "the staged artifact disappeared before publication"
     return ""
-
-
-def _record_still_in_ledger(day_folder: str, token: Optional[str]) -> bool:
-    if not token:
-        return False
-    records, problem = promotion_record.read_promotion_ledger(day_folder)
-    if records is None:
-        return True
-    return any(record.token == token for record in records)
-
-
-def _recording_hold_reason(error: Exception) -> str:
-    if isinstance(error, recording_exclusion.RecordingInputBusy):
-        return (
-            "publishing a day file was deferred because an input Clip is still "
-            "open for writing or cannot be protected against a writer; every "
-            "Original stays where it lies"
-        )
-    if isinstance(error, recording_exclusion.RecordingExclusionBusy):
-        return (
-            "publishing a day file was deferred because a recorder is starting "
-            "or still writing a protected folder; every Original stays where "
-            "it lies"
-        )
-    return (
-        "publishing a day file was deferred because recording safety could not "
-        f"be verified ({error}); every Original stays where it lies"
-    )
 
 
 def _publish_staged(
@@ -390,8 +348,12 @@ def _publish_staged_under_exclusion(
         relative = os.path.relpath(
             os.path.abspath(path), os.path.abspath(engine._day_folder)
         ).replace(os.sep, "/")
-        key = relative.casefold()
-        binding = frozen.get(key)
+        binding = promotion_record.match_frozen_binding(
+            attempt.freeze.bindings,
+            engine._day_folder,
+            relative,
+            os.path.abspath(path),
+        )
         if binding is None:
             return _refuse(
                 engine,
@@ -401,6 +363,7 @@ def _publish_staged_under_exclusion(
                 "the frozen group set, so nothing was published",
                 outcome,
             )
+        key = binding.relative_path
         if key in seen:
             continue
         seen.add(key)

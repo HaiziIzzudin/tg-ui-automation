@@ -50,21 +50,13 @@ _BOX_SHAPE = {
 }
 
 
-def _utc_text(moment: _dt.datetime) -> str:
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=_dt.timezone.utc)
-    return moment.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_utc(text: str) -> _dt.datetime:
-    return _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+_utc_text = cp.utc_text
+_parse_utc = cp.parse_utc
 
 
 def _now(now_utc: Optional[Callable[[], _dt.datetime]]) -> _dt.datetime:
     moment = now_utc() if now_utc is not None else cm.default_now_utc()
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=_dt.timezone.utc)
-    return moment.astimezone(_dt.timezone.utc)
+    return cp.normalize_utc(moment)
 
 
 # ---------------------------------------------------------------------------
@@ -311,7 +303,7 @@ def assess_loaded_profile(
         if entry.get("readiness") != "ready":
             message = (
                 f"requested target {key} was not proved ready by the serial "
-                "one-job readiness check"
+                "one-encode readiness check"
             )
             if message not in grant_problems:
                 grant_problems.append(message)
