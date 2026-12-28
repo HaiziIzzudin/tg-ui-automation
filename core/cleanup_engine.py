@@ -7391,6 +7391,10 @@ class DayCleanup:
         # leave both unset and keep their existing behaviour.
         self._cancel_requested = None
         self._repair_reserve_hook = None
+        # Optional immutable-proof observation hook used only by the independent
+        # Clip/Unit staging path. Ordinary, Android and hardware-only runs leave
+        # it unset and keep their behaviour byte for byte.
+        self._staging_proof_hook = None
         self._boundary_kwargs = {
             "tool_path": tool_path,
             "untrunc_path": untrunc_path,
@@ -13125,6 +13129,15 @@ class DayCleanup:
         self._register_owned_scratch(temporary)
         return temporary
 
+    def _owned_scratch_file(self, folder: str, name: str) -> str:
+        """Place one named scratch artifact beside its logical folder.
+
+        Ordinary, Android and hardware-only runs keep the historical location
+        byte for byte. Independent Clip/Unit staging overrides this seam so its
+        corrections also land inside the attempt's private neutral scratch.
+        """
+        return os.path.join(folder, name)
+
     @_guarded_mutation("publishing a day file or disposing Originals")
     def _promote_day_file(
         self,
@@ -17617,7 +17630,7 @@ class DayCleanup:
             ) = self._sound_correction_inputs(
                 review, cleanup_checks, facts=facts, include_day=True
             )
-            candidate_path = os.path.join(
+            candidate_path = self._owned_scratch_file(
                 folder,
                 f"{TEMP_PREFIX}{self._run_token}-sound-"
                 f"{os.path.basename(final_path)}",
@@ -18040,6 +18053,23 @@ class DayCleanup:
             silenced=silenced_originals,
             copied_picture=copied_picture,
         )
+        if self._staging_proof_hook is not None:
+            self._staging_proof_hook(
+                {
+                    "unit": unit,
+                    "facts": facts,
+                    "day_box": day_box,
+                    "accounting": accounting,
+                    "copied_picture": copied_picture,
+                    "picture_seconds": picture_seconds,
+                    "repaired": repaired,
+                    "exact_required": exact_required,
+                    "proof_only": proof_only,
+                    "correction_expectation": dict(correction_expectation_holder),
+                    "exact_review": exact_review,
+                    "proof": proof_facts,
+                }
+            )
         outcome = self._promote_day_file(
             person_name,
             healed,
