@@ -1,0 +1,347 @@
+{
+  "cases": {
+    "controlled_reboot_boundary_process_kill": {
+      "actual_os_reboot": false,
+      "control_store_lock_files_present": 23,
+      "events": [
+        {
+          "event": "holder_ready",
+          "pid": 129424
+        },
+        {
+          "event": "holder_hard_killed",
+          "exit_code": 1,
+          "holder_alive": false
+        }
+      ],
+      "note": "Simulated reboot boundary: hard process death closes kernel handles; stationary lock entries remain but no longer hold. A real OS reboot was not performed.",
+      "probes": [
+        {
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "while_holder_alive"
+        },
+        {
+          "probe": {
+            "result": "acquired"
+          },
+          "when": "after_hard_exit_kernel_release"
+        }
+      ],
+      "safe_disposal": "disposable root removed after run",
+      "status": "passed"
+    },
+    "handle_inheritance_and_segment_opens": {
+      "events": [
+        {
+          "event": "start",
+          "returned": true
+        },
+        {
+          "event": "child_pid",
+          "pid": 68588
+        },
+        {
+          "event": "launcher_handle_copies_released"
+        },
+        {
+          "child_exited": true,
+          "event": "stop",
+          "returned": true
+        }
+      ],
+      "probes": [
+        {
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "unrelated_group": {
+            "result": "acquired"
+          },
+          "when": "after_first_segment_while_launcher_holds"
+        },
+        {
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "after_launcher_release_before_next_segments"
+        },
+        {
+          "files": [
+            "Alice_20260105_150254.mp4",
+            "Alice_20260105_150256.mp4"
+          ],
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "after_next_segment_open_launcher_released"
+        },
+        {
+          "probe": {
+            "result": "acquired"
+          },
+          "when": "after_child_exit"
+        }
+      ],
+      "retained_files": [
+        "Alice_20260105_150254.mp4",
+        "Alice_20260105_150256.mp4"
+      ],
+      "safe_disposal": "disposable root removed after run",
+      "segments": [
+        {
+          "child_alive": true,
+          "name": "Alice_20260105_150254.mp4",
+          "observed_at": 1798441374.938
+        },
+        {
+          "child_alive": true,
+          "name": "Alice_20260105_150256.mp4",
+          "observed_at": 1798441376.118
+        }
+      ],
+      "status": "passed"
+    },
+    "parent_death_after_job_assignment": {
+      "events": [
+        {
+          "child_pid": 9260,
+          "event": "launcher_ready",
+          "launcher_pid": 123500,
+          "mode": "job",
+          "stage": "after_job_assignment"
+        },
+        {
+          "event": "launcher_hard_killed",
+          "exit_code": 1,
+          "launcher_alive": false
+        }
+      ],
+      "probes": [
+        {
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "while_launcher_alive"
+        },
+        {
+          "child_alive": false,
+          "probe": {
+            "result": "acquired"
+          },
+          "when": "after_launcher_hard_killed"
+        },
+        {
+          "child_exit_observed": true,
+          "probe": {
+            "result": "acquired"
+          },
+          "when": "after_job_closed_by_parent_death"
+        }
+      ],
+      "retained_files": [],
+      "safe_disposal": "disposable root removed after run",
+      "status": "passed"
+    },
+    "parent_death_before_job_assignment": {
+      "events": [
+        {
+          "child_pid": 22724,
+          "event": "launcher_ready",
+          "launcher_pid": 45316,
+          "mode": "prejob",
+          "stage": "before_job_assignment"
+        },
+        {
+          "event": "launcher_hard_killed",
+          "exit_code": 1,
+          "launcher_alive": false
+        },
+        {
+          "alive_after_terminate": false,
+          "event": "child_ended",
+          "was_alive_after_parent_death": true
+        }
+      ],
+      "probes": [
+        {
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "while_launcher_alive"
+        },
+        {
+          "child_alive": true,
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "after_launcher_hard_killed"
+        },
+        {
+          "child_exit_observed": true,
+          "probe": {
+            "result": "acquired"
+          },
+          "when": "after_surviving_child_exit"
+        }
+      ],
+      "retained_files": [],
+      "safe_disposal": "disposable root removed after run",
+      "status": "passed"
+    },
+    "reconnect_after_actual_exit": {
+      "events": [
+        {
+          "event": "first_child",
+          "pid": 137608
+        },
+        {
+          "event": "first_child_exited",
+          "exit_code": 1,
+          "process_alive": false
+        },
+        {
+          "event": "reconnect",
+          "new_pid": 42336,
+          "new_pid_differs": true,
+          "running": true
+        },
+        {
+          "event": "stop_reconnected",
+          "returned": true,
+          "second_child_exited": true
+        }
+      ],
+      "probes": [
+        {
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "after_actual_child_exit_before_supervise"
+        },
+        {
+          "probe": {
+            "result": "acquired"
+          },
+          "status": "waiting-to-retry",
+          "when": "after_supervise_noticed_exit"
+        },
+        {
+          "probe": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "after_reconnect_new_child"
+        },
+        {
+          "probe": {
+            "result": "acquired"
+          },
+          "when": "after_second_child_exit"
+        }
+      ],
+      "retained_files": [
+        "Alice_20260105_150302.mp4"
+      ],
+      "safe_disposal": "disposable root removed after run",
+      "status": "passed"
+    },
+    "screen_recording_handle": {
+      "events": [
+        {
+          "event": "start",
+          "returned": true
+        },
+        {
+          "clips": [
+            "20261228_150311.mp4"
+          ],
+          "event": "screen_clip_observed"
+        },
+        {
+          "child_exited": true,
+          "event": "stop",
+          "returned": true
+        }
+      ],
+      "probes": [
+        {
+          "named_group_finish": {
+            "result": "acquired"
+          },
+          "screen_namespace": {
+            "error": "a recorder is starting or still writing a protected folder",
+            "result": "busy"
+          },
+          "when": "screen_writer_active"
+        },
+        {
+          "screen_namespace": {
+            "result": "acquired"
+          },
+          "when": "after_screen_writer_exit"
+        }
+      ],
+      "retained_files": [
+        "20261228_150311.mp4"
+      ],
+      "safe_disposal": "disposable root removed after run",
+      "status": "passed"
+    },
+    "shared_and_unenrolled_roots": {
+      "shared_root": {
+        "error": "the recording root 'C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-shared-5c2a1287' is exposed by the Windows share 'user', so another host could write there",
+        "root": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-shared-5c2a1287",
+        "status": "passed"
+      },
+      "status": "passed",
+      "unenrolled_root": {
+        "error": "the recording root 'C:\\ProgramData\\OpenCode-19-09-100480-56d12008\\root-unenrolled' is not enrolled under the machine-wide recording authority; cleanup is inspection-only",
+        "root": "C:\\ProgramData\\OpenCode-19-09-100480-56d12008\\root-unenrolled",
+        "status": "passed"
+      }
+    }
+  },
+  "disposal": {
+    "kept": false,
+    "root_removed": true,
+    "scratch_removed": true
+  },
+  "environment": {
+    "control_store": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-scratch-100480-56d12008\\control-store",
+    "disposable_live_root_base": "C:\\ProgramData\\OpenCode-19-09-100480-56d12008",
+    "ffmpeg_path": "C:\\Users\\user\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0-full_build\\bin\\ffmpeg.EXE",
+    "ffmpeg_version": [
+      "ffmpeg version 9.0-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+      "built with gcc 16.1.0 (Rev2, Built by MSYS2 project)"
+    ],
+    "generated_media_dir": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-scratch-100480-56d12008\\media",
+    "generated_media_files": [
+      "index.m3u8",
+      "seg000.ts",
+      "seg001.ts",
+      "seg002.ts",
+      "seg003.ts",
+      "..."
+    ],
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+    "run_at_utc": "2026-12-28T07:02:50+00:00",
+    "windows": "10.0.26200",
+    "windows_share_note": "A disposable root under the usual user temp folder was refused by enrollment because Windows share 'user' exposes C:\\Users\\user. Enrolled live cases used the disposable ProgramData folder instead."
+  },
+  "ticket": "19-09 live Windows writer safety",
+  "unverified": [
+    "A real Windows OS restart was not performed; the controlled reboot boundary was simulated by hard process death and observed kernel handle release.",
+    "Live FFmpeg checks used generated HLS media and a local throttled HTTP fixture, not a real Telegram live stream."
+  ]
+}

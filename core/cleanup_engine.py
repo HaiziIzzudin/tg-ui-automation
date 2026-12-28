@@ -7294,6 +7294,23 @@ _STOP_BLOCKED_MUTATION_PREFIXES = (
 )
 
 
+def _record_still_in_ledger(day_folder: str, token: Optional[str]) -> bool:
+    """Return True when *token* still has a durable promotion record.
+
+    A failed publication that kept its promotion record owns the staged file
+    and must not remove it; a missing token or an unreadable ledger is held
+    conservatively.  This is the same check the hardware publisher uses.
+    """
+    if not token:
+        return False
+    from . import promotion_record
+
+    records, problem = promotion_record.read_promotion_ledger(day_folder)
+    if records is None:
+        return True
+    return any(record.token == token for record in records)
+
+
 def _guarded_mutation(detail: str):
     """Wrap one mutation method in the cleanup's shared unsafe-mutation guard."""
 
