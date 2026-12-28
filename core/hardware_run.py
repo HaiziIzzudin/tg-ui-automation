@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import promotion_record
+from . import recording_exclusion
 from .cleanup_engine import (
     NOTE_COMPLETE,
     NOTE_SKIPPED,
@@ -319,7 +320,59 @@ def _record_still_in_ledger(day_folder: str, token: Optional[str]) -> bool:
     return any(record.token == token for record in records)
 
 
+def _recording_hold_reason(error: Exception) -> str:
+    if isinstance(error, recording_exclusion.RecordingInputBusy):
+        return (
+            "publishing a day file was deferred because an input Clip is still "
+            "open for writing or cannot be protected against a writer; every "
+            "Original stays where it lies"
+        )
+    if isinstance(error, recording_exclusion.RecordingExclusionBusy):
+        return (
+            "publishing a day file was deferred because a recorder is starting "
+            "or still writing a protected folder; every Original stays where "
+            "it lies"
+        )
+    return (
+        "publishing a day file was deferred because recording safety could not "
+        f"be verified ({error}); every Original stays where it lies"
+    )
+
+
 def _publish_staged(
+    engine: DayCleanup,
+    attempt: GroupAttempt,
+    staged: StagedDay,
+    outcome: GroupAttemptOutcome,
+) -> PersonResult:
+    person = attempt.person
+    try:
+        scope = recording_exclusion.acquire_finish_scope(
+            engine._day_folder,
+            person,
+            attempt.freeze.bindings,
+            extra_folders=attempt.freeze.folders,
+        )
+    except recording_exclusion.RecordingExclusionUnavailable as error:
+        return _refuse(
+            engine,
+            person,
+            staged,
+            _recording_hold_reason(error),
+            outcome,
+        )
+    previous_scope = getattr(engine, "_active_recording_exclusion", None)
+    engine._active_recording_exclusion = scope
+    try:
+        return _publish_staged_under_exclusion(
+            engine, attempt, staged, outcome
+        )
+    finally:
+        engine._active_recording_exclusion = previous_scope
+        scope.release()
+
+
+def _publish_staged_under_exclusion(
     engine: DayCleanup,
     attempt: GroupAttempt,
     staged: StagedDay,
