@@ -5286,6 +5286,17 @@ def prove_day_file(
     require_exact: bool = False,
     exact_route: Optional[str] = None,
     admitted: Optional[AdmittedExactBasis] = None,
+    day_box: Optional["clip_normalizer.PictureShape"] = None,
+    recorded_seconds: float = 0.0,
+    kept_seconds: float = 0.0,
+    missing_seconds: float = 0.0,
+    dead_tail_seconds: float = 0.0,
+    sound_only_seconds: float = 0.0,
+    source_time_problem: str = "",
+    rounding_slack_seconds: object = Fraction(0),
+    shape_reader: Optional[Callable] = None,
+    sound_reader: Optional[Callable] = None,
+    coverage_floor: float = COVERAGE_FLOOR,
 ) -> DayFileProof:
     """Decode a day file at the top and judge it against *pieces*.
 
@@ -5308,10 +5319,18 @@ def prove_day_file(
         runner,
         pieces=pieces,
         groups_joined=groups_joined,
-        recorded_seconds=0.0,
-        kept_seconds=0.0,
+        recorded_seconds=recorded_seconds,
+        kept_seconds=kept_seconds,
+        missing_seconds=missing_seconds,
+        dead_tail_seconds=dead_tail_seconds,
+        sound_only_seconds=sound_only_seconds,
+        source_time_problem=source_time_problem,
+        rounding_slack_seconds=rounding_slack_seconds,
         final_name=day_file_path,
         merged=merged,
+        day_box=day_box,
+        shape_reader=shape_reader,
+        sound_reader=sound_reader,
     )
     if require_exact and measured.readable:
         exact = read_exact_for_day(
@@ -5326,6 +5345,6 @@ def prove_day_file(
     return DayFileProof(
         expected_name=expected_name,
         day_file_name=clip_names.file_name_of(day_file_path),
-        verdict=check_day_file(measured),
+        verdict=check_day_file(measured, coverage_floor=coverage_floor),
         exact_required=require_exact,
     )
