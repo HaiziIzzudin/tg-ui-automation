@@ -113,6 +113,7 @@ if PROFILE == platform_entry.WINDOWS:
     from core import logging_setup
     from core import streams_config
     from core import terminal_color
+    from core import ultra_parallel
     from core.tool_supervisor import ToolSupervisor
 
     terminal_color.prepare_console()
@@ -221,6 +222,16 @@ if PROFILE == platform_entry.WINDOWS:
                 "adds this flag.\n"
                 "Unverified: Intel QSV hardware and identical-model physical GPU "
                 "pairs (not covered by live two-device tests).\n"
+                "\n"
+                "Ultra-parallel capacity commands (manual, Windows, one run only):\n"
+                "  python daily_cleanup.py --ultra-parallel\n"
+                "  python daily_cleanup.py --ultra-parallel --measure-capacity\n"
+                "  python daily_cleanup.py --ultra-parallel --review-capacity\n"
+                "  python daily_cleanup.py --ultra-parallel --approve-capacity REVIEW_ID\n"
+                "  python daily_cleanup.py --ultra-parallel --process DAY_FOLDER\n"
+                "Bare --ultra-parallel lists identified hardware targets only; it "
+                "measures nothing, checks no Day Folder and writes no log or "
+                "profile. Ask for help with --ultra-parallel --help.\n"
             ),
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
@@ -559,6 +570,10 @@ if PROFILE == platform_entry.WINDOWS:
             tool_path=tool_path, supervisor=supervisor
         )
 
+    def ultra_discover_inventory():
+        """Return raw Windows hardware inventory for the read-only listing."""
+        return hardware_encoding.discover_inventory()
+
     def _probe_with_supervisor(tool_path: str, supervisor):
         """Build the probe through injectable seam, keeping owners' probing safe."""
         try:
@@ -585,10 +600,28 @@ if PROFILE == platform_entry.WINDOWS:
 
         ``argv`` is passed in by tests; ``None`` means the real command line.
         """
+        raw_arguments = list(sys.argv[1:]) if argv is None else list(argv)
+        # Route the new ultra-parallel mode before logging setup, settings
+        # refresh, Day Folder checks or the legacy parser.  Help and argument
+        # errors never probe hardware or touch a Day Folder.
+        if ultra_parallel.command_requested(raw_arguments):
+            if any(token in ("-h", "--help") for token in raw_arguments):
+                print(ultra_parallel.help_text())
+                return EXIT_COMPLETE
+            try:
+                ultra_request = ultra_parallel.parse_ultra_command(raw_arguments)
+            except ultra_parallel.UltraCommandError as error:
+                print(f"Ultra-parallel: {error}", file=sys.stderr)
+                return EXIT_BAD_INPUT
+            if ultra_request.help_requested:
+                print(ultra_parallel.help_text())
+                return EXIT_COMPLETE
+            return ultra_parallel.run_action(
+                ultra_request,
+                discover=ultra_discover_inventory,
+            )
         clip_normalizer.refresh_video_settings()
-        arguments = build_parser().parse_args(
-            list(sys.argv[1:]) if argv is None else list(argv)
-        )
+        arguments = build_parser().parse_args(raw_arguments)
         configure_logging()
         if arguments.hardware_only:
             encoder_problem = hardware_encoding.hardware_encoder_problem(
