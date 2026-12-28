@@ -247,9 +247,19 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
     """
     skips: List[Skip] = []
     virtual_entries: List[Tuple[str, DxgiAdapter, PnpAdapter]] = []
-    pnp_by_luid: Dict[Tuple[int, int], PnpAdapter] = {}
+    pnp_groups: Dict[Tuple[int, int], List[PnpAdapter]] = {}
     for pnp in inventory.pnp:
-        pnp_by_luid.setdefault(pnp.luid, pnp)
+        group = pnp_groups.setdefault(pnp.luid, [])
+        if pnp not in group:
+            group.append(pnp)
+    pnp_by_luid: Dict[Tuple[int, int], PnpAdapter] = {}
+    ambiguous_pnp_luids: Dict[Tuple[int, int], Tuple[str, ...]] = {}
+    for luid, group in pnp_groups.items():
+        identities = tuple(sorted({entry.instance_id.upper() for entry in group}))
+        if len(identities) > 1:
+            ambiguous_pnp_luids[luid] = identities
+        else:
+            pnp_by_luid[luid] = group[0]
 
     grouped: Dict[str, List[DxgiAdapter]] = {}
     group_order: List[str] = []
@@ -258,6 +268,19 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
         label = f"DXGI adapter {dxgi.index} ({dxgi.description})"
         if dxgi.software or dxgi.vendor_id == VENDOR_MICROSOFT:
             skips.append(Skip(label, "software renderer, not a physical GPU"))
+            continue
+        if dxgi.luid in ambiguous_pnp_luids:
+            identities = ambiguous_pnp_luids[dxgi.luid]
+            skips.append(
+                Skip(
+                    label,
+                    "ambiguous binding: LUID "
+                    f"{dxgi.luid[0]}:{dxgi.luid[1]} is shared by "
+                    f"{len(identities)} physical devices ("
+                    + ", ".join(identities)
+                    + ")",
+                )
+            )
             continue
         pnp = pnp_by_luid.get(dxgi.luid)
         if pnp is None:
@@ -307,6 +330,7 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
             )
 
     cuda_by_luid: Dict[Tuple[int, int], CudaDevice] = {}
+    cuda_groups: Dict[Tuple[int, int], List[CudaDevice]] = {}
     for device in inventory.cuda:
         if device.node_mask == 0:
             skips.append(
@@ -316,10 +340,27 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
                 )
             )
             continue
-        cuda_by_luid[device.luid] = device
+        group = cuda_groups.setdefault(device.luid, [])
+        if device not in group:
+            group.append(device)
+    ambiguous_cuda_luids: Dict[Tuple[int, int], Tuple[CudaDevice, ...]] = {}
+    for luid, group in cuda_groups.items():
+        if len(group) > 1:
+            ambiguous_cuda_luids[luid] = tuple(group)
+        else:
+            cuda_by_luid[luid] = group[0]
+    cuda_ordinal_luids: Dict[int, set] = {}
+    for device in cuda_by_luid.values():
+        cuda_ordinal_luids.setdefault(device.ordinal, set()).add(device.luid)
+    ambiguous_cuda_ordinals = {
+        ordinal
+        for ordinal, luids in cuda_ordinal_luids.items()
+        if len(luids) > 1
+    }
 
     adapters: List[PhysicalAdapter] = []
     matched_cuda: set = set()
+    blocked_nvenc: set = set()
     for key in group_order:
         entries = grouped[key]
         first = entries[0]
@@ -346,6 +387,20 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
         )
         adapters.append(adapter)
         if backend == BACKEND_NVENC:
+            if adapter.luid in ambiguous_cuda_luids:
+                devices = ambiguous_cuda_luids[adapter.luid]
+                detail = ", ".join(
+                    f"#{device.ordinal} {device.name}" for device in devices
+                )
+                skips.append(
+                    Skip(
+                        adapter.label(),
+                        "ambiguous binding: multiple CUDA devices reported "
+                        f"this adapter's LUID ({detail})",
+                    )
+                )
+                blocked_nvenc.add(adapter.identity)
+                continue
             cuda = cuda_by_luid.get(adapter.luid)
             if cuda is None:
                 skips.append(
@@ -354,21 +409,41 @@ def plan_candidates(inventory: RawInventory, pin: Optional[str] = None) -> Hardw
                         "NVENC requires a positively matched CUDA device; no CUDA device reported this adapter's identity",
                     )
                 )
+                blocked_nvenc.add(adapter.identity)
+            elif cuda.ordinal in ambiguous_cuda_ordinals:
+                skips.append(
+                    Skip(
+                        adapter.label(),
+                        f"ambiguous binding: CUDA ordinal {cuda.ordinal} is "
+                        "reported for more than one physical adapter",
+                    )
+                )
+                blocked_nvenc.add(adapter.identity)
             else:
                 matched_cuda.add(cuda.ordinal)
 
     for device in inventory.cuda:
-        if device.ordinal not in matched_cuda:
-            skips.append(
-                Skip(
-                    f"CUDA device {device.ordinal} ({device.name})",
-                    "did not match a positively identified physical NVIDIA adapter",
-                )
+        if device.ordinal in matched_cuda:
+            continue
+        if device.node_mask == 0:
+            continue
+        if (
+            device.luid in ambiguous_cuda_luids
+            or device.ordinal in ambiguous_cuda_ordinals
+        ):
+            continue
+        skips.append(
+            Skip(
+                f"CUDA device {device.ordinal} ({device.name})",
+                "did not match a positively identified physical NVIDIA adapter",
             )
+        )
 
     candidates: List[HardwareCandidate] = []
     for adapter in adapters:
         if adapter.backend == BACKEND_NVENC:
+            if adapter.identity in blocked_nvenc:
+                continue
             cuda = cuda_by_luid.get(adapter.luid)
             if cuda is None:
                 continue
