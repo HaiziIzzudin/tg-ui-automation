@@ -1,0 +1,1727 @@
+{
+  "deterministic_command_validation": {
+    "cases": {
+      "actions_are_mutually_exclusive": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--measure-capacity",
+            "--review-capacity"
+          ],
+          "elapsed_seconds": 0.328,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: Ultra-parallel actions are mutually exclusive: choose only one of --measure-capacity, --review-capacity, --approve-capacity and --process.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "day_folder_refused_for_review": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--review-capacity",
+            "D:\\Recordings\\Clips-20260105"
+          ],
+          "elapsed_seconds": 0.328,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: A Day Folder is not accepted with the 'review' action; a Day Folder is refused everywhere except --process.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "help_examples_before_probe": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--help"
+          ],
+          "elapsed_seconds": 0.328,
+          "exit_code": 0,
+          "stderr_tail": "",
+          "stdout_tail": "      Measure disposable sample encodes and write a proposed policy.\n  --review-capacity [--capacity-profile NAME]\n      Read-only review of measured, recommended and requested limits.\n  --approve-capacity REVIEW_ID [--capacity-profile NAME]\n      Approve one exact reviewed capacity request without touching a day.\n  --process [--capacity-profile NAME] DAY_FOLDER\n      Process one chosen Day Folder using reviewed limits only.\n\nExamples:\n  python daily_cleanup.py --ultra-parallel\n  python daily_cleanup.py --ultra-parallel --measure-capacity\n  python daily_cleanup.py --ultra-parallel --review-capacity\n  python daily_cleanup.py --ultra-parallel --approve-capacity REVIEW_ID\n  python daily_cleanup.py --ultra-parallel --process DAY_FOLDER\n\n--hardware-only, --check, --check-cleanup, --encoder and\n--merge-leftovers cannot be combined with --ultra-parallel.\nHelp and argument errors never probe hardware or touch a Day Folder."
+        },
+        "status": "passed"
+      },
+      "incompatible_check_alias": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--check-cleanup"
+          ],
+          "elapsed_seconds": 0.328,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: --check-cleanup cannot be combined with --ultra-parallel.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "incompatible_hardware_only": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--hardware-only"
+          ],
+          "elapsed_seconds": 0.313,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: --hardware-only cannot be combined with --ultra-parallel.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "incompatible_merge_leftovers": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--merge-leftovers"
+          ],
+          "elapsed_seconds": 0.312,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: --merge-leftovers cannot be combined with --ultra-parallel.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "malformed_profile_name": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--capacity-profile",
+            "Bad Name"
+          ],
+          "elapsed_seconds": 0.359,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: Malformed capacity profile name 'Bad Name'; use lowercase letters, digits and hyphens, starting with a letter, at most 32 characters.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "malformed_review_id": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--approve-capacity",
+            "not-a-review-id"
+          ],
+          "elapsed_seconds": 0.36,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: Malformed review ID 'not-a-review-id'; use the full lowercase 64-character SHA-256 review ID printed by review or measurement.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "malformed_trial_count": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--measure-capacity",
+            "--trial",
+            "pci-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/hevc_nvenc/wide=0"
+          ],
+          "elapsed_seconds": 0.359,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: Malformed --trial count '0'; use a whole number from 1 to 16.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "missing_profile_approval_is_hold": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--approve-capacity",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--capacity-profile",
+            "missing"
+          ],
+          "elapsed_seconds": 0.36,
+          "exit_code": 1,
+          "stderr_tail": "",
+          "stdout_tail": "Ultra-parallel capacity approval: no capacity profile yet\nNo policy file exists at 'C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\missing\\policy.json'. Run --ultra-parallel --measure-capacity first.\nNo Day Folder was checked. No profile was changed and no cleanup started."
+        },
+        "status": "passed"
+      },
+      "missing_profile_review_is_hold": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--review-capacity",
+            "--capacity-profile",
+            "missing"
+          ],
+          "elapsed_seconds": 0.39,
+          "exit_code": 1,
+          "stderr_tail": "",
+          "stdout_tail": "Ultra-parallel capacity review: no capacity profile yet\nNo policy file exists at 'C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\missing\\policy.json'. Run --ultra-parallel --measure-capacity first.\nNo Day Folder was checked. No profile was changed and no cleanup started."
+        },
+        "status": "passed"
+      },
+      "new_mode_flag_requires_ultra": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--measure-capacity"
+          ],
+          "elapsed_seconds": 0.313,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: New-mode options require --ultra-parallel; no Day Folder was checked.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "process_requires_day_folder": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--process"
+          ],
+          "elapsed_seconds": 0.313,
+          "exit_code": 2,
+          "stderr_tail": "Ultra-parallel: --process requires exactly one Day Folder and no other positional arguments.",
+          "stdout_tail": ""
+        },
+        "status": "passed"
+      },
+      "process_without_approval_refuses_before_day": {
+        "problems": [],
+        "result": {
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--process",
+            "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\no-such-day"
+          ],
+          "elapsed_seconds": 0.437,
+          "exit_code": 1,
+          "stderr_tail": "",
+          "stdout_tail": "Ultra-parallel processing: capacity identification did not pass\nNo capacity policy exists at 'C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\default\\policy.json'; run --ultra-parallel --measure-capacity and approve it first. The identification gate did not pass and no Day Folder was checked.\nNo Day Folder was checked and no cleanup started."
+        },
+        "status": "passed"
+      }
+    },
+    "status": "passed"
+  },
+  "deterministic_tests": "tests/test_ticket_12_live_and_guide.py plus the existing ultra and capacity suites; run separately with pytest.",
+  "disposal": {
+    "kept": false,
+    "note": "Disposable roots created under root-base were removed after each run; only the evidence files here remain. Disposable Originals recycled during the process runs follow the normal Windows recycle bin outside this script's removal scope.",
+    "scratch_removed": true
+  },
+  "environment": {
+    "disposable_root_base": "C:\\ProgramData",
+    "disposable_scratch": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636",
+    "ffmpeg": {
+      "available": true,
+      "path": "C:\\Users\\user\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0-full_build\\bin\\ffmpeg.EXE",
+      "version": [
+        "ffmpeg version 9.0-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+        "built with gcc 16.1.0 (Rev2, Built by MSYS2 project)",
+        "configuration: --enable-gpl --enable-version3 --enable-static --disable-w32threads --disable-autodetect --enable-cairo --enable-fontconfig --enable-iconv --enable-gnutls --enable-lcms2 --enable-libxml2 --enable-gmp --enable-bzlib --enable-lzma --enable-libsnappy --enable-zlib --enable-librist --enable-libsrt --enable-libssh --enable-libzmq --enable-avisynth --enable-libbluray --enable-libcaca --enable-libdvdnav --enable-libdvdread --enable-sdl2 --enable-libaribb24 --enable-libaribcaption --enable-libdav1d --enable-libdavs2 --enable-libopenjpeg --enable-libquirc --enable-libuavs3d --enable-libxevd --enable-libzvbi --enable-liboapv --enable-libqrencode --enable-librav1e --enable-libsvtav1 --enable-libvvenc --enable-libwebp --enable-libx264 --enable-libx265 --enable-libxavs2 --enable-libxeve --enable-libxvid --enable-libaom --enable-libjxl --enable-libsvtjpegxs --enable-libvpx --enable-mediafoundation --enable-libass --enable-frei0r --enable-libfreetype --enable-libfribidi --enable-libharfbuzz --enable-liblensfun --enable-libvidstab --enable-libvmaf --enable-libzimg --enable-amf --enable-cuda-llvm --enable-cuvid --enable-dxva2 --enable-d3d11va --enable-d3d12va --enable-ffnvcodec --enable-libvpl --enable-nvdec --enable-nvenc --enable-vaapi --enable-vulkan --enable-libplacebo --enable-opencl --enable-libcdio --enable-openal --enable-libgme --enable-libmodplug --enable-libopenmpt --enable-libopencore-amrwb --enable-libmp3lame --enable-libshine --enable-libtheora --enable-libtwolame --enable-libvo-amrwbenc --enable-libcodec2 --enable-libilbc --enable-libgsm --enable-liblc3 --enable-libopencore-amrnb --enable-libopus --enable-libspeex --enable-libvorbis --enable-ladspa --enable-libbs2b --enable-libflite --enable-libmysofa --enable-librubberband --enable-libsoxr --enable-chromaprint --enable-whisper"
+      ]
+    },
+    "gate_override": {
+      "CLEANUP_GATE": "off",
+      "CLEANUP_GATE_SETTLE_SECONDS": "0"
+    },
+    "localappdata_override": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local",
+    "note": "LOCALAPPDATA, TEMP and the recording-exclusion control store were redirected to the disposable scratch folder. No production profile or recording root was used.",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+    "windows": "10.0.26200"
+  },
+  "finished_utc": "2026-12-28T12:15:20Z",
+  "inventory": {
+    "by_adapter": {
+      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": [
+        [
+          "hevc_amf",
+          "wide",
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide"
+        ],
+        [
+          "hevc_amf",
+          "portrait",
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/portrait"
+        ],
+        [
+          "hevc_amf",
+          "square",
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/square"
+        ],
+        [
+          "h264_amf",
+          "wide",
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/wide"
+        ],
+        [
+          "h264_amf",
+          "portrait",
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/portrait"
+        ],
+        [
+          "h264_amf",
+          "square",
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/square"
+        ]
+      ],
+      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": [
+        [
+          "hevc_nvenc",
+          "wide",
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide"
+        ],
+        [
+          "hevc_nvenc",
+          "portrait",
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/portrait"
+        ],
+        [
+          "hevc_nvenc",
+          "square",
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/square"
+        ],
+        [
+          "h264_nvenc",
+          "wide",
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/wide"
+        ],
+        [
+          "h264_nvenc",
+          "portrait",
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/portrait"
+        ],
+        [
+          "h264_nvenc",
+          "square",
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/square"
+        ]
+      ]
+    },
+    "command": [
+      "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+      "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+      "--ultra-parallel"
+    ],
+    "elapsed_seconds": 0.406,
+    "exit_code": 0,
+    "stderr": "",
+    "stdout": "Ultra-parallel hardware inventory\nIdentification only \u2014 no cleanup started.\n\nPhysical adapters identified:\n  Adapter pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db: AMD RadeonT 660M (AMF, PCI bus 6, device 0, function 0)\n    Physical PnP identity: PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041\n  Adapter pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd: NVIDIA GeForce RTX 3050 Laptop GPU (NVENC, PCI bus 1, device 0, function 0)\n    Physical PnP identity: PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009\n\nCandidate hardware targets (identified, not measured):\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide  [AMD RadeonT 660M via AMF, hevc_amf, d3d11va dx:0, wide]\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/portrait  [AMD RadeonT 660M via AMF, hevc_amf, d3d11va dx:0, portrait]\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/square  [AMD RadeonT 660M via AMF, hevc_amf, d3d11va dx:0, square]\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/wide  [AMD RadeonT 660M via AMF, h264_amf, d3d11va dx:0, wide]\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/portrait  [AMD RadeonT 660M via AMF, h264_amf, d3d11va dx:0, portrait]\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/square  [AMD RadeonT 660M via AMF, h264_amf, d3d11va dx:0, square]\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide  [NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, hevc_nvenc, -gpu 0, wide]\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/portrait  [NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, hevc_nvenc, -gpu 0, portrait]\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/square  [NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, hevc_nvenc, -gpu 0, square]\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/wide  [NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, h264_nvenc, -gpu 0, wide]\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/portrait  [NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, h264_nvenc, -gpu 0, portrait]\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/square  [NVIDIA GeForce RTX 3050 Laptop GPU via NVENC, h264_nvenc, -gpu 0, square]\n\nSkipped devices and bindings:\n  DXGI adapter 3 (Microsoft Basic Render Driver): software renderer, not a physical GPU\n  DXGI adapter 2 (AMD RadeonT 660M): display-only alias (ROOT\\DISPLAY\\0000) of the physical AMD RadeonT 660M; that GPU is already counted once\n  QSV encoders: no supported physical adapter from that vendor was found; not tried\n  Media Foundation encoders: outside this build: no proved adapter binding\n  Vulkan encoders: outside this build: no proved adapter binding\n  VAAPI encoders: outside this build: no proved adapter binding\n\nIdentified 2 physical adapter(s) and 12 candidate target key(s). Measured capacity: not measured.\nNo benchmark ran and no capacity was measured or approved. No Day Folder was checked. Identification only \u2014 no cleanup started.\n",
+    "targets": [
+      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide",
+      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/portrait",
+      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/square",
+      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/wide",
+      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/portrait",
+      "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/h264_amf/square",
+      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide",
+      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/portrait",
+      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/square",
+      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/wide",
+      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/portrait",
+      "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/h264_nvenc/square"
+    ]
+  },
+  "live_cases": {
+    "joint_two_adapters": {
+      "flow": {
+        "policy_edit": {
+          "policy_path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\policy.json",
+          "requested_after_edit": {
+            "adapter_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1,
+              "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": 1
+            },
+            "target_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
+              "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
+            },
+            "total_slots": 2
+          },
+          "requested_before_edit": {
+            "adapter_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1,
+              "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": 1
+            },
+            "target_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
+              "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
+            },
+            "total_slots": 2
+          }
+        },
+        "process": {
+          "actual_peak_at_seconds": 12.031,
+          "actual_peak_by_adapter": {
+            "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1,
+            "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": 1
+          },
+          "actual_peak_by_encoder": {
+            "hevc_amf": 1,
+            "hevc_nvenc": 1
+          },
+          "actual_peak_video": 2,
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--process",
+            "--capacity-profile",
+            "t12-joint",
+            "C:\\ProgramData\\OpenCode 19-12 O'Brien-e18946dd\\verify 12-joint-Clips-20260105"
+          ],
+          "cross_adapter_overlaps": [
+            {
+              "cross_adapter": true,
+              "first_adapter": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "first_encoder": "hevc_amf",
+              "first_pid": null,
+              "overlap_seconds": 0.469,
+              "same_target": false,
+              "second_adapter": "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd",
+              "second_encoder": "hevc_nvenc",
+              "second_pid": null
+            }
+          ],
+          "day_folder": "C:\\ProgramData\\OpenCode 19-12 O'Brien-e18946dd\\verify 12-joint-Clips-20260105",
+          "day_note_excerpt": [
+            "FIXED     Cara_20260105_100600.mp4  single-clip, 3.0 seconds",
+            "RECYCLED  Cara/Cara_20260105_100600.mp4",
+            "FIXED     Ben_20260105_100500.mp4  single-clip, 2.0 seconds",
+            "RECYCLED  Ben/Ben_20260105_100500.mp4",
+            "MERGED    Ava_20260105_100000.mp4  from 3 Clips, 120.0 seconds",
+            "RECYCLED  Ava/Ava_20260105_100000.mp4",
+            "RECYCLED  Ava/Ava_20260105_100100.mp4",
+            "RECYCLED  Ava/Ava_20260105_100200.mp4",
+            "PROMOTED  Cara_20260105_100600.mp4  Cara: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.",
+            "PROMOTED  Ben_20260105_100500.mp4  Ben: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.",
+            "PROMOTED  Ava_20260105_100000.mp4  Ava: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.",
+            "SUMMARY   day=2026-01-05 people=3 fixed=2 merged=1 recycled=5 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=3",
+            "SUMMARY   Day:            2026-01-05",
+            "SUMMARY   People:         3 (all finished)",
+            "SUMMARY   Files fixed:    2",
+            "SUMMARY   Files merged:   1",
+            "SUMMARY   Files recycled: 5",
+            "SUMMARY   Files skipped:  0",
+            "SUMMARY   Healed days:    0",
+            "SUMMARY   Settled days:   0",
+            "SUMMARY   Picture:        Ava - wide frame 1280x720, picture H.265",
+            "SUMMARY   Picture:        Ben - wide frame 1280x720, picture H.265",
+            "SUMMARY   Picture:        Cara - wide frame 1280x720, picture H.264 (the recorder's own, copied untouched)",
+            "SUMMARY   screen Clips left untouched: 0",
+            "SUMMARY   Day files at the top: 3",
+            "SUMMARY   Exact groups:   3",
+            "SUMMARY   Group:          Cara - new result (Cara_20260105_100600.mp4)",
+            "SUMMARY   Group:          Ben - new result (Ben_20260105_100500.mp4)",
+            "SUMMARY   Group:          Ava - new result (Ava_20260105_100000.mp4)",
+            "SUMMARY   Folders recycled: 3"
+          ],
+          "disposable_root": "C:\\ProgramData\\OpenCode 19-12 O'Brien-e18946dd",
+          "disposable_root_removed": true,
+          "early_publication": {
+            "long_group_final_seen_seconds": 29.406,
+            "long_group_last_encode_end_seconds": 24.203,
+            "short_group_final_seen_seconds": 13.125,
+            "short_published_before_long_last_encode_end": true,
+            "short_published_before_long_unfinished": true
+          },
+          "effective_limits": {
+            "adapter_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1,
+              "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": 1
+            },
+            "target_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
+              "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
+            },
+            "total_slots": 2
+          },
+          "elapsed_seconds": 32.828,
+          "encoder_intervals": [
+            {
+              "adapter_key": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "encoder": "hevc_amf",
+              "end_seconds": 12.5,
+              "person": "Ben",
+              "pid": null,
+              "reported_duration_seconds": 0.47,
+              "source": "application encode log",
+              "source_basename": "Ben_20260105_100500.mp4",
+              "start_seconds": 12.031,
+              "status": 0
+            },
+            {
+              "adapter_key": "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd",
+              "encoder": "hevc_nvenc",
+              "end_seconds": 16.125,
+              "person": "Ava",
+              "pid": null,
+              "reported_duration_seconds": 4.09,
+              "source": "application encode log",
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 12.031,
+              "status": 0
+            },
+            {
+              "adapter_key": "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd",
+              "encoder": "hevc_nvenc",
+              "end_seconds": 20.172,
+              "person": "Ava",
+              "pid": null,
+              "reported_duration_seconds": 4.03,
+              "source": "application encode log",
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 16.141,
+              "status": 0
+            },
+            {
+              "adapter_key": "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd",
+              "encoder": "hevc_nvenc",
+              "end_seconds": 24.203,
+              "person": "Ava",
+              "pid": null,
+              "reported_duration_seconds": 4.03,
+              "source": "application encode log",
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 20.172,
+              "status": 0
+            }
+          ],
+          "exit_code": 0,
+          "final_after_encode": {
+            "Ava_20260105_100000.mp4": {
+              "after_last_encode": true,
+              "encode_count": 3,
+              "final_seen_seconds": 29.406,
+              "last_encode_end_seconds": 24.203
+            },
+            "Ben_20260105_100500.mp4": {
+              "after_last_encode": true,
+              "encode_count": 1,
+              "final_seen_seconds": 13.125,
+              "last_encode_end_seconds": 12.5
+            },
+            "Cara_20260105_100600.mp4": {
+              "after_last_encode": true,
+              "encode_count": 0,
+              "final_seen_seconds": 12.047,
+              "last_encode_end_seconds": null
+            }
+          },
+          "final_name_first_seen_seconds": {
+            "Ava_20260105_100000.mp4": 29.406,
+            "Ben_20260105_100500.mp4": 13.125,
+            "Cara_20260105_100600.mp4": 12.047
+          },
+          "generated_clips": [
+            {
+              "colour": "0xE02020",
+              "frequency": 440,
+              "height": 540,
+              "name": "Ava_20260105_100000.mp4",
+              "person": "Ava",
+              "pictures": 1200,
+              "seconds": 40,
+              "width": 960
+            },
+            {
+              "colour": "0x20C020",
+              "frequency": 660,
+              "height": 540,
+              "name": "Ava_20260105_100100.mp4",
+              "person": "Ava",
+              "pictures": 1200,
+              "seconds": 40,
+              "width": 960
+            },
+            {
+              "colour": "0x2020E0",
+              "frequency": 880,
+              "height": 540,
+              "name": "Ava_20260105_100200.mp4",
+              "person": "Ava",
+              "pictures": 1200,
+              "seconds": 40,
+              "width": 960
+            },
+            {
+              "colour": "0xE0C020",
+              "frequency": 520,
+              "height": 540,
+              "name": "Ben_20260105_100500.mp4",
+              "person": "Ben",
+              "pictures": 60,
+              "seconds": 2,
+              "width": 960
+            },
+            {
+              "colour": "0xE0E0E0",
+              "frequency": 600,
+              "height": 720,
+              "name": "Cara_20260105_100600.mp4",
+              "person": "Cara",
+              "pictures": 90,
+              "seconds": 3,
+              "width": 1280
+            }
+          ],
+          "interval_source": "application encode log",
+          "monitored_process_intervals": [
+            {
+              "encoder": "hevc_nvenc",
+              "end_seconds": 16.141,
+              "pid": 69912,
+              "source_basename": "Ava_20260105_100100.mp4",
+              "start_seconds": 12.078
+            },
+            {
+              "encoder": "hevc_amf",
+              "end_seconds": 12.531,
+              "pid": 35560,
+              "source_basename": "Ben_20260105_100500.mp4",
+              "start_seconds": 12.125
+            },
+            {
+              "encoder": "hevc_nvenc",
+              "end_seconds": 20.203,
+              "pid": 111644,
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 16.172
+            },
+            {
+              "encoder": "hevc_nvenc",
+              "end_seconds": 24.219,
+              "pid": 134940,
+              "source_basename": "Ava_20260105_100200.mp4",
+              "start_seconds": 20.203
+            }
+          ],
+          "note_line_first_seen_seconds": {
+            "COMPLETE  2026-12-28T20:15:18": 32.719,
+            "FIXED     Ben_20260105_100500.mp4  single-clip, 2.0 seconds": 13.641,
+            "FIXED     Cara_20260105_100600.mp4  single-clip, 3.0 seconds": 12.562,
+            "MERGED    Ava_20260105_100000.mp4  from 3 Clips, 120.0 seconds": 31.797,
+            "PROMOTED  Ava_20260105_100000.mp4  Ava: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.": 32.516,
+            "PROMOTED  Ben_20260105_100500.mp4  Ben: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.": 32.469,
+            "PROMOTED  Cara_20260105_100600.mp4  Cara: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.": 32.469,
+            "RECYCLED  Ava/Ava_20260105_100000.mp4": 31.844,
+            "RECYCLED  Ava/Ava_20260105_100100.mp4": 31.875,
+            "RECYCLED  Ava/Ava_20260105_100200.mp4": 31.875,
+            "RECYCLED  Ben/Ben_20260105_100500.mp4": 13.687,
+            "RECYCLED  Cara/Cara_20260105_100600.mp4": 12.687,
+            "SUMMARY   A Clip always ends where the recorder died; nothing after that moment exists. A short Clip means the recorder stopped, not that the cleanup lost something.": 32.719,
+            "SUMMARY   A healed day file contains only the parts that could be read; the day note says how much is missing.": 32.719,
+            "SUMMARY   Day complete:   yes": 32.719,
+            "SUMMARY   Day files at the top: 3": 32.719,
+            "SUMMARY   Day:            2026-01-05": 32.719,
+            "SUMMARY   Exact groups:   3": 32.719,
+            "SUMMARY   Files fixed:    2": 32.719,
+            "SUMMARY   Files merged:   1": 32.719,
+            "SUMMARY   Files recycled: 5": 32.719,
+            "SUMMARY   Files skipped:  0": 32.719,
+            "SUMMARY   Folder closeout: Ava - folder recycled": 32.719,
+            "SUMMARY   Folder closeout: Ben - folder recycled": 32.719,
+            "SUMMARY   Folder closeout: Cara - folder recycled": 32.719,
+            "SUMMARY   Folders recycled: 3": 32.719,
+            "SUMMARY   Group:          Ava - new result (Ava_20260105_100000.mp4)": 32.719,
+            "SUMMARY   Group:          Ben - new result (Ben_20260105_100500.mp4)": 32.719,
+            "SUMMARY   Group:          Cara - new result (Cara_20260105_100600.mp4)": 32.719,
+            "SUMMARY   Healed days:    0": 32.719,
+            "SUMMARY   People:         3 (all finished)": 32.719,
+            "SUMMARY   Picture:        Ava - wide frame 1280x720, picture H.265": 32.719,
+            "SUMMARY   Picture:        Ben - wide frame 1280x720, picture H.265": 32.719,
+            "SUMMARY   Picture:        Cara - wide frame 1280x720, picture H.264 (the recorder's own, copied untouched)": 32.719,
+            "SUMMARY   Settled days:   0": 32.719,
+            "SUMMARY   day=2026-01-05 people=3 fixed=2 merged=1 recycled=5 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=3": 32.719,
+            "SUMMARY   screen Clips left untouched: 0": 32.719
+          },
+          "original_person_folders_remaining": [],
+          "output_verification": {
+            "files": {
+              "Ava_20260105_100000.mp4": {
+                "audio_codec": "aac",
+                "channels": 2,
+                "decode_exit_code": 0,
+                "decoded_pictures": 3600,
+                "duration_seconds": 120.0,
+                "height": 720,
+                "order_samples": [
+                  {
+                    "at_seconds": 20,
+                    "expected": "red",
+                    "matches": true,
+                    "observed": "red",
+                    "rgb": [
+                      223,
+                      30,
+                      32
+                    ]
+                  },
+                  {
+                    "at_seconds": 60,
+                    "expected": "green",
+                    "matches": true,
+                    "observed": "green",
+                    "rgb": [
+                      30,
+                      190,
+                      30
+                    ]
+                  },
+                  {
+                    "at_seconds": 100,
+                    "expected": "blue",
+                    "matches": true,
+                    "observed": "blue",
+                    "rgb": [
+                      30,
+                      31,
+                      222
+                    ]
+                  }
+                ],
+                "path_name": "Ava_20260105_100000.mp4",
+                "present": true,
+                "sample_rate": "48000",
+                "sound": {
+                  "exit_code": 0,
+                  "max_volume_db": -0.5,
+                  "non_silent": true
+                },
+                "video_codec": "hevc",
+                "width": 1280
+              },
+              "Ben_20260105_100500.mp4": {
+                "audio_codec": "aac",
+                "channels": 2,
+                "decode_exit_code": 0,
+                "decoded_pictures": 60,
+                "duration_seconds": 2.0,
+                "height": 720,
+                "order_samples": [
+                  {
+                    "at_seconds": 1,
+                    "expected": "yellow",
+                    "matches": true,
+                    "observed": "yellow",
+                    "rgb": [
+                      226,
+                      183,
+                      23
+                    ]
+                  }
+                ],
+                "path_name": "Ben_20260105_100500.mp4",
+                "present": true,
+                "sample_rate": "48000",
+                "sound": {
+                  "exit_code": 0,
+                  "max_volume_db": -0.6,
+                  "non_silent": true
+                },
+                "video_codec": "hevc",
+                "width": 1280
+              },
+              "Cara_20260105_100600.mp4": {
+                "audio_codec": "aac",
+                "channels": 2,
+                "decode_exit_code": 0,
+                "decoded_pictures": 90,
+                "duration_seconds": 3.0,
+                "height": 720,
+                "order_samples": [
+                  {
+                    "at_seconds": 1.5,
+                    "expected": "white",
+                    "matches": true,
+                    "observed": "white",
+                    "rgb": [
+                      223,
+                      223,
+                      223
+                    ]
+                  }
+                ],
+                "path_name": "Cara_20260105_100600.mp4",
+                "present": true,
+                "sample_rate": "48000",
+                "sound": {
+                  "exit_code": 0,
+                  "max_volume_db": -0.6,
+                  "non_silent": true
+                },
+                "video_codec": "h264",
+                "width": 1280
+              }
+            },
+            "problems": [],
+            "status": "passed"
+          },
+          "problems": [],
+          "remaining_day_top_level": [
+            "Ava_20260105_100000.mp4",
+            "Ben_20260105_100500.mp4",
+            "Cara_20260105_100600.mp4",
+            "cleanup-day.txt",
+            "cleanup-promotion.json"
+          ],
+          "same_target_overlaps": [],
+          "staging_scratch_dirs_observed": [
+            ".daycleanup-tmp-ultra-1237a764-Ava-41b4273efe-a1-ff88d841",
+            ".daycleanup-tmp-ultra-1237a764-Ben-114e376d61-a1-c60a7b69",
+            ".daycleanup-tmp-ultra-1237a764-Cara-29a22c0e4d-a1-1d7b5412"
+          ],
+          "staging_scratch_files_observed_count": 10,
+          "staging_scratch_files_remaining": [],
+          "status": "passed",
+          "stderr": "",
+          "stdout": "2026-12-28 20:14:51,330 [WARNING] Invalid integer '0': Non-positive value. Using default 0.\n2026-12-28 20:14:51,333 [INFO] The Processing Gate is off: nothing is holding the processing.\n2026-12-28 20:14:55,104 [INFO] Cleaning the Day Folder of 2026-01-05: 3 Person Folder(s), 5 Clip(s) to handle. Screen Clips are never touched and are counted in the summary.\n2026-12-28 20:14:55,105 [INFO] Free space on the day's drive: 330.2 GiB.\n2026-12-28 20:14:58,293 [INFO] Ava: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-476ed575-copy-01-.daycleanup-tmp-476ed575-Ava_20260105_100000.mp4 at 336125.890.\n2026-12-28 20:14:58,294 [INFO] Ben: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-999b4119-Ben_20260105_100500.mp4 at 336125.890.\n2026-12-28 20:14:58,759 [INFO] Ben: hardware encode ended on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-999b4119-Ben_20260105_100500.mp4 at 336126.359 (status 0, 0.47s).\n2026-12-28 20:15:02,393 [INFO] Ava: hardware encode ended on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-476ed575-copy-01-.daycleanup-tmp-476ed575-Ava_20260105_100000.mp4 at 336129.984 (status 0, 4.09s).\n2026-12-28 20:15:02,394 [INFO] Ava: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-0722a0f8-copy-01-.daycleanup-tmp-0722a0f8-Ava_20260105_100000.mp4 at 336130.000.\n2026-12-28 20:15:06,428 [INFO] Ava: hardware encode ended on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-0722a0f8-copy-01-.daycleanup-tmp-0722a0f8-Ava_20260105_100000.mp4 at 336134.031 (status 0, 4.03s).\n2026-12-28 20:15:06,429 [INFO] Ava: hardware encode started on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-52482792-copy-01-.daycleanup-tmp-52482792-Ava_20260105_100000.mp4 at 336134.031.\n2026-12-28 20:15:10,463 [INFO] Ava: hardware encode ended on NVIDIA GeForce RTX 3050 Laptop GPU [PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009] via NVENC (hevc_nvenc, -gpu 0) for .daycleanup-tmp-52482792-copy-01-.daycleanup-tmp-52482792-Ava_20260105_100000.mp4 at 336138.062 (status 0, 4.03s).\n2026-12-28 20:15:18,709 [INFO] Cara: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.\n2026-12-28 20:15:18,725 [INFO] Ben: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.\n2026-12-28 20:15:18,730 [INFO] Ava: the day file passed every check, so it is now at the top of the day folder \"verify 12-joint-Clips-20260105\" and her folder is in the recycle bin.\nDay summary\n  Day:            2026-01-05\n  People:         3 (all finished)\n  Files fixed:    2\n  Files merged:   1\n  Files recycled: 5\n  Files skipped:  0\n  Healed days:    0\n  Settled days:   0\n  Picture:        Ava - wide frame 1280x720, picture H.265\n  Picture:        Ben - wide frame 1280x720, picture H.265\n  Picture:        Cara - wide frame 1280x720, picture H.264 (the recorder's own, copied untouched)\n  screen Clips left untouched: 0\n  Day files at the top: 3\n  Exact groups:   3\n  Group:          Cara - new result (Cara_20260105_100600.mp4)\n  Group:          Ben - new result (Ben_20260105_100500.mp4)\n  Group:          Ava - new result (Ava_20260105_100000.mp4)\n  Folders recycled: 3\n  Folder closeout: Cara - folder recycled\n  Folder closeout: Ben - folder recycled\n  Folder closeout: Ava - folder recycled\n  Day complete:   yes\n  A Clip always ends where the recorder died; nothing after that moment exists. A short Clip means the recorder stopped, not that the cleanup lost something.\n  A healed day file contains only the parts that could be read; the day note says how much is missing.\nDay complete:   yes.\n",
+          "within_effective_limits": true
+        },
+        "profile": "t12-joint",
+        "review_and_approval": {
+          "approval": {
+            "command": [
+              "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+              "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+              "--ultra-parallel",
+              "--approve-capacity",
+              "785839eb13c2b4853328adbbe3946008fd87f4428e791e5bb5f7912f4be29945",
+              "--capacity-profile",
+              "t12-joint"
+            ],
+            "elapsed_seconds": 0.625,
+            "exit_code": 0,
+            "stderr_tail": "",
+            "stdout_tail": "Capacity profile: t12-joint\nPolicy file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\policy.json\nEvidence file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\evidence-d01f0315-3f51-4167-966c-7eb0559ce177.json\nReview ID: 785839eb13c2b4853328adbbe3946008fd87f4428e791e5bb5f7912f4be29945\nMeasured labels above are separate from requested limits and from advertised/readiness information; no software video encoder was substituted.\n\nCompatibility with this machine right now:\n  current hardware, driver, tool and recipe identities agree; every enabled target resolves to a positive physical binding.\n\nUncovered adapter/Box recipes (current machine):\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe measured (uncovered)\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/portrait: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/square: no ready ordinary recipe measured (uncovered)\n\nRequested limits validation:\n  positive request covered by one passing joint vector; target, adapter, total and shared-domain limits are respected.\n\nApproval receipt:\n  Approval file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\approval.json\n  Status: approved at 2026-12-28T12:14:44Z for this exact review ID\n  Approval recorded atomically; no prompt and no processing started.\n\nReady: the approval receipt matches this exact request. This review changes nothing; no Day Folder was checked and no cleanup started.\nNext step: run --ultra-parallel --process DAY_FOLDER explicitly. No Day Folder was checked and no cleanup started."
+          },
+          "problems": [],
+          "review": {
+            "command": [
+              "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+              "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+              "--ultra-parallel",
+              "--review-capacity",
+              "--capacity-profile",
+              "t12-joint"
+            ],
+            "elapsed_seconds": 0.672,
+            "exit_code": 1,
+            "stderr_tail": "",
+            "stdout_tail": "Coverage gaps:\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe covered\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe covered\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/portrait: no ready ordinary recipe covered\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/square: no ready ordinary recipe covered\n\nCapacity profile: t12-joint\nPolicy file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\policy.json\nEvidence file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\evidence-d01f0315-3f51-4167-966c-7eb0559ce177.json\nReview ID: 785839eb13c2b4853328adbbe3946008fd87f4428e791e5bb5f7912f4be29945\nMeasured labels above are separate from requested limits and from advertised/readiness information; no software video encoder was substituted.\n\nCompatibility with this machine right now:\n  current hardware, driver, tool and recipe identities agree; every enabled target resolves to a positive physical binding.\n\nUncovered adapter/Box recipes (current machine):\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe measured (uncovered)\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/portrait: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/square: no ready ordinary recipe measured (uncovered)\n\nRequested limits validation:\n  positive request covered by one passing joint vector; target, adapter, total and shared-domain limits are respected.\n\nApproval receipt:\n  Approval file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\approval.json\n  Status: absent (pending explicit approval of this exact review ID)\n  Next step: approve this exact review ID with --approve-capacity, then request --process for one Day Folder.\n\nReview complete; approval pending. No Day Folder was checked. No cleanup started."
+          },
+          "review_id": "785839eb13c2b4853328adbbe3946008fd87f4428e791e5bb5f7912f4be29945",
+          "review_pending_expected": true,
+          "status": "passed"
+        },
+        "status": "passed"
+      },
+      "measured_environment": {
+        "adapters": {
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": {
+            "cuda_selector": null,
+            "device_id": 5761,
+            "driver_id": "{4d36e968-e325-11ce-bfc1-08002be10318}\\0001",
+            "driver_version": "32.0.21045.35002",
+            "dxgi_selector": 0,
+            "luid": [
+              65485,
+              0
+            ],
+            "pnp_id": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+            "vendor_id": 4098
+          },
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": {
+            "cuda_selector": 0,
+            "device_id": 9634,
+            "driver_id": "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+            "driver_version": "32.0.16.1062",
+            "dxgi_selector": 1,
+            "luid": [
+              73543,
+              0
+            ],
+            "pnp_id": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+            "vendor_id": 4318
+          }
+        },
+        "fixture_generator": "ffmpeg-lavfi-gradients-testsrc2-v2",
+        "fixture_generator_version": 2,
+        "host_id": "HZK-PC",
+        "plan_strategy_name": "explicit-cumulative",
+        "recommendation": {
+          "normalized_score": 1.7238931269773687,
+          "reason": "Selected the smallest passing vector reaching at least 90% of the best normalized score (1.724 of 1.724). This means at least this measured vector under the tested conditions, not a machine or vendor maximum.",
+          "vector": {
+            "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
+            "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
+          }
+        },
+        "targets": {
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": {
+            "adapter_key": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+            "backend": "AMF",
+            "box": "wide",
+            "encoder": "hevc_amf",
+            "readiness": "ready",
+            "reason": "serial one-job readiness passed",
+            "recipe_digest": "94fb5ba0f7181319743a9122e5543141f99d9aabd80e0f72162342a14bb72623",
+            "selector": "d3d11va dx:0"
+          },
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": {
+            "adapter_key": "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd",
+            "backend": "NVENC",
+            "box": "wide",
+            "encoder": "hevc_nvenc",
+            "readiness": "ready",
+            "reason": "serial one-job readiness passed",
+            "recipe_digest": "eb673511b025e00bce4c800e835a48080556202bcc9ccb2d984e10765933a3f7",
+            "selector": "-gpu 0"
+          }
+        },
+        "tool": {
+          "digest": "05f4251bce9293c2ab492cb17ca7724a0ffd0d06c881ba2ee83b82a89c2fc740",
+          "path": "ffmpeg",
+          "version": "ffmpeg version 9.0-full_build-www.gyan.dev"
+        },
+        "trial_ceiling": {
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
+        },
+        "windows_build": "Windows 11 10.0.26200"
+      },
+      "measurement_checks": {
+        "distinct_physical_adapters_covered": [
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd"
+        ],
+        "explicit_binding_all_workers": true,
+        "genuine_overlapping_picture_progress": true,
+        "independent_full_output_proofs": true,
+        "passed": true,
+        "passed_trial_for_expected_vector": true,
+        "positive_binding_rows": true,
+        "repeat_summaries": [
+          {
+            "common_picture_progress_ms": 17000,
+            "common_progress_end_ms": 18000,
+            "common_progress_start_ms": 1000,
+            "window_ms": 17000,
+            "window_start_ms": 1000,
+            "worker_count": 2,
+            "workers": [
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 14031,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 18000,
+                "outcome": "completed",
+                "pid": 136004,
+                "positive_intervals_in_common_window": 13,
+                "selector": "d3d11va dx:0",
+                "sound_proof_passed": true,
+                "window_pictures": 5803
+              },
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 18781,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 18781,
+                "outcome": "completed",
+                "pid": 44696,
+                "positive_intervals_in_common_window": 17,
+                "selector": "-gpu 0",
+                "sound_proof_passed": true,
+                "window_pictures": 5578
+              }
+            ]
+          },
+          {
+            "common_picture_progress_ms": 17000,
+            "common_progress_end_ms": 18000,
+            "common_progress_start_ms": 1000,
+            "window_ms": 17000,
+            "window_start_ms": 1000,
+            "worker_count": 2,
+            "workers": [
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 14016,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 18000,
+                "outcome": "completed",
+                "pid": 41736,
+                "positive_intervals_in_common_window": 13,
+                "selector": "d3d11va dx:0",
+                "sound_proof_passed": true,
+                "window_pictures": 5803
+              },
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 18782,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 18782,
+                "outcome": "completed",
+                "pid": 64328,
+                "positive_intervals_in_common_window": 17,
+                "selector": "-gpu 0",
+                "sound_proof_passed": true,
+                "window_pictures": 5581
+              }
+            ]
+          }
+        ],
+        "target_encoders": [
+          "hevc_amf",
+          "hevc_nvenc"
+        ]
+      },
+      "measurement_command": [
+        "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+        "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+        "--ultra-parallel",
+        "--measure-capacity",
+        "--capacity-profile",
+        "t12-joint",
+        "--trial",
+        "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=1",
+        "--trial",
+        "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide=1"
+      ],
+      "measurement_elapsed_seconds": 216.515,
+      "measurement_exit_code": 0,
+      "measurement_stderr_tail": "",
+      "measurement_stdout_tail": "    repeat 2: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=463.97/s finish=13516ms\n  [baseline] pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide x1: passed - vendor encoder telemetry was unavailable on this host\n    aggregate verified pictures/s: 332.19, 332.38; normalized score: 1.000, 1.000\n    repeat 1: pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide=332.19/s finish=18782ms\n    repeat 2: pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide=332.38/s finish=18781ms\n  [joint] pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide x1, pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide x1: passed - vendor encoder telemetry was unavailable on this host\n    aggregate verified pictures/s: 669.47, 669.65; normalized score: 1.724, 1.724\n    repeat 1: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=341.35/s finish=14031ms; pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide=328.12/s finish=18781ms\n    repeat 2: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=341.35/s finish=14016ms; pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide=328.29/s finish=18782ms\n\nRecommended (suggestion only; not a machine maximum):\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide x1, pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide x1  normalized score=1.724\n  Selected the smallest passing vector reaching at least 90% of the best normalized score (1.724 of 1.724). This means at least this measured vector under the tested conditions, not a machine or vendor maximum.\n  Other proved passing choice: pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide x1 (slots=1, normalized score=1.000)\n  Other proved passing choice: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide x1 (slots=1, normalized score=0.999)\n\nRequested (operator-editable policy.json; kept separate from evidence):\n  total_slots=2\n  adapter_slots: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db=1, pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd=1\n  target_slots: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=1, pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide=1\n\nCoverage gaps:\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe covered\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe covered\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/portrait: no ready ordinary recipe covered\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/square: no ready ordinary recipe covered\n\nCapacity profile: t12-joint\nPolicy file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\policy.json\nEvidence file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint\\evidence-d01f0315-3f51-4167-966c-7eb0559ce177.json\nReview ID: 785839eb13c2b4853328adbbe3946008fd87f4428e791e5bb5f7912f4be29945\nMeasurement only: it does not approve the plan, inspect a Day Folder or process any recording. No Day Folder was checked. No cleanup started.\nMeasured labels above are separate from requested limits and from advertised/readiness information; no software video encoder was substituted.\nScratch cleanup: removed 3 owned file(s)\nProposal pending review/approval: this measurement did not approve capacity or process any day.",
+      "profile": "t12-joint",
+      "profile_dir": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-joint",
+      "status": "passed"
+    },
+    "pair_same_target": {
+      "flow": {
+        "policy_edit": {
+          "policy_path": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\policy.json",
+          "requested_after_edit": {
+            "adapter_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 2
+            },
+            "target_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 2
+            },
+            "total_slots": 2
+          },
+          "requested_before_edit": {
+            "adapter_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1
+            },
+            "target_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1
+            },
+            "total_slots": 1
+          }
+        },
+        "process": {
+          "actual_peak_at_seconds": 12.281,
+          "actual_peak_by_adapter": {
+            "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 2
+          },
+          "actual_peak_by_encoder": {
+            "hevc_amf": 2
+          },
+          "actual_peak_video": 2,
+          "command": [
+            "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+            "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+            "--ultra-parallel",
+            "--process",
+            "--capacity-profile",
+            "t12-pair",
+            "C:\\ProgramData\\OpenCode 19-12 pair-dab82207\\verify 12-pair-Clips-20260105"
+          ],
+          "cross_adapter_overlaps": [],
+          "day_folder": "C:\\ProgramData\\OpenCode 19-12 pair-dab82207\\verify 12-pair-Clips-20260105",
+          "day_note_excerpt": [
+            "FIXED     Cara_20260105_100600.mp4  single-clip, 3.0 seconds",
+            "RECYCLED  Cara/Cara_20260105_100600.mp4",
+            "FIXED     Ben_20260105_100500.mp4  single-clip, 2.0 seconds",
+            "RECYCLED  Ben/Ben_20260105_100500.mp4",
+            "MERGED    Ava_20260105_100000.mp4  from 3 Clips, 120.0 seconds",
+            "RECYCLED  Ava/Ava_20260105_100000.mp4",
+            "RECYCLED  Ava/Ava_20260105_100100.mp4",
+            "RECYCLED  Ava/Ava_20260105_100200.mp4",
+            "PROMOTED  Cara_20260105_100600.mp4  Cara: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.",
+            "PROMOTED  Ben_20260105_100500.mp4  Ben: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.",
+            "PROMOTED  Ava_20260105_100000.mp4  Ava: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.",
+            "SUMMARY   day=2026-01-05 people=3 fixed=2 merged=1 recycled=5 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=3",
+            "SUMMARY   Day:            2026-01-05",
+            "SUMMARY   People:         3 (all finished)",
+            "SUMMARY   Files fixed:    2",
+            "SUMMARY   Files merged:   1",
+            "SUMMARY   Files recycled: 5",
+            "SUMMARY   Files skipped:  0",
+            "SUMMARY   Healed days:    0",
+            "SUMMARY   Settled days:   0",
+            "SUMMARY   Picture:        Ava - wide frame 1280x720, picture H.265",
+            "SUMMARY   Picture:        Ben - wide frame 1280x720, picture H.265",
+            "SUMMARY   Picture:        Cara - wide frame 1280x720, picture H.264 (the recorder's own, copied untouched)",
+            "SUMMARY   screen Clips left untouched: 0",
+            "SUMMARY   Day files at the top: 3",
+            "SUMMARY   Exact groups:   3",
+            "SUMMARY   Group:          Cara - new result (Cara_20260105_100600.mp4)",
+            "SUMMARY   Group:          Ben - new result (Ben_20260105_100500.mp4)",
+            "SUMMARY   Group:          Ava - new result (Ava_20260105_100000.mp4)",
+            "SUMMARY   Folders recycled: 3"
+          ],
+          "disposable_root": "C:\\ProgramData\\OpenCode 19-12 pair-dab82207",
+          "disposable_root_removed": true,
+          "early_publication": {
+            "long_group_final_seen_seconds": 27.625,
+            "long_group_last_encode_end_seconds": 21.125,
+            "short_group_final_seen_seconds": 13.593,
+            "short_published_before_long_last_encode_end": true,
+            "short_published_before_long_unfinished": true
+          },
+          "effective_limits": {
+            "adapter_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 2
+            },
+            "target_slots": {
+              "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 2
+            },
+            "total_slots": 2
+          },
+          "elapsed_seconds": 31.796,
+          "encoder_intervals": [
+            {
+              "adapter_key": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "encoder": "hevc_amf",
+              "end_seconds": 12.843,
+              "person": "Ben",
+              "pid": null,
+              "reported_duration_seconds": 0.56,
+              "source": "application encode log",
+              "source_basename": "Ben_20260105_100500.mp4",
+              "start_seconds": 12.281,
+              "status": 0
+            },
+            {
+              "adapter_key": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "encoder": "hevc_amf",
+              "end_seconds": 17.484,
+              "person": "Ava",
+              "pid": null,
+              "reported_duration_seconds": 5.2,
+              "source": "application encode log",
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 12.281,
+              "status": 0
+            },
+            {
+              "adapter_key": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "encoder": "hevc_amf",
+              "end_seconds": 18.265,
+              "person": "Ava",
+              "pid": null,
+              "reported_duration_seconds": 5.42,
+              "source": "application encode log",
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 12.843,
+              "status": 0
+            },
+            {
+              "adapter_key": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "encoder": "hevc_amf",
+              "end_seconds": 21.125,
+              "person": "Ava",
+              "pid": null,
+              "reported_duration_seconds": 3.64,
+              "source": "application encode log",
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 17.484,
+              "status": 0
+            }
+          ],
+          "exit_code": 0,
+          "final_after_encode": {
+            "Ava_20260105_100000.mp4": {
+              "after_last_encode": true,
+              "encode_count": 3,
+              "final_seen_seconds": 27.625,
+              "last_encode_end_seconds": 21.125
+            },
+            "Ben_20260105_100500.mp4": {
+              "after_last_encode": true,
+              "encode_count": 1,
+              "final_seen_seconds": 13.593,
+              "last_encode_end_seconds": 12.843
+            },
+            "Cara_20260105_100600.mp4": {
+              "after_last_encode": true,
+              "encode_count": 0,
+              "final_seen_seconds": 12.14,
+              "last_encode_end_seconds": null
+            }
+          },
+          "final_name_first_seen_seconds": {
+            "Ava_20260105_100000.mp4": 27.625,
+            "Ben_20260105_100500.mp4": 13.593,
+            "Cara_20260105_100600.mp4": 12.14
+          },
+          "generated_clips": [
+            {
+              "colour": "0xE02020",
+              "frequency": 440,
+              "height": 540,
+              "name": "Ava_20260105_100000.mp4",
+              "person": "Ava",
+              "pictures": 1200,
+              "seconds": 40,
+              "width": 960
+            },
+            {
+              "colour": "0x20C020",
+              "frequency": 660,
+              "height": 540,
+              "name": "Ava_20260105_100100.mp4",
+              "person": "Ava",
+              "pictures": 1200,
+              "seconds": 40,
+              "width": 960
+            },
+            {
+              "colour": "0x2020E0",
+              "frequency": 880,
+              "height": 540,
+              "name": "Ava_20260105_100200.mp4",
+              "person": "Ava",
+              "pictures": 1200,
+              "seconds": 40,
+              "width": 960
+            },
+            {
+              "colour": "0xE0C020",
+              "frequency": 520,
+              "height": 540,
+              "name": "Ben_20260105_100500.mp4",
+              "person": "Ben",
+              "pictures": 60,
+              "seconds": 2,
+              "width": 960
+            },
+            {
+              "colour": "0xE0E0E0",
+              "frequency": 600,
+              "height": 720,
+              "name": "Cara_20260105_100600.mp4",
+              "person": "Cara",
+              "pictures": 90,
+              "seconds": 3,
+              "width": 1280
+            }
+          ],
+          "interval_source": "application encode log",
+          "monitored_process_intervals": [
+            {
+              "encoder": "hevc_amf",
+              "end_seconds": 17.5,
+              "pid": 75804,
+              "source_basename": "Ava_20260105_100100.mp4",
+              "start_seconds": 12.343
+            },
+            {
+              "encoder": "hevc_amf",
+              "end_seconds": 12.875,
+              "pid": 84372,
+              "source_basename": "Ben_20260105_100500.mp4",
+              "start_seconds": 12.39
+            },
+            {
+              "encoder": "hevc_amf",
+              "end_seconds": 18.312,
+              "pid": 89568,
+              "source_basename": "Ava_20260105_100000.mp4",
+              "start_seconds": 12.875
+            },
+            {
+              "encoder": "hevc_amf",
+              "end_seconds": 21.125,
+              "pid": 126360,
+              "source_basename": "Ava_20260105_100200.mp4",
+              "start_seconds": 17.5
+            }
+          ],
+          "note_line_first_seen_seconds": {
+            "COMPLETE  2026-12-28T20:11:04": 31.734,
+            "FIXED     Ben_20260105_100500.mp4  single-clip, 2.0 seconds": 14.218,
+            "FIXED     Cara_20260105_100600.mp4  single-clip, 3.0 seconds": 12.703,
+            "MERGED    Ava_20260105_100000.mp4  from 3 Clips, 120.0 seconds": 30.75,
+            "PROMOTED  Ava_20260105_100000.mp4  Ava: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.": 31.468,
+            "PROMOTED  Ben_20260105_100500.mp4  Ben: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.": 31.468,
+            "PROMOTED  Cara_20260105_100600.mp4  Cara: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.": 31.468,
+            "RECYCLED  Ava/Ava_20260105_100000.mp4": 30.796,
+            "RECYCLED  Ava/Ava_20260105_100100.mp4": 30.828,
+            "RECYCLED  Ava/Ava_20260105_100200.mp4": 30.859,
+            "RECYCLED  Ben/Ben_20260105_100500.mp4": 14.265,
+            "RECYCLED  Cara/Cara_20260105_100600.mp4": 12.796,
+            "SUMMARY   A Clip always ends where the recorder died; nothing after that moment exists. A short Clip means the recorder stopped, not that the cleanup lost something.": 31.687,
+            "SUMMARY   A healed day file contains only the parts that could be read; the day note says how much is missing.": 31.687,
+            "SUMMARY   Day complete:   yes": 31.687,
+            "SUMMARY   Day files at the top: 3": 31.687,
+            "SUMMARY   Day:            2026-01-05": 31.687,
+            "SUMMARY   Exact groups:   3": 31.687,
+            "SUMMARY   Files fixed:    2": 31.687,
+            "SUMMARY   Files merged:   1": 31.687,
+            "SUMMARY   Files recycled: 5": 31.687,
+            "SUMMARY   Files skipped:  0": 31.687,
+            "SUMMARY   Folder closeout: Ava - folder recycled": 31.687,
+            "SUMMARY   Folder closeout: Ben - folder recycled": 31.687,
+            "SUMMARY   Folder closeout: Cara - folder recycled": 31.687,
+            "SUMMARY   Folders recycled: 3": 31.687,
+            "SUMMARY   Group:          Ava - new result (Ava_20260105_100000.mp4)": 31.687,
+            "SUMMARY   Group:          Ben - new result (Ben_20260105_100500.mp4)": 31.687,
+            "SUMMARY   Group:          Cara - new result (Cara_20260105_100600.mp4)": 31.687,
+            "SUMMARY   Healed days:    0": 31.687,
+            "SUMMARY   People:         3 (all finished)": 31.687,
+            "SUMMARY   Picture:        Ava - wide frame 1280x720, picture H.265": 31.687,
+            "SUMMARY   Picture:        Ben - wide frame 1280x720, picture H.265": 31.687,
+            "SUMMARY   Picture:        Cara - wide frame 1280x720, picture H.264 (the recorder's own, copied untouched)": 31.687,
+            "SUMMARY   Settled days:   0": 31.687,
+            "SUMMARY   day=2026-01-05 people=3 fixed=2 merged=1 recycled=5 skipped=0 screen-clips=0 complete=yes healed=0 missing=0 lost=0 promoted=3": 31.687,
+            "SUMMARY   screen Clips left untouched: 0": 31.687
+          },
+          "original_person_folders_remaining": [],
+          "output_verification": {
+            "files": {
+              "Ava_20260105_100000.mp4": {
+                "audio_codec": "aac",
+                "channels": 2,
+                "decode_exit_code": 0,
+                "decoded_pictures": 3600,
+                "duration_seconds": 120.0,
+                "height": 720,
+                "order_samples": [
+                  {
+                    "at_seconds": 20,
+                    "expected": "red",
+                    "matches": true,
+                    "observed": "red",
+                    "rgb": [
+                      239,
+                      49,
+                      29
+                    ]
+                  },
+                  {
+                    "at_seconds": 60,
+                    "expected": "green",
+                    "matches": true,
+                    "observed": "green",
+                    "rgb": [
+                      19,
+                      166,
+                      25
+                    ]
+                  },
+                  {
+                    "at_seconds": 100,
+                    "expected": "blue",
+                    "matches": true,
+                    "observed": "blue",
+                    "rgb": [
+                      27,
+                      42,
+                      230
+                    ]
+                  }
+                ],
+                "path_name": "Ava_20260105_100000.mp4",
+                "present": true,
+                "sample_rate": "48000",
+                "sound": {
+                  "exit_code": 0,
+                  "max_volume_db": -0.5,
+                  "non_silent": true
+                },
+                "video_codec": "hevc",
+                "width": 1280
+              },
+              "Ben_20260105_100500.mp4": {
+                "audio_codec": "aac",
+                "channels": 2,
+                "decode_exit_code": 0,
+                "decoded_pictures": 60,
+                "duration_seconds": 2.0,
+                "height": 720,
+                "order_samples": [
+                  {
+                    "at_seconds": 1,
+                    "expected": "yellow",
+                    "matches": true,
+                    "observed": "yellow",
+                    "rgb": [
+                      226,
+                      183,
+                      23
+                    ]
+                  }
+                ],
+                "path_name": "Ben_20260105_100500.mp4",
+                "present": true,
+                "sample_rate": "48000",
+                "sound": {
+                  "exit_code": 0,
+                  "max_volume_db": -0.6,
+                  "non_silent": true
+                },
+                "video_codec": "hevc",
+                "width": 1280
+              },
+              "Cara_20260105_100600.mp4": {
+                "audio_codec": "aac",
+                "channels": 2,
+                "decode_exit_code": 0,
+                "decoded_pictures": 90,
+                "duration_seconds": 3.0,
+                "height": 720,
+                "order_samples": [
+                  {
+                    "at_seconds": 1.5,
+                    "expected": "white",
+                    "matches": true,
+                    "observed": "white",
+                    "rgb": [
+                      223,
+                      223,
+                      223
+                    ]
+                  }
+                ],
+                "path_name": "Cara_20260105_100600.mp4",
+                "present": true,
+                "sample_rate": "48000",
+                "sound": {
+                  "exit_code": 0,
+                  "max_volume_db": -0.6,
+                  "non_silent": true
+                },
+                "video_codec": "h264",
+                "width": 1280
+              }
+            },
+            "problems": [],
+            "status": "passed"
+          },
+          "problems": [],
+          "remaining_day_top_level": [
+            "Ava_20260105_100000.mp4",
+            "Ben_20260105_100500.mp4",
+            "Cara_20260105_100600.mp4",
+            "cleanup-day.txt",
+            "cleanup-promotion.json"
+          ],
+          "same_target_overlaps": [
+            {
+              "cross_adapter": false,
+              "first_adapter": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "first_encoder": "hevc_amf",
+              "first_pid": null,
+              "overlap_seconds": 0.562,
+              "same_target": true,
+              "second_adapter": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "second_encoder": "hevc_amf",
+              "second_pid": null
+            },
+            {
+              "cross_adapter": false,
+              "first_adapter": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "first_encoder": "hevc_amf",
+              "first_pid": null,
+              "overlap_seconds": 4.641,
+              "same_target": true,
+              "second_adapter": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "second_encoder": "hevc_amf",
+              "second_pid": null
+            },
+            {
+              "cross_adapter": false,
+              "first_adapter": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "first_encoder": "hevc_amf",
+              "first_pid": null,
+              "overlap_seconds": 0.781,
+              "same_target": true,
+              "second_adapter": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+              "second_encoder": "hevc_amf",
+              "second_pid": null
+            }
+          ],
+          "staging_scratch_dirs_observed": [
+            ".daycleanup-tmp-ultra-e6dd572a-Ava-d655fa3885-a1-74200249",
+            ".daycleanup-tmp-ultra-e6dd572a-Ben-a57d60121a-a1-c1520f79",
+            ".daycleanup-tmp-ultra-e6dd572a-Cara-bc1b56914d-a1-182b22b7"
+          ],
+          "staging_scratch_files_observed_count": 10,
+          "staging_scratch_files_remaining": [],
+          "status": "passed",
+          "stderr": "",
+          "stdout": "2026-12-28 20:10:37,906 [WARNING] Invalid integer '0': Non-positive value. Using default 0.\n2026-12-28 20:10:37,909 [INFO] The Processing Gate is off: nothing is holding the processing.\n2026-12-28 20:10:41,705 [INFO] Cleaning the Day Folder of 2026-01-05: 3 Person Folder(s), 5 Clip(s) to handle. Screen Clips are never touched and are counted in the summary.\n2026-12-28 20:10:41,705 [INFO] Free space on the day's drive: 330.1 GiB.\n2026-12-28 20:10:45,058 [INFO] Ava: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2c5ede95-copy-01-.daycleanup-tmp-2c5ede95-Ava_20260105_100000.mp4 at 335872.656.\n2026-12-28 20:10:45,059 [INFO] Ben: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-c9fe2c9d-Ben_20260105_100500.mp4 at 335872.656.\n2026-12-28 20:10:45,618 [INFO] Ben: hardware encode ended on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-c9fe2c9d-Ben_20260105_100500.mp4 at 335873.218 (status 0, 0.56s).\n2026-12-28 20:10:45,619 [INFO] Ava: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2c15228e-copy-01-.daycleanup-tmp-2c15228e-Ava_20260105_100000.mp4 at 335873.218.\n2026-12-28 20:10:50,257 [INFO] Ava: hardware encode ended on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2c5ede95-copy-01-.daycleanup-tmp-2c5ede95-Ava_20260105_100000.mp4 at 335877.859 (status 0, 5.20s).\n2026-12-28 20:10:50,258 [INFO] Ava: hardware encode started on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-70556dbc-copy-01-.daycleanup-tmp-70556dbc-Ava_20260105_100000.mp4 at 335877.859.\n2026-12-28 20:10:51,038 [INFO] Ava: hardware encode ended on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-2c15228e-copy-01-.daycleanup-tmp-2c15228e-Ava_20260105_100000.mp4 at 335878.640 (status 0, 5.42s).\n2026-12-28 20:10:53,902 [INFO] Ava: hardware encode ended on AMD RadeonT 660M [PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041] via AMF (hevc_amf, d3d11va dx:0) for .daycleanup-tmp-70556dbc-copy-01-.daycleanup-tmp-70556dbc-Ava_20260105_100000.mp4 at 335881.500 (status 0, 3.64s).\n2026-12-28 20:11:04,219 [INFO] Cara: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.\n2026-12-28 20:11:04,234 [INFO] Ben: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.\n2026-12-28 20:11:04,239 [INFO] Ava: the day file passed every check, so it is now at the top of the day folder \"verify 12-pair-Clips-20260105\" and her folder is in the recycle bin.\nDay summary\n  Day:            2026-01-05\n  People:         3 (all finished)\n  Files fixed:    2\n  Files merged:   1\n  Files recycled: 5\n  Files skipped:  0\n  Healed days:    0\n  Settled days:   0\n  Picture:        Ava - wide frame 1280x720, picture H.265\n  Picture:        Ben - wide frame 1280x720, picture H.265\n  Picture:        Cara - wide frame 1280x720, picture H.264 (the recorder's own, copied untouched)\n  screen Clips left untouched: 0\n  Day files at the top: 3\n  Exact groups:   3\n  Group:          Cara - new result (Cara_20260105_100600.mp4)\n  Group:          Ben - new result (Ben_20260105_100500.mp4)\n  Group:          Ava - new result (Ava_20260105_100000.mp4)\n  Folders recycled: 3\n  Folder closeout: Cara - folder recycled\n  Folder closeout: Ben - folder recycled\n  Folder closeout: Ava - folder recycled\n  Day complete:   yes\n  A Clip always ends where the recorder died; nothing after that moment exists. A short Clip means the recorder stopped, not that the cleanup lost something.\n  A healed day file contains only the parts that could be read; the day note says how much is missing.\nDay complete:   yes.\n",
+          "within_effective_limits": true
+        },
+        "profile": "t12-pair",
+        "review_and_approval": {
+          "approval": {
+            "command": [
+              "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+              "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+              "--ultra-parallel",
+              "--approve-capacity",
+              "95b986d7479b0718f493e691bd754da7b24ea514c4d51bd272dea1211d4d8077",
+              "--capacity-profile",
+              "t12-pair"
+            ],
+            "elapsed_seconds": 0.625,
+            "exit_code": 0,
+            "stderr_tail": "",
+            "stdout_tail": "Policy file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\policy.json\nEvidence file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\evidence-1613b1e3-19c8-4a8c-a677-e4af10c22504.json\nReview ID: 95b986d7479b0718f493e691bd754da7b24ea514c4d51bd272dea1211d4d8077\nMeasured labels above are separate from requested limits and from advertised/readiness information; no software video encoder was substituted.\n\nCompatibility with this machine right now:\n  current hardware, driver, tool and recipe identities agree; every enabled target resolves to a positive physical binding.\n\nUncovered adapter/Box recipes (current machine):\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe measured (uncovered)\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/wide: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/portrait: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/square: no ready ordinary recipe measured (uncovered)\n\nRequested limits validation:\n  positive request covered by one passing joint vector; target, adapter, total and shared-domain limits are respected.\n\nApproval receipt:\n  Approval file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\approval.json\n  Status: approved at 2026-12-28T12:10:31Z for this exact review ID\n  Approval recorded atomically; no prompt and no processing started.\n\nReady: the approval receipt matches this exact request. This review changes nothing; no Day Folder was checked and no cleanup started.\nNext step: run --ultra-parallel --process DAY_FOLDER explicitly. No Day Folder was checked and no cleanup started."
+          },
+          "problems": [],
+          "review": {
+            "command": [
+              "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+              "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+              "--ultra-parallel",
+              "--review-capacity",
+              "--capacity-profile",
+              "t12-pair"
+            ],
+            "elapsed_seconds": 0.734,
+            "exit_code": 1,
+            "stderr_tail": "",
+            "stdout_tail": "  adapter pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd: identified but not selected/measured (beyond the first four ready adapters or no ready recipe)\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe covered\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe covered\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide: recommended 1 of the planned ceiling 2\n\nCapacity profile: t12-pair\nPolicy file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\policy.json\nEvidence file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\evidence-1613b1e3-19c8-4a8c-a677-e4af10c22504.json\nReview ID: 95b986d7479b0718f493e691bd754da7b24ea514c4d51bd272dea1211d4d8077\nMeasured labels above are separate from requested limits and from advertised/readiness information; no software video encoder was substituted.\n\nCompatibility with this machine right now:\n  current hardware, driver, tool and recipe identities agree; every enabled target resolves to a positive physical binding.\n\nUncovered adapter/Box recipes (current machine):\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe measured (uncovered)\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/wide: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/portrait: no ready ordinary recipe measured (uncovered)\n  pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/square: no ready ordinary recipe measured (uncovered)\n\nRequested limits validation:\n  positive request covered by one passing joint vector; target, adapter, total and shared-domain limits are respected.\n\nApproval receipt:\n  Approval file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\approval.json\n  Status: absent (pending explicit approval of this exact review ID)\n  Next step: approve this exact review ID with --approve-capacity, then request --process for one Day Folder.\n\nReview complete; approval pending. No Day Folder was checked. No cleanup started."
+          },
+          "review_id": "95b986d7479b0718f493e691bd754da7b24ea514c4d51bd272dea1211d4d8077",
+          "review_pending_expected": true,
+          "status": "passed"
+        },
+        "status": "passed"
+      },
+      "measured_environment": {
+        "adapters": {
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": {
+            "cuda_selector": null,
+            "device_id": 5761,
+            "driver_id": "{4d36e968-e325-11ce-bfc1-08002be10318}\\0001",
+            "driver_version": "32.0.21045.35002",
+            "dxgi_selector": 0,
+            "luid": [
+              65485,
+              0
+            ],
+            "pnp_id": "PCI\\VEN_1002&DEV_1681&SUBSYS_3AF817AA&REV_C9\\4&23FBA460&0&0041",
+            "vendor_id": 4098
+          },
+          "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": {
+            "cuda_selector": 0,
+            "device_id": 9634,
+            "driver_id": "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000",
+            "driver_version": "32.0.16.1062",
+            "dxgi_selector": 1,
+            "luid": [
+              73543,
+              0
+            ],
+            "pnp_id": "PCI\\VEN_10DE&DEV_25A2&SUBSYS_3AF817AA&REV_A1\\4&916989F&0&0009",
+            "vendor_id": 4318
+          }
+        },
+        "fixture_generator": "ffmpeg-lavfi-gradients-testsrc2-v2",
+        "fixture_generator_version": 2,
+        "host_id": "HZK-PC",
+        "plan_strategy_name": "explicit-cumulative",
+        "recommendation": {
+          "normalized_score": 0.9906291814997144,
+          "reason": "Selected the smallest passing vector reaching at least 90% of the best normalized score (0.991 of 0.997). This means at least this measured vector under the tested conditions, not a machine or vendor maximum. A larger passing choice is also recorded.",
+          "vector": {
+            "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1
+          }
+        },
+        "targets": {
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": {
+            "adapter_key": "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db",
+            "backend": "AMF",
+            "box": "wide",
+            "encoder": "hevc_amf",
+            "readiness": "ready",
+            "reason": "serial one-job readiness passed",
+            "recipe_digest": "94fb5ba0f7181319743a9122e5543141f99d9aabd80e0f72162342a14bb72623",
+            "selector": "d3d11va dx:0"
+          }
+        },
+        "tool": {
+          "digest": "05f4251bce9293c2ab492cb17ca7724a0ffd0d06c881ba2ee83b82a89c2fc740",
+          "path": "ffmpeg",
+          "version": "ffmpeg version 9.0-full_build-www.gyan.dev"
+        },
+        "trial_ceiling": {
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 2
+        },
+        "windows_build": "Windows 11 10.0.26200"
+      },
+      "measurement_checks": {
+        "distinct_physical_adapters_covered": [
+          "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db"
+        ],
+        "explicit_binding_all_workers": true,
+        "genuine_overlapping_picture_progress": true,
+        "independent_full_output_proofs": true,
+        "passed": true,
+        "passed_trial_for_expected_vector": true,
+        "positive_binding_rows": true,
+        "repeat_summaries": [
+          {
+            "common_picture_progress_ms": 25797,
+            "common_progress_end_ms": 26797,
+            "common_progress_start_ms": 1000,
+            "window_ms": 25797,
+            "window_start_ms": 1000,
+            "worker_count": 2,
+            "workers": [
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 26797,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 26797,
+                "outcome": "completed",
+                "pid": 141544,
+                "positive_intervals_in_common_window": 26,
+                "selector": "d3d11va dx:0",
+                "sound_proof_passed": true,
+                "window_pictures": 5890
+              },
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 26797,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 26797,
+                "outcome": "completed",
+                "pid": 128384,
+                "positive_intervals_in_common_window": 26,
+                "selector": "d3d11va dx:0",
+                "sound_proof_passed": true,
+                "window_pictures": 5898
+              }
+            ]
+          },
+          {
+            "common_picture_progress_ms": 25782,
+            "common_progress_end_ms": 26782,
+            "common_progress_start_ms": 1000,
+            "window_ms": 25782,
+            "window_start_ms": 1000,
+            "worker_count": 2,
+            "workers": [
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 26782,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 26782,
+                "outcome": "completed",
+                "pid": 108928,
+                "positive_intervals_in_common_window": 26,
+                "selector": "d3d11va dx:0",
+                "sound_proof_passed": true,
+                "window_pictures": 5891
+              },
+              {
+                "binding_passed": true,
+                "decode_passed": true,
+                "decoded_pictures": 6000,
+                "finish_ms": 26782,
+                "first_positive_ms": 1000,
+                "last_sample_ms": 26782,
+                "outcome": "completed",
+                "pid": 14616,
+                "positive_intervals_in_common_window": 26,
+                "selector": "d3d11va dx:0",
+                "sound_proof_passed": true,
+                "window_pictures": 5896
+              }
+            ]
+          }
+        ],
+        "target_encoders": [
+          "hevc_amf"
+        ]
+      },
+      "measurement_command": [
+        "C:\\Users\\user\\Documents\\tg-ui-automation\\.venv\\Scripts\\python.exe",
+        "C:\\Users\\user\\.local\\share\\opencode\\worktree\\66246c\\ticket-19-12\\daily_cleanup.py",
+        "--ultra-parallel",
+        "--measure-capacity",
+        "--capacity-profile",
+        "t12-pair",
+        "--trial",
+        "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=2"
+      ],
+      "measurement_elapsed_seconds": 194.797,
+      "measurement_exit_code": 0,
+      "measurement_stderr_tail": "",
+      "measurement_stdout_tail": "Measured together (all children released into a common window):\n  [baseline] pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide x1: passed - vendor encoder telemetry was unavailable on this host\n    aggregate verified pictures/s: 454.18, 462.77; normalized score: 0.991, 1.009\n    repeat 1: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=454.18/s finish=13766ms\n    repeat 2: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=462.77/s finish=13516ms\n  [joint] pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide x2: passed - vendor encoder telemetry was unavailable on this host\n    aggregate verified pictures/s: 456.95, 457.18; normalized score: 0.997, 0.997\n    repeat 1: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=228.32/s finish=26797ms; pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=228.63/s finish=26797ms\n    repeat 2: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=228.49/s finish=26782ms; pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=228.69/s finish=26782ms\n\nRecommended (suggestion only; not a machine maximum):\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide x1  normalized score=0.991\n  Selected the smallest passing vector reaching at least 90% of the best normalized score (0.991 of 0.997). This means at least this measured vector under the tested conditions, not a machine or vendor maximum. A larger passing choice is also recorded.\n  Targets omitted or not fully covered by this recommendation: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide\n  Other proved passing choice: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide x2 (slots=2, normalized score=0.997)\n\nRequested (operator-editable policy.json; kept separate from evidence):\n  total_slots=1\n  adapter_slots: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db=1\n  target_slots: pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide=1\n\nCoverage gaps:\n  adapter pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd: identified but not selected/measured (beyond the first four ready adapters or no ready recipe)\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/portrait: no ready ordinary recipe covered\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/square: no ready ordinary recipe covered\n  pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide: recommended 1 of the planned ceiling 2\n\nCapacity profile: t12-pair\nPolicy file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\policy.json\nEvidence file: C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair\\evidence-1613b1e3-19c8-4a8c-a677-e4af10c22504.json\nReview ID: 798006068f1d991349cf89a6f9902d86866708e6475b7b59e9b7b3a8f22c15e7\nMeasurement only: it does not approve the plan, inspect a Day Folder or process any recording. No Day Folder was checked. No cleanup started.\nMeasured labels above are separate from requested limits and from advertised/readiness information; no software video encoder was substituted.\nScratch cleanup: removed 3 owned file(s)\nProposal pending review/approval: this measurement did not approve capacity or process any day.",
+      "profile": "t12-pair",
+      "profile_dir": "C:\\Users\\user\\AppData\\Local\\Temp\\opencode\\verify19-gpu-61488-96951636\\local\\TelegramAutomator\\CleanupCapacity\\t12-pair",
+      "status": "passed"
+    }
+  },
+  "started_utc": "2026-12-28T12:07:09Z",
+  "ticket": "19-12 live GPU overlap and operator flow",
+  "unverified": []
+}

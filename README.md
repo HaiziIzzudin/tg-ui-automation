@@ -519,6 +519,71 @@ Follow these steps to clean one day safely and understand what stays.
 8. Know the exit codes: `0` complete or ready, `1` stopped/refused/unfinished or not ready, `2` bad input or bad/CPU encoder pin under `--hardware-only`.
 9. Know what is not yet live-verified: Intel QSV hardware and pairs of identical-model physical GPUs. The live two-adapter record on this machine covers one AMD AMF adapter and one NVIDIA NVENC adapter; see `docs/verification/18-cleanup-hardware-encoding-live.md`.
 
+### Step 3B - Use ultra-parallel hardware cleanup (manual, reviewed capacity)
+
+1. Know what it is: `--ultra-parallel` is a separate manual Windows mode for one invocation. It does not change normal cleanup, automatic cleanup, `--hardware-only`, `--encoder`, Android or any saved setting. There is no software video fallback in this mode and it never falls back to a software encoder. Remove `--ultra-parallel` to return to the old modes. It never combines with `--hardware-only`, `--check`, `--check-cleanup`, `--encoder` or `--merge-leftovers`; those combinations end with code `2`.
+2. Ask for help first. Help prints examples before any hardware probe and writes nothing:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --help
+   ```
+
+3. Identify hardware only. This lists physical adapters, candidate target keys and skip reasons. It says **Identification only - no cleanup started**, does not benchmark, does not inspect a Day Folder, writes no profile and writes no log:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel
+   ```
+
+4. Measure disposable samples. This runs a bounded benchmark on generated sample media only, writes a proposed capacity profile and prints the comparison, requested limits and a review ID. It never measures or processes your recordings. The profile is stored under `%LOCALAPPDATA%\TelegramAutomator\CleanupCapacity\NAME\`; `default` is used when `--capacity-profile` is omitted. Repeat the command to refresh an old or changed measurement; refresh never keeps an old approval:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --measure-capacity --capacity-profile my-gpu
+   ```
+
+   To measure a specific tested vector (for example two encodes of the same target, or two adapters together), add one or more `--trial TARGET=COUNT` arguments using the target keys from identification. A measured pass at two means "at least two under these tested conditions", never a machine maximum or a promise of a speedup.
+
+5. Optionally edit `policy.json` and run the read-only review. `policy.json` is the only editable file; never edit the evidence file, `measurement_id` or `evidence_digest`. The three caps are `total_slots`, `adapter_slots` and `target_slots`; zero disables a row, an all-zero plan is a hold and never authorizes processing. Lowering a total or adapter cap requires lowering its dependent caps too. A realistic edit of the requested section is:
+
+   ```json
+   "requested": {
+     "total_slots": 2,
+     "adapter_slots": {
+       "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db": 1,
+       "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd": 1
+     },
+     "target_slots": {
+       "pci-2e034031d045ffd945ca7fe71707aa6bb79d012508174221ed0064519f0bc2db/hevc_amf/wide": 1,
+       "pci-68a45cf1fe2ba4bd6c37c8fa6a86bf76b5db5c920fa7c6e3ff7eb74a975288bd/hevc_nvenc/wide": 1
+     }
+   }
+   ```
+
+   The review is optional when you already have the review ID for that exact request, and useful after an edit. It changes nothing and is the only way to see the new review ID after an edit:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --review-capacity --capacity-profile my-gpu
+   ```
+
+   Editing a real limit or refreshing the measurement invalidates the old approval. Formatting and explicit zero entries do not. An unsupported request is refused with the exact field conflict; it is never silently clamped.
+
+6. Approve that exact review ID once. Approval records your review of those exact limits and evidence, writes a receipt, touches no Day Folder and starts nothing:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --approve-capacity REVIEW_ID --capacity-profile my-gpu
+   ```
+
+7. Process one chosen Day Folder explicitly. The processing command checks the identification gate first: valid readable files, matching current approval, positive jointly proved limits, compatible machine and fresh serial binding of every enabled target, before it looks at the Day Folder. It never measures, approves or falls back to software video on its own:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --process --capacity-profile my-gpu "D:\Videos\Recordings-20261201\Clips-20260105"
+   ```
+
+8. Know the difference between the identification gate and the Processing Gate. The identification gate checks capacity files, approval and fresh hardware binding; it does not check whether recordings are running. The separate Processing Gate still decides when cleanup work may proceed under the schedule/recording rule. Approval does not disable the Processing Gate, recording safety or the disk floor; it never unlocks them. If recordings are active, the gate holds new work; a safe admitted cohort may finish and then a fresh light interval is required.
+9. Know what the run does and reports: eligible groups from the whole day enter one bounded queue. Each group is worked in private scratch inside the day, joined in source order, proved, moved to its final name, proved again, recorded in the day note, and only then are authorized Originals recycled. A short group can finish and publish while a longer group is still working. The summary separates "Identification only", "ready without processing" (measurement/review/approval), "finished", "published; disposal pending" and "unfinished". Exit codes: `0` ready or finished, `1` hold/unfinished/not approved/pending, `2` malformed command or invalid capacity file.
+10. Know unsupported recipes and busy hardware. A target covers only its exact physical adapter, encoder, Day Box recipe and binding. A different Box or a special picture-writing repair without measured coverage stays unfinished with its Originals kept; a copy-only group can still finish. If another program makes an encoder busy, fresh grants in that adapter or shared domain close, healthy children finish, unrelated work continues, and after a 10-second cooldown one counted trial may continue at a lower ceiling. Repeat refusal or lost binding parks that domain for this run. A busy device is not a damaged Clip and never causes a silent switch to another adapter or software.
+11. Know pending disposal. If a final file has passed proof, been moved to its final name and recorded, but recycling an Original or folder is blocked, the result stays published and the summary says disposal pending. A later run can retry the authorized disposal after fresh proof; it never rebuilds or discards the proved final file.
+12. See the full step-by-step guide and live evidence in `docs/verification/19-live-gpu-and-operator-guide.md`. Not live-verified here: Intel QSV, identical-model GPU pairs, and unsupported Day Box recipes beyond those recorded in that guide; treat them as unverified until measured on the machine.
+
 ### Step 4 - Satisfy the Processing Gate
 
 Before touching a Clip, and again between people, the cleanup asks the Processing Gate whether it may begin and may keep going.

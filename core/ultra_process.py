@@ -413,6 +413,10 @@ class UltraRunBoundary:
         self._pending_stage_kinds: Dict[str, set] = {}
         self._pending_turn_wait: Dict[str, float] = {}
         self._seen_groups: List[str] = []
+        # One latched target per admitted group so groups that have not yet
+        # reached their first encode do not all pick the same adapter under a
+        # joint multi-adapter plan before the first grant is active.
+        self._target_assignments: Dict[str, str] = {}
 
     # -- limits -----------------------------------------------------------
     @property
@@ -492,54 +496,145 @@ class UltraRunBoundary:
 
     def video_headroom(self, target_key: str) -> int:
         with self._lock:
-            meta = self._target_meta.get(str(target_key))
-            if meta is None:
-                return 0
-            limits = [max(0, self._total_video_limit - self._active_video_locked())]
+            return self._video_headroom_locked(str(target_key), "")
+
+    def _assigned_target_counts_locked(
+        self, exclude_group: str
+    ) -> Tuple[List[str], List[str]]:
+        exclude = str(exclude_group or "")
+        keys = [
+            str(key)
+            for group, key in self._target_assignments.items()
+            if group != exclude and str(key) in self._target_meta
+        ]
+        return keys, keys
+
+    def _video_headroom_locked(
+        self, target_key: str, exclude_group: str
+    ) -> int:
+        """Return remaining grant headroom including pending group assignments.
+
+        A group that has latched a target but has not yet obtained its first
+        video grant still reserves one place in that target, adapter, total and
+        shared-domain ceilings.  Occupancy is the larger of active video grants
+        and other groups' latch reservations so the same slot is not counted
+        twice while a group already holds a running encode.
+        """
+        key = str(target_key)
+        meta = self._target_meta.get(key)
+        if meta is None:
+            return 0
+        assigned, _ = self._assigned_target_counts_locked(exclude_group)
+        adapter = str(meta["adapter_key"])
+
+        def assigned_for(predicate) -> int:
+            return sum(1 for item in assigned if predicate(item))
+
+        assigned_total = len(assigned)
+        assigned_target = assigned_for(lambda item: item == key)
+        assigned_adapter = assigned_for(
+            lambda item: str(self._target_meta[item]["adapter_key"]) == adapter
+        )
+        limits = [
+            max(
+                0,
+                self._total_video_limit
+                - max(self._active_video_locked(), assigned_total),
+            )
+        ]
+        limits.append(
+            max(
+                0,
+                int(self._target_limits.get(key, 0))
+                - max(self._active_target_locked(key), assigned_target),
+            )
+        )
+        limits.append(
+            max(
+                0,
+                int(self._adapter_limits.get(adapter, 0))
+                - max(self._active_adapter_locked(adapter), assigned_adapter),
+            )
+        )
+        for domain in self._shared_domains:
+            if key not in domain["target_keys"]:
+                continue
+            assigned_domain = assigned_for(
+                lambda item: item in domain["target_keys"]
+            )
             limits.append(
                 max(
                     0,
-                    int(self._target_limits.get(str(target_key), 0))
-                    - self._active_target_locked(str(target_key)),
+                    int(domain["ceiling"])
+                    - max(
+                        self._active_domain_locked(domain["target_keys"]),
+                        assigned_domain,
+                    ),
                 )
             )
-            adapter = str(meta["adapter_key"])
-            limits.append(
-                max(
-                    0,
-                    int(self._adapter_limits.get(adapter, 0))
-                    - self._active_adapter_locked(adapter),
-                )
-            )
-            for domain in self._shared_domains:
-                if str(target_key) not in domain["target_keys"]:
-                    continue
-                limits.append(
-                    max(
-                        0,
-                        int(domain["ceiling"])
-                        - self._active_domain_locked(domain["target_keys"]),
-                    )
-                )
-            for runtime in self._contention_domains.values():
-                if str(target_key) not in runtime["target_keys"]:
-                    continue
-                if runtime["state"] in ("parked", "frozen"):
+        for runtime in self._contention_domains.values():
+            if key not in runtime["target_keys"]:
+                continue
+            if runtime["state"] in ("parked", "frozen"):
+                limits.append(0)
+            elif runtime["state"] == "trial":
+                if runtime.get("trial_grant_id") is not None:
                     limits.append(0)
-                elif runtime["state"] == "trial":
-                    if runtime.get("trial_grant_id") is not None:
-                        limits.append(0)
-                    else:
-                        limits.append(
-                            max(
-                                0,
-                                max(1, int(runtime.get("reduced_ceiling") or 0))
-                                - self._active_in_targets_locked(
+                else:
+                    assigned_domain = assigned_for(
+                        lambda item: item in runtime["target_keys"]
+                    )
+                    limits.append(
+                        max(
+                            0,
+                            max(1, int(runtime.get("reduced_ceiling") or 0))
+                            - max(
+                                self._active_in_targets_locked(
                                     runtime["target_keys"]
                                 ),
-                            )
+                                assigned_domain,
+                            ),
                         )
-            return min(limits) if limits else 0
+                    )
+        return min(limits) if limits else 0
+
+    def assign_target_for_box(
+        self, group_key: str, box
+    ) -> Optional[Tuple[str, object]]:
+        """Latch one target for a group, accounting for other latched groups."""
+        group = str(group_key)
+        with self._lock:
+            candidates: List[Tuple[int, int, str, object]] = []
+            for key in self.targets_for_box(box):
+                if self.target_limit(key) <= 0:
+                    continue
+                target = self.target_for_key(key)
+                if target is None:
+                    continue
+                family_rank = (
+                    0
+                    if target.codec_family == clip_normalizer.FAMILY_H265
+                    else 1
+                )
+                headroom = self._video_headroom_locked(key, group)
+                candidates.append((family_rank, -int(headroom), key, target))
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+            _rank, _headroom, key, target = candidates[0]
+            self._target_assignments[group] = key
+            return key, target
+
+    def set_target_assignment(self, group_key: str, target_key: str) -> None:
+        key = str(target_key)
+        if key not in self._target_meta:
+            return
+        with self._lock:
+            self._target_assignments[str(group_key)] = key
+
+    def release_target_assignment(self, group_key: str) -> None:
+        with self._lock:
+            self._target_assignments.pop(str(group_key), None)
 
     def _lower_limit(
         self,
@@ -1876,6 +1971,7 @@ class UltraRunBoundary:
                 return False
             self._admitted_groups.remove(key)
             self._pending_stage_kinds.pop(key, None)
+            self._target_assignments.pop(key, None)
             self._admission_events.append((key, "released"))
             self._cond.notify_all()
             self._dispatch_waiters_locked()
@@ -2147,27 +2243,9 @@ def _unfinished_outcome(
 
 
 def _select_target_for_box(
-    boundary: UltraRunBoundary, box
+    boundary: UltraRunBoundary, box, group_key: str = ""
 ) -> Optional[Tuple[str, object]]:
-    candidates: List[Tuple[int, int, str, object]] = []
-    for key in boundary.targets_for_box(box):
-        if boundary.target_limit(key) <= 0:
-            continue
-        target = boundary.target_for_key(key)
-        if target is None:
-            continue
-        family_rank = (
-            0
-            if target.codec_family == clip_normalizer.FAMILY_H265
-            else 1
-        )
-        headroom = boundary.video_headroom(key)
-        candidates.append((family_rank, -int(headroom), key, target))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    _rank, _headroom, key, target = candidates[0]
-    return key, target
+    return boundary.assign_target_for_box(group_key, box)
 
 
 def _update_attempt_target(
@@ -2368,9 +2446,10 @@ def run_planned_ultra_group(
                     attempt,
                 )
             selected = (forced_key, forced_target)
+            boundary.set_target_assignment(person, forced_key)
             _update_attempt_target(attempt, boundary, forced_target)
         else:
-            selected = _select_target_for_box(boundary, choice.box)
+            selected = _select_target_for_box(boundary, choice.box, person)
             if selected is not None:
                 _key, chosen_target = selected
                 _update_attempt_target(attempt, boundary, chosen_target)
@@ -2447,6 +2526,10 @@ def run_planned_ultra_group(
 
         sealed = ultra_staging.seal_units(clip_results)
         needs_encode = _needs_picture_encode(sealed, choice.box)
+        if not needs_encode:
+            # Copy-only and settled groups do not need an encoder slot after
+            # their survey/healing is done, so free the latch reservation.
+            boundary.release_target_assignment(person)
         _notify_stage_hook(stage_hook, "sealed", (len(sealed), bool(needs_encode)))
 
         if sealed and destination_check is not None:
@@ -4434,6 +4517,18 @@ def run_process(
             emit(f"{error}")
             emit("No Day Folder was checked and no cleanup started.")
             return EXIT_HOLD
+
+        # A processing invocation is allowed to configure the ordinary
+        # rotating cleanup log; non-processing ultra actions stay console-only
+        # and never create a log file.
+        try:
+            import daily_cleanup
+
+            configure_logging = getattr(daily_cleanup, "configure_logging", None)
+            if callable(configure_logging):
+                configure_logging()
+        except Exception as error:
+            logger.warning(f"Cleanup log could not be configured: {error}")
 
         folder_problem = env.validate_day_folder(str(day_folder))
         if folder_problem:
