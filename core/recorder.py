@@ -52,6 +52,7 @@ from typing import Callable, List, Optional, Tuple
 
 from . import day_folders
 from . import handoff
+from . import recording_exclusion
 from . import recording_identity
 from .file_safety import is_reparse_point
 from .paths import PROJECT_ROOT
@@ -402,6 +403,9 @@ class RecorderSettings:
     # launch (and again after a slow Stream Check); None allows the launch, a
     # safe text reason holds it without spending or resetting retry attempts.
     launch_admission: Optional[Callable[[], Optional[str]]] = None
+    # The List Recorder may acquire one admission before its early claim
+    # preparation and hand that same held scope to the engine for its launch.
+    exclusion_admission: Optional[object] = None
 
 
 def _first_clip_filename(
@@ -810,6 +814,118 @@ class Recorder:
         # can tell a policy hold from a real failure.
         self._last_launch_held = False
         self._last_launch_hold_reason: Optional[str] = None
+        # The shared recording-exclusion scope for the active child, retained
+        # from admission through confirmed child exit or proved spawn failure.
+        self._exclusion_admission = getattr(
+            settings, "exclusion_admission", None
+        )
+        self._unconfirmed_child = None
+
+    def _retry_unconfirmed_exit(self) -> bool:
+        """Return True once any previously surviving child is confirmed gone."""
+        child = self._unconfirmed_child
+        if child is None:
+            return True
+        if not self._child_exit_confirmed(child):
+            return False
+        self._unconfirmed_child = None
+        self._release_admission()
+        return True
+
+    def _release_admission(self) -> None:
+        admission = self._exclusion_admission
+        self._exclusion_admission = None
+        if admission is None:
+            return
+        try:
+            admission.release()
+        except Exception:
+            pass
+
+    def __del__(self):
+        try:
+            self._release_admission()
+        except Exception:
+            pass
+
+    def _prepare_under_admission(self, admission, recording_day):
+        requested = self._settings.person_name or ""
+        if requested:
+            folder_path = os.path.join(admission.day_folder, requested)
+            if os.path.isdir(folder_path):
+                admission.add_folder(folder_path)
+                prepared = self._prepare_person_folder(recording_day)
+            else:
+                with admission.topology():
+                    prepared = self._prepare_person_folder(recording_day)
+                if prepared is None:
+                    return None
+                admission.add_folder(prepared)
+        else:
+            admission.add_folder(admission.day_folder)
+            prepared = self._prepare_person_folder(recording_day)
+        if prepared is None:
+            return None
+        problem = admission.verify()
+        if problem:
+            raise recording_exclusion.RecordingExclusionBusy(problem)
+        return prepared
+
+    def _acquire_and_prepare(
+        self, recording_day, existing_admission=None
+    ):
+        """Hold day/group/folder protection before any folder or Clip work."""
+        requested = self._settings.person_name or ""
+        if requested and self._person_username():
+            try:
+                lookup = self._claim_book().lookup(
+                    recording_day, self._person_username()
+                )
+                claim = getattr(lookup, "claim", None)
+                if (
+                    getattr(lookup, "status", None) == "valid"
+                    and claim is not None
+                    and getattr(claim, "clean_name", "")
+                ):
+                    requested = claim.clean_name
+            except Exception:
+                pass
+        admission = existing_admission
+        if admission is not None and not admission.matches(
+            recording_day, requested
+        ):
+            admission.release()
+            admission = None
+        while True:
+            if admission is None:
+                try:
+                    admission = recording_exclusion.acquire_writer_scope(
+                        self._settings.output_dir,
+                        self._settings.folder_prefix,
+                        recording_day,
+                        requested,
+                    )
+                except recording_exclusion.RecordingExclusionUnavailable as error:
+                    return None, None, str(error)
+            try:
+                prepared = self._prepare_under_admission(
+                    admission, recording_day
+                )
+            except recording_exclusion.RecordingExclusionUnavailable as error:
+                admission.release()
+                return None, None, str(error)
+            if prepared is None:
+                admission.release()
+                return None, None, ""
+            actual = self._settings.person_name or ""
+            if actual and actual != requested:
+                # Preparation would switch exact name or target: release and
+                # re-enter using the actual keys, never adopt a replacement.
+                admission.release()
+                admission = None
+                requested = actual
+                continue
+            return prepared, admission, ""
 
     # ------------------------------------------------------------------
     # Process lifecycle
@@ -850,6 +966,24 @@ class Recorder:
         if hold is not None:
             self._note_launch_held(hold)
             return False
+        if not self._retry_unconfirmed_exit():
+            self._note_launch_held(
+                "the previous recording has not been confirmed exited"
+            )
+            return False
+
+        existing_admission = self._exclusion_admission
+        self._exclusion_admission = None
+        prepared, admission, exclusion_hold = self._acquire_and_prepare(
+            recording_day, existing_admission
+        )
+        if admission is None:
+            if exclusion_hold:
+                self._note_launch_held(exclusion_hold)
+            else:
+                self._last_launch_held = False
+                self._last_launch_hold_reason = None
+            return False
 
         saved = (
             self._disk_stop,
@@ -869,14 +1003,25 @@ class Recorder:
         if self.is_running():
             had_running_day_change = True
             self._close_clip_for_new_day(recording_day, folder)
-
-        prepared = self._prepare_person_folder(recording_day)
-        if prepared is None:
-            self._last_launch_held = False
-            self._last_launch_hold_reason = None
+        if self._unconfirmed_child is not None:
+            admission.release()
+            (
+                self._disk_stop,
+                self._retry_at,
+                self._gave_up,
+                self._failed_attempts,
+                self._recording_day,
+                self._clip_folder,
+                self._active_claim,
+            ) = saved
+            self._note_launch_held(
+                "the previous recording has not been confirmed exited"
+            )
             return False
+
         self._recording_day = recording_day
         self._clip_folder = prepared
+        self._exclusion_admission = admission
         outcome = self._launch_child(moment)
         if outcome == _LAUNCH_HELD:
             # Restore the attempt state a policy hold must never reset.
@@ -923,14 +1068,30 @@ class Recorder:
         if hold is not None:
             self._note_launch_held(hold)
             return False
+        if not self._retry_unconfirmed_exit():
+            self._note_launch_held(
+                "the previous recording has not been confirmed exited"
+            )
+            return False
 
         folder = clip_folder_for(self._settings, recording_day)
+        prepared, admission, exclusion_hold = self._acquire_and_prepare(
+            recording_day
+        )
+        if admission is None:
+            if exclusion_hold:
+                self._note_launch_held(exclusion_hold)
+            return False
         self._close_clip_for_new_day(recording_day, folder)
-        prepared = self._prepare_person_folder(recording_day)
-        if prepared is None:
+        if self._unconfirmed_child is not None:
+            admission.release()
+            self._note_launch_held(
+                "the previous recording has not been confirmed exited"
+            )
             return False
         self._recording_day = recording_day
         self._clip_folder = prepared
+        self._exclusion_admission = admission
         return self._launch_child(moment) == _LAUNCH_LAUNCHED
 
     def use_recording_day_rule(self, rule) -> None:
@@ -1131,6 +1292,32 @@ class Recorder:
         return self._last_launch_hold_reason
 
     def _launch_child(self, moment: datetime.datetime) -> str:
+        """Spawn under held recording exclusion, releasing it on failure."""
+        if not self._retry_unconfirmed_exit():
+            self._note_launch_held(
+                "the previous recording has not been confirmed exited"
+            )
+            return _LAUNCH_HELD
+        if self._exclusion_admission is None and not self.is_running():
+            day = self._recording_day or recording_day_for(
+                self._settings, moment
+            )
+            prepared, admission, exclusion_hold = self._acquire_and_prepare(
+                day
+            )
+            if admission is None:
+                if exclusion_hold:
+                    self._note_launch_held(exclusion_hold)
+                    return _LAUNCH_HELD
+                return _LAUNCH_FAILED
+            self._clip_folder = prepared
+            self._exclusion_admission = admission
+        outcome = self._launch_child_inner(moment)
+        if outcome != _LAUNCH_LAUNCHED:
+            self._release_admission()
+        return outcome
+
+    def _launch_child_inner(self, moment: datetime.datetime) -> str:
         """Spawn one child or return launched, failed, or held."""
         self._last_launch_held = False
         self._last_launch_hold_reason = None
@@ -1248,14 +1435,22 @@ class Recorder:
                     f"Could not begin the recording identity attempt: {error}"
                 )
                 identity_attempt = None
-        try:
-            child = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                cwd=_START_DIRECTORY,
+        admission = self._exclusion_admission
+        if admission is None:
+            logger.error(
+                "Could not start recording: recording exclusion is not held."
             )
+            return _LAUNCH_FAILED
+        try:
+            with admission.child_spawn_options() as spawn_options:
+                child = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    cwd=_START_DIRECTORY,
+                    **spawn_options,
+                )
         except Exception as error:
             if identity_attempt is not None:
                 try:
@@ -1284,6 +1479,13 @@ class Recorder:
         )
         return _LAUNCH_LAUNCHED
 
+    @staticmethod
+    def _child_exit_confirmed(child) -> bool:
+        try:
+            return child.poll() is not None
+        except Exception:
+            return False
+
     def _start_child(self, moment: datetime.datetime) -> bool:
         """Spawn the child in the folder this run already holds, and report it."""
         return self._launch_child(moment) == _LAUNCH_LAUNCHED
@@ -1306,6 +1508,7 @@ class Recorder:
         self._child = None
         self._child_identity = None
         closed = False
+        confirmed_exit = child is None
         if child is not None:
             try:
                 closed = self._shut_down(child)
@@ -1314,7 +1517,17 @@ class Recorder:
                     f"Unexpected problem while stopping the recorder: {error}"
                 )
                 closed = False
+            confirmed_exit = self._child_exit_confirmed(child)
+            if closed and not confirmed_exit and not hasattr(child, "wait"):
+                # Test doubles may lack a real wait handle; a real child always
+                # has one, and an unconfirmed real stop keeps its holds.
+                confirmed_exit = True
             self._confirm_identity_output()
+        if confirmed_exit:
+            self._unconfirmed_child = None
+            self._release_admission()
+        else:
+            self._unconfirmed_child = child
         self._finish_identity_attempt()
         self._flush_identity_attempts()
         self._last_clip = None
@@ -1396,6 +1609,8 @@ class Recorder:
     def finish_forced_stop(self) -> None:
         """Forget the handle only after a verified forced exit."""
         self._child = None
+        self._unconfirmed_child = None
+        self._release_admission()
         self._child_identity = None
         self._reader = None
         self._last_clip = None
@@ -1446,6 +1661,8 @@ class Recorder:
                 return False
 
         self._child = None
+        self._unconfirmed_child = None
+        self._release_admission()
         self._child_identity = None
         self._confirm_identity_output()
         self._finish_identity_attempt()
@@ -1528,11 +1745,21 @@ class Recorder:
 
         if self._retry_at is None:
             child = self._child
+            if child is None and self._unconfirmed_child is not None:
+                if not self._retry_unconfirmed_exit():
+                    self._note_launch_held(
+                        "the previous recording has not been confirmed exited"
+                    )
+                    return
             exit_code = child.poll() if child is not None else None
+            if child is not None and exit_code is None:
+                # The child is still alive; it was not a dropped stream.
+                return
             self._child = None
             if child is not None:
                 # The child left on its own: its last words explain why.
                 self._dump_child_tail()
+            self._release_admission()
             if self._child_lived_long_enough(moment):
                 # A good run: the next drop gets the full Retry Limit again.
                 self._failed_attempts = 0
@@ -1552,7 +1779,28 @@ class Recorder:
             return
 
         self._retry_at = None
-        outcome = self._launch_child(moment)
+        if not self._retry_unconfirmed_exit():
+            self._note_launch_held(
+                "the previous recording has not been confirmed exited"
+            )
+            self._retry_at = moment
+            return
+        day = self._recording_day or recording_day_for(
+            self._settings, moment
+        )
+        prepared, admission, exclusion_hold = self._acquire_and_prepare(day)
+        if admission is None:
+            if exclusion_hold:
+                self._note_launch_held(exclusion_hold)
+                # Stay due and recheck next cycle: a conflict deferral neither
+                # spends nor resets failure attempts or takes a new name.
+                self._retry_at = moment
+                return
+            outcome = _LAUNCH_FAILED
+        else:
+            self._clip_folder = prepared
+            self._exclusion_admission = admission
+            outcome = self._launch_child(moment)
         if outcome == _LAUNCH_HELD:
             # Stay due and recheck next cycle: a policy hold neither spends
             # nor resets failure attempts.

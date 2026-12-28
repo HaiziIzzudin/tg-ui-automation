@@ -7454,6 +7454,9 @@ class DayCleanup:
         self._day_folder = os.path.abspath(day_folder) if day_folder else None
         self._mutation_callback = mutation_guard
         self._mutation_depth = 0
+        # Set only while the controlled promotion caller holds its verified
+        # recording-exclusion scope for one authoritative finish.
+        self._active_recording_exclusion = None
         self._initial_safe_hook = None
         if self._mutation_callback is None and os.environ.get(
             "TGUI_HANDOFF_STATE_DIR"
@@ -10687,6 +10690,17 @@ class DayCleanup:
             problem = self._guard_recheck("commit")
             if problem is not None:
                 return problem
+        active_scope = getattr(self, "_active_recording_exclusion", None)
+        if active_scope is not None:
+            problem = active_scope.verify()
+            if problem:
+                return (
+                    f"{action} was deferred because recording safety could not "
+                    f"be verified: {problem}"
+                )
+            return None
+        # Uncovered callers keep the conservative durable-claim hold until
+        # their own complete recording-exclusion transaction is wired.
         folder = day_folders.person_folder_path(self._day_folder, record.person)
         recording_hold = self._folder_recording_hold(folder)
         if recording_hold:
