@@ -495,3 +495,54 @@ def test_policy_rejects_unknown_output_ratio_and_duplicate_rows():
     dup["requested"]["limits"].append(dict(dup["requested"]["limits"][0]))
     with pytest.raises(cp.CapacityFormatError):
         cp.validate_policy(dup, evidence, "b" * 64)
+
+
+def test_capacity_policy_accepts_up_to_128_slots():
+    adapter = "pci-" + "a" * 64
+    evidence = {
+        "measurement_id": "12345678-1234-4123-8123-123456789abc",
+        "environment": {"adapters": {adapter: {}}},
+        "targets": {f"{adapter}/hevc_nvenc/wide": {}},
+    }
+
+    def policy(slots):
+        return {
+            "schema_version": 2,
+            "measurement_id": evidence["measurement_id"],
+            "evidence_digest": "b" * 64,
+            "requested": {
+                "limits": [
+                    {
+                        "adapter": "NVIDIA",
+                        "adapter_id": adapter,
+                        "encoder": "hevc_nvenc",
+                        "picture": cp.box_dimensions_text("wide"),
+                        "slots": slots,
+                    }
+                ]
+            },
+        }
+
+    for count in (17, 18, 128):
+        internal = cp.validate_policy(policy(count), evidence, "b" * 64)
+        assert internal["requested"]["total_slots"] == count
+    with pytest.raises(cp.CapacityFormatError):
+        cp.validate_policy(policy(129), evidence, "b" * 64)
+
+
+def test_trial_count_accepts_18_and_128_and_refuses_129():
+    from core import ultra_parallel as up
+
+    key = "pci-" + "a" * 64 + "/hevc_nvenc/wide"
+    request = up.parse_ultra_command(
+        ["--ultra-parallel", "--measure-capacity", "--trial", f"{key}=18"]
+    )
+    assert request.trials == ((key, 18),)
+    request = up.parse_ultra_command(
+        ["--ultra-parallel", "--measure-capacity", "--trial", f"{key}=128"]
+    )
+    assert request.trials == ((key, 128),)
+    with pytest.raises(up.UltraCommandError):
+        up.parse_ultra_command(
+            ["--ultra-parallel", "--measure-capacity", "--trial", f"{key}=129"]
+        )

@@ -74,7 +74,7 @@ The numbers below are an example for the two-adapter machine in this record, not
 
 Rules that matter while editing:
 
-- Each row is one adapter, encoder and output picture size. `slots` is that row's maximum simultaneous encodes; `0` disables a row. The total limit and each adapter's limit are calculated automatically from the rows.
+- Each row is one adapter, encoder and output picture size. `slots` is that row's maximum simultaneous encodes; `0` disables a row. The total limit and each adapter's limit are calculated automatically from the rows. Each row and the calculated total accept up to 128 slots; larger numbers are refused as malformed.
 - Source videos can have any aspect ratio. The cleanup normalizes each day into its selected output box; the `picture` value shows that box's `WIDTHxHEIGHT` (from `LONGEST_SIDE` and `SHORTEST_SIDE`), not an assumption about source proportions.
 - Requesting more than a jointly measured passing vector is refused with a reason, never silently clamped. Measure a different vector (or increase with a new `--trial` measurement) if you need more.
 - Formatting changes and explicit zero entries do not invalidate approval. Changing an effective slot count, or refreshing the measurement, invalidates the old approval.

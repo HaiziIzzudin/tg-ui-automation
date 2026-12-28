@@ -77,7 +77,7 @@ TARGET_KEY_PATTERN = re.compile(
     + "|".join(BOX_NAMES)
     + r")"
 )
-TRIAL_COUNT_PATTERN = re.compile(r"(?:[1-9]|1[0-6])")
+TRIAL_COUNT_PATTERN = re.compile(r"[1-9][0-9]{0,2}")
 
 EXIT_READY = 0
 EXIT_HOLD = 1
@@ -158,9 +158,13 @@ def _parse_trial(text: str) -> Tuple[str, int]:
             f"Malformed --trial target '{target}'; the target key must be "
             "pci-<64 lowercase hex>/<hardware encoder>/<wide|portrait|square>."
         )
-    if not TRIAL_COUNT_PATTERN.fullmatch(count_text):
+    if (
+        not TRIAL_COUNT_PATTERN.fullmatch(count_text)
+        or not 1 <= int(count_text) <= cp.MAX_CAPACITY_SLOTS
+    ):
         raise UltraCommandError(
-            f"Malformed --trial count '{count_text}'; use a whole number from 1 to 16."
+            f"Malformed --trial count '{count_text}'; use a whole number from "
+            f"1 to {cp.MAX_CAPACITY_SLOTS}."
         )
     return target, int(count_text)
 
@@ -302,9 +306,10 @@ def parse_ultra_command(argv: Sequence[str]) -> UltraRequest:
             seen.add(target)
             total += count
             trials.append((target, count))
-        if total > 16:
+        if total > cp.MAX_CAPACITY_SLOTS:
             raise UltraCommandError(
-                "The --trial counts add up to more than 16 simultaneous encodes."
+                "The --trial counts add up to more than "
+                f"{cp.MAX_CAPACITY_SLOTS} simultaneous encodes."
             )
 
     if action == "process":

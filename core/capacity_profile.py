@@ -62,6 +62,7 @@ UTC_PATTERN = re.compile(
 REVIEW_DOMAIN = "tgui-cleanup-capacity-review-v1"
 RUN_TOKEN_NAME = "Global\\TelegramAutomator-CleanupCapacity-Run"
 CAPACITY_ROOT_ENV = "CLEANUP_CAPACITY_ROOT"
+MAX_CAPACITY_SLOTS = 128
 
 
 class CapacityProfileError(Exception):
@@ -639,7 +640,7 @@ def _require_target_map(
     what: str,
     *,
     minimum: int = 0,
-    maximum: int = 16,
+    maximum: int = MAX_CAPACITY_SLOTS,
     require_nonempty: bool = False,
 ) -> Dict[str, int]:
     obj = _require_object(value, what)
@@ -659,7 +660,7 @@ def _require_adapter_map(value: Any, what: str) -> Dict[str, int]:
     for key, count in obj.items():
         if not isinstance(key, str) or not ADAPTER_KEY_PATTERN.fullmatch(key):
             raise CapacityFormatError(f"{what} has a noncanonical adapter key '{key}'")
-        result[key] = _require_int(count, f"{what}.{key}", 0, 16)
+        result[key] = _require_int(count, f"{what}.{key}", 0, MAX_CAPACITY_SLOTS)
     return result
 
 
@@ -799,7 +800,10 @@ def _validate_policy_v1(
         f"{what}.requested",
     )
     total = _require_int(
-        requested["total_slots"], f"{what}.requested.total_slots", 0, 16
+        requested["total_slots"],
+        f"{what}.requested.total_slots",
+        0,
+        MAX_CAPACITY_SLOTS,
     )
     adapters = _require_adapter_map(
         requested["adapter_slots"], f"{what}.requested.adapter_slots"
@@ -919,7 +923,7 @@ def _validate_policy_v2(
                 f"{row_what}.picture '{picture}' is not a current output size "
                 f"({', '.join(box_dimensions_text(name) for name in BOX_NAMES)})"
             )
-        slots = _require_int(item["slots"], f"{row_what}.slots", 0, 16)
+        slots = _require_int(item["slots"], f"{row_what}.slots", 0, MAX_CAPACITY_SLOTS)
         key = target_key(adapter, encoder, box)
         if key in targets:
             raise CapacityFormatError(f"{what} lists the same target {key} more than once")
@@ -933,9 +937,10 @@ def _validate_policy_v2(
             )
         targets[key] = slots
     total = sum(targets.values())
-    if total > 16:
+    if total > MAX_CAPACITY_SLOTS:
         raise CapacityFormatError(
-            f"{what}.requested.limits asks for {total} slots, above the maximum 16"
+            f"{what}.requested.limits asks for {total} slots, above the maximum "
+            f"{MAX_CAPACITY_SLOTS}"
         )
     adapter_slots: Dict[str, int] = {}
     for key, slots in targets.items():
@@ -1486,11 +1491,13 @@ def _validate_evidence_structure(evidence: Any) -> dict:
         obj["trial_ceiling"],
         "evidence.trial_ceiling",
         minimum=1,
-        maximum=16,
+        maximum=MAX_CAPACITY_SLOTS,
         require_nonempty=True,
     )
-    if sum(ceiling.values()) > 16:
-        raise CapacityFormatError("evidence.trial_ceiling total exceeds 16 children")
+    if sum(ceiling.values()) > MAX_CAPACITY_SLOTS:
+        raise CapacityFormatError(
+            f"evidence.trial_ceiling total exceeds {MAX_CAPACITY_SLOTS} children"
+        )
     for key, count in ceiling.items():
         if key not in targets:
             raise CapacityFormatError(
@@ -1517,11 +1524,13 @@ def _validate_evidence_structure(evidence: Any) -> dict:
             row["vector"],
             f"evidence.plan_strategy.rows[{index}].vector",
             minimum=1,
-            maximum=16,
+            maximum=MAX_CAPACITY_SLOTS,
             require_nonempty=True,
         )
-        if sum(vector.values()) > 16:
-            raise CapacityFormatError(f"plan row {index} exceeds 16 children")
+        if sum(vector.values()) > MAX_CAPACITY_SLOTS:
+            raise CapacityFormatError(
+                f"plan row {index} exceeds {MAX_CAPACITY_SLOTS} children"
+            )
         for key, count in vector.items():
             if key not in targets:
                 raise CapacityFormatError(f"plan row {index} names unknown target '{key}'")
@@ -1550,11 +1559,13 @@ def _validate_evidence_structure(evidence: Any) -> dict:
             trial["vector"],
             f"evidence.trials[{index}].vector",
             minimum=1,
-            maximum=16,
+            maximum=MAX_CAPACITY_SLOTS,
             require_nonempty=True,
         )
-        if sum(vector.values()) > 16:
-            raise CapacityFormatError(f"evidence.trials[{index}] exceeds 16 children")
+        if sum(vector.values()) > MAX_CAPACITY_SLOTS:
+            raise CapacityFormatError(
+                f"evidence.trials[{index}] exceeds {MAX_CAPACITY_SLOTS} children"
+            )
         for key, count in vector.items():
             if key not in targets:
                 raise CapacityFormatError(
@@ -1657,10 +1668,12 @@ def _validate_evidence_structure(evidence: Any) -> dict:
         recommendation["vector"],
         "evidence.recommendation.vector",
         minimum=1,
-        maximum=16,
+        maximum=MAX_CAPACITY_SLOTS,
     )
-    if sum(rec_vector.values()) > 16:
-        raise CapacityFormatError("evidence.recommendation.vector exceeds 16 slots")
+    if sum(rec_vector.values()) > MAX_CAPACITY_SLOTS:
+        raise CapacityFormatError(
+            f"evidence.recommendation.vector exceeds {MAX_CAPACITY_SLOTS} slots"
+        )
     for key in rec_vector:
         if key not in targets:
             raise CapacityFormatError("evidence.recommendation names an unknown target")

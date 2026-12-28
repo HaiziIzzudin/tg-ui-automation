@@ -69,7 +69,7 @@ class MeasurementHold(cp.CapacityHoldError):
 @dataclass(frozen=True)
 class BenchmarkLimits:
     max_adapters: int = 4
-    max_children: int = 16
+    max_children: int = cp.MAX_CAPACITY_SLOTS
     max_rows: int = 32
     repeats: int = 2
     encode_seconds: float = 90.0
@@ -407,7 +407,8 @@ def build_default_plan(
             ceiling[focus] = ceiling.get(focus, 0) + 1
     if sum(ceiling.values()) > limits.max_children:
         raise MeasurementHold(
-            "the default trial plan would exceed the 16-child benchmark ceiling"
+            "the default trial plan would exceed the "
+            f"{limits.max_children}-child benchmark ceiling"
         )
 
     all_keys_order = [
@@ -479,7 +480,8 @@ def build_explicit_plan(
         raise MeasurementCommandError("--trial requires at least one target")
     if sum(count for _key, count in trials) > limits.max_children:
         raise MeasurementCommandError(
-            "the --trial counts add up to more than 16 simultaneous encodes"
+            "the --trial counts add up to more than "
+            f"{limits.max_children} simultaneous encodes"
         )
     adapter_order = sorted(
         {
@@ -495,7 +497,7 @@ def build_explicit_plan(
     ready_targets: Dict[str, hw.HardwareTarget] = {}
     details: Dict[str, TargetDetail] = {}
     for key, count in ordered_trials:
-        if not isinstance(count, int) or count < 1 or count > 16:
+        if not isinstance(count, int) or count < 1 or count > limits.max_children:
             raise MeasurementCommandError(f"invalid trial count for '{key}'")
         candidate, adapter_key, encoder, box = _candidate_for_key(hardware_plan, key)
         if candidate is None:
@@ -517,7 +519,9 @@ def build_explicit_plan(
             )
     ceiling = {key: count for key, count in ordered_trials}
     if sum(ceiling.values()) > limits.max_children:
-        raise MeasurementCommandError("the trial ceiling exceeds 16 children")
+        raise MeasurementCommandError(
+            f"the trial ceiling exceeds {limits.max_children} children"
+        )
     rows: List[PlannedRow] = []
     seen_joint: set = set()
     # Baselines in stable target order.
@@ -1621,7 +1625,8 @@ def _execute_repeat(
     if len(encodes) > limits.max_children:
         return (
             "failed",
-            f"row requests {len(encodes)} children, above the 16-child ceiling",
+            f"row requests {len(encodes)} children, above the "
+            f"{limits.max_children}-child ceiling",
             None,
         )
     try:
