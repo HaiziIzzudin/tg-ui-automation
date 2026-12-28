@@ -80,6 +80,10 @@ class CapacityTokenBusy(CapacityHoldError):
     """Another new-mode run currently owns the machine-wide run token."""
 
 
+class CapacityMissingError(CapacityHoldError):
+    """A managed file that a valid pointer names is absent (exit 1 hold)."""
+
+
 # ---------------------------------------------------------------------------
 # Stable keys
 # ---------------------------------------------------------------------------
@@ -1249,6 +1253,26 @@ def _validate_evidence_structure(evidence: Any) -> dict:
                 f"evidence.targets.{key}.box does not match the target key"
             )
         _require_str(entry["backend"], f"evidence.targets.{key}.backend", nonempty=True)
+        expected_backend = {
+            "nvenc": "NVENC",
+            "amf": "AMF",
+            "qsv": "QSV",
+        }.get(encoder.split("_", 1)[1])
+        if entry["backend"] != expected_backend:
+            raise CapacityFormatError(
+                f"evidence.targets.{key}.backend '{entry['backend']}' does not "
+                f"match encoder '{encoder}'"
+            )
+        if adapter in environment["adapters"]:
+            expected_vendor = {"NVENC": 0x10DE, "AMF": 0x1002, "QSV": 0x8086}.get(
+                entry["backend"]
+            )
+            actual_vendor = environment["adapters"][adapter].get("vendor_id")
+            if expected_vendor is not None and actual_vendor != expected_vendor:
+                raise CapacityFormatError(
+                    f"evidence.targets.{key} names backend '{entry['backend']}' "
+                    "on an adapter from another vendor"
+                )
         _require_hex_digest(
             entry["recipe_digest"], f"evidence.targets.{key}.recipe_digest"
         )
@@ -1490,15 +1514,12 @@ def validate_evidence_bytes(raw: bytes) -> Tuple[dict, str]:
 # Receipt
 # ---------------------------------------------------------------------------
 
-def validate_receipt(
+def validate_receipt_shape(
     data: Any,
     *,
-    profile: str,
-    evidence: dict,
-    evidence_digest: str,
-    policy: dict,
     what: str = "capacity approval receipt",
 ) -> dict:
+    """Validate receipt syntax/schema only, without comparing it to a request."""
     obj = _require_exact_keys(
         data,
         (
@@ -1513,35 +1534,73 @@ def validate_receipt(
         what,
     )
     _require_int(obj["schema_version"], f"{what}.schema_version", 1, 1)
-    if obj["profile"] != profile:
-        raise CapacityFormatError(f"{what}.profile does not match this profile")
+    _require_str(obj["profile"], f"{what}.profile", nonempty=True)
     _require_utc(obj["approved_utc"], f"{what}.approved_utc")
     _require_uuid(obj["measurement_id"], f"{what}.measurement_id")
-    if obj["measurement_id"] != policy.get("measurement_id") or obj[
+    _require_hex_digest(obj["evidence_digest"], f"{what}.evidence_digest")
+    _require_hex_digest(obj["policy_digest"], f"{what}.policy_digest")
+    _require_hex_digest(obj["review_id"], f"{what}.review_id")
+    return obj
+
+
+def receipt_mismatch_problems(
+    receipt: dict,
+    *,
+    profile: str,
+    evidence: dict,
+    evidence_digest: str,
+    policy: dict,
+    what: str = "capacity approval receipt",
+) -> List[str]:
+    """Return why a syntactically valid receipt does not approve *policy*."""
+    problems: List[str] = []
+    if receipt["profile"] != profile:
+        problems.append(
+            f"{what}.profile '{receipt['profile']}' does not match profile '{profile}'"
+        )
+    if receipt["measurement_id"] != policy.get("measurement_id") or receipt[
         "measurement_id"
     ] != evidence.get("measurement_id"):
-        raise CapacityFormatError(
+        problems.append(
             f"{what}.measurement_id does not match the current policy and evidence"
         )
-    expected_evidence = _require_hex_digest(
-        obj["evidence_digest"], f"{what}.evidence_digest"
-    )
-    if expected_evidence != evidence_digest:
-        raise CapacityFormatError(
+    if receipt["evidence_digest"] != evidence_digest:
+        problems.append(
             f"{what}.evidence_digest does not match the saved evidence bytes"
         )
     policy_digest = canonical_policy_digest(policy)
-    actual_policy = _require_hex_digest(obj["policy_digest"], f"{what}.policy_digest")
-    if actual_policy != policy_digest:
-        raise CapacityFormatError(
+    if receipt["policy_digest"] != policy_digest:
+        problems.append(
             f"{what}.policy_digest does not match the current validated policy"
         )
-    actual_review = _require_hex_digest(obj["review_id"], f"{what}.review_id")
     expected_review = compute_review_id(profile, evidence_digest, policy_digest)
-    if actual_review != expected_review:
-        raise CapacityFormatError(
+    if receipt["review_id"] != expected_review:
+        problems.append(
             f"{what}.review_id does not match this exact reviewed request"
         )
+    return problems
+
+
+def validate_receipt(
+    data: Any,
+    *,
+    profile: str,
+    evidence: dict,
+    evidence_digest: str,
+    policy: dict,
+    what: str = "capacity approval receipt",
+) -> dict:
+    obj = validate_receipt_shape(data, what=what)
+    problems = receipt_mismatch_problems(
+        obj,
+        profile=profile,
+        evidence=evidence,
+        evidence_digest=evidence_digest,
+        policy=policy,
+        what=what,
+    )
+    if problems:
+        raise CapacityFormatError(problems[0])
     return obj
 
 
@@ -1587,7 +1646,7 @@ def load_validated_policy(paths: ProfilePaths) -> Optional[LoadedPolicy]:
         with open(evidence_path, "rb") as handle:
             raw = handle.read(MAX_EVIDENCE_BYTES + 1)
     except FileNotFoundError:
-        raise CapacityFormatError(
+        raise CapacityMissingError(
             f"capacity policy points to missing evidence file '{measurement_id}'"
         ) from None
     except OSError as error:
