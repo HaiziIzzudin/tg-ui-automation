@@ -39,7 +39,7 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import capacity_profile as cp
@@ -51,6 +51,7 @@ from . import hardware_encoding as hw
 from . import hardware_parallel
 from . import promotion_record
 from . import recording_exclusion
+from . import ultra_contention
 from . import ultra_staging
 from .cleanup_engine import (
     NOTE_COMPLETE,
@@ -319,6 +320,8 @@ class UltraRunBoundary:
         external_stop: Optional[Callable[[], bool]] = None,
         clock: Optional[Callable[[], float]] = None,
         stop_join_seconds: float = 10.0,
+        contention_cooldown: float = ultra_contention.CONTENTION_COOLDOWN_SECONDS,
+        gate_poll: Optional[Callable[[], None]] = None,
     ) -> None:
         if not isinstance(snapshot, cr.ApprovedSnapshot):
             raise TypeError("UltraRunBoundary needs an ApprovedSnapshot")
@@ -326,6 +329,8 @@ class UltraRunBoundary:
         self.stop = stop or StopControl(external_check=external_stop)
         self._clock = clock or time.monotonic
         self.stop_join_seconds = float(stop_join_seconds)
+        self.contention_cooldown = float(contention_cooldown)
+        self.gate_poll = gate_poll
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._next_grant_id = 1
@@ -350,6 +355,10 @@ class UltraRunBoundary:
             for key, value in snapshot.target_slots.items()
             if int(value) > 0
         }
+        self._approved_adapter_limits = dict(self._adapter_limits)
+        self._approved_target_limits = dict(self._target_limits)
+        self._contention_domains: Dict[str, dict] = {}
+        self._contention_events: List[dict] = []
         self._target_meta: Dict[str, Dict[str, object]] = {}
         for key, proved in snapshot.targets.items():
             target = proved.target
@@ -375,6 +384,10 @@ class UltraRunBoundary:
                     "target_keys": tuple(str(item) for item in domain.get("target_keys", ())),
                 }
             )
+        self._approved_shared_ceilings = {
+            str(domain["name"]): int(domain["ceiling"])
+            for domain in self._shared_domains
+        }
         self.max_production_children = self._approved_total_video + NON_VIDEO_SLOTS
         self.non_video_slots = NON_VIDEO_SLOTS
         self.max_admitted_groups = max(
@@ -488,6 +501,24 @@ class UltraRunBoundary:
                         - self._active_domain_locked(domain["target_keys"]),
                     )
                 )
+            for runtime in self._contention_domains.values():
+                if str(target_key) not in runtime["target_keys"]:
+                    continue
+                if runtime["state"] in ("parked", "frozen"):
+                    limits.append(0)
+                elif runtime["state"] == "trial":
+                    if runtime.get("trial_grant_id") is not None:
+                        limits.append(0)
+                    else:
+                        limits.append(
+                            max(
+                                0,
+                                max(1, int(runtime.get("reduced_ceiling") or 0))
+                                - self._active_in_targets_locked(
+                                    runtime["target_keys"]
+                                ),
+                            )
+                        )
             return min(limits) if limits else 0
 
     def _lower_limit(
@@ -557,6 +588,536 @@ class UltraRunBoundary:
                 )
             match["ceiling"] = value
             self._cond.notify_all()
+
+    # -- runtime contention domains --------------------------------------
+    @property
+    def contention_domains(self) -> Tuple[dict, ...]:
+        with self._lock:
+            return tuple(
+                {
+                    key: (
+                        sorted(value)
+                        if isinstance(value, set)
+                        else (
+                            tuple(value)
+                            if isinstance(value, (list, tuple))
+                            else value
+                        )
+                    )
+                    for key, value in domain.items()
+                }
+                for domain in self._contention_domains.values()
+            )
+
+    def contention_snapshot(self) -> dict:
+        with self._lock:
+            return {
+                domain["name"]: {
+                    "scope": domain["scope"],
+                    "state": domain["state"],
+                    "approved_ceiling": domain["approved_ceiling"],
+                    "ceiling": domain["ceiling"],
+                    "reduced_ceiling": domain.get("reduced_ceiling"),
+                    "ready_at": domain.get("ready_at"),
+                    "busy_events": domain.get("busy_events", 0),
+                    "reason": domain.get("reason", ""),
+                    "target_keys": tuple(domain["target_keys"]),
+                }
+                for domain in self._contention_domains.values()
+            }
+
+    @property
+    def contention_events(self) -> Tuple[dict, ...]:
+        with self._lock:
+            return tuple(dict(event) for event in self._contention_events)
+
+    @property
+    def parked_domains(self) -> Tuple[str, ...]:
+        with self._lock:
+            return tuple(
+                domain["name"]
+                for domain in self._contention_domains.values()
+                if domain["state"] == "parked"
+            )
+
+    def _record_contention_event_locked(self, action: str, domain: dict, **extra) -> None:
+        event = {
+            "at": float(self._clock()),
+            "action": action,
+            "domain": domain["name"],
+            "scope": domain["scope"],
+            "state": domain["state"],
+            "ceiling": domain["ceiling"],
+            "reduced_ceiling": domain.get("reduced_ceiling"),
+        }
+        event.update(extra)
+        self._contention_events.append(event)
+
+    def _apply_domain_ceiling_locked(self, domain: dict, value: int) -> None:
+        value = max(0, int(value))
+        scope = domain["scope"]
+        if scope == "video":
+            self._total_video_limit = min(self._approved_total_video, value)
+        elif scope == "adapter":
+            adapter = str(domain.get("adapter_key", ""))
+            allowed = int(self._approved_adapter_limits.get(adapter, 0))
+            self._adapter_limits[adapter] = min(allowed, value)
+            for key in domain["target_keys"]:
+                target_allowed = int(self._approved_target_limits.get(str(key), 0))
+                if target_allowed > 0:
+                    self._target_limits[str(key)] = min(target_allowed, value)
+        elif scope == "shared":
+            for name in domain.get("shared_names", ()):
+                allowed = int(self._approved_shared_ceilings.get(str(name), 0))
+                for item in self._shared_domains:
+                    if item["name"] == str(name):
+                        item["ceiling"] = min(allowed, value)
+                        break
+        elif scope == "target":
+            for key in domain["target_keys"]:
+                allowed = int(self._approved_target_limits.get(str(key), 0))
+                self._target_limits[str(key)] = min(allowed, value)
+        domain["ceiling"] = value
+
+    def _affected_domain_specs_locked(
+        self, grant: DispatchGrant, info: ultra_contention.HardwareFailureInfo
+    ) -> List[dict]:
+        hint = str(getattr(info, "scope_hint", "") or "").strip().casefold()
+        key = str(grant.target_key or "")
+        adapter = str(grant.adapter_key or "")
+        if hint in ("unknown", "global", "all", "video", "all_video"):
+            key = ""
+        elif hint.startswith("shared:"):
+            wanted = hint.split(":", 1)[1]
+            for domain in self._shared_domains:
+                if domain["name"].casefold() == wanted:
+                    return [
+                        {
+                            "name": f"shared:{domain['name']}",
+                            "scope": "shared",
+                            "shared_names": (domain["name"],),
+                            "target_keys": tuple(domain["target_keys"]),
+                            "approved_ceiling": min(
+                                int(self._approved_total_video),
+                                int(self._approved_shared_ceilings.get(domain["name"], 0)),
+                            ),
+                        }
+                    ]
+        elif hint.startswith("adapter:"):
+            wanted = hint.split(":", 1)[1]
+            keys = tuple(
+                sorted(
+                    item
+                    for item, meta in self._target_meta.items()
+                    if str(meta["adapter_key"]).casefold() == wanted
+                )
+            )
+            if keys:
+                return [
+                    {
+                        "name": f"adapter:{wanted}",
+                        "scope": "adapter",
+                        "adapter_key": wanted,
+                        "target_keys": keys,
+                        "approved_ceiling": min(
+                            int(self._approved_total_video),
+                            int(self._approved_adapter_limits.get(wanted, 0)),
+                        ),
+                    }
+                ]
+        elif hint.startswith("target:"):
+            wanted = hint.split(":", 1)[1]
+            if wanted in self._target_meta:
+                return [
+                    {
+                        "name": f"target:{wanted}",
+                        "scope": "target",
+                        "target_keys": (wanted,),
+                        "approved_ceiling": min(
+                            int(self._approved_total_video),
+                            int(self._approved_target_limits.get(wanted, 0)),
+                        ),
+                    }
+                ]
+        if not key or key not in self._target_meta or not adapter:
+            keys = tuple(sorted(self._target_limits))
+            return [
+                {
+                    "name": "video:all",
+                    "scope": "video",
+                    "target_keys": keys,
+                    "approved_ceiling": int(self._approved_total_video),
+                }
+            ]
+        shared = [
+            domain
+            for domain in self._shared_domains
+            if key in domain["target_keys"]
+        ]
+        if shared:
+            names = tuple(sorted(domain["name"] for domain in shared))
+            keys = tuple(
+                sorted({item for domain in shared for item in domain["target_keys"]})
+            )
+            approved = min(
+                [int(self._approved_total_video)]
+                + [int(self._approved_shared_ceilings.get(name, 0)) for name in names]
+            )
+            return [
+                {
+                    "name": "shared:" + ",".join(names),
+                    "scope": "shared",
+                    "shared_names": names,
+                    "target_keys": keys,
+                    "approved_ceiling": approved,
+                }
+            ]
+        keys = tuple(
+            sorted(
+                item
+                for item, meta in self._target_meta.items()
+                if str(meta["adapter_key"]) == adapter
+            )
+        )
+        return [
+            {
+                "name": f"adapter:{adapter}",
+                "scope": "adapter",
+                "adapter_key": adapter,
+                "target_keys": keys,
+                "approved_ceiling": min(
+                    int(self._approved_total_video),
+                    int(self._approved_adapter_limits.get(adapter, 0)),
+                ),
+            }
+        ]
+
+    def _active_in_targets_locked(self, target_keys: Sequence[str]) -> int:
+        wanted = {str(item) for item in target_keys}
+        return sum(
+            1
+            for grant in self._active
+            if grant.kind == "video" and str(grant.target_key) in wanted
+        )
+
+    def _park_domain_locked(self, domain: dict, reason: str) -> None:
+        domain["state"] = "parked"
+        domain["reason"] = reason
+        domain["trial_grant_id"] = None
+        self._apply_domain_ceiling_locked(domain, 0)
+        self._record_contention_event_locked("parked", domain, reason=reason)
+
+    def _handle_busy_locked(
+        self, grant: DispatchGrant, info: ultra_contention.HardwareFailureInfo
+    ) -> None:
+        now = float(self._clock())
+        key = str(grant.target_key or "")
+        existing = [
+            domain
+            for domain in self._contention_domains.values()
+            if domain.get("trial_grant_id") == grant.grant_id
+            or (key and key in domain["target_keys"])
+        ]
+        specs = (
+            [
+                {
+                    "name": domain["name"],
+                    "scope": domain["scope"],
+                    "target_keys": tuple(domain["target_keys"]),
+                    "adapter_key": domain.get("adapter_key"),
+                    "shared_names": tuple(domain.get("shared_names", ())),
+                    "approved_ceiling": int(domain["approved_ceiling"]),
+                }
+                for domain in existing
+            ]
+            if existing
+            else self._affected_domain_specs_locked(grant, info)
+        )
+        for spec in specs:
+            name = spec["name"]
+            domain = self._contention_domains.get(name)
+            active = self._active_in_targets_locked(spec["target_keys"])
+            if domain is not None and (
+                domain.get("busy_events", 0) >= 1
+                or domain["state"] in ("frozen", "trial", "parked")
+            ):
+                domain["busy_events"] = int(domain.get("busy_events", 0)) + 1
+                self._park_domain_locked(
+                    domain,
+                    "the resource domain refused again after its one counted "
+                    f"trial ({info.detail})",
+                )
+                continue
+            if domain is None:
+                domain = {
+                    "name": name,
+                    "scope": spec["scope"],
+                    "target_keys": tuple(spec["target_keys"]),
+                    "adapter_key": spec.get("adapter_key"),
+                    "shared_names": tuple(spec.get("shared_names", ())),
+                    "approved_ceiling": max(1, int(spec["approved_ceiling"])),
+                    "ceiling": int(spec["approved_ceiling"]),
+                    "reduced_ceiling": 0,
+                    "state": "open",
+                    "ready_at": None,
+                    "failed_at": None,
+                    "busy_events": 0,
+                    "trial_grant_id": None,
+                    "reason": "",
+                }
+                self._contention_domains[name] = domain
+            # The failing grant is still active while its outcome is observed,
+            # so this count is the active/peak concurrency at refusal.
+            peak = max(1, active)
+            reduced = max(
+                0,
+                min(int(domain["approved_ceiling"]), peak) - 1,
+            )
+            domain["busy_events"] = int(domain.get("busy_events", 0)) + 1
+            domain["state"] = "frozen"
+            domain["failed_at"] = now
+            domain["ready_at"] = now + self.contention_cooldown
+            domain["reduced_ceiling"] = reduced
+            domain["reason"] = info.detail
+            domain["trial_grant_id"] = None
+            self._apply_domain_ceiling_locked(domain, reduced)
+            self._record_contention_event_locked(
+                "frozen",
+                domain,
+                peak_active=peak,
+                revised_to=reduced,
+                reason=info.detail,
+                grant_id=grant.grant_id,
+            )
+
+    def _park_for_failure_locked(
+        self, grant: DispatchGrant, info: ultra_contention.HardwareFailureInfo
+    ) -> None:
+        if info.kind == ultra_contention.CODEC_FAILED:
+            key = str(grant.target_key or "")
+            if not key or key not in self._target_meta:
+                return
+            name = f"target:{key}"
+            domain = self._contention_domains.get(name)
+            if domain is None:
+                domain = {
+                    "name": name,
+                    "scope": "target",
+                    "target_keys": (key,),
+                    "approved_ceiling": max(
+                        1, int(self._approved_target_limits.get(key, 0))
+                    ),
+                    "ceiling": int(self._approved_target_limits.get(key, 0)),
+                    "reduced_ceiling": 0,
+                    "state": "open",
+                    "ready_at": None,
+                    "failed_at": float(self._clock()),
+                    "busy_events": 0,
+                    "trial_grant_id": None,
+                    "reason": "",
+                }
+                self._contention_domains[name] = domain
+            domain["reason"] = info.detail
+            self._park_domain_locked(domain, info.detail)
+            return
+        for spec in self._affected_domain_specs_locked(grant, info):
+            name = spec["name"]
+            domain = self._contention_domains.get(name)
+            if domain is None:
+                domain = {
+                    "name": name,
+                    "scope": spec["scope"],
+                    "target_keys": tuple(spec["target_keys"]),
+                    "adapter_key": spec.get("adapter_key"),
+                    "shared_names": tuple(spec.get("shared_names", ())),
+                    "approved_ceiling": max(1, int(spec["approved_ceiling"])),
+                    "ceiling": int(spec["approved_ceiling"]),
+                    "reduced_ceiling": 0,
+                    "state": "open",
+                    "ready_at": None,
+                    "failed_at": float(self._clock()),
+                    "busy_events": 0,
+                    "trial_grant_id": None,
+                    "reason": "",
+                }
+                self._contention_domains[name] = domain
+            domain["reason"] = info.detail
+            self._park_domain_locked(domain, info.detail)
+
+    def _observe_tool_outcome_locked(
+        self, grant: DispatchGrant, outcome: object
+    ) -> Optional[ultra_contention.HardwareFailureInfo]:
+        if grant.kind != "video":
+            return None
+        info = ultra_contention.classify_outcome(outcome)
+        if info is None:
+            return None
+        if info.contention or info.kind == ultra_contention.BUSY:
+            self._handle_busy_locked(grant, info)
+        else:
+            self._park_for_failure_locked(grant, info)
+        return info
+
+    def _conclude_trial_locked(
+        self,
+        grant: DispatchGrant,
+        info: Optional[ultra_contention.HardwareFailureInfo],
+    ) -> None:
+        for domain in self._contention_domains.values():
+            if domain.get("trial_grant_id") != grant.grant_id:
+                continue
+            domain["trial_grant_id"] = None
+            if domain["state"] != "trial":
+                continue
+            if info is None:
+                # The trial child ran and finished without another refusal:
+                # keep the reduced ceiling for this invocation.
+                domain["state"] = "open"
+                self._record_contention_event_locked(
+                    "trial_succeeded", domain, grant_id=grant.grant_id
+                )
+            elif info.kind == ultra_contention.CODEC_FAILED:
+                domain["state"] = "open"
+                self._record_contention_event_locked(
+                    "trial_succeeded", domain, grant_id=grant.grant_id
+                )
+
+    def _domain_grant_refusal_locked(self, target_key: str) -> str:
+        key = str(target_key)
+        now = float(self._clock())
+        for domain in self._contention_domains.values():
+            if key not in domain["target_keys"]:
+                continue
+            state = domain["state"]
+            if state == "parked":
+                return (
+                    f"the resource domain '{domain['name']}' is parked for this "
+                    f"run after {domain.get('reason') or 'a hardware refusal'}"
+                )
+            if state == "frozen":
+                ready_at = float(domain.get("ready_at") or 0.0)
+                if now < ready_at:
+                    remaining = ready_at - now
+                    return (
+                        f"the resource domain '{domain['name']}' is frozen after "
+                        "external contention; "
+                        f"{remaining:.1f} more seconds of cooldown remain"
+                    )
+                trial_cap = max(1, int(domain.get("reduced_ceiling") or 0))
+                active = self._active_in_targets_locked(domain["target_keys"])
+                if active >= trial_cap:
+                    return (
+                        f"the resource domain '{domain['name']}' is waiting for "
+                        "its healthy children to drain before one counted trial"
+                    )
+                domain["state"] = "trial"
+                domain["trial_grant_id"] = None
+                self._apply_domain_ceiling_locked(domain, trial_cap)
+                self._record_contention_event_locked("trial_allowed", domain)
+                state = "trial"
+            if state == "trial":
+                if domain.get("trial_grant_id") is not None:
+                    return (
+                        f"the resource domain '{domain['name']}' already has "
+                        "its one counted trial child running"
+                    )
+            elif state == "open":
+                if domain.get("busy_events", 0) == 1 and domain.get("reduced_ceiling") is not None:
+                    # After a successful trial the reduced tables apply
+                    # normally; no extra domain-level block is needed.
+                    pass
+        return ""
+
+    def _mark_trial_grant_locked(self, grant: DispatchGrant) -> None:
+        if grant.kind != "video" or not grant.target_key:
+            return
+        key = str(grant.target_key)
+        for domain in self._contention_domains.values():
+            if (
+                domain["state"] == "trial"
+                and domain.get("trial_grant_id") is None
+                and key in domain["target_keys"]
+            ):
+                domain["trial_grant_id"] = grant.grant_id
+                self._record_contention_event_locked(
+                    "trial_started", domain, grant_id=grant.grant_id
+                )
+
+    def _target_runtime_available_locked(self, target_key: str) -> bool:
+        key = str(target_key)
+        if key not in self._target_meta:
+            return False
+        meta = self._target_meta[key]
+        adapter = str(meta["adapter_key"])
+        for domain in self._contention_domains.values():
+            if key in domain["target_keys"] and domain["state"] == "parked":
+                return False
+        recovering = any(
+            key in domain["target_keys"]
+            and domain["state"] in ("frozen", "trial")
+            and int(domain.get("approved_ceiling") or 0) > 0
+            for domain in self._contention_domains.values()
+        )
+        if recovering:
+            return (
+                int(self._approved_target_limits.get(key, 0)) > 0
+                and int(self._approved_adapter_limits.get(adapter, 0)) > 0
+                and int(self._approved_total_video) > 0
+            )
+        if int(self._target_limits.get(key, 0)) <= 0:
+            return False
+        if int(self._adapter_limits.get(adapter, 0)) <= 0:
+            return False
+        if int(self._total_video_limit) <= 0:
+            return False
+        for domain in self._shared_domains:
+            if key in domain["target_keys"] and int(domain["ceiling"]) <= 0:
+                return False
+        return True
+
+    def report_hardware_failure(self, target_key: str, info) -> None:
+        """Apply a typed hardware failure (binding/codec/device) to its domain.
+
+        Busy outcomes are observed when their child grant is completed.  This
+        entry lets the group coordinator apply binding/adapter/codec outcomes
+        that were collected as immutable failure evidence after the child
+        already exited.
+        """
+        key = str(target_key or "")
+        meta = self._target_meta.get(key)
+        if meta is None or info is None:
+            return
+        if getattr(info, "kind", "") == ultra_contention.BUSY:
+            return
+        with self._cond:
+            synthetic = DispatchGrant(
+                grant_id=-1,
+                kind="video",
+                group="",
+                task="outcome",
+                target_key=key,
+                adapter_key=str(meta["adapter_key"]),
+                encoder_name=str(meta["encoder"]),
+                started_at=float(self._clock()),
+                started_seq=-1,
+            )
+            self._park_for_failure_locked(synthetic, info)
+            self._cond.notify_all()
+
+    def _poll_gate(self) -> None:
+        callback = self.gate_poll
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            pass
+
+    def active_for_group(self, group: str) -> int:
+        with self._lock:
+            return sum(
+                1 for grant in self._active if str(grant.group) == str(group)
+            )
 
     # -- active counts ----------------------------------------------------
     def _active_video_locked(self) -> int:
@@ -648,6 +1209,9 @@ class UltraRunBoundary:
                 f"the requested encoder '{encoder_name}' does not match approved "
                 f"target '{key}' ({meta['encoder']})"
             )
+        domain_refusal = self._domain_grant_refusal_locked(key)
+        if domain_refusal:
+            return domain_refusal
         if len(self._active) >= self.max_production_children:
             return (
                 f"all {self.max_production_children} production child slots are "
@@ -727,6 +1291,7 @@ class UltraRunBoundary:
         self._next_grant_id += 1
         self._grants.append(grant)
         self._active.append(grant)
+        self._mark_trial_grant_locked(grant)
         if kind == "video":
             self._peak_video = max(self._peak_video, self._active_video_locked())
         else:
@@ -745,6 +1310,7 @@ class UltraRunBoundary:
         task: str = "",
         encoder_name: str = "",
     ) -> Optional[DispatchGrant]:
+        self._poll_gate()
         with self._cond:
             self._sync_stop_locked()
             if self.stop.snapshot()["stopped"]:
@@ -775,8 +1341,9 @@ class UltraRunBoundary:
         task: str = "",
         encoder_name: str = "",
     ) -> DispatchGrant:
-        with self._cond:
-            while True:
+        while True:
+            self._poll_gate()
+            with self._cond:
                 self._sync_stop_locked()
                 if self.stop.snapshot()["stopped"]:
                     raise ProcessStopRequested(
@@ -830,6 +1397,8 @@ class UltraRunBoundary:
                 active_nonvideo=self._active_nonvideo_locked(),
                 active_children=len(self._active),
             )
+        info = self._observe_tool_outcome_locked(grant, outcome)
+        self._conclude_trial_locked(grant, info)
         self._active.remove(grant)
         grant.active = False
         grant.child_exit_confirmed = True
@@ -1149,13 +1718,13 @@ class UltraRunBoundary:
         unavailable = set(failed_target_keys or ())
         if target_key is not None:
             unavailable.add(str(target_key))
-        alternates = [
-            key
-            for key in sorted(set(str(item) for item in candidates))
-            if key not in unavailable
-            and self._target_limits.get(key, 0) > 0
-            and key in self._target_meta
-        ]
+        with self._lock:
+            alternates = [
+                key
+                for key in sorted(set(str(item) for item in candidates))
+                if key not in unavailable
+                and self._target_runtime_available_locked(key)
+            ]
         if not alternates:
             return RetryEligibility(
                 False,
@@ -1239,6 +1808,7 @@ def _run_tasks_bounded(
     )
     deadline: Optional[float] = None
     while any(thread.is_alive() for thread in threads):
+        boundary._poll_gate()
         if boundary.stop.stop_requested() and not reaped:
             reaped = True
             try:
@@ -1380,6 +1950,7 @@ def run_ultra_group(
     boundary: UltraRunBoundary,
     attempt_number: int = 1,
     reap_children: Optional[Callable[[], None]] = None,
+    target_key: Optional[str] = None,
 ) -> Tuple[ultra_staging.StageAttemptOutcome, ultra_staging.StageAttempt]:
     """Stage one group with concurrent same-target Clips under the ledger."""
     targets = sorted(boundary.snapshot.targets)
@@ -1387,8 +1958,18 @@ def run_ultra_group(
         raise ultra_staging.StagingRefused(
             "no approved hardware target is available for ultra-parallel staging"
         )
-    placeholder_key = targets[0]
-    placeholder = boundary.snapshot.targets[placeholder_key].target
+    forced_key = str(target_key) if target_key else None
+    if forced_key is not None:
+        forced_target = boundary.target_for_key(forced_key)
+        if forced_target is None:
+            raise ultra_staging.StagingRefused(
+                "the replacement hardware target is not approved for this run"
+            )
+        placeholder_key = forced_key
+        placeholder = forced_target
+    else:
+        placeholder_key = targets[0]
+        placeholder = boundary.snapshot.targets[placeholder_key].target
 
     if reap_children is None:
         supervisor = getattr(engine, "_process_supervisor", None)
@@ -1448,10 +2029,28 @@ def run_ultra_group(
             raise RuntimeError("a Clip survey did not return its result")
         choice = ultra_staging.choose_day_box(ordered_surveys)
 
-        selected = _select_target_for_box(boundary, choice.box)
-        if selected is not None:
-            _key, chosen_target = selected
-            _update_attempt_target(attempt, boundary, chosen_target)
+        if forced_key is not None:
+            forced_target = boundary.target_for_key(forced_key)
+            if forced_target is None or not hw.target_box_matches(
+                forced_target, choice.box
+            ):
+                return (
+                    _unfinished_outcome(
+                        attempt,
+                        "the replacement target does not cover the day's "
+                        f"{choice.box.width}x{choice.box.height} Day Box, so "
+                        "the group was held and every Original stays where it lies",
+                        machine_fault=True,
+                    ),
+                    attempt,
+                )
+            selected = (forced_key, forced_target)
+            _update_attempt_target(attempt, boundary, forced_target)
+        else:
+            selected = _select_target_for_box(boundary, choice.box)
+            if selected is not None:
+                _key, chosen_target = selected
+                _update_attempt_target(attempt, boundary, chosen_target)
 
         heal_tasks = [
             (
@@ -2134,7 +2733,52 @@ class UltraDayProcessor:
         layout,
         left: List[PersonResult],
     ) -> DayResult:
+        if not self.boundary.stop.stop_requested():
+            _sweep_stale_ultra_scratch(engine)
         return _UltraCoordinator(engine, layout, left, self.boundary).run()
+
+
+def _sweep_stale_ultra_scratch(engine: DayCleanup) -> None:
+    """Remove unreferenced owned ultra scratch left by an earlier run.
+
+    Recovery has already run under the gate's initial settling interval.  Only
+    a top-level folder carrying a matching owner marker is considered, and any
+    root that a surviving durable promotion record names is preserved for
+    recovery/held proof instead of being guessed away.
+    """
+    folder = os.path.abspath(engine._day_folder)
+    try:
+        owned = {
+            str(item).replace("\\", "/").casefold().rstrip("/")
+            for item in promotion_record.ledger_owned_paths(folder)
+        }
+    except Exception:
+        return
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if not ultra_staging.is_owned_scratch_root(folder, entry.path):
+            continue
+        relative = os.path.relpath(entry.path, folder).replace(os.sep, "/").casefold()
+        if any(
+            item == relative or item.startswith(relative + "/")
+            for item in owned
+        ):
+            continue
+        try:
+            ultra_staging._remove_path(entry.path)
+        except Exception as error:
+            logger.warning(
+                "Stale ultra-parallel scratch could not be removed safely: "
+                f"{error}"
+            )
 
 
 class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
@@ -2160,6 +2804,187 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
                 target.adapter.identity, len(self.adapter_order)
             )
         self._reaped = False
+        boundary.gate_poll = self._gate_poll
+
+    def _gate_admit_or_wait(self) -> bool:
+        """Admit one new group, letting a closed gate resume only after a
+        fresh uninterrupted light settling stretch once the cohort drained."""
+        if self._gate_try_admit():
+            return True
+        if self.boundary.stop_requested or self.stop_requested():
+            return False
+        gate = self.gate
+        before = getattr(gate, "before_person", None) if gate is not None else None
+        if before is None:
+            return bool(self._gate_try_admit())
+        self._gate_poll()
+        try:
+            if not bool(before("")):
+                return False
+        except Exception:
+            return False
+        return bool(self._gate_try_admit())
+
+    @staticmethod
+    def _brief_reason(text: object, limit: int = 260) -> str:
+        collapsed = " ".join(str(text or "").split())
+        if len(collapsed) <= limit:
+            return collapsed
+        return collapsed[:limit].rstrip() + " ..."
+
+    def _available_replacement_keys(self, failed_target):
+        recipe = getattr(failed_target, "recipe", None)
+        if recipe is None:
+            return None
+        dims = (
+            int(getattr(recipe, "box_width", 0) or 0),
+            int(getattr(recipe, "box_height", 0) or 0),
+        )
+        if not dims[0] or not dims[1]:
+            return None
+        allowed = []
+        for key in self.boundary.target_keys():
+            alternate = self.boundary.target_for_key(key)
+            other = getattr(alternate, "recipe", None)
+            if other is None:
+                continue
+            if (
+                int(getattr(other, "box_width", 0) or 0),
+                int(getattr(other, "box_height", 0) or 0),
+            ) == dims:
+                allowed.append(key)
+        return allowed
+
+    def _maybe_replace_group(self, person: str, group, attempt, outcome):
+        """Return (outcome, attempt) after at most one whole-group replacement."""
+        if outcome is None or attempt is None or outcome.result.handled:
+            return outcome, attempt
+        if self.boundary.stop_requested or self.stop_requested():
+            return outcome, attempt
+        info = ultra_contention.classify_staged_failure(
+            outcome, getattr(outcome.result, "reason", "")
+        )
+        if info is None or not info.replaceable:
+            return outcome, attempt
+        failed_target = getattr(outcome, "target", None) or getattr(
+            attempt, "target", None
+        )
+        failed_key = self.boundary.target_key_for_hardware_target(failed_target)
+        if failed_key and info.kind != ultra_contention.BUSY:
+            self.boundary.report_hardware_failure(failed_key, info)
+        failed_words = (
+            hw.target_words(failed_target)
+            if failed_target is not None
+            else str(failed_key or "an approved hardware target")
+        )
+        detail = self._brief_reason(info.detail)
+        # No replacement may start while any previous child of this group still
+        # holds a permit or writes its scratch.
+        if self.boundary.active_for_group(person) > 0:
+            reason = (
+                f"{person}: hardware attempt 1 on {failed_words} failed "
+                f"({info.kind}): {detail}. A prior child could not be confirmed "
+                "exited, so no replacement ran, every Original was kept and the "
+                "group was left unfinished."
+            )
+            annotated = replace(
+                outcome,
+                result=PersonResult.failed(person, reason, machine_fault=True),
+            )
+            return annotated, attempt
+        available = self._available_replacement_keys(failed_target)
+        decision = self.boundary.retry_eligibility(
+            info.retry_failure_kind,
+            attempt_number=int(getattr(attempt, "attempt", 1) or 1),
+            replacement_attempted=int(getattr(attempt, "attempt", 1) or 1) >= 2,
+            target_key=failed_key,
+            available_target_keys=available,
+        )
+        if not decision.eligible or not decision.alternate_target_key:
+            reason = (
+                f"{person}: hardware attempt 1 on {failed_words} failed "
+                f"({info.kind}): {detail}. No other permitted approved hardware "
+                "target or resource route could complete this group, so no "
+                "replacement ran, every Original was kept and the group was left "
+                "unfinished."
+            )
+            annotated = replace(
+                outcome,
+                result=PersonResult.failed(person, reason, machine_fault=True),
+            )
+            return annotated, attempt
+        alternate_key = str(decision.alternate_target_key)
+        alternate_target = self.boundary.target_for_key(alternate_key)
+        alternate_words = (
+            hw.target_words(alternate_target)
+            if alternate_target is not None
+            else alternate_key
+        )
+        # Retire the failed attempt's private scratch before any fresh attempt so
+        # no artifact or proof can be spliced into the replacement.
+        try:
+            outcome.scratch.cleanup()
+        except Exception:
+            pass
+        message = (
+            f"{person}: hardware attempt 1 on {failed_words} failed "
+            f"({info.kind}): {detail}. One whole-group replacement starts on "
+            f"{alternate_words} with fresh scratch and fresh proofs; the earlier "
+            "attempt's artifacts were discarded and every Original stays in place."
+        )
+        logger.warning(message)
+        self.engine._run_messages.append(message)
+        try:
+            new_outcome, new_attempt = run_ultra_group(
+                self.engine,
+                person,
+                group.clip_paths,
+                group.folders,
+                boundary=self.boundary,
+                attempt_number=2,
+                reap_children=self._reap_children,
+                target_key=alternate_key,
+            )
+        except BaseException as error:
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+            reason = (
+                f"{person}: hardware attempt 1 on {failed_words} failed "
+                f"({info.kind}): {detail}. The one whole-group replacement on "
+                f"{alternate_words} could not be planned or run safely: "
+                f"{self._brief_reason(error)}. Every Original was kept and the "
+                "group was left unfinished."
+            )
+            annotated = replace(
+                outcome,
+                result=PersonResult.failed(person, reason, machine_fault=True),
+            )
+            return annotated, attempt
+        if new_outcome is not None and new_outcome.result.handled:
+            return new_outcome, new_attempt
+        second_reason = (
+            getattr(new_outcome.result, "reason", "")
+            if new_outcome is not None
+            else "the replacement worker left no result"
+        )
+        reason = (
+            f"{person}: the group was left unfinished after 2 hardware attempts. "
+            f"Attempt 1 on {failed_words} failed ({info.kind}): {detail}. "
+            f"Attempt 2 on {alternate_words} failed: "
+            f"{self._brief_reason(second_reason)}. Every Original was kept and no "
+            "partial group was reported as done."
+        )
+        if new_outcome is not None:
+            annotated = replace(
+                new_outcome,
+                result=PersonResult.failed(person, reason, machine_fault=True),
+            )
+            return annotated, new_attempt or attempt
+        annotated = replace(
+            outcome,
+            result=PersonResult.failed(person, reason, machine_fault=True),
+        )
+        return annotated, attempt
 
     def _reap_children(self) -> None:
         if self._reaped:
@@ -2219,7 +3044,11 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
             self.left.append(failed)
             engine._record_group_outcome(person, "unfinished", failed.reason)
             return None
-        if not self._gate_try_admit():
+        if not self._gate_admit_or_wait():
+            if self.boundary.stop_requested or self.stop_requested():
+                return self._check_stop() or self._stop_result(
+                    self.boundary.stop_reason() or "the cleanup stopped"
+                )
             return engine._stopped_at_gate(self.layout, self.left)
         gate_problem = engine.person_disk_gate(person, pending)
         if gate_problem is not None:
@@ -2258,6 +3087,11 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
                 boundary=boundary,
                 attempt_number=1,
                 reap_children=self._reap_children,
+            )
+            # Keep the admitted reservation and gate cohort held while at most
+            # one qualifying whole-group replacement runs on another target.
+            outcome, attempt = self._maybe_replace_group(
+                person, group, attempt, outcome
             )
         finally:
             engine._active_group_folders = ()
