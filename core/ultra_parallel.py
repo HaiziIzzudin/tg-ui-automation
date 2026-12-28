@@ -503,8 +503,18 @@ def run_approve_capacity(request: UltraRequest, *, emit=print, discover=None) ->
     )
 
 
-def run_process(request: UltraRequest, *, emit=print, discover=None) -> int:
-    return _later_action(request, emit=emit)
+def run_process(
+    request: UltraRequest,
+    *,
+    emit=print,
+    discover=None,
+    environment=None,
+) -> int:
+    from . import ultra_process
+
+    return ultra_process.run_process(
+        request, emit=emit, discover=discover, environment=environment
+    )
 
 
 ACTION_HANDLERS = {

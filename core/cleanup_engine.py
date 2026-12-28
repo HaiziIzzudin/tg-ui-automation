@@ -7396,8 +7396,14 @@ class DayCleanup:
         hardware_reprobe=None,
         stage_only: bool = False,
         scratch_token: Optional[str] = None,
+        resource_ledger=None,
+        resource_target_key: Optional[str] = None,
+        ultra_processor=None,
     ) -> None:
         self._gate = gate
+        self._resource_ledger = resource_ledger
+        self._resource_target_key = resource_target_key
+        self._ultra_processor = ultra_processor
         self._hardware_check = hardware_check
         self._hardware_only = bool(hardware_only)
         self._hardware_target = hardware_target
@@ -7454,6 +7460,8 @@ class DayCleanup:
             "stop_requested": stop_requested,
             "mutation_guard": mutation_guard,
             "process_supervisor": process_supervisor,
+            "resource_ledger": resource_ledger,
+            "resource_target_key": resource_target_key,
         }
         self._promotion_holds: set = set()
         self._promotion_hold_reasons: Dict[str, str] = {}
@@ -7570,6 +7578,39 @@ class DayCleanup:
         else:
             base_shape = clip_normalizer.read_picture_shape
         self._read_shape = self._stop_guarded_shape(base_shape)
+        if self._resource_ledger is not None:
+            ledger = self._resource_ledger
+
+            def _ledger_target_key():
+                return getattr(self, "_resource_target_key", None)
+
+            def _ledger_group():
+                return getattr(self, "_attempt_person", "") or ""
+
+            self._run = ledger.wrap_tool_runner(
+                self._run,
+                target_key_getter=_ledger_target_key,
+                group_getter=_ledger_group,
+                task="tool",
+            )
+            if not (watch_runner is None and runner is not None):
+                self._watch_run = ledger.wrap_tool_runner(
+                    self._watch_run,
+                    target_key_getter=_ledger_target_key,
+                    group_getter=_ledger_group,
+                    task="tool",
+                )
+            self._rebuild_run = ledger.wrap_tool_runner(
+                self._rebuild_run,
+                target_key_getter=_ledger_target_key,
+                group_getter=_ledger_group,
+                task="rebuild",
+            )
+            self._read_shape = ledger.wrap_plain_runner(
+                self._read_shape,
+                group_getter=_ledger_group,
+                task="shape",
+            )
         self._sound_reader = sound_reader
         self._encoder_chooser = encoder_chooser
         self._requested_encoder = requested_encoder
@@ -7788,7 +7829,23 @@ class DayCleanup:
             return self._media.single_clip_command(
                 source, output, moment, sound=sound, shape=shape, box=box
             )
-        hardware_target = self._hardware_target_for_box(box)
+        copied = (
+            shape is not None
+            and box is not None
+            and getattr(shape, "matches", None) is not None
+            and shape.matches(box)
+        )
+        if copied and self._hardware_only and self._resource_ledger is not None:
+            hardware_target = self._hardware_target
+            if hardware_target is not None:
+                recipe = getattr(hardware_target, "recipe", None)
+                if recipe is not None and (
+                    int(getattr(recipe, "box_width", -1)) != int(box.width)
+                    or int(getattr(recipe, "box_height", -1)) != int(box.height)
+                ):
+                    hardware_target = None
+        else:
+            hardware_target = self._hardware_target_for_box(box)
         return clip_normalizer.build_single_clip_command(
             source,
             output,
@@ -9158,6 +9215,21 @@ class DayCleanup:
                     reason=reason,
                 )
 
+        if self._ultra_processor is not None:
+            low_disk = self._disk_below_floor_problem(
+                "before the ultra-parallel run started"
+            )
+            if low_disk is not None:
+                return DayResult(
+                    exit_code=EXIT_STOPPED,
+                    summary=None,
+                    messages=(low_disk,),
+                    reason=(
+                        "the disk is below the recording floor, so the "
+                        "ultra-parallel run did not start"
+                    ),
+                )
+
         readiness = self.check_readiness()
         if not readiness.ready:
             return DayResult(
@@ -10035,6 +10107,8 @@ class DayCleanup:
     ) -> DayResult:
         """Clean one Windows day through exact Clip-name groups."""
         note = self._note
+        if getattr(self, "_ultra_processor", None) is not None:
+            return self._ultra_processor.run_day(self, layout, left)
         if self._hardware_only:
             from . import hardware_parallel
 
