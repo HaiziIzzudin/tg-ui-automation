@@ -7587,10 +7587,14 @@ class DayCleanup:
             def _ledger_group():
                 return getattr(self, "_attempt_person", "") or ""
 
+            def _ledger_meta():
+                return getattr(self, "_ultra_grant_meta", None)
+
             self._run = ledger.wrap_tool_runner(
                 self._run,
                 target_key_getter=_ledger_target_key,
                 group_getter=_ledger_group,
+                meta_getter=_ledger_meta,
                 task="tool",
             )
             if not (watch_runner is None and runner is not None):
@@ -7598,17 +7602,20 @@ class DayCleanup:
                     self._watch_run,
                     target_key_getter=_ledger_target_key,
                     group_getter=_ledger_group,
+                    meta_getter=_ledger_meta,
                     task="tool",
                 )
             self._rebuild_run = ledger.wrap_tool_runner(
                 self._rebuild_run,
                 target_key_getter=_ledger_target_key,
                 group_getter=_ledger_group,
+                meta_getter=_ledger_meta,
                 task="rebuild",
             )
             self._read_shape = ledger.wrap_plain_runner(
                 self._read_shape,
                 group_getter=_ledger_group,
+                meta_getter=_ledger_meta,
                 task="shape",
             )
         self._sound_reader = sound_reader

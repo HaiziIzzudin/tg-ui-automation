@@ -806,7 +806,7 @@ class StagedGroup:
     target: object
 
     def prove_final_name(self, final_path: str, verifier: DayCleanup) -> Optional[str]:
-        return prove_final_name(self.proof, final_path, verifier)
+        return prove_final_name(self.proof, final_path, verifier, person=self.person)
 
     def as_staged_day(self, verifier: DayCleanup) -> StagedDay:
         """Adapt to the existing StagedDay contract with a fresh proof callback."""
@@ -906,6 +906,47 @@ class StageAttempt:
 # ---------------------------------------------------------------------------
 
 
+def _grant_meta_for_role(role: str) -> dict:
+    """Dispatch metadata for the shared resource boundary (ticket 10)."""
+    text = str(role or "")
+    if text.startswith("clip-"):
+        try:
+            ordinal = int(text.split("-", 1)[1])
+        except (IndexError, ValueError):
+            ordinal = 0
+        return {
+            "stage": "fresh",
+            "priority": "fresh",
+            "subtype": "heal",
+            "order": (ordinal, 0, 1),
+            "task": "heal",
+        }
+    if text.startswith("unit-"):
+        parts = text.split("-")
+        try:
+            clip_ordinal = int(parts[1])
+            unit_ordinal = int(parts[2])
+        except (IndexError, ValueError):
+            clip_ordinal = 0
+            unit_ordinal = 0
+        return {
+            "stage": "unit",
+            "priority": "fresh",
+            "subtype": "copy",
+            "order": (clip_ordinal, unit_ordinal, 2),
+            "task": "copy",
+        }
+    if text in ("group-joined", "group-single", "group-settled"):
+        return {
+            "stage": "finish",
+            "priority": "finish",
+            "subtype": "join",
+            "order": (10 ** 6, 0, 3),
+            "task": "finish",
+        }
+    return {}
+
+
 def _token_for(owner_id: str, role: str) -> str:
     return hashlib.sha256(f"{owner_id}|{role}".encode("utf-8")).hexdigest()[:8]
 
@@ -964,6 +1005,7 @@ def _new_worker(
     worker._people_visited = set()
     worker._staged_result = None
     worker._attempt_person = attempt.person
+    worker._ultra_grant_meta = _grant_meta_for_role(role)
     if attempt.cancel_requested is not None:
         cancel = attempt.cancel_requested
         parent_stop = worker._stop_requested
@@ -2172,7 +2214,7 @@ def stage_group_attempt(
 
 
 def _fresh_verifier(
-    proof: GroupProof, base_engine: DayCleanup
+    proof: GroupProof, base_engine: DayCleanup, *, person: str = ""
 ) -> Tuple[DayCleanup, str]:
     temp_dir = tempfile.mkdtemp(prefix="tgui-stage-proof-")
     try:
@@ -2213,6 +2255,14 @@ def _fresh_verifier(
         worker._hardware_only = True
         worker._hardware_target = proof.target
         worker._stage_only = True
+        worker._attempt_person = person or "proof"
+        worker._ultra_grant_meta = {
+            "stage": "final_proof",
+            "priority": "final_proof",
+            "subtype": "publish",
+            "order": (10 ** 6, 0, 4),
+            "task": "final_proof",
+        }
         return worker, temp_dir
     except BaseException:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2220,10 +2270,10 @@ def _fresh_verifier(
 
 
 def prove_final_name(
-    proof: GroupProof, final_path: str, verifier: DayCleanup
+    proof: GroupProof, final_path: str, verifier: DayCleanup, *, person: str = ""
 ) -> Optional[str]:
     """Prove *final_path* afresh using only immutable attempt proof facts."""
-    worker, temp_dir = _fresh_verifier(proof, verifier)
+    worker, temp_dir = _fresh_verifier(proof, verifier, person=person)
     try:
         if proof.route == "single":
             single = proof.single

@@ -34,12 +34,13 @@ Originals recycled.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import logging
 import os
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as dataclass_replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import capacity_profile as cp
@@ -278,6 +279,18 @@ class GroupAdmission:
     limit: int
 
 
+@dataclass
+class _GrantWaiter:
+    kind: str
+    target_key: Optional[str]
+    encoder_name: str
+    group: str
+    task: str
+    meta: Dict[str, object]
+    seq: int
+    grant: Optional[DispatchGrant] = None
+
+
 # ---------------------------------------------------------------------------
 # Command classification and resource ledger / boundary
 # ---------------------------------------------------------------------------
@@ -380,6 +393,13 @@ class UltraRunBoundary:
         self.max_admitted_groups = max(
             2, self._approved_total_video + self.max_production_children
         )
+        self._waiters: List[_GrantWaiter] = []
+        self._waiter_seq = 0
+        self._last_group_by_kind: Dict[str, str] = {}
+        self._last_finish_subtype = ""
+        self._pending_stage_kinds: Dict[str, set] = {}
+        self._pending_turn_wait: Dict[str, float] = {}
+        self._seen_groups: List[str] = []
 
     # -- limits -----------------------------------------------------------
     @property
@@ -744,6 +764,7 @@ class UltraRunBoundary:
         group: str = "",
         task: str = "",
         encoder_name: str = "",
+        meta: Optional[Mapping[str, object]] = None,
     ) -> Optional[DispatchGrant]:
         with self._cond:
             self._sync_stop_locked()
@@ -751,13 +772,15 @@ class UltraRunBoundary:
                 self._last_refusal = self.stop.reason() or "the cleanup stopped"
                 return None
             if kind == "video" and encoder_name:
-                meta = self._target_meta.get(str(target_key or ""))
-                if meta is not None and meta["encoder"] != encoder_name:
+                meta_info = self._target_meta.get(str(target_key or ""))
+                if meta_info is not None and meta_info["encoder"] != encoder_name:
                     self._last_refusal = (
                         f"the requested encoder '{encoder_name}' does not match "
                         f"approved target '{target_key}'"
                     )
                     return None
+            if group:
+                self._remember_group_locked(group)
             grant, refusal = self._grant_locked(
                 kind, target_key=target_key, group=group, task=task
             )
@@ -765,6 +788,179 @@ class UltraRunBoundary:
                 self._last_refusal = refusal
                 return None
             return grant
+
+    def _remember_group_locked(self, group: str) -> None:
+        key = str(group)
+        if key and key not in self._seen_groups:
+            self._seen_groups.append(key)
+
+    def _group_ring_locked(self) -> List[str]:
+        ring: List[str] = []
+        for key in list(self._admitted_groups) + list(self._seen_groups):
+            if key not in ring:
+                ring.append(key)
+        return ring
+
+    def _waiter_feasible_locked(self, waiter: _GrantWaiter) -> bool:
+        if waiter.kind == "video":
+            meta = self._target_meta.get(str(waiter.target_key or ""))
+            if meta is None:
+                return False
+            refusal = self._video_refusal_locked(
+                str(waiter.target_key or ""), str(meta["encoder"])
+            )
+            return not refusal
+        if waiter.kind == "non_video":
+            return not self._nonvideo_refusal_locked()
+        return False
+
+    def _waiter_order_key_locked(self, waiter: _GrantWaiter) -> tuple:
+        order = waiter.meta.get("order") if isinstance(waiter.meta, dict) else None
+        try:
+            order_key = tuple(order) if order is not None else ()
+        except TypeError:
+            order_key = ()
+        return (order_key, waiter.seq)
+
+    def _grant_waiter_locked(self, waiter: _GrantWaiter) -> bool:
+        if waiter in self._waiters:
+            self._waiters.remove(waiter)
+        grant, refusal = self._grant_locked(
+            waiter.kind,
+            target_key=waiter.target_key,
+            group=waiter.group,
+            task=waiter.task,
+        )
+        if grant is None:
+            self._last_refusal = refusal
+            # Put it back at the front so the next check does not lose it.
+            self._waiters.insert(0, waiter)
+            return False
+        waiter.grant = grant
+        if waiter.group:
+            self._last_group_by_kind[waiter.kind] = waiter.group
+        for key in list(self._pending_turn_wait):
+            if key.endswith(":" + str(waiter.group)):
+                self._pending_turn_wait.pop(key, None)
+        if waiter.kind == "non_video":
+            priority = str(waiter.meta.get("priority", "")) if isinstance(waiter.meta, dict) else ""
+            subtype = str(waiter.meta.get("subtype", "")) if isinstance(waiter.meta, dict) else ""
+            if priority == "final_proof" or subtype == "publish":
+                self._last_finish_subtype = "publish"
+            elif priority == "finish" or subtype == "join":
+                self._last_finish_subtype = "join"
+        self._cond.notify_all()
+        return True
+
+    def _pick_for_kind_locked(
+        self, kind: str, feasible: Sequence[_GrantWaiter]
+    ) -> Optional[_GrantWaiter]:
+        if not feasible:
+            return None
+        ring = self._group_ring_locked()
+        if not ring:
+            ring = sorted({waiter.group for waiter in feasible})
+        # Include any group that has a waiter but was not admitted/seen yet.
+        for waiter in feasible:
+            if waiter.group not in ring:
+                ring.append(waiter.group)
+        cursor = self._last_group_by_kind.get(kind, "")
+        if cursor in ring:
+            start = (ring.index(cursor) + 1) % len(ring)
+        else:
+            start = 0
+        all_waiters = [waiter for waiter in self._waiters if waiter.kind == kind]
+        for offset in range(len(ring)):
+            group_key = ring[(start + offset) % len(ring)]
+            group_feasible = [w for w in feasible if w.group == group_key]
+            if group_feasible:
+                return min(group_feasible, key=self._waiter_order_key_locked)
+            pending = group_key in self._pending_stage_kinds and kind in self._pending_stage_kinds.get(group_key, set())
+            if not pending:
+                continue
+            has_waiter = any(w.group == group_key for w in all_waiters)
+            if not has_waiter:
+                if kind != "video":
+                    # Non-video waiters are either runnable now or not; a group
+                    # between non-video stages must not block others' slots.
+                    continue
+                # If this group already has a video child running, its current
+                # work is using its turn; do not hold up another group waiting
+                # for a second request that may never come.
+                if any(
+                    grant.group == group_key and grant.kind == kind
+                    for grant in self._active
+                ):
+                    self._pending_turn_wait.pop(kind + ":" + group_key, None)
+                    continue
+                # This group still has work that may need video; keep its turn
+                # open briefly so another group cannot take the slot twice.
+                # If the group is itself held on an unrelated long child, do
+                # not block compatible idle capacity without bound.
+                wait_key = kind + ":" + group_key
+                started = self._pending_turn_wait.setdefault(
+                    wait_key, time.monotonic()
+                )
+                if time.monotonic() - started >= 0.5:
+                    self._pending_turn_wait.pop(wait_key, None)
+                    continue
+                return None
+            # It asked but none of its requests fit right now: skip it so a
+            # different group can use an available compatible capacity.
+        return None
+
+    def _choose_waiter_locked(self) -> Optional[_GrantWaiter]:
+        feasible = [w for w in self._waiters if self._waiter_feasible_locked(w)]
+        if not feasible:
+            return None
+        # Ready joins and final-name proofs outrank fresh non-video production.
+        finishing = [
+            w
+            for w in feasible
+            if w.kind == "non_video"
+            and (
+                str((w.meta or {}).get("priority", "")) in ("finish", "final_proof")
+                or str((w.meta or {}).get("subtype", "")) in ("join", "publish")
+            )
+        ]
+        if finishing:
+            publish_waiters = [
+                w
+                for w in finishing
+                if str((w.meta or {}).get("priority", "")) == "final_proof"
+                or str((w.meta or {}).get("subtype", "")) == "publish"
+            ]
+            join_waiters = [w for w in finishing if w not in publish_waiters]
+            if publish_waiters and join_waiters:
+                pool = join_waiters if self._last_finish_subtype == "publish" else publish_waiters
+            else:
+                pool = finishing
+            picked = self._pick_for_kind_locked("non_video", pool)
+            if picked is not None:
+                return picked
+        video_pick = self._pick_for_kind_locked(
+            "video", [w for w in feasible if w.kind == "video"]
+        )
+        nonvideo_fresh = [
+            w
+            for w in feasible
+            if w.kind == "non_video" and w not in finishing
+        ]
+        nonvideo_pick = self._pick_for_kind_locked("non_video", nonvideo_fresh)
+        picks = [w for w in (video_pick, nonvideo_pick) if w is not None]
+        if not picks:
+            return None
+        return min(picks, key=lambda waiter: waiter.seq)
+
+    def _dispatch_waiters_locked(self) -> None:
+        while self._waiters:
+            if self.stop.snapshot()["stopped"]:
+                return
+            waiter = self._choose_waiter_locked()
+            if waiter is None:
+                return
+            if not self._grant_waiter_locked(waiter):
+                return
 
     def grant(
         self,
@@ -774,7 +970,11 @@ class UltraRunBoundary:
         group: str = "",
         task: str = "",
         encoder_name: str = "",
+        meta: Optional[Mapping[str, object]] = None,
     ) -> DispatchGrant:
+        meta_dict = dict(meta or {}) if isinstance(meta, Mapping) else {}
+        group_key = str(group or "")
+        task_name = str(meta_dict.get("task") or task or "")
         with self._cond:
             while True:
                 self._sync_stop_locked()
@@ -783,19 +983,41 @@ class UltraRunBoundary:
                         self.stop.reason() or "the cleanup stopped"
                     )
                 if kind == "video" and encoder_name:
-                    meta = self._target_meta.get(str(target_key or ""))
-                    if meta is not None and meta["encoder"] != encoder_name:
+                    meta_info = self._target_meta.get(str(target_key or ""))
+                    if meta_info is not None and meta_info["encoder"] != encoder_name:
                         raise UltraRecipeRefused(
                             f"the requested encoder '{encoder_name}' does not "
                             f"match approved target '{target_key}'"
                         )
-                grant, refusal = self._grant_locked(
-                    kind, target_key=target_key, group=group, task=task
+                if group_key:
+                    self._remember_group_locked(group_key)
+                self._waiter_seq += 1
+                waiter = _GrantWaiter(
+                    kind=kind,
+                    target_key=str(target_key) if target_key else None,
+                    encoder_name=str(encoder_name or ""),
+                    group=group_key,
+                    task=task_name,
+                    meta=meta_dict,
+                    seq=self._waiter_seq,
                 )
-                if grant is not None:
-                    return grant
-                self._last_refusal = refusal
-                self._cond.wait(0.05)
+                self._waiters.append(waiter)
+                try:
+                    self._dispatch_waiters_locked()
+                    while waiter.grant is None:
+                        self._sync_stop_locked()
+                        if self.stop.snapshot()["stopped"]:
+                            raise ProcessStopRequested(
+                                self.stop.reason() or "the cleanup stopped"
+                            )
+                        self._dispatch_waiters_locked()
+                        if waiter.grant is not None:
+                            break
+                        self._cond.wait(0.05)
+                    return waiter.grant
+                finally:
+                    if waiter in self._waiters:
+                        self._waiters.remove(waiter)
 
     def _sync_stop_locked(self) -> None:
         # StopControl has its own lock; reading its snapshot is safe here and
@@ -838,6 +1060,7 @@ class UltraRunBoundary:
         self._seq += 1
         grant.ended_seq = self._seq
         self._cond.notify_all()
+        self._dispatch_waiters_locked()
         return Completion(
             grant_id=grant.grant_id,
             released=True,
@@ -915,6 +1138,7 @@ class UltraRunBoundary:
         *,
         target_key_getter: Optional[Callable[[], Optional[str]]] = None,
         group_getter: Optional[Callable[[], str]] = None,
+        meta_getter: Optional[Callable[[], Optional[Mapping[str, object]]]] = None,
         task: str = "tool",
         exit_confirmer: Optional[Callable[[Optional[BaseException]], bool]] = None,
     ) -> Callable:
@@ -926,6 +1150,12 @@ class UltraRunBoundary:
                 group = str(group_getter()) if group_getter is not None else ""
             except Exception:
                 group = ""
+            meta = None
+            if meta_getter is not None:
+                try:
+                    meta = meta_getter()
+                except Exception:
+                    meta = None
             if encoder:
                 target_key = None
                 if target_key_getter is not None:
@@ -945,10 +1175,11 @@ class UltraRunBoundary:
                     group=group,
                     task=task,
                     encoder_name=encoder,
+                    meta=meta,
                 )
             else:
                 grant = self.grant(
-                    "non_video", group=group, task=task
+                    "non_video", group=group, task=task, meta=meta
                 )
             outcome = None
             error: Optional[BaseException] = None
@@ -980,6 +1211,7 @@ class UltraRunBoundary:
         runner: Callable,
         *,
         group_getter: Optional[Callable[[], str]] = None,
+        meta_getter: Optional[Callable[[], Optional[Mapping[str, object]]]] = None,
         task: str = "tool",
     ) -> Callable:
         """Wrap a non-command helper (for example a shape read) as non-video."""
@@ -989,7 +1221,13 @@ class UltraRunBoundary:
                 group = str(group_getter()) if group_getter is not None else ""
             except Exception:
                 group = ""
-            grant = self.grant("non_video", group=group, task=task)
+            meta = None
+            if meta_getter is not None:
+                try:
+                    meta = meta_getter()
+                except Exception:
+                    meta = None
+            grant = self.grant("non_video", group=group, task=task, meta=meta)
             outcome = None
             error: Optional[BaseException] = None
             try:
@@ -1059,6 +1297,8 @@ class UltraRunBoundary:
                     False, reason, tuple(self._admitted_groups), self.max_admitted_groups
                 )
             self._admitted_groups.append(key)
+            self._remember_group_locked(key)
+            self._pending_stage_kinds[key] = {"video", "non_video"}
             self._admission_events.append((key, "admitted"))
             return GroupAdmission(
                 True, "", tuple(self._admitted_groups), self.max_admitted_groups
@@ -1070,9 +1310,35 @@ class UltraRunBoundary:
             if key not in self._admitted_groups:
                 return False
             self._admitted_groups.remove(key)
+            self._pending_stage_kinds.pop(key, None)
             self._admission_events.append((key, "released"))
             self._cond.notify_all()
+            self._dispatch_waiters_locked()
             return True
+
+    def set_stage_group_pending(
+        self, group_key: str, kinds: Iterable[str]
+    ) -> None:
+        key = str(group_key)
+        with self._cond:
+            self._pending_stage_kinds[key] = {
+                str(kind) for kind in kinds if str(kind) in ("video", "non_video")
+            }
+            for turn_key in list(self._pending_turn_wait):
+                if turn_key.endswith(":" + key):
+                    self._pending_turn_wait.pop(turn_key, None)
+            self._cond.notify_all()
+            self._dispatch_waiters_locked()
+
+    def finish_stage_group(self, group_key: str) -> None:
+        key = str(group_key)
+        with self._cond:
+            self._pending_stage_kinds.pop(key, None)
+            for turn_key in list(self._pending_turn_wait):
+                if turn_key.endswith(":" + key):
+                    self._pending_turn_wait.pop(turn_key, None)
+            self._cond.notify_all()
+            self._dispatch_waiters_locked()
 
     @property
     def admission_events(self) -> Tuple[Tuple[str, str], ...]:
@@ -1371,7 +1637,7 @@ def _needs_picture_encode(
     return True
 
 
-def run_ultra_group(
+def plan_ultra_group(
     engine: DayCleanup,
     person: str,
     clip_paths: Sequence[str],
@@ -1379,9 +1645,8 @@ def run_ultra_group(
     *,
     boundary: UltraRunBoundary,
     attempt_number: int = 1,
-    reap_children: Optional[Callable[[], None]] = None,
-) -> Tuple[ultra_staging.StageAttemptOutcome, ultra_staging.StageAttempt]:
-    """Stage one group with concurrent same-target Clips under the ledger."""
+):
+    """Freeze one group, create its owned scratch and seal its Clip contexts."""
     targets = sorted(boundary.snapshot.targets)
     if not targets:
         raise ultra_staging.StagingRefused(
@@ -1389,15 +1654,6 @@ def run_ultra_group(
         )
     placeholder_key = targets[0]
     placeholder = boundary.snapshot.targets[placeholder_key].target
-
-    if reap_children is None:
-        supervisor = getattr(engine, "_process_supervisor", None)
-        shutdown = getattr(supervisor, "shutdown_and_confirm", None)
-
-        def reap_children():
-            if shutdown is not None:
-                shutdown()
-
     attempt = ultra_staging.plan_stage_attempt(
         engine,
         person,
@@ -1407,11 +1663,79 @@ def run_ultra_group(
         target=placeholder,
         cancel_requested=boundary.stop.stop_requested,
     )
-    # Make sure the attempt contexts use the ledger's target identity.
     _update_attempt_target(attempt, boundary, placeholder)
+    return attempt
+
+
+def run_ultra_group(
+    engine: DayCleanup,
+    person: str,
+    clip_paths: Sequence[str],
+    folders: Sequence[str],
+    *,
+    boundary: UltraRunBoundary,
+    attempt_number: int = 1,
+    reap_children: Optional[Callable[[], None]] = None,
+    destination_check: Optional[Callable] = None,
+    repair_reserve_hook: Optional[Callable] = None,
+    stage_hook: Optional[Callable] = None,
+) -> Tuple[ultra_staging.StageAttemptOutcome, ultra_staging.StageAttempt]:
+    """Stage one group with concurrent same-target Clips under the ledger."""
+    attempt = plan_ultra_group(
+        engine,
+        person,
+        clip_paths,
+        folders,
+        boundary=boundary,
+        attempt_number=attempt_number,
+    )
+    return run_planned_ultra_group(
+        engine,
+        attempt,
+        boundary=boundary,
+        reap_children=reap_children,
+        destination_check=destination_check,
+        repair_reserve_hook=repair_reserve_hook,
+        stage_hook=stage_hook,
+    )
+
+
+def _notify_stage_hook(
+    stage_hook: Optional[Callable], stage: str, detail: object = None
+) -> None:
+    if stage_hook is None:
+        return
+    try:
+        stage_hook(stage, detail)
+    except Exception:
+        pass
+
+
+def run_planned_ultra_group(
+    engine: DayCleanup,
+    attempt: ultra_staging.StageAttempt,
+    *,
+    boundary: UltraRunBoundary,
+    reap_children: Optional[Callable[[], None]] = None,
+    destination_check: Optional[Callable] = None,
+    repair_reserve_hook: Optional[Callable] = None,
+    stage_hook: Optional[Callable] = None,
+) -> Tuple[ultra_staging.StageAttemptOutcome, ultra_staging.StageAttempt]:
+    """Run one already-planned group attempt under the shared ledger."""
+    person = attempt.person
+    selected = None
+    if reap_children is None:
+        supervisor = getattr(engine, "_process_supervisor", None)
+        shutdown = getattr(supervisor, "shutdown_and_confirm", None)
+
+        def reap_children():
+            if shutdown is not None:
+                shutdown()
+
     max_workers = max(
         1, min(len(attempt.contexts) or 1, boundary.max_production_children)
     )
+    _notify_stage_hook(stage_hook, "surveyed", None)
 
     clip_results: List[ultra_staging.ClipHealResult] = []
     unit_results: List[ultra_staging.UnitResult] = []
@@ -1447,6 +1771,42 @@ def run_ultra_group(
         if len(ordered_surveys) != len(attempt.contexts):
             raise RuntimeError("a Clip survey did not return its result")
         choice = ultra_staging.choose_day_box(ordered_surveys)
+
+        if repair_reserve_hook is not None:
+            raw_surveys = [
+                item.survey for item in ordered_surveys if item.survey is not None
+            ]
+            reserve_bytes = 0
+            for entry in raw_surveys:
+                if not getattr(entry, "damaged", False):
+                    continue
+                try:
+                    size = engine._size_of(entry.path)
+                except Exception:
+                    size = None
+                if size:
+                    reserve_bytes += int(size)
+            if reserve_bytes:
+                problem = repair_reserve_hook(
+                    person, raw_surveys, reserve_bytes
+                )
+                if problem:
+                    records = ultra_staging._unique_records(
+                        *(item.records for item in ordered_surveys)
+                    )
+                    messages = ultra_staging._unique_messages(
+                        *(item.messages for item in ordered_surveys)
+                    )
+                    return (
+                        _unfinished_outcome(
+                            attempt,
+                            problem,
+                            records=records,
+                            messages=messages,
+                            machine_fault=True,
+                        ),
+                        attempt,
+                    )
 
         selected = _select_target_for_box(boundary, choice.box)
         if selected is not None:
@@ -1488,7 +1848,31 @@ def run_ultra_group(
             raise RuntimeError("a Clip healing step did not return its result")
 
         sealed = ultra_staging.seal_units(clip_results)
-        if _needs_picture_encode(sealed, choice.box) and selected is None:
+        needs_encode = _needs_picture_encode(sealed, choice.box)
+        _notify_stage_hook(stage_hook, "sealed", (len(sealed), bool(needs_encode)))
+
+        if sealed and destination_check is not None:
+            actual_final = ultra_staging.final_path_for_units(
+                attempt.scratch.day_folder, person, sealed
+            )
+            destination_problem = destination_check(
+                person, sealed, actual_final
+            )
+            if destination_problem:
+                records = ultra_staging._all_records_for(clip_results)
+                messages = ultra_staging._all_messages_for(clip_results)
+                return (
+                    _unfinished_outcome(
+                        attempt,
+                        destination_problem,
+                        clip_results=clip_results,
+                        records=records,
+                        messages=messages,
+                    ),
+                    attempt,
+                )
+
+        if needs_encode and selected is None:
             keyless_reason = (
                 "no approved picture-writing recipe covers the day's "
                 f"{choice.box.width}x{choice.box.height} Day Box, so the "
@@ -1553,19 +1937,18 @@ def run_ultra_group(
             )
             if len(unit_results) != len(sealed):
                 raise RuntimeError("a Unit copy did not return its result")
+            _notify_stage_hook(stage_hook, "assembling", False)
             outcome = ultra_staging.assemble_staged_group(
                 attempt, clip_results, choice, unit_results
             )
             return outcome, attempt
+        _notify_stage_hook(stage_hook, "assembling", bool(needs_encode))
         outcome = ultra_staging.assemble_staged_group(
             attempt, clip_results, choice, ()
         )
         return outcome, attempt
     except (HandoffStopRequested,) as stop_error:
-        if boundary.stop.stop_requested():
-            cleanup = True
-        else:
-            cleanup = True
+        cleanup = True
         return (
             _unfinished_outcome(
                 attempt,
@@ -1614,7 +1997,6 @@ def run_ultra_group(
             ),
             attempt,
         )
-
 
 # ---------------------------------------------------------------------------
 # Guarded publisher handoff
@@ -2119,11 +2501,52 @@ def _publish_under_exclusion(
 
 
 # ---------------------------------------------------------------------------
-# Day coordinator for ticket 08 (one bounded group at a time)
+# Day-wide coordinator: bounded admission and as-ready publishing
 # ---------------------------------------------------------------------------
 
+
+@dataclass
+class _UltraDiskReservation:
+    """Future-growth reservation for one admitted group, keyed by its scratch."""
+
+    group_index: int
+    scratch_root: str
+    day_volume: str
+    base_peak: int
+    repair_reserve: int = 0
+
+    def written_bytes(self) -> int:
+        root = self.scratch_root
+        if not root or not os.path.isdir(root):
+            return 0
+        total = 0
+        try:
+            for current, _dirs, names in os.walk(root):
+                for name in names:
+                    try:
+                        total += int(os.path.getsize(os.path.join(current, name)))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    def future_growth(self, volume: str, day_folder: str) -> int:
+        if str(volume) != self.day_volume:
+            return 0
+        return max(
+            0,
+            int(self.base_peak)
+            + int(self.repair_reserve)
+            - self.written_bytes(),
+        )
+
+    def note_dirs(self) -> List[str]:
+        return []
+
+
 class UltraDayProcessor:
-    """Process planned Cleanup Groups sequentially using the shared boundary."""
+    """Admit a bounded day-wide window and publish each group as it is ready."""
 
     def __init__(self, boundary: UltraRunBoundary) -> None:
         self.boundary = boundary
@@ -2138,7 +2561,7 @@ class UltraDayProcessor:
 
 
 class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
-    """Reuse existing plan classification/barriers; own ultra group execution."""
+    """Own day-wide admission, dispatch metadata, ready order and publisher."""
 
     def __init__(
         self,
@@ -2160,7 +2583,33 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
                 target.adapter.identity, len(self.adapter_order)
             )
         self._reaped = False
+        self._ready_seq = 0
+        self._publisher_queue = collections.deque()
+        self._publisher_closed = False
+        self._publisher_thread = None
+        self._publisher_stop_reason = ""
+        self._terminal_result: Optional[DayResult] = None
+        self._gate_closed = False
+        for group in self.groups.values():
+            group._ultra_pre_checked = False
+            group._ultra_pre_failed = None
+            group._ultra_plan = None
+            group._ultra_attempt = None
+            group._ultra_stage_done = False
+            group._ultra_queued_pre = False
+            group._ultra_published = False
+            group._ultra_released = False
+            group._ultra_active = False
+            group._ultra_started = False
+            group._ultra_gate_started = False
+            group._ultra_ready_seq = None
+            group._ultra_error = ""
+            group._ultra_thread = None
+            group._ultra_folder_keys = frozenset()
+            group._ultra_identity_keys = frozenset()
+            group._ultra_space_deferred = False
 
+    # -- stop and result helpers -----------------------------------------
     def _reap_children(self) -> None:
         if self._reaped:
             return
@@ -2173,6 +2622,34 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
             except Exception:
                 pass
         self.boundary.stop.notify()
+
+    def _stop_now(self) -> Optional[Tuple[str, str]]:
+        if self.cancel_event.is_set() or self.boundary.stop_requested or self.stop_requested():
+            kind = self.boundary.stop_kind()
+            reason = self.boundary.stop_reason()
+            if not kind:
+                if self.engine._handoff_stop_requested():
+                    kind = "handoff"
+                    reason = reason or (
+                        "the cleanup stopped safely for the planned Windows reboot handoff"
+                    )
+                else:
+                    kind = "hard"
+                    reason = reason or "the cleanup stopped"
+            if not reason:
+                reason = (
+                    "the cleanup stopped safely for the planned Windows reboot handoff"
+                    if kind == "handoff"
+                    else "the cleanup stopped"
+                )
+            return reason, kind
+        return None
+
+    def _ensure_boundary_stop(self, reason: str, kind: str) -> None:
+        if not self.boundary.stop_requested:
+            self.boundary.request_stop(reason, kind=kind)
+        else:
+            self.boundary.stop.notify()
 
     def _stop_result(self, reason: str) -> DayResult:
         self._reap_children()
@@ -2199,79 +2676,471 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
             )
 
     def _check_stop(self) -> Optional[DayResult]:
-        if self.boundary.stop_requested or self.stop_requested():
-            reason = self.boundary.stop_reason() or (
-                "the cleanup stopped safely for the planned Windows reboot handoff"
-            )
+        stop_now = self._stop_now()
+        if stop_now is not None:
+            reason, kind = stop_now
+            self._ensure_boundary_stop(reason, kind)
             return self._stop_result(reason)
         return None
 
-    def _run_ultra_group(self, group) -> Optional[DayResult]:
+    def _disk_stop_for(self, person: str, problem: str) -> DayResult:
         engine = self.engine
-        boundary = self.boundary
-        person = group.person
-        pending = list(group.pending)
-        stopped = self._check_stop()
-        if stopped is not None:
-            return stopped
-        failed, _pre_kind = self._precheck(group.plan, pending)
-        if failed is not None:
-            self.left.append(failed)
-            engine._record_group_outcome(person, "unfinished", failed.reason)
-            return None
-        if not self._gate_try_admit():
-            return engine._stopped_at_gate(self.layout, self.left)
-        gate_problem = engine.person_disk_gate(person, pending)
-        if gate_problem is not None:
+        try:
             return engine._stopped(
                 self.layout,
                 reason=f"not enough room for {person}'s day",
-                messages=(gate_problem,),
+                messages=(problem,),
                 problem=f"not enough disk room for {person}'s day",
                 unfinished=engine._unfinished_lines(self.left),
                 machine_fault=True,
             )
-        admission = boundary.admit_group(person)
-        if not admission.admitted:
-            reason = admission.reason or "the group could not be admitted"
-            if boundary.stop_requested:
-                return self._stop_result(reason)
-            failed_result = PersonResult.failed(
-                person, reason, machine_fault=True
+        except (HandoffStopRequested, cleanup_engine.MutationGuardDenied):
+            return DayResult(
+                exit_code=cleanup_engine.EXIT_STOPPED,
+                summary=None,
+                messages=(problem,),
+                reason=f"not enough room for {person}'s day",
             )
-            self.left.append(failed_result)
-            engine._record_group_outcome(person, "unfinished", reason)
-            logger.error(f"{person}: {reason}")
-            return None
-        self._gate_started(person)
-        engine._active_group_folders = group.folders
-        engine._active_group_paths = tuple(group.clip_paths)
-        results_before = set(engine._recorded_results_for_group(person))
-        outcome = None
-        attempt = None
-        try:
-            outcome, attempt = run_ultra_group(
-                engine,
-                person,
-                group.clip_paths,
-                group.folders,
-                boundary=boundary,
-                attempt_number=1,
-                reap_children=self._reap_children,
-            )
-        finally:
-            engine._active_group_folders = ()
-            engine._active_group_paths = ()
-            self._gate_ended(person)
-            boundary.release_group(person)
 
-        if boundary.stop_requested or self.stop_requested():
-            reason = boundary.stop_reason() or "the cleanup stopped"
-            if outcome is not None and outcome.result.reason:
-                reason = boundary.stop_reason() or outcome.result.reason
-            # Never enter a new publication after a hard stop.  Uncommitted
-            # scratch is discarded only when the staging threads are done.
-            if outcome is not None and outcome.staged is not None:
+    # -- claims and destination checks -----------------------------------
+    def _claim_for_planned(self, group, attempt):
+        freeze = attempt.freeze
+        day_folder = self.engine._day_folder
+        existing = group.claim
+        original_paths = set(existing.original_paths)
+        original_ids = set(existing.original_ids)
+        identity_keys = set()
+        folders = set(existing.folders)
+        for binding in freeze.bindings:
+            path = os.path.abspath(
+                os.path.join(day_folder, *str(binding.relative_path).split("/"))
+            )
+            original_paths.add(hardware_parallel._norm(path))
+            folders.add(hardware_parallel._norm(os.path.dirname(path)))
+            identity = binding.identity or {}
+            try:
+                dev = int(identity.get("device"))
+                ino = int(identity.get("inode"))
+            except (TypeError, ValueError):
+                continue
+            original_ids.add((dev, ino))
+            identity_keys.add((dev, ino))
+        for folder in freeze.folders:
+            folders.add(hardware_parallel._norm(folder))
+        folder_keys = set()
+        for folder in sorted(folders):
+            folder_keys.add(("path", str(folder)))
+            try:
+                folder_keys.add(
+                    ("id", folder_lease.folder_identity(folder).key())
+                )
+            except Exception:
+                pass
+        claim = hardware_parallel.GroupClaim(
+            person=group.person,
+            original_paths=frozenset(original_paths),
+            original_ids=frozenset(original_ids),
+            folders=tuple(sorted(folders)),
+            destination_name=group.plan.planned_name
+            or existing.destination_name,
+            scratch_key=existing.scratch_key,
+        )
+        return claim, frozenset(folder_keys), frozenset(identity_keys)
+
+    def _conflicts_with_values(
+        self,
+        claim,
+        folder_keys,
+        identity_keys,
+        *,
+        exclude_index: Optional[int],
+    ) -> bool:
+        for other in self.groups.values():
+            if other.index == exclude_index:
+                continue
+            if not getattr(other, "claims_held", False):
+                continue
+            if hardware_parallel.claims_conflict(
+                self.engine, claim, other.claim
+            ):
+                return True
+            if folder_keys & getattr(other, "_ultra_folder_keys", frozenset()):
+                return True
+            if identity_keys & getattr(
+                other, "_ultra_identity_keys", frozenset()
+            ):
+                return True
+        return False
+
+    def _top_level_occupant(self, name: str) -> str:
+        try:
+            with os.scandir(self.engine._day_folder) as entries:
+                for entry in entries:
+                    if self.engine._same_destination_slot(entry.name, name):
+                        return entry.name
+        except OSError:
+            return ""
+        return ""
+
+    def _reserve_actual_destination(
+        self, group, person: str, final_path: str
+    ) -> Optional[str]:
+        final_name = os.path.basename(str(final_path))
+        if not final_name:
+            return "the group has no usable destination name"
+        with self.cond:
+            for other in self.groups.values():
+                if other is group or not getattr(other, "claims_held", False):
+                    continue
+                other_name = other.claim.destination_name
+                if other_name and self.engine._same_destination_slot(
+                    other_name, final_name
+                ):
+                    return (
+                        f'the actual destination "{final_name}" conflicts '
+                        f'with {other.person}\'s claimed destination '
+                        f'"{other_name}", so the group was held'
+                    )
+            occupant = self._top_level_occupant(final_name)
+            if occupant:
+                return (
+                    f'the actual destination "{final_name}" is already '
+                    f'occupied by "{occupant}", so nothing was overwritten'
+                )
+            group.claim = dataclass_replace(
+                group.claim, destination_name=final_name
+            )
+            return None
+
+    def _reserve_repair_for(
+        self, group, person: str, survey, reserve_bytes: int
+    ) -> Optional[str]:
+        with self.cond:
+            holder = group.holder
+            if holder is None:
+                return None
+            if self.engine._disk_rule.ignore:
+                return None
+            holder.repair_reserve += int(reserve_bytes)
+            problem = self._disk_problem_existing()
+            if problem is not None:
+                holder.repair_reserve -= int(reserve_bytes)
+            return problem
+
+    # -- stage hook: update pending resource classes ---------------------
+    def _stage_hook(self, group, stage: str, detail: object) -> None:
+        if stage in ("surveyed", "start"):
+            kinds = ("video",)
+        elif stage == "sealed":
+            try:
+                count, needs_encode = detail
+            except Exception:
+                count, needs_encode = (1, True)
+            if int(count) > 1 or (int(count) == 1 and bool(needs_encode)):
+                kinds = ("video",)
+            else:
+                kinds = ()
+        elif stage == "assembling":
+            needs_video = bool(detail) if isinstance(detail, bool) else False
+            kinds = ("video",) if needs_video else ()
+        else:
+            return
+        self.boundary.set_stage_group_pending(group.person, kinds)
+
+    # -- admission -------------------------------------------------------
+    def _has_active_groups(self) -> bool:
+        return any(
+            getattr(group, "_ultra_active", False)
+            and not getattr(group, "_ultra_released", False)
+            for group in self.groups.values()
+        )
+
+    def _enqueue_ready_locked(self, group, outcome) -> None:
+        self._ready_seq += 1
+        group._ultra_ready_seq = self._ready_seq
+        self._publisher_queue.append((group, outcome))
+        self.cond.notify_all()
+
+    def _queue_pre_failed(self, group, result: PersonResult) -> None:
+        with self.cond:
+            group._ultra_pre_failed = result
+            group._ultra_active = True
+            group._ultra_queued_pre = True
+            group._ultra_pre_checked = True
+            self._enqueue_ready_locked(group, None)
+
+    def _start_stage_thread(self, group) -> None:
+        thread = threading.Thread(
+            target=self._stage_group_thread,
+            args=(group,),
+            name=f"ultra-stage-{group.person}",
+            daemon=True,
+        )
+        group._ultra_thread = thread
+        thread.start()
+
+    def _admit_available(self) -> Optional[DayResult]:
+        engine = self.engine
+        new_groups = []
+        try:
+            for index in sorted(self.groups):
+                group = self.groups[index]
+                if getattr(group, "_ultra_released", False):
+                    continue
+                if getattr(group, "_ultra_started", False) or getattr(
+                    group, "_ultra_queued_pre", False
+                ):
+                    continue
+                stop_now = self._stop_now()
+                if stop_now is not None:
+                    break
+                if not getattr(group, "_ultra_pre_checked", False):
+                    failed, _pre_kind = self._precheck(
+                        group.plan, list(group.pending)
+                    )
+                    group._ultra_pre_checked = True
+                    if failed is not None:
+                        self._queue_pre_failed(group, failed)
+                        continue
+                if self._gate_closed:
+                    break
+                if self._conflicts_with_values(
+                    group.claim,
+                    getattr(group, "_ultra_folder_keys", frozenset()),
+                    getattr(group, "_ultra_identity_keys", frozenset()),
+                    exclude_index=index,
+                ):
+                    continue
+                if not self._gate_try_admit():
+                    self._gate_closed = True
+                    break
+                weights = self._candidate_weights(group)
+                if weights is None:
+                    message = (
+                        "the real size of the Clips could not be read, so nothing "
+                        "was done"
+                    )
+                    if self._has_active_groups():
+                        group._ultra_space_deferred = True
+                        break
+                    return self._disk_stop_for(group.person, message)
+                with self.cond:
+                    problem = self._disk_problem_for_candidate(group, weights)
+                if problem is not None:
+                    if not group._ultra_space_deferred:
+                        group._ultra_space_deferred = True
+                        logger.info(
+                            f"{group.person}: waiting for another group to "
+                            "release reserved disk room before starting."
+                        )
+                    if self._has_active_groups():
+                        break
+                    return self._disk_stop_for(group.person, problem)
+                try:
+                    attempt = plan_ultra_group(
+                        engine,
+                        group.person,
+                        list(group.clip_paths),
+                        list(group.folders),
+                        boundary=self.boundary,
+                        attempt_number=1,
+                    )
+                except Exception as error:
+                    result = PersonResult.failed(
+                        group.person, str(error), machine_fault=True
+                    )
+                    self._queue_pre_failed(group, result)
+                    continue
+                claim, folder_keys, identity_keys = self._claim_for_planned(
+                    group, attempt
+                )
+                if self._conflicts_with_values(
+                    claim,
+                    folder_keys,
+                    identity_keys,
+                    exclude_index=index,
+                ):
+                    try:
+                        attempt.scratch.cleanup()
+                    except Exception:
+                        pass
+                    continue
+                admission = self.boundary.admit_group(group.person)
+                if not admission.admitted:
+                    try:
+                        attempt.scratch.cleanup()
+                    except Exception:
+                        pass
+                    reason = admission.reason or ""
+                    if self.boundary.stop_requested:
+                        break
+                    if "window" in reason:
+                        break
+                    if "conflict" in reason or "space" in reason:
+                        group._ultra_space_deferred = True
+                        break
+                    self._gate_closed = True
+                    break
+                group._ultra_active = True
+                group._ultra_started = True
+                group._ultra_plan = attempt
+                group.claim = claim
+                group._ultra_folder_keys = folder_keys
+                group._ultra_identity_keys = identity_keys
+                group.claims_held = True
+                group.results_before = set(
+                    engine._recorded_results_for_group(group.person)
+                )
+                holder = _UltraDiskReservation(
+                    group_index=index,
+                    scratch_root=attempt.scratch.root,
+                    day_volume=self.day_volume,
+                    base_peak=engine._disk_rule.room_needed(weights),
+                )
+                group.holder = holder
+                self.holders[index] = holder
+                self._gate_started(group.person)
+                group._ultra_gate_started = True
+                self.boundary.set_stage_group_pending(
+                    group.person, ("video", "non_video")
+                )
+                new_groups.append(group)
+            if (
+                self._gate_closed
+                and not self._has_active_groups()
+                and any(
+                    not getattr(group, "_ultra_released", False)
+                    and not getattr(group, "_ultra_started", False)
+                    and not getattr(group, "_ultra_queued_pre", False)
+                    for group in self.groups.values()
+                )
+            ):
+                return engine._stopped_at_gate(self.layout, self.left)
+            return None
+        finally:
+            for group in new_groups:
+                self._start_stage_thread(group)
+
+    # -- staging threads -------------------------------------------------
+    def _stage_group_thread(self, group) -> None:
+        outcome = None
+        attempt = group._ultra_plan
+        error = ""
+        try:
+            outcome, attempt = run_planned_ultra_group(
+                self.engine,
+                group._ultra_plan,
+                boundary=self.boundary,
+                reap_children=self._reap_children,
+                destination_check=lambda person, sealed, final: self._reserve_actual_destination(
+                    group, person, final
+                ),
+                repair_reserve_hook=lambda person, survey, reserve: self._reserve_repair_for(
+                    group, person, survey, reserve
+                ),
+                stage_hook=lambda stage, detail: self._stage_hook(
+                    group, stage, detail
+                ),
+            )
+        except BaseException as unexpected:
+            logger.exception(
+                f"{group.person}: the ultra-parallel group worker failed"
+            )
+            error = f"the ultra-parallel group worker stopped unexpectedly: {unexpected}"
+        finally:
+            with self.cond:
+                group.outcome = outcome
+                group._ultra_attempt = attempt or group._ultra_plan
+                group._ultra_error = error
+                group._ultra_stage_done = True
+                self.boundary.finish_stage_group(group.person)
+                self._enqueue_ready_locked(group, outcome)
+
+    # -- single publisher thread -----------------------------------------
+    def _release_group_resources_locked(self, group) -> None:
+        if group.claims_held:
+            self.holders.pop(group.index, None)
+            group.holder = None
+            group.claims_held = False
+            self.boundary.release_group(group.person)
+        if getattr(group, "_ultra_gate_started", False):
+            self._gate_ended(group.person)
+            group._ultra_gate_started = False
+
+    def _publisher_main(self) -> None:
+        while True:
+            with self.cond:
+                while not self._publisher_queue and not self._publisher_closed:
+                    self.cond.wait(0.05)
+                if not self._publisher_queue:
+                    if self._publisher_closed:
+                        return
+                    continue
+                group, outcome = self._publisher_queue.popleft()
+            try:
+                self._publish_ready(group, outcome)
+            except BaseException as unexpected:
+                if isinstance(unexpected, (KeyboardInterrupt, SystemExit)):
+                    raise
+                logger.exception(
+                    f"{group.person}: the serialized publisher failed unexpectedly"
+                )
+                reason = (
+                    "the ultra-parallel group could not be published safely: "
+                    f"{unexpected}"
+                )
+                if not any(item.person == group.person for item in self.left):
+                    self.left.append(
+                        PersonResult.failed(
+                            group.person, reason, machine_fault=True
+                        )
+                    )
+                self.engine._record_group_outcome(
+                    group.person, "unfinished", reason
+                )
+            finally:
+                with self.cond:
+                    group._ultra_published = True
+                    self._release_group_resources_locked(group)
+                    group._ultra_released = True
+                    group._ultra_active = False
+                    self.cond.notify_all()
+
+    def _publish_ready(self, group, outcome) -> None:
+        engine = self.engine
+        person = group.person
+        boundary = self.boundary
+        if getattr(group, "_ultra_pre_failed", None) is not None:
+            result = group._ultra_pre_failed
+            self.left.append(result)
+            engine._record_group_outcome(person, "unfinished", result.reason)
+            if result.reason:
+                logger.error(f"{person}: {result.reason}")
+            return
+        if outcome is None:
+            reason = getattr(group, "_ultra_error", "") or (
+                "the ultra-parallel group worker left no result"
+            )
+            stop_now = self._stop_now()
+            if stop_now is not None:
+                reason = stop_now[0] or reason
+            result = PersonResult.failed(person, reason, machine_fault=True)
+            self.left.append(result)
+            engine._record_group_outcome(person, "unfinished", reason)
+            return
+        stop_now = self._stop_now()
+        if stop_now is not None or self._terminal_result is not None:
+            reason = (
+                stop_now[0]
+                if stop_now is not None
+                else (self._terminal_result.reason or "the run stopped")
+            )
+            if outcome.staged is not None:
+                try:
+                    outcome.scratch.cleanup()
+                except Exception:
+                    pass
+            else:
                 try:
                     outcome.scratch.cleanup()
                 except Exception:
@@ -2281,85 +3150,207 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
                     PersonResult.failed(person, reason, machine_fault=True)
                 )
             engine._record_group_outcome(person, "unfinished", reason)
-            return self._stop_result(reason)
-
-        if outcome is None or attempt is None:
-            reason = "the ultra-parallel group worker left no result"
-            result = PersonResult.failed(person, reason, machine_fault=True)
-            self.left.append(result)
-            engine._record_group_outcome(person, "unfinished", reason)
-            return None
-
-        group.results_before = results_before
-        if outcome.result.handled:
-            if outcome.staged is None:
-                _apply_records(engine, outcome.records)
-                _apply_messages(engine, outcome.messages)
-                _apply_day_look(engine, person, outcome.day_look)
-                result = outcome.result
-            else:
-                try:
-                    result = publish_ultra_outcome(engine, attempt, outcome)
-                except HandoffStopRequested as stop_error:
-                    reason = str(stop_error) or (
-                        boundary.stop_reason() or "the cleanup stopped"
+            return
+        previous_folders = getattr(engine, "_active_group_folders", ())
+        previous_paths = getattr(engine, "_active_group_paths", ())
+        engine._active_group_folders = tuple(group.folders or ())
+        engine._active_group_paths = tuple(group.clip_paths)
+        try:
+            if outcome.result.handled:
+                if outcome.staged is None:
+                    _apply_records(engine, outcome.records)
+                    _apply_messages(engine, outcome.messages)
+                    _apply_day_look(engine, person, outcome.day_look)
+                    result = outcome.result
+                else:
+                    attempt = group._ultra_attempt or group._ultra_plan
+                    try:
+                        result = publish_ultra_outcome(
+                            engine, attempt, outcome
+                        )
+                    except HandoffStopRequested as stop_error:
+                        reason = str(stop_error) or (
+                            boundary.stop_reason() or "the cleanup stopped"
+                        )
+                        try:
+                            outcome.scratch.cleanup()
+                        except Exception:
+                            pass
+                        if not any(item.person == person for item in self.left):
+                            self.left.append(
+                                PersonResult.failed(
+                                    person, reason, machine_fault=True
+                                )
+                            )
+                        engine._record_group_outcome(
+                            person, "unfinished", reason
+                        )
+                        self._publisher_stop_reason = reason
+                        kind = (
+                            "handoff"
+                            if engine._handoff_stop_requested()
+                            else "hard"
+                        )
+                        self._ensure_boundary_stop(reason, kind)
+                        return
+                stop_result = self._apply_result(group, result)
+                if stop_result is not None and self._terminal_result is None:
+                    self._terminal_result = stop_result
+                    self._ensure_boundary_stop(
+                        stop_result.reason or "the run stopped", "hard"
                     )
+                return
+            _apply_records(engine, outcome.records)
+            _apply_messages(engine, outcome.messages)
+            result = outcome.result
+            stop_result = self._apply_result(group, result)
+            if stop_result is not None and self._terminal_result is None:
+                self._terminal_result = stop_result
+                self._ensure_boundary_stop(
+                    stop_result.reason or "the run stopped", "hard"
+                )
+        finally:
+            engine._active_group_folders = previous_folders
+            engine._active_group_paths = previous_paths
+
+    # -- shutdown and main loop -----------------------------------------
+    def _abort_groups(self, reason: str, kind: str) -> None:
+        self.cancel_event.set()
+        self._ensure_boundary_stop(reason, kind)
+        self._reap_children()
+        deadline = time.monotonic() + max(
+            1.0, float(self.boundary.stop_join_seconds) + 1.0
+        )
+        for group in self.groups.values():
+            thread = getattr(group, "_ultra_thread", None)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self.cond:
+            while (
+                any(
+                    getattr(group, "_ultra_active", False)
+                    and not getattr(group, "_ultra_released", False)
+                    for group in self.groups.values()
+                )
+                and time.monotonic() < deadline
+            ):
+                self.cond.wait(0.05)
+            for group in self.groups.values():
+                if getattr(group, "_ultra_released", False):
+                    continue
+                outcome = getattr(group, "outcome", None)
+                if outcome is not None and outcome.staged is not None:
                     try:
                         outcome.scratch.cleanup()
                     except Exception:
                         pass
-                    if not any(item.person == person for item in self.left):
-                        self.left.append(
-                            PersonResult.failed(person, reason, machine_fault=True)
-                        )
-                    engine._record_group_outcome(person, "unfinished", reason)
-                    return self._stop_result(reason)
-            stop_result = self._apply_result(group, result)
-            if stop_result is not None:
-                return stop_result
-            return None
+                elif getattr(group, "_ultra_plan", None) is not None and not getattr(
+                    group, "_ultra_published", False
+                ):
+                    try:
+                        group._ultra_plan.scratch.cleanup()
+                    except Exception:
+                        pass
+        self._finish_publisher()
 
-        # Staging failed or was held (for example an uncovered recipe): keep
-        # every Original and report the group unfinished.
-        _apply_records(engine, outcome.records)
-        _apply_messages(engine, outcome.messages)
-        result = outcome.result
-        stop_result = self._apply_result(group, result)
-        if stop_result is not None:
-            return stop_result
-        return None
+    def _finish_publisher(self) -> None:
+        with self.cond:
+            self._publisher_closed = True
+            self.cond.notify_all()
+        thread = self._publisher_thread
+        if thread is not None and thread.is_alive():
+            thread.join(
+                timeout=max(5.0, float(self.boundary.stop_join_seconds) + 2.0)
+            )
 
-    def run(self) -> DayResult:
+    def _run_day_wide(self) -> DayResult:
+        engine = self.engine
         for index, plan in enumerate(self.plans):
-            stopped = self._check_stop()
-            if stopped is not None:
-                return stopped
-            kind = self.kinds.get(index)
-            if kind == "skip":
+            stop_now = self._stop_now()
+            if stop_now is not None:
+                reason, kind = stop_now
+                self._ensure_boundary_stop(reason, kind)
+                return self._stop_result(reason)
+            plan_kind = self.kinds.get(index)
+            if plan_kind not in ("holdwork", "nowork", "recorded"):
                 continue
-            if kind in ("holdwork", "nowork", "recorded"):
-                if kind == "holdwork":
-                    outcome = self._run_holdwork(plan)
-                elif kind == "nowork":
-                    outcome = self._run_nowork(plan)
-                else:
-                    outcome = self._run_recorded(plan)
-                if outcome is not None:
-                    return self._stop_after_barrier(outcome)
-                continue
-            group = self.groups.get(index)
-            if group is None:
-                continue
-            outcome = self._run_ultra_group(group)
+            if plan_kind == "holdwork":
+                outcome = self._run_holdwork(plan)
+            elif plan_kind == "nowork":
+                outcome = self._run_nowork(plan)
+            else:
+                outcome = self._run_recorded(plan)
             if outcome is not None:
-                return outcome
-            stopped = self._check_stop()
-            if stopped is not None:
-                return stopped
-        return self.engine._finish_exact_group_day(
+                return self._stop_after_barrier(outcome)
+        work_groups = [
+            group
+            for group in self.groups.values()
+            if self.kinds.get(group.index) == "work"
+        ]
+        if not work_groups:
+            return engine._finish_exact_group_day(
+                self.layout, self.plans, self.left
+            )
+        self._publisher_thread = threading.Thread(
+            target=self._publisher_main,
+            name="ultra-publisher",
+            daemon=True,
+        )
+        self._publisher_thread.start()
+        final_result: Optional[DayResult] = None
+        try:
+            while True:
+                if self._terminal_result is not None:
+                    final_result = self._terminal_result
+                    reason = final_result.reason or "the run stopped"
+                    self._abort_groups(reason, "hard")
+                    return final_result
+                stop_now = self._stop_now()
+                if stop_now is not None:
+                    reason, kind = stop_now
+                    self._ensure_boundary_stop(reason, kind)
+                    self._abort_groups(reason, kind)
+                    return self._stop_result(reason)
+                self._gate_poll()
+                admission_stop = self._admit_available()
+                if admission_stop is not None:
+                    if not self._has_active_groups():
+                        self._finish_publisher()
+                        return admission_stop
+                    self._terminal_result = admission_stop
+                    continue
+                if (
+                    self._gate_closed
+                    and not self._has_active_groups()
+                    and any(
+                        not getattr(group, "_ultra_released", False)
+                        for group in self.groups.values()
+                    )
+                ):
+                    self._finish_publisher()
+                    return engine._stopped_at_gate(
+                        self.layout, self.left
+                    )
+                if all(
+                    getattr(group, "_ultra_released", False)
+                    for group in self.groups.values()
+                ):
+                    break
+                with self.cond:
+                    self.cond.wait(timeout=0.02)
+        finally:
+            if not self._publisher_closed:
+                self._finish_publisher()
+        if self._publisher_stop_reason and self._terminal_result is None:
+            return self._stop_result(self._publisher_stop_reason)
+        if self._terminal_result is not None:
+            return self._terminal_result
+        return engine._finish_exact_group_day(
             self.layout, self.plans, self.left
         )
 
+    def run(self) -> DayResult:
+        return self._run_day_wide()
 
 # ---------------------------------------------------------------------------
 # Command entry and default Windows environment
