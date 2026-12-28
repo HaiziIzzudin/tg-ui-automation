@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import capacity_measurement
 from . import clip_normalizer
 from . import hardware_encoding
 
@@ -484,7 +485,9 @@ def _later_action(request: UltraRequest, *, emit=print) -> int:
 
 
 def run_measure_capacity(request: UltraRequest, *, emit=print, discover=None) -> int:
-    return _later_action(request, emit=emit)
+    return capacity_measurement.run_capacity_measurement(
+        request, emit=emit, discover=discover
+    )
 
 
 def run_review_capacity(request: UltraRequest, *, emit=print, discover=None) -> int:
