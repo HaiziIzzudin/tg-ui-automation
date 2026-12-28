@@ -540,3 +540,29 @@ def test_trial_count_accepts_18_and_128_and_refuses_129():
         up.parse_ultra_command(
             ["--ultra-parallel", "--measure-capacity", "--trial", f"{key}=129"]
         )
+
+
+def test_ultra_actions_use_env_picture_size_not_hardcoded_default(monkeypatch):
+    import daily_cleanup
+    from core import ultra_parallel as up
+
+    monkeypatch.setenv("LONGEST_SIDE", "1000")
+    monkeypatch.setenv("SHORTEST_SIDE", "700")
+    seen = []
+
+    def fake_run_action(request, *, discover=None):
+        seen.append(
+            (
+                clip_normalizer.LANDSCAPE.width,
+                clip_normalizer.LANDSCAPE.height,
+                clip_normalizer.PORTRAIT.width,
+                clip_normalizer.PORTRAIT.height,
+                clip_normalizer.SQUARE.width,
+                clip_normalizer.SQUARE.height,
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(up, "run_action", fake_run_action)
+    assert daily_cleanup.main(["--ultra-parallel"]) == 0
+    assert seen == [(1000, 700, 700, 1000, 1000, 1000)]

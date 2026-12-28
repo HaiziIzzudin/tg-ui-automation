@@ -616,6 +616,7 @@ if PROFILE == platform_entry.WINDOWS:
             if ultra_request.help_requested:
                 print(ultra_parallel.help_text())
                 return EXIT_COMPLETE
+            clip_normalizer.refresh_video_settings()
             return ultra_parallel.run_action(
                 ultra_request,
                 discover=ultra_discover_inventory,
