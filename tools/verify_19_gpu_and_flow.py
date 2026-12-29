@@ -53,7 +53,7 @@ CREATED_ROOTS = []
 
 DAY_SUFFIX = "Clips-20260105"
 DAY = "2026-01-05"
-FIXTURE_PICTURES = 6000  # capacity measurement protocol fixture
+FIXTURE_PICTURES = 900  # capacity measurement protocol fixture (30 s)
 ENCODERS = (
     "hevc_nvenc",
     "h264_nvenc",

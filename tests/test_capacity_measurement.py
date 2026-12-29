@@ -546,6 +546,47 @@ class TestMeasureCommand:
         probe.acquire()
         probe.release()
 
+    def test_explicit_trial_covers_all_three_boxes_and_reports_average(
+        self, monkeypatch, capsys, no_side_effects
+    ):
+        inventory = nvidia_inventory(1)
+        backend, _res, _calls = configure_fakes(
+            monkeypatch,
+            inventory,
+            boxes=("wide", "portrait", "square"),
+            encoders=("hevc_nvenc",),
+        )
+        wide = target_key_for(inventory, "hevc_nvenc", "wide")
+        code = daily_cleanup.main(
+            [
+                "--ultra-parallel",
+                "--measure-capacity",
+                "--trial",
+                f"{wide}=2",
+            ]
+        )
+        assert code == EXIT_COMPLETE
+        out = capsys.readouterr().out
+        assert "Proved parallelism across Day Box recipes (average):" in out
+        assert "average=2.0 slot(s)" in out
+        profile_dir = no_side_effects[1] / "capacity-profile" / "default"
+        policy = json.loads((profile_dir / "policy.json").read_text("utf-8"))
+        evidence_file = next(profile_dir.glob("evidence-*.json"))
+        evidence, digest = cp.validate_evidence_bytes(evidence_file.read_bytes())
+        keys = {
+            target_key_for(inventory, "hevc_nvenc", box)
+            for box in ("wide", "portrait", "square")
+        }
+        assert set(evidence["trial_ceiling"]) == keys
+        assert all(count == 2 for count in evidence["trial_ceiling"].values())
+        assert {row["picture"] for row in policy["requested"]["limits"]} == {
+            cp.box_dimensions_text("wide"),
+            cp.box_dimensions_text("portrait"),
+            cp.box_dimensions_text("square"),
+        }
+        assert len(policy["requested"]["limits"]) == 3
+        assert all(row["slots"] == 2 for row in policy["requested"]["limits"])
+
     def test_failed_pair_does_not_prune_other_adapter_pair_or_mixed_lane(
         self, monkeypatch, capsys, no_side_effects
     ):

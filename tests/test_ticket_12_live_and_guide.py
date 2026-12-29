@@ -125,9 +125,9 @@ class TestCapacityMeasurementLiveFixes:
         command = cm.build_fixture_command("ffmpeg", variant, "out.mp4")
         joined = " ".join(command)
         video_input = command[command.index("-i") + 1]
-        assert "gradients=size=960x540:rate=30:duration=200" in video_input
+        assert "gradients=size=960x540:rate=30:duration=30" in video_input
         assert f":seed={cm.FIXTURE_SEED}" in video_input
-        assert "testsrc2=size=960x540:rate=30:duration=200" in video_input
+        assert "testsrc2=size=960x540:rate=30:duration=30" in video_input
         assert "testsrc2=size=960x540:rate=30:duration=200:seed=" not in joined
         assert "blend=" in video_input
         assert "c0=0x112233" in video_input

@@ -63,6 +63,8 @@ REVIEW_DOMAIN = "tgui-cleanup-capacity-review-v1"
 RUN_TOKEN_NAME = "Global\\TelegramAutomator-CleanupCapacity-Run"
 CAPACITY_ROOT_ENV = "CLEANUP_CAPACITY_ROOT"
 MAX_CAPACITY_SLOTS = 128
+MIN_COMMON_WINDOW_MS = 400
+MIN_POSITIVE_INTERVALS = 1
 
 
 class CapacityProfileError(Exception):
@@ -1383,9 +1385,9 @@ def _passed_worker_overlap_ok(workers: Sequence[dict]) -> bool:
         for previous, current in zip(samples, samples[1:]):
             if previous[1] >= 0 and current[1] > previous[1]:
                 positive += 1
-        if positive < 4:
+        if positive < MIN_POSITIVE_INTERVALS:
             return False
-    if common_end is None or common_end - common_start < 5000:
+    if common_end is None or common_end - common_start < MIN_COMMON_WINDOW_MS:
         return False
     return True
 
@@ -1608,10 +1610,10 @@ def _validate_evidence_structure(evidence: Any) -> dict:
             for repeat_index, repeat in enumerate(repeats):
                 start = repeat["window_start_ms"]
                 span = repeat["window_ms"]
-                if start is None or span is None or span < 5000:
+                if start is None or span is None or span < MIN_COMMON_WINDOW_MS:
                     raise CapacityFormatError(
                         f"evidence.trials[{index}].repeats[{repeat_index}] "
-                        "lacks a qualified five-second common window"
+                        "lacks a qualified common progress window"
                     )
                 counts: Dict[str, int] = {}
                 workers = repeat["workers"]

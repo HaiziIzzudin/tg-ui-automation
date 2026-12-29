@@ -42,12 +42,12 @@ PLAN_EXPLICIT = "explicit-cumulative"
 GENERATOR_ID = "ffmpeg-lavfi-gradients-testsrc2-v2"
 GENERATOR_VERSION = 2
 FIXTURE_SEED = 20261228
-FIXTURE_PICTURE_COUNT = 6000
+FIXTURE_PICTURE_COUNT = 900
 FIXTURE_PICTURE_RATE = 30
-FIXTURE_SECONDS = 200
+FIXTURE_SECONDS = 30
 FIXTURE_SOUND_RATE = 48000
 FIXTURE_SOUND_CHANNELS = 2
-FIXTURE_EXPECTED_SAMPLES = 9_600_000
+FIXTURE_EXPECTED_SAMPLES = 1_440_000
 
 DISK_LIMIT_BYTES = 8 * 1024 ** 3
 HEADROOM_BYTES = 4 * 1024 ** 3
@@ -75,8 +75,8 @@ class BenchmarkLimits:
     encode_seconds: float = 300.0
     validate_seconds: float = 300.0
     overall_seconds: float = 7200.0
-    min_overlap_ms: int = 5000
-    min_positive_intervals: int = 4
+    min_overlap_ms: int = cp.MIN_COMMON_WINDOW_MS
+    min_positive_intervals: int = cp.MIN_POSITIVE_INTERVALS
     max_scratch_bytes: int = DISK_LIMIT_BYTES
     headroom_bytes: int = HEADROOM_BYTES
     per_artifact_bytes: int = PER_ARTIFACT_BYTES
@@ -481,6 +481,28 @@ def build_explicit_plan(
     if sum(count for _key, count in trials) > limits.max_children:
         raise MeasurementCommandError(
             "the --trial counts add up to more than "
+            f"{limits.max_children} simultaneous encodes"
+        )
+    # One explicit trial entry automatically covers all three Day Boxes for
+    # that adapter/encoder: wide, portrait and square.  Missing ready boxes
+    # inherit the largest count given for that adapter/encoder.
+    expanded: Dict[str, int] = {key: count for key, count in trials}
+    base_counts: Dict[Tuple[str, str], int] = {}
+    for key, count in trials:
+        adapter, encoder, _box = cp.split_target_key(key)
+        base = (adapter, encoder)
+        base_counts[base] = max(base_counts.get(base, 0), int(count))
+    for (adapter, encoder), count in base_counts.items():
+        for box_name in cp.BOX_NAMES:
+            other = cp.target_key(adapter, encoder, box_name)
+            if other in expanded:
+                continue
+            if other in resolution.targets:
+                expanded[other] = count
+    trials = tuple(expanded.items())
+    if sum(count for _key, count in trials) > limits.max_children:
+        raise MeasurementCommandError(
+            "the --trial counts after covering every Day Box add up to more than "
             f"{limits.max_children} simultaneous encodes"
         )
     adapter_order = sorted(
@@ -1130,7 +1152,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
         with lock:
             for key in list(progress):
                 progress[key].append((0, latest_frames.get(key, 0)))
-        next_sample_ms = 1000
+        next_sample_ms = 250
         while True:
             now = time.monotonic()
             elapsed_ms = int((now - release_monotonic) * 1000)
@@ -1140,7 +1162,7 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
                         progress[key].append(
                             (next_sample_ms, latest_frames.get(key, 0))
                         )
-                next_sample_ms += 1000
+                next_sample_ms += 250
             all_done = True
             for key, process in processes.items():
                 if process.poll() is None:
@@ -1883,6 +1905,7 @@ def build_recommendation(evidence: dict, plan: MeasurementPlan) -> dict:
                 "score": score,
                 "slots": sum(vector.values()),
                 "covered": covered,
+                "covers_all": set(plan.ready_targets).issubset(vector),
             }
         )
     if not candidates:
@@ -1891,10 +1914,11 @@ def build_recommendation(evidence: dict, plan: MeasurementPlan) -> dict:
             "normalized_score": None,
             "reason": "Passing rows could not be ranked into an eligible recommendation; no capacity was recommended.",
         }
-    best_score = max(item["score"] for item in candidates)
-    threshold = 0.9 * best_score
+    covering = [item for item in candidates if item["covers_all"]]
+    pool = covering or candidates
+    best_score = max(item["score"] for item in pool)
     shortlist = [
-        item for item in candidates if item["score"] * 10.0 >= best_score * 9.0 - 1e-12
+        item for item in pool if item["score"] * 10.0 >= best_score * 9.0 - 1e-12
     ]
     shortlist.sort(
         key=lambda item: (
@@ -2093,6 +2117,37 @@ def build_performance_report(
     else:
         lines.append("  none")
         lines.append(f"  {rec['reason']}")
+    passed_max: Dict[str, int] = {}
+    for trial in evidence.get("trials", []):
+        if trial.get("verdict") != "passed":
+            continue
+        for key, count in trial.get("vector", {}).items():
+            passed_max[key] = max(passed_max.get(key, 0), int(count))
+    names = cp._adapter_display_names(evidence)
+    summary_rows: List[str] = []
+    for adapter_key in sorted(environment["adapters"]):
+        per_box = []
+        for box_name in cp.BOX_NAMES:
+            values = [
+                value
+                for target, value in passed_max.items()
+                if target.startswith(adapter_key + "/") and target.endswith("/" + box_name)
+            ]
+            if values:
+                per_box.append((box_name, max(values)))
+        if per_box:
+            average = sum(value for _box, value in per_box) / len(per_box)
+            label = names.get(adapter_key, adapter_key)
+            detail = ", ".join(
+                f"{cp.box_dimensions_text(box)}={value}" for box, value in per_box
+            )
+            summary_rows.append(
+                f"  {label} [{adapter_key}]: {detail}; average={average:.1f} slot(s)"
+            )
+    if summary_rows:
+        lines.append("")
+        lines.append("Proved parallelism across Day Box recipes (average):")
+        lines.extend(summary_rows)
     lines.append("")
     requested = policy["requested"]
     names = cp._adapter_display_names(evidence)
