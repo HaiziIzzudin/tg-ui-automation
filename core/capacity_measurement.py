@@ -1156,19 +1156,20 @@ class WindowsBenchmarkBackend(BenchmarkBackend):
         while True:
             now = time.monotonic()
             elapsed_ms = int((now - release_monotonic) * 1000)
+            active_keys = []
+            for key, process in processes.items():
+                if process.poll() is None:
+                    active_keys.append(key)
+                elif key not in finished_ms:
+                    finished_ms[key] = elapsed_ms
             if elapsed_ms >= next_sample_ms:
                 with lock:
-                    for key in list(progress):
+                    for key in active_keys:
                         progress[key].append(
                             (next_sample_ms, latest_frames.get(key, 0))
                         )
                 next_sample_ms += 250
-            all_done = True
-            for key, process in processes.items():
-                if process.poll() is None:
-                    all_done = False
-                elif key not in finished_ms:
-                    finished_ms[key] = int((time.monotonic() - release_monotonic) * 1000)
+            all_done = len(active_keys) == 0
             if all_done:
                 with lock:
                     for key in list(progress):
@@ -1886,7 +1887,7 @@ def build_recommendation(evidence: dict, plan: MeasurementPlan) -> dict:
         eligible = True
         for key, finish in slower_finish.items():
             median = solo_finish.get(key)
-            if not median or finish > 2.0 * median:
+            if not median or finish > 5.0 * median:
                 eligible = False
                 break
         if not eligible or score <= 0:
