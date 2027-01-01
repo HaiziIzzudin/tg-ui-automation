@@ -345,10 +345,12 @@ class UltraRunBoundary:
         stop_join_seconds: float = 10.0,
         contention_cooldown: float = ultra_contention.CONTENTION_COOLDOWN_SECONDS,
         gate_poll: Optional[Callable[[], None]] = None,
+        merge_leftovers: bool = False,
     ) -> None:
         if not isinstance(snapshot, cr.ApprovedSnapshot):
             raise TypeError("UltraRunBoundary needs an ApprovedSnapshot")
         self.snapshot = snapshot
+        self.merge_leftovers = bool(merge_leftovers)
         self.stop = stop or StopControl(external_check=external_stop)
         self._clock = clock or time.monotonic
         self.stop_join_seconds = float(stop_join_seconds)
@@ -3322,6 +3324,55 @@ class _UltraCoordinator(hardware_parallel.HardwareCoordinator):
             group._ultra_space_deferred = False
         boundary.gate_poll = self._gate_poll
 
+    def _run_recorded(self, plan):
+        if not getattr(self.engine, "merge_leftovers", False):
+            return super()._run_recorded(plan)
+        engine = self.engine
+        person = plan.group.person
+        previous_person = getattr(engine, "_attempt_person", "")
+        previous_meta = getattr(engine, "_ultra_grant_meta", None)
+        engine._attempt_person = person
+        engine._ultra_grant_meta = {
+            "stage": "finish",
+            "priority": "finish",
+            "subtype": "join",
+            "order": (10 ** 6, 0, 3),
+            "task": "merge",
+        }
+        pending = [
+            clip.path
+            for clip in plan.group.clips
+            if not engine._is_handled(clip.path)
+        ]
+        try:
+            return super()._run_recorded(plan)
+        except clip_normalizer.HardwareBindingRefused as error:
+            engine._note_attempts(person, pending)
+            reason = (
+                "hardware-only video encoding was refused before the merged "
+                f"day could be built: {error}"
+            )
+            logger.error(f"{person}: {reason}")
+            result = PersonResult.failed(person, reason, machine_fault=True)
+            self.left.append(result)
+            engine._record_group_outcome(person, "unfinished", reason)
+            return None
+        except UltraRecipeRefused as error:
+            engine._note_attempts(person, pending)
+            reason = (
+                "the approved ultra-parallel recipe was refused before the "
+                f"merged day could be built: {error}"
+            )
+            logger.error(f"{person}: {reason}")
+            result = PersonResult.failed(person, reason, machine_fault=True)
+            self.left.append(result)
+            engine._record_group_outcome(person, "unfinished", reason)
+            return None
+        finally:
+            engine._attempt_person = previous_person
+            engine._ultra_grant_meta = previous_meta
+            self.boundary.release_target_assignment(person)
+
     def _gate_admit_or_wait(self) -> bool:
         """Admit one new group, letting a closed gate resume only after a
         fresh uninterrupted light settling stretch once the cohort drained."""
@@ -4387,10 +4438,23 @@ class DefaultProcessEnvironment:
                 recording_ready=ready,
             )
 
+        engine_holder: Dict[str, Any] = {}
+
+        def resolve_approved_target(_target, box):
+            engine_obj = engine_holder.get("engine")
+            group_key = (
+                getattr(engine_obj, "_attempt_person", "") if engine_obj else ""
+            )
+            selected = boundary.assign_target_for_box(group_key, box)
+            if selected is None:
+                return None
+            return selected[1]
+
         processor = UltraDayProcessor(boundary)
         engine = daily_cleanup.DayCleanup(
             str(day_folder),
             tool_path=daily_cleanup.tool_path_from_settings(),
+            hardware_target_resolver=resolve_approved_target,
             untrunc_path=daily_cleanup.untrunc_path_from_settings(),
             disk_warn_bytes=rule.warn_bytes,
             disk_stop_bytes=rule.stop_bytes,
@@ -4400,7 +4464,7 @@ class DefaultProcessEnvironment:
             thin_days=settings.thin_days,
             stray_day_file=settings.stray_day_file,
             leftover_originals=settings.leftover_originals,
-            merge_leftovers=False,
+            merge_leftovers=bool(getattr(boundary, "merge_leftovers", False)),
             gate=gate,
             stop_requested=boundary.stop.stop_requested,
             mutation_guard=stop_boundary.mutation_guard,
@@ -4411,6 +4475,7 @@ class DefaultProcessEnvironment:
             resource_target_key=None,
             ultra_processor=processor,
         )
+        engine_holder["engine"] = engine
 
         def shutdown() -> Tuple[bool, str]:
             tools_ok, tools_reason = stop_boundary.shutdown_tools()
@@ -4545,7 +4610,9 @@ def run_process(
             return EXIT_HOLD
 
         boundary = UltraRunBoundary(
-            snapshot, external_stop=env.external_stop
+            snapshot,
+            external_stop=env.external_stop,
+            merge_leftovers=bool(getattr(request, "merge_leftovers", False)),
         )
         try:
             with env.day_folder_lease(str(day_folder)):

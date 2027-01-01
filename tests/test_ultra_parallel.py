@@ -414,6 +414,10 @@ class TestUltraArguments:
             ["--ultra-parallel", "--encoder", "hevc_nvenc"],
             ["--ultra-parallel", "--encoder=hevc_nvenc"],
             ["--ultra-parallel", "--merge-leftovers"],
+            ["--ultra-parallel", "--measure-capacity", "--merge-leftovers"],
+            ["--ultra-parallel", "--process", "--merge-leftovers"],
+            ["--ultra-parallel", "--process", "--merge-leftovers", "--merge-leftovers", "a"],
+            ["--ultra-parallel", "--process", "--merge-leftovers=yes", "a"],
             ["--ultra-parallel", "--measure-capacity", "--review-capacity"],
             ["--ultra-parallel", "--process", "a", "--measure-capacity"],
             ["--ultra-parallel", "--process"],
@@ -491,6 +495,7 @@ class TestUltraArguments:
         ultra_help = capsys.readouterr().out
         assert "--ultra-parallel" in ultra_help
         assert "--process" in ultra_help
+        assert "--process --merge-leftovers DAY_FOLDER" in ultra_help
         assert "daily_cleanup.py --ultra-parallel" in ultra_help
         assert calls == []
         assert not log_path.exists()
@@ -522,3 +527,40 @@ class TestUltraArguments:
         assert request.action == "measure"
         assert request.profile == "work-1"
         assert request.trials == (("pci-" + "a" * 64 + "/hevc_nvenc/wide", 2),)
+
+    def test_process_accepts_merge_leftovers_switch(self):
+        request = up.parse_ultra_command(
+            [
+                "--ultra-parallel",
+                "--process",
+                "--merge-leftovers",
+                "D:\\Videos\\Clips-20260105",
+            ]
+        )
+        assert request.action == "process"
+        assert request.day_folder == "D:\\Videos\\Clips-20260105"
+        assert request.merge_leftovers is True
+
+    def test_merge_leftovers_is_accepted_only_with_process(self):
+        with pytest.raises(up.UltraCommandError, match="only with --process"):
+            up.parse_ultra_command(
+                [
+                    "--ultra-parallel",
+                    "--merge-leftovers",
+                    "D:\\Videos\\Clips-20260105",
+                ]
+            )
+        with pytest.raises(up.UltraCommandError, match="only with --process"):
+            up.parse_ultra_command(
+                ["--ultra-parallel", "--measure-capacity", "--merge-leftovers"]
+            )
+        with pytest.raises(up.UltraCommandError, match="was repeated"):
+            up.parse_ultra_command(
+                [
+                    "--ultra-parallel",
+                    "--process",
+                    "--merge-leftovers",
+                    "--merge-leftovers",
+                    "D:\\Videos\\Clips-20260105",
+                ]
+            )

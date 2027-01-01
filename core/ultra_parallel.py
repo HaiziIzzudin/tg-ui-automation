@@ -45,12 +45,13 @@ NEW_MODE_FLAGS = (
     TRIAL_SWITCH,
 )
 
+MERGE_LEFTOVERS_SWITCH = "--merge-leftovers"
+
 LEGACY_INCOMPATIBLE_FLAGS = (
     "--hardware-only",
     "--check",
     "--check-cleanup",
     "--encoder",
-    "--merge-leftovers",
 )
 
 ACTION_BY_FLAG = {
@@ -97,6 +98,7 @@ class UltraRequest:
     trials: Tuple[Tuple[str, int], ...] = ()
     approval_id: Optional[str] = None
     day_folder: Optional[str] = None
+    merge_leftovers: bool = False
     help_requested: bool = False
 
 
@@ -129,8 +131,10 @@ def help_text() -> str:
             "      Read-only review of measured, recommended and requested limits.",
             "  --approve-capacity REVIEW_ID [--capacity-profile NAME]",
             "      Approve one exact reviewed capacity request without touching a day.",
-            "  --process [--capacity-profile NAME] DAY_FOLDER",
+            "  --process [--capacity-profile NAME] [--merge-leftovers] DAY_FOLDER",
             "      Process one chosen Day Folder using reviewed limits only.",
+            "      Add --merge-leftovers to heal leftover Clips and merge them",
+            "      with an already recorded day file into one new day file.",
             "",
             "Examples:",
             "  python daily_cleanup.py --ultra-parallel",
@@ -138,9 +142,11 @@ def help_text() -> str:
             "  python daily_cleanup.py --ultra-parallel --review-capacity",
             "  python daily_cleanup.py --ultra-parallel --approve-capacity REVIEW_ID",
             "  python daily_cleanup.py --ultra-parallel --process DAY_FOLDER",
+            "  python daily_cleanup.py --ultra-parallel --process --merge-leftovers DAY_FOLDER",
             "",
-            "--hardware-only, --check, --check-cleanup, --encoder and",
-            "--merge-leftovers cannot be combined with --ultra-parallel.",
+            "--hardware-only, --check, --check-cleanup and --encoder cannot be",
+            "combined with --ultra-parallel. --merge-leftovers is accepted only",
+            "with --process.",
             "Help and argument errors never probe hardware or touch a Day Folder.",
         )
     )
@@ -195,6 +201,7 @@ def parse_ultra_command(argv: Sequence[str]) -> UltraRequest:
     trial_texts: List[str] = []
     positionals: List[str] = []
     incompatible: List[str] = []
+    merge_leftovers = 0
 
     index = 0
     while index < len(arguments):
@@ -233,6 +240,12 @@ def parse_ultra_command(argv: Sequence[str]) -> UltraRequest:
                 )
                 trial_texts.append(value)
             continue
+        if name == MERGE_LEFTOVERS_SWITCH:
+            if inline_value is not None:
+                raise UltraCommandError(f"{name} does not take a value.")
+            merge_leftovers += 1
+            index += 1
+            continue
         if name in LEGACY_INCOMPATIBLE_FLAGS:
             incompatible.append(name)
             index += 1
@@ -264,6 +277,12 @@ def parse_ultra_command(argv: Sequence[str]) -> UltraRequest:
             "--process."
         )
     action = actions[0] if actions else "inventory"
+    if merge_leftovers > 1:
+        raise UltraCommandError("--merge-leftovers was repeated.")
+    if merge_leftovers and action != "process":
+        raise UltraCommandError(
+            "--merge-leftovers is accepted only with --process."
+        )
 
     profile: Optional[str] = None
     if profiles:
@@ -333,6 +352,7 @@ def parse_ultra_command(argv: Sequence[str]) -> UltraRequest:
         trials=tuple(trials),
         approval_id=approval_id,
         day_folder=day_folder,
+        merge_leftovers=bool(merge_leftovers),
     )
 
 

@@ -218,11 +218,13 @@ def make_engine(
     supervisor,
     bin_box,
     recycle=None,
+    merge_leftovers=False,
 ):
     clock = FakeClock()
     engine = DayCleanup(
         str(day_folder),
         tool_path="ffmpeg",
+        merge_leftovers=merge_leftovers,
         runner=runner,
         rebuild_runner=runner,
         shape_reader=shape_reader,
@@ -258,6 +260,7 @@ def run_day(
     shape_reader=None,
     supervisor=None,
     recycle=None,
+    merge_leftovers=False,
 ):
     recording_exclusion.enroll_recording_root(str(tmp_path))
     boundary_holder = {}
@@ -278,12 +281,15 @@ def run_day(
             sup,
             bin_box,
             recycle=recycle,
+            merge_leftovers=merge_leftovers,
         )
         return proc.EngineBundle(engine=engine, shutdown=lambda: (True, ""))
 
     env = FakeEnvironment(snapshot, engine_factory=engine_factory)
     request = up.UltraRequest(
-        action="process", day_folder=str(tmp_path / DAY_FOLDER_NAME)
+        action="process",
+        day_folder=str(tmp_path / DAY_FOLDER_NAME),
+        merge_leftovers=merge_leftovers,
     )
     code = proc.run_process(request, emit=lambda _line: None, environment=env)
     return code, env, boundary_holder.get("boundary")
@@ -989,3 +995,65 @@ class TestControlledProcessing:
         assert boundary.peak_video == 0
         assert boundary.active_children == 0
         assert boundary.admitted_groups == ()
+
+    def test_merge_leftovers_is_carried_into_ultra_processing(
+        self, tmp_path
+    ):
+        from test_merge_leftovers import (
+            EARLY_CLIP_NAME,
+            MERGED_LINE,
+            put_recorded_day_file,
+        )
+
+        tool = ConcatAwareTool()
+        target = make_target("hevc_nvenc")
+        snapshot = make_snapshot([target], total_slots=1)
+        folder, dirs = make_day(tmp_path)
+        leftover = write_clip(
+            dirs["Alif"], EARLY_CLIP_NAME, tool, frames=150, seconds=5.0
+        )
+        old_day = put_recorded_day_file(folder, tool)
+
+        code, env, boundary = run_day(
+            tmp_path, None, tool, snapshot, merge_leftovers=True
+        )
+
+        assert code == 0
+        assert boundary.merge_leftovers is True
+        final = folder / "Alif_20260105_230000.mp4"
+        assert final.is_file()
+        assert not old_day.exists()
+        assert not leftover.exists()
+        assert tool.converted_count(str(final)) == 450
+        lines = note_lines(folder)
+        assert [line for line in lines if line.startswith("FIXED")] == []
+        assert len([line for line in lines if line.startswith(MERGED_LINE)]) == 1
+        assert boundary.active_children == 0
+
+    def test_merge_leftovers_holds_when_target_does_not_cover_day_box(
+        self, tmp_path
+    ):
+        from test_merge_leftovers import (
+            EARLY_CLIP_NAME,
+            put_recorded_day_file,
+        )
+
+        tool = ConcatAwareTool()
+        # Only a portrait recipe is approved; the wide merge needs wide.
+        target = make_target("hevc_nvenc", box=clip_normalizer.PORTRAIT)
+        snapshot = make_snapshot([target], total_slots=1)
+        folder, dirs = make_day(tmp_path)
+        leftover = write_clip(
+            dirs["Alif"], EARLY_CLIP_NAME, tool, frames=150, seconds=5.0
+        )
+        old_day = put_recorded_day_file(folder, tool)
+
+        code, env, boundary = run_day(
+            tmp_path, None, tool, snapshot, merge_leftovers=True
+        )
+
+        assert code == EXIT_STOPPED
+        assert old_day.exists()
+        assert leftover.exists()
+        assert not (folder / "Alif_20260105_230000.mp4").exists()
+        assert boundary.active_children == 0

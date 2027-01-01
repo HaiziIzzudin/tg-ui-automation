@@ -194,6 +194,7 @@ def deterministic_command_validation(scratch: Path, env: dict) -> dict:
             "daily_cleanup.py --ultra-parallel --review-capacity",
             "daily_cleanup.py --ultra-parallel --approve-capacity REVIEW_ID",
             "daily_cleanup.py --ultra-parallel --process DAY_FOLDER",
+            "daily_cleanup.py --ultra-parallel --process --merge-leftovers DAY_FOLDER",
         ),
         absent_text=("Physical adapters identified",),
     )
@@ -210,10 +211,10 @@ def deterministic_command_validation(scratch: Path, env: dict) -> dict:
         expect_text=("cannot be combined",),
     )
     check(
-        "incompatible_merge_leftovers",
+        "merge_leftovers_requires_process",
         ["--ultra-parallel", "--merge-leftovers"],
         2,
-        expect_text=("cannot be combined",),
+        expect_text=("only with --process",),
     )
     check(
         "new_mode_flag_requires_ultra",

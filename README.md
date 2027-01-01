@@ -521,7 +521,7 @@ Follow these steps to clean one day safely and understand what stays.
 
 ### Step 3B - Use ultra-parallel hardware cleanup (manual, reviewed capacity)
 
-1. Know what it is: `--ultra-parallel` is a separate manual Windows mode for one invocation. It does not change normal cleanup, automatic cleanup, `--hardware-only`, `--encoder`, Android or any saved setting. There is no software video fallback in this mode and it never falls back to a software encoder. Remove `--ultra-parallel` to return to the old modes. It never combines with `--hardware-only`, `--check`, `--check-cleanup`, `--encoder` or `--merge-leftovers`; those combinations end with code `2`.
+1. Know what it is: `--ultra-parallel` is a separate manual Windows mode for one invocation. It does not change normal cleanup, automatic cleanup, `--hardware-only`, `--encoder`, Android or any saved setting. There is no software video fallback in this mode and it never falls back to a software encoder. Remove `--ultra-parallel` to return to the old modes. It never combines with `--hardware-only`, `--check`, `--check-cleanup` or `--encoder`; those combinations end with code `2`. `--merge-leftovers` is accepted only together with `--process`, where it processes leftover Clips and merges them with an already recorded day file into one new day file under the same reviewed limits.
 2. Ask for help first. Help prints examples before any hardware probe and writes nothing:
 
    ```powershell
@@ -583,6 +583,12 @@ Follow these steps to clean one day safely and understand what stays.
 
    ```powershell
    .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --process --capacity-profile my-gpu "D:\Videos\Recordings-20261201\Clips-20260105"
+   ```
+
+   To merge leftover Clips beside an already recorded day file while using the same reviewed capacity limits, add `--merge-leftovers` to this `--process` command:
+
+   ```powershell
+   .\.venv\Scripts\python.exe daily_cleanup.py --ultra-parallel --process --merge-leftovers --capacity-profile my-gpu "D:\Videos\Recordings-20261201\Clips-20260105"
    ```
 
 8. Know the difference between the identification gate and the Processing Gate. The identification gate checks capacity files, approval and fresh hardware binding; it does not check whether recordings are running. The separate Processing Gate still decides when cleanup work may proceed under the schedule/recording rule. Approval does not disable the Processing Gate, recording safety or the disk floor; it never unlocks them. If recordings are active, the gate holds new work; a safe admitted cohort may finish and then a fresh light interval is required.
@@ -669,7 +675,7 @@ Windows cleanup keeps only proved picture. It preserves required picture sequenc
 
 1. Top-level day file the note does not name (`CLEANUP_STRAY_DAY_FILE`, default `adopt`): `adopt` proves the file against the Clips still in the Person Folder - exact expected final name, picture count, pictures' length, and sound ending with those pictures (with Empty/omitted/stub rules applied) - and records it in the same run; failing any proof leaves it exactly as found and names why. `park-and-rebuild` moves it aside as owned scratch and rebuilds from the Originals. Differently cased files are another spelling's and never adopted.
 2. Originals left after the note recorded a result (`CLEANUP_LEFTOVER_ORIGINALS`, default `finish`): prove them against the recorded day file at the top (picture count, pictures' length, sound ending). If they agree, recycle them and the emptied folder in the same run; a second batch or mismatch stays untouched and is reported. `report-only` touches nothing.
-3. Manual merge recovery (`--merge-leftovers`, one invocation only, no saved setting): for a person whose recorded day file is already at the top and whose folder still holds pending Clips, process those leftover Clips normally and then merge them with the recorded day file into one new day file in filename timestamp order (earliest first). The old day file stays untouched until the new file passes its final proof, then it is recycled with the leftover Originals and the old day mark is replaced in the note. It works together with `--encoder NAME` and `--hardware-only`.
+3. Manual merge recovery (`--merge-leftovers`, one invocation only, no saved setting): for a person whose recorded day file is already at the top and whose folder still holds pending Clips, process those leftover Clips normally and then merge them with the recorded day file into one new day file in filename timestamp order (earliest first). The old day file stays untouched until the new file passes its final proof, then it is recycled with the leftover Originals and the old day mark is replaced in the note. It works together with `--encoder NAME`, `--hardware-only`, and `--ultra-parallel --process`.
 4. Thin day (`CLEANUP_THIN_DAYS`, default `keep-going`): builds the day from whatever was kept and states how much survived; `refuse-thin` leaves a day keeping less than half unwritten and unfinished.
 
 ### Step 11 - Use a Recovery Record only when needed

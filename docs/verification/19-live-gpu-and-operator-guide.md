@@ -112,9 +112,10 @@ Remove `--ultra-parallel` to return to ordinary cleanup. The old modes remain as
 
 - ordinary cleanup: `daily_cleanup.py DAY_FOLDER` (no review, no capacity profile);
 - hardware-only: `daily_cleanup.py --hardware-only DAY_FOLDER`, optionally with `--encoder NAME` or `--check --hardware-only`;
-- manual merge recovery: `daily_cleanup.py --merge-leftovers DAY_FOLDER`.
+- manual merge recovery: `daily_cleanup.py --merge-leftovers DAY_FOLDER`;
+- ultra-parallel merge recovery: `daily_cleanup.py --ultra-parallel --process --merge-leftovers DAY_FOLDER`.
 
-`--ultra-parallel` refuses to combine with `--hardware-only`, `--check`, `--check-cleanup`, `--encoder` or `--merge-leftovers` (exit `2`). Automatic cleanup never measures, approves or enters this mode. No flag writes a saved enable switch.
+`--ultra-parallel` refuses to combine with `--hardware-only`, `--check`, `--check-cleanup` or `--encoder` (exit `2`). `--merge-leftovers` is accepted only with `--process`. Automatic cleanup never measures, approves or enters this mode. No flag writes a saved enable switch.
 
 ### Safety of the run itself
 
@@ -139,7 +140,7 @@ Results were produced on this Windows machine with the real public command, gene
 
 ### 2.2 Deterministic command validation (separate from live GPU)
 
-The script ran 14 public-command cases without hardware probing or profile writes; all **passed**: help examples before probing (`--ultra-parallel --help`, exit `0`, no adapter probe); incompatible `--hardware-only`, `--check-cleanup` and `--merge-leftovers` (exit `2`); new-mode flag without `--ultra-parallel`; mutually exclusive actions; Day Folder refused for review; `--process` without Day Folder; malformed profile name, trial count and review ID; missing profile review and approval holds (exit `1`); and `--process` without approval refusing before any Day Folder check (exit `1`). None of these non-processing/refused commands created local profile data.
+The script ran 14 public-command cases without hardware probing or profile writes; all **passed**: help examples before probing (`--ultra-parallel --help`, exit `0`, no adapter probe); incompatible `--hardware-only` and `--check-cleanup` (exit `2`); `--merge-leftovers` without `--process` refused (exit `2`); new-mode flag without `--ultra-parallel`; mutually exclusive actions; Day Folder refused for review; `--process` without Day Folder; malformed profile name, trial count and review ID; missing profile review and approval holds (exit `1`); and `--process` without approval refusing before any Day Folder check (exit `1`). None of these non-processing/refused commands created local profile data.
 
 Separately, focused deterministic pytest suites (live hardware off) passed: see section 5.
 

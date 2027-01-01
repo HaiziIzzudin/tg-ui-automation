@@ -7582,7 +7582,21 @@ class DayCleanup:
             ledger = self._resource_ledger
 
             def _ledger_target_key():
-                return getattr(self, "_resource_target_key", None)
+                key = getattr(self, "_resource_target_key", None)
+                if key:
+                    return key
+                target = getattr(self, "_hardware_target", None)
+                if target is None:
+                    return None
+                key_getter = getattr(
+                    ledger, "target_key_for_hardware_target", None
+                )
+                if key_getter is not None:
+                    try:
+                        return key_getter(target)
+                    except Exception:
+                        return None
+                return None
 
             def _ledger_group():
                 return getattr(self, "_attempt_person", "") or ""
